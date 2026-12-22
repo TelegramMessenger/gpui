@@ -1996,6 +1996,42 @@ fn variable_fallback_fonts_draw_a_weight_the_font_lacks() -> Result<()> {
 }
 
 #[test]
+fn newly_added_fallback_takes_priority_over_a_cached_one() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT), Cow::Borrowed(LILEX)])?;
+    let request = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestFallback".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    };
+    let shape = || -> Result<LineLayout> {
+        let font_id = text_system.font_id(&request)?;
+        Ok(text_system.layout_line("Ay", px(16.), &[FontRun { font_id, len: 2 }]))
+    };
+    let before = shape()?;
+    let lilex = text_system.font_id(&font("Lilex"))?;
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &before, 1),
+        expected_glyph(&*text_system, lilex, 'y')
+    );
+
+    text_system.add_fonts(vec![Cow::Borrowed(FALLBACK_REGULAR)])?;
+    let after = shape()?;
+    let fallback = text_system.font_id(&font("GpuiTestFallback"))?;
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &after, 1),
+        expected_glyph(&*text_system, fallback, 'y')
+    );
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &before, 1),
+        expected_glyph(&*text_system, lilex, 'y')
+    );
+    Ok(())
+}
+
+#[test]
 fn adding_the_same_fonts_twice_keeps_one_family_and_its_fallbacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     for _ in 0..2 {

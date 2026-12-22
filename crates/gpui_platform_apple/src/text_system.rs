@@ -432,7 +432,14 @@ impl AppleTextSystemState {
                 self.added_faces.push(added_face);
             }
         }
+        if handles.is_empty() {
+            return Ok(());
+        }
         self.memory_source.add_fonts(handles.into_iter())?;
+        self.font_selections
+            .retain(|font, _| font.fallbacks.is_none());
+        self.font_ids_by_font_key
+            .retain(|key, _| key.font_fallbacks.is_none());
         Ok(())
     }
 
