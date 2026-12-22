@@ -1,5 +1,6 @@
 use crate::{Bounds, ScaledPixels, scene::PrimitiveKind};
 use gpui_util::canonical_float_bits;
+use smallvec::SmallVec;
 use std::cmp::{self, Ordering};
 
 /// Maximum entries per page. Eight lanes of each coordinate fit in two 16-byte
@@ -75,6 +76,12 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 /// maximum key exactly, though its bounds may be looser.
 #[derive(Debug, Default)]
 pub(super) struct BoundsTree {
+    /// Before an overlap can affect ordering, keep just the bounds of the
+    /// initial run. Short runs in mixed scenes stay inline.
+    pending: SmallVec<[Bounds<ScaledPixels>; 2]>,
+    pending_kind: PrimitiveKind,
+    /// The next expected bounds once a second pass over the same geometry starts.
+    next_repeat: Option<usize>,
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
     /// The union of every stored bounds.
@@ -730,6 +737,9 @@ impl PageTree {
 impl BoundsTree {
     /// Clears all bounds from the tree.
     pub(super) fn clear(&mut self) {
+        if self.max_leaf.is_none() {
+            self.clear_pending();
+        }
         for tier in &mut self.tiers {
             tier.clear();
         }
@@ -739,6 +749,17 @@ impl BoundsTree {
         self.search_stack.clear();
     }
 
+    fn clear_pending(&mut self) {
+        self.next_repeat = None;
+        // Reuse the buffer across similar frames, but release it when the
+        // next run uses less than a quarter of its capacity.
+        if self.pending.len() < self.pending.capacity() / 4 {
+            self.pending = SmallVec::new();
+        } else {
+            self.pending.clear();
+        }
+    }
+
     /// Inserts bounds of the given kind into the tree and returns its assigned
     /// ordering.
     ///
@@ -746,7 +767,88 @@ impl BoundsTree {
     /// bounds that intersect with the new bounds. The new bounds share that
     /// maximum ordering instead if every intersecting bounds there has a kind
     /// of at most `max_shared_kind`, since those are drawn first.
+    #[inline(always)]
     pub(super) fn insert(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        if self.max_leaf.is_some() {
+            self.insert_indexed(new_bounds, kind, max_shared_kind)
+        } else {
+            self.insert_initial(new_bounds, kind, max_shared_kind)
+        }
+    }
+
+    fn insert_initial(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        if self.defer(new_bounds, kind, max_shared_kind) {
+            return 1;
+        }
+        for index in 0..self.pending.len() {
+            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind);
+        }
+        self.clear_pending();
+        self.insert_indexed(new_bounds, kind, max_shared_kind)
+    }
+
+    fn defer(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> bool {
+        // The first primitive gets order one. More of its kind get the
+        // same order regardless of overlap if they can share that kind.
+        if self.pending.is_empty() {
+            self.pending_kind = kind;
+            self.pending.push(new_bounds);
+            return true;
+        }
+        if kind != self.pending_kind || kind > max_shared_kind {
+            return false;
+        }
+        if let Some(next) = self.next_repeat {
+            if self.pending[next] != new_bounds {
+                return false;
+            }
+            self.next_repeat = Some((next + 1) % self.pending.len());
+            return true;
+        }
+
+        let last = self.pending.len() - 1;
+        if new_bounds.is_contained_within(&self.pending[last]) {
+            return true;
+        }
+        if self.pending[last].is_contained_within(&new_bounds) {
+            self.pending[last] = new_bounds;
+            return true;
+        }
+        if last > 0 && self.pending[0] == new_bounds {
+            self.next_repeat = Some(1);
+            return true;
+        }
+
+        // Fall back to the index for out-of-order repeats. Scan only at
+        // growth points to keep the cost linear.
+        if self.pending.len() == self.pending.capacity()
+            && self
+                .pending
+                .iter()
+                .any(|bounds| new_bounds.is_contained_within(bounds))
+        {
+            return false;
+        }
+        self.pending.push(new_bounds);
+        true
+    }
+
+    fn insert_indexed(
         &mut self,
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
@@ -1022,7 +1124,11 @@ mod tests {
     }
 
     fn assert_invariants(tree: &BoundsTree, inserted_count: usize, label: &str) {
-        let mut stored_count = 0;
+        assert!(
+            tree.pending.is_empty() || tree.max_leaf.is_none(),
+            "{label}"
+        );
+        let mut stored_count = tree.pending.len();
         let mut max_key = None;
         for (tier_index, tier) in tree.tiers.iter().enumerate() {
             let label = format!("{label} tier {tier_index}");
@@ -1133,7 +1239,8 @@ mod tests {
             .iter()
             .flat_map(|tier| &tier.leaf_pages)
             .map(|page| page.len())
-            .sum()
+            .sum::<usize>()
+            + tree.pending.len()
     }
 
     fn tree_height(tree: &BoundsTree) -> usize {
@@ -1513,6 +1620,59 @@ mod tests {
             })
             .collect();
         assert_matches_oracle(&mut BoundsTree::default(), &items, "negative coordinates");
+    }
+
+    #[test]
+    fn shared_order_preserves_disjoint_bounds_until_indexing() {
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+        let mut tree = BoundsTree::default();
+        let item = |index: usize| bounds(index as f32 * 10.0, 0.0, 5.0, 5.0);
+        for index in 0..100 {
+            assert_eq!(tree.insert(item(index), quad, quad), 1);
+        }
+        assert!(tree.tiers.iter().all(|tier| tier.root.is_none()));
+
+        assert_eq!(tree.insert(item(0), quad, shadow), 2);
+        assert_eq!(tree.insert(item(50), shadow, shadow), 2);
+        assert_eq!(tree.insert(item(99), shadow, shadow), 2);
+        assert_eq!(tree.insert(bounds(5.0, 0.0, 5.0, 5.0), shadow, shadow), 1);
+
+        tree.clear();
+        tree.insert(item(0), quad, quad);
+        tree.insert(item(1), quad, quad);
+        tree.clear();
+        assert!(!tree.pending.spilled());
+        assert_eq!(tree.insert(item(0), shadow, shadow), 1);
+        assert_eq!(tree.insert(item(1), shadow, shadow), 1);
+    }
+
+    #[test]
+    fn repeated_bounds_only_need_indexing_when_the_sequence_changes() {
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+        let mut tree = BoundsTree::default();
+        let item = |index: usize| bounds(index as f32 * 10.0, 0.0, 5.0, 5.0);
+        for count in [2, 7, 128] {
+            tree.clear();
+            for index in 0..ITEM_COUNT {
+                assert_eq!(tree.insert(item(index % count), quad, quad), 1);
+            }
+            assert_eq!(tree.pending.len(), count);
+            assert!(tree.max_leaf.is_none());
+
+            assert_eq!(tree.insert(item(count), quad, quad), 1);
+            assert!(tree.max_leaf.is_some());
+            assert_eq!(tree.insert(item(count), shadow, shadow), 2);
+            assert_eq!(tree.insert(item(count - 1), shadow, shadow), 2);
+        }
+
+        for _ in 0..2 {
+            tree.clear();
+            for index in [0, 1, 0] {
+                assert_eq!(tree.insert(item(index), quad, quad), 1);
+            }
+            assert!(tree.max_leaf.is_none());
+        }
+        assert_eq!(tree.insert(item(1), quad, shadow), 2);
     }
 
     #[test]
