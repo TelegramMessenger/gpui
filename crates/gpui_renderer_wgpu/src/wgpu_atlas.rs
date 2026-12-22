@@ -517,20 +517,32 @@ impl WgpuAtlasTextures {
         texture.allocate(size)
     }
 
-    fn packed_page_size(&self, kind: AtlasTextureKind, is_image: bool) -> Size<DevicePixels> {
-        if is_image {
-            return DEFAULT_ATLAS_SIZE;
-        }
-        let has_live_non_image_page = self.storage[kind]
+    fn packed_page_size(
+        &self,
+        kind: AtlasTextureKind,
+        is_image: bool,
+        tile_width: DevicePixels,
+    ) -> Size<DevicePixels> {
+        let mut pages = self.storage[kind]
             .textures
             .iter()
             .flatten()
-            .any(|texture| !texture.dedicated && !texture.is_image);
-        if has_live_non_image_page {
-            DEFAULT_ATLAS_SIZE
-        } else {
-            INITIAL_NON_IMAGE_ATLAS_SIZE
+            .filter(|texture| !texture.dedicated && texture.is_image == is_image);
+        if !is_image && pages.next().is_none() {
+            return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
+        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
+        if is_image
+            && tile_width.0 >= 16
+            && half_width % tile_width.0 == 0
+            && pages.nth(1).is_none()
+        {
+            return Size {
+                width: DevicePixels(half_width),
+                ..DEFAULT_ATLAS_SIZE
+            };
+        }
+        DEFAULT_ATLAS_SIZE
     }
 
     fn push_texture(
@@ -549,7 +561,8 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            self.packed_page_size(kind, is_image).min(&max_atlas_size)
+            self.packed_page_size(kind, is_image, min_size.width)
+                .min(&max_atlas_size)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
@@ -1193,6 +1206,77 @@ mod tests {
     }
 
     #[test]
+    fn packed_image_pages_grow_with_the_live_set() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let pixels = vec![0x7f; 64 * 64 * 4];
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let insert = |id| {
+            atlas
+                .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")
+        };
+
+        let half_page = 512 * 1024 * 4;
+        for id in 0..128 {
+            insert(id)?;
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, half_page);
+        assert_eq!(atlas.memory_stats().live_textures, 1);
+        for id in 128..256 {
+            insert(id)?;
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, 2 * half_page);
+        assert_eq!(atlas.memory_stats().live_textures, 2);
+        for id in 256..512 {
+            insert(id)?;
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, 4 * half_page);
+        assert_eq!(atlas.memory_stats().live_textures, 3);
+
+        atlas.before_frame();
+        for id in 0..512 {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, 0);
+        insert(512)?;
+        assert_eq!(atlas.memory_stats().image_bytes, half_page);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_images_keep_columns_that_straddle_the_half_page() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(320),
+            height: DevicePixels(320),
+        };
+        let pixels = vec![0x7f; 320 * 320 * 4];
+        for id in 0..9 {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            });
+            atlas
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")?;
+        }
+        assert_eq!(atlas.memory_stats().live_textures, 1);
+        assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024 * 4);
+        Ok(())
+    }
+
+    #[test]
     fn memory_stats_track_packed_dedicated_and_pending_uploads() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
@@ -1224,7 +1308,7 @@ mod tests {
         })?;
 
         let stats = atlas.memory_stats();
-        assert_eq!(stats.packed_bytes, 1024 * 1024 * 4);
+        assert_eq!(stats.packed_bytes, 512 * 1024 * 4);
         assert_eq!(stats.dedicated_bytes, large_bytes);
         assert_eq!(stats.image_bytes, stats.total_bytes());
         assert_eq!(stats.pending_upload_bytes, small_bytes + large_bytes);
@@ -1242,7 +1326,7 @@ mod tests {
         assert_eq!(after.image_bytes, 0);
         assert_eq!(after.live_textures, 0);
         assert_eq!(after.dropped_textures, 2);
-        assert!(after.peak_bytes >= 1024 * 1024 * 4 + large_bytes);
+        assert_eq!(after.peak_bytes, stats.packed_bytes + large_bytes);
         Ok(())
     }
 
@@ -1529,7 +1613,7 @@ mod tests {
             })?
             .context("image tile")?;
         assert_ne!(image_tile.texture_id, emoji_tile.texture_id);
-        assert_eq!(atlas.texture_bytes(image_tile.texture_id), 1024 * 1024 * 4);
+        assert_eq!(atlas.texture_bytes(image_tile.texture_id), 512 * 1024 * 4);
 
         for index in 1..4 {
             let tile = atlas
