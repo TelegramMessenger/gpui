@@ -120,6 +120,12 @@ impl WgpuRendererCore {
             (1..1024).contains(&pass.uniforms.len()) && pass.vertices.len() < 1024,
             "invalid inline data"
         );
+        // The bounds become the viewport, and wgpu fails the whole frame over a larger one.
+        let max_size = self.max_texture_size as f32;
+        anyhow::ensure!(
+            pass.bounds.size.width.0 <= max_size && pass.bounds.size.height.0 <= max_size,
+            "custom pass bounds exceed the maximum size of {max_size}"
+        );
         let device = &self.resources.device;
         let format = self.target_format;
         let key = (pass.source, pass.vertex, pass.fragment, format);
