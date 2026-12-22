@@ -6919,6 +6919,7 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        let had_momentum = self.touch_gestures.has_momentum();
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -6948,7 +6949,8 @@ impl Window {
         if tapped && self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }
-        if self.touch_gestures.has_momentum() {
+        // A running fling already schedules its own ticks.
+        if !had_momentum && self.touch_gestures.has_momentum() {
             self.schedule_touch_momentum_tick();
         }
     }
@@ -12082,6 +12084,40 @@ mod tests {
                 (TouchPhase::Ended, px(40.)),
             ]
         );
+    }
+
+    #[gpui::test]
+    fn a_resting_finger_does_not_multiply_momentum_ticks(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::Empty);
+        let start = gpui_scheduler::Instant::now() - Duration::from_millis(100);
+        let events = [
+            (1, TouchPhase::Started, 100.),
+            (2, TouchPhase::Started, 200.),
+            (1, TouchPhase::Moved, 70.),
+            (1, TouchPhase::Moved, 40.),
+            (1, TouchPhase::Ended, 40.),
+            (2, TouchPhase::Moved, 201.),
+            (2, TouchPhase::Moved, 202.),
+            (2, TouchPhase::Ended, 202.),
+        ];
+
+        window
+            .update(cx, |_, window, cx| {
+                for (step, (id, phase, y)) in events.into_iter().enumerate() {
+                    let event = TouchEvent {
+                        id: TouchId(id),
+                        phase,
+                        position: point(px(0.), px(y)),
+                        predicted_position: None,
+                        force: None,
+                        timestamp: Some(start + Duration::from_millis(step as u64 * 10)),
+                    };
+                    window.dispatch_event(event.to_platform_input(), cx);
+                }
+
+                assert_eq!(window.simulate_next_frame(cx), 1);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
