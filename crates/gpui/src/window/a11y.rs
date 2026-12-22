@@ -104,7 +104,7 @@ pub(crate) mod debug;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
-use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, ContentMask, FocusId, Pixels, SharedString, Window};
 #[cfg(doc)]
 use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -154,6 +154,8 @@ pub(crate) struct A11y {
     transaction_depth: usize,
     undo_log: Vec<A11yUndo>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
+    /// The content mask each node in [`Self::node_bounds`] was prepainted under.
+    pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
@@ -201,6 +203,7 @@ impl A11y {
             transaction_depth: 0,
             undo_log: Vec::new(),
             node_bounds: FxHashMap::default(),
+            node_content_masks: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
@@ -251,6 +254,7 @@ impl A11y {
         id: NodeId,
         node: accesskit::Node,
         bounds: Bounds<Pixels>,
+        content_mask: ContentMask<Pixels>,
     ) -> bool {
         if !self.nodes.push(id, node) {
             return false;
@@ -258,6 +262,7 @@ impl A11y {
         // Only a new node can add bounds. A rejected duplicate must never
         // overwrite the bounds of a node from before the transaction.
         self.node_bounds.insert(id, bounds);
+        self.node_content_masks.insert(id, content_mask);
         true
     }
 
@@ -308,6 +313,7 @@ impl A11y {
         for (id, _) in nodes.all_nodes.drain(checkpoint.node_count..) {
             nodes.seen_ids.remove(&id);
             self.node_bounds.remove(&id);
+            self.node_content_masks.remove(&id);
             #[cfg(debug_assertions)]
             nodes.node_info.remove(&id);
         }
@@ -403,6 +409,7 @@ impl A11y {
     pub(crate) fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.focus_ids.clear();
         self.node_bounds.clear();
+        self.node_content_masks.clear();
         self.action_listeners.clear();
         self.nodes
             .begin_frame(self.window_title.as_ref(), root_bounds);
@@ -776,7 +783,7 @@ mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
     use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
-    use crate::{Bounds, FocusId};
+    use crate::{Bounds, ContentMask, FocusId};
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -1101,13 +1108,13 @@ mod tests {
         let mut a11y = new_a11y();
         let id = NodeId(1);
         let original = Bounds::default();
-        assert!(a11y.push_node(id, test_node(), original));
+        assert!(a11y.push_node(id, test_node(), original, ContentMask::default()));
         a11y.nodes.pop();
 
         let checkpoint = a11y.begin_transaction();
         let mut moved = original;
         moved.origin.y = crate::px(30.);
-        assert!(!a11y.push_node(id, test_node(), moved));
+        assert!(!a11y.push_node(id, test_node(), moved, ContentMask::default()));
         a11y.rollback(checkpoint);
         a11y.end_transaction();
         assert_eq!(a11y.node_bounds[&id], original);
@@ -1130,7 +1137,7 @@ mod tests {
 
         let outer = a11y.begin_transaction();
         let _inner = a11y.begin_transaction();
-        assert!(a11y.push_node(item, test_node(), Bounds::default()));
+        assert!(a11y.push_node(item, test_node(), Bounds::default(), ContentMask::default()));
         a11y.set_focusable(item, replacement);
         a11y.set_focus(item);
         a11y.nodes.pop();

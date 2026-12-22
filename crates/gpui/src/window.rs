@@ -7971,7 +7971,14 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                let visible_bounds = self
+                    .a11y
+                    .node_bounds
+                    .get(&request.target_node)
+                    .zip(self.a11y.node_content_masks.get(&request.target_node))
+                    .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
+                    .filter(|bounds| !bounds.is_empty());
+                if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -10684,6 +10691,84 @@ mod tests {
                     })
                 );
             });
+        }
+    }
+
+    struct ClippedButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ClippedButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .flex_none()
+                    .w_full()
+                    .h(px(20.))
+                    .on_click(move |_, _, _| clicked.borrow_mut().push(name))
+            };
+
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .h(px(40.))
+                        .overflow_y_scroll()
+                        .child(div().flex_none().h(px(30.)))
+                        .child(button("partly visible"))
+                        .child(button("scrolled out")),
+                )
+                .child(button("underneath").h(px(60.)))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_only_reaches_the_visible_part_of_a_node(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| ClippedButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [
+            ("partly visible", vec!["partly visible"]),
+            ("scrolled out", vec![]),
+            ("underneath", vec!["underneath"]),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
         }
     }
 
