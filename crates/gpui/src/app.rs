@@ -346,12 +346,13 @@ impl Application {
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();
         platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+            this.borrow_mut().update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
 
         #[cfg(target_family = "wasm")]
@@ -374,12 +375,13 @@ impl Application {
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();
         platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+            this.borrow_mut().update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
         ApplicationHandle { app: self.0 }
     }
@@ -4312,6 +4314,25 @@ mod test {
         });
 
         assert_eq!(render_count.get(), render_count_before_response + 1);
+    }
+
+    #[gpui::test]
+    fn launch_callback_flushes_effects(cx: &mut TestAppContext) {
+        struct Settings;
+        impl crate::Global for Settings {}
+
+        let observed = Rc::new(Cell::new(0));
+        let platform = crate::TestPlatform::new(cx.foreground_executor().clone());
+        let _app = crate::Application::with_platform(platform).run_embedded({
+            let observed = observed.clone();
+            move |cx| {
+                cx.observe_global::<Settings>(move |_| observed.set(observed.get() + 1))
+                    .detach();
+                cx.set_global(Settings);
+            }
+        });
+
+        assert_eq!(observed.get(), 1);
     }
 
     #[gpui::test]
