@@ -652,27 +652,9 @@ impl Style {
                     max.y -= self.border_widths.bottom.to_pixels(rem_size);
                 }
 
-                let bounds = match (
-                    self.overflow.x == Overflow::Visible,
-                    self.overflow.y == Overflow::Visible,
-                ) {
-                    // x and y both visible
-                    (true, true) => return None,
-                    // x visible, y hidden
-                    (true, false) => Bounds::from_corners(
-                        point(min.x, bounds.origin.y),
-                        point(max.x, bounds.bottom_right().y),
-                    ),
-                    // x hidden, y visible
-                    (false, true) => Bounds::from_corners(
-                        point(bounds.origin.x, min.y),
-                        point(bounds.bottom_right().x, max.y),
-                    ),
-                    // both hidden
-                    (false, false) => Bounds::from_corners(min, max),
-                };
-
-                Some(ContentMask { bounds })
+                Some(ContentMask {
+                    bounds: Bounds::from_corners(min, max),
+                })
             }
         }
     }

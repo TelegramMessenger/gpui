@@ -4012,9 +4012,9 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, Div, ExternalPaths, GestureTuning, InputEvent,
-        IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent,
-        TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        AnyWindowHandle, AppContext as _, Axis, Context, Div, ExternalPaths, GestureTuning,
+        InputEvent, IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext,
+        TouchEvent, TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -4154,6 +4154,57 @@ mod tests {
         assert_eq!(clicks.get(), 1);
         // Only down/up for click and active state, not hover or drag movement.
         assert!(listeners <= 4, "registered {listeners} listeners");
+    }
+
+    #[gpui::test]
+    fn single_axis_overflow_clips_children_inside_the_borders(cx: &mut TestAppContext) {
+        struct View {
+            clipped: Axis,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                div()
+                    .relative()
+                    .size(px(100.))
+                    .border(px(10.))
+                    .border_color(crate::red())
+                    .map(|this| match self.clipped {
+                        Axis::Horizontal => this.overflow_x_hidden(),
+                        Axis::Vertical => this.overflow_y_hidden(),
+                    })
+                    .child(
+                        div()
+                            .id("child")
+                            .absolute()
+                            .top(px(-50.))
+                            .left(px(-50.))
+                            .size(px(200.))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+            }
+        }
+
+        for clipped in [Axis::Horizontal, Axis::Vertical] {
+            let clicks = Rc::new(Cell::new(0));
+            let (_, window) = cx.add_window_view(|_, _| View {
+                clipped,
+                clicks: clicks.clone(),
+            });
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            for (x, y) in [(50., 5.), (50., 95.), (5., 50.), (95., 50.)] {
+                window.simulate_click(point(px(x), px(y)), Modifiers::default());
+                assert_eq!(
+                    clicks.get(),
+                    0,
+                    "{clipped:?} clips, click on border at {x},{y}"
+                );
+            }
+            window.simulate_click(point(px(50.), px(50.)), Modifiers::default());
+            assert_eq!(clicks.get(), 1);
+        }
     }
 
     #[gpui::test]
