@@ -650,4 +650,24 @@ mod tests {
                 .child(icon().with_transformation(Transformation::alpha(0.5)))
         }
     }
+
+    #[gpui::test]
+    fn icon_thinner_than_a_pixel_is_painted(cx: &mut TestAppContext) {
+        struct Line;
+
+        impl Render for Line {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 1"><path d="M0 0h100v1H0z"/></svg>"#)
+                    .size(px(16.))
+                    .text_color(red())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Line);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
+        });
+    }
 }

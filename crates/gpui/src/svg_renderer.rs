@@ -468,8 +468,8 @@ fn rasterize_tree(
             let width = i32::from(size.width);
             let height =
                 f64::from(width) * f64::from(svg_size.height()) / f64::from(svg_size.width());
-            // A subpixel height still needs one raster row for the full SVG.
-            (width as f32, height.max(1.0) as f32)
+            // Keep a partial last row, like the bounds the mask is painted in.
+            (width as f32, height.ceil() as f32)
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
@@ -890,6 +890,28 @@ mod tests {
                 let mask = svg.render_alpha_mask(size, MAX_SIZE)?;
                 assert_eq!(mask.size, size, "a {intrinsic}px square icon");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn width_constrained_raster_keeps_a_partial_last_row() -> Result<()> {
+        let renderer = test_renderer();
+        for (intrinsic, width, height) in [((24, 10), 32, 14), ((24, 16), 14, 10)] {
+            let svg = renderer.parse_svg(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}"/>"#,
+                    intrinsic.0, intrinsic.1
+                )
+                .as_bytes(),
+            )?;
+            let requested = Size::new(DevicePixels(width), DevicePixels(width));
+            let mask = svg.render_alpha_mask(requested, MAX_SIZE)?;
+            assert_eq!(
+                mask.size,
+                Size::new(DevicePixels(width), DevicePixels(height)),
+                "a {intrinsic:?} icon"
+            );
         }
         Ok(())
     }
