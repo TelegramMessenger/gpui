@@ -36,6 +36,17 @@ fn clear_active_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>, win
     }
 }
 
+/// Drops a tooltip that is still waiting for its show delay.
+fn cancel_pending_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>) {
+    let is_waiting_for_show = matches!(
+        active_tooltip.borrow().as_ref(),
+        Some(ActiveTooltip::WaitingForShow { .. })
+    );
+    if is_waiting_for_show {
+        active_tooltip.borrow_mut().take();
+    }
+}
+
 fn clear_active_tooltip_if_not_hoverable(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     window: &mut Window,
@@ -102,6 +113,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     window.on_mouse_event({
         let active_tooltip = active_tooltip.clone();
         move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
+            cancel_pending_tooltip(&active_tooltip);
             if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
             }
@@ -151,13 +163,8 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
         move |_: &ScrollEvent, _phase, window: &mut Window, _cx| {
             // Scrolling moves content under a still pointer, so a pending tooltip would otherwise
             // be shown over whatever element ends up beneath it.
-            let is_waiting_for_show = matches!(
-                active_tooltip.borrow().as_ref(),
-                Some(ActiveTooltip::WaitingForShow { .. })
-            );
-            if is_waiting_for_show {
-                active_tooltip.borrow_mut().take();
-            } else if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
+            cancel_pending_tooltip(&active_tooltip);
+            if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
                 clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
             }
         }
