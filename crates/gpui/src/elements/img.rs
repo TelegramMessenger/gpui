@@ -155,7 +155,7 @@ impl DerefMut for Stateful<Img> {
 struct ImgState {
     frame_index: usize,
     last_frame_time: Option<Instant>,
-    started_loading: Option<(Instant, Task<()>)>,
+    started_loading: Option<(Instant, Option<Task<()>>)>,
 }
 
 /// The image layout state between frames
@@ -323,29 +323,28 @@ impl Element for Img {
                         }
                         None => {
                             if let Some(state) = &mut state {
-                                if let Some((started_loading, _)) = state.started_loading {
-                                    if cx
-                                        .background_executor()
-                                        .now()
-                                        .saturating_duration_since(started_loading)
-                                        >= LOADING_DELAY
-                                        && let Some(loading) = self.style.loading.as_ref()
-                                    {
+                                let now = cx.background_executor().now();
+                                let (started_at, wake) =
+                                    state.started_loading.get_or_insert((now, None));
+                                let elapsed = now.saturating_duration_since(*started_at);
+                                match self.style.loading.as_ref() {
+                                    Some(loading) if elapsed >= LOADING_DELAY => {
+                                        *wake = None;
                                         let mut element = loading();
                                         replacement_id = Some(element.request_layout(window, cx));
                                         layout_state.replacement = Some(element);
                                     }
-                                } else {
-                                    let current_view = window.current_view();
-                                    let started_at = cx.background_executor().now();
-                                    let task = window.spawn(cx, async move |cx| {
-                                        cx.background_executor().timer(LOADING_DELAY).await;
-                                        cx.update(move |_, cx| {
-                                            cx.notify(current_view);
-                                        })
-                                        .ok();
-                                    });
-                                    state.started_loading = Some((started_at, task));
+                                    Some(_) if wake.is_none() => {
+                                        let current_view = window.current_view();
+                                        let timer =
+                                            cx.background_executor().timer(LOADING_DELAY - elapsed);
+                                        *wake = Some(window.spawn(cx, async move |cx| {
+                                            timer.await;
+                                            cx.update(move |_, cx| cx.notify(current_view)).ok();
+                                        }));
+                                    }
+                                    Some(_) => {}
+                                    None => *wake = None,
                                 }
                             }
                         }
@@ -1070,6 +1069,92 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[gpui::test]
+    fn pending_images_redraw_at_the_loading_delay_only_for_a_placeholder(cx: &mut TestAppContext) {
+        struct SlowImage;
+
+        impl crate::Asset for SlowImage {
+            type Source = (bool, bool);
+            type Output = Arc<RenderImage>;
+
+            fn load(
+                _: Self::Source,
+                cx: &mut App,
+            ) -> impl Future<Output = Self::Output> + Send + 'static {
+                let timer = cx.background_executor().timer(LOADING_DELAY * 2);
+                async move {
+                    timer.await;
+                    test_image_with_size(16, 16)
+                }
+            }
+        }
+
+        struct View {
+            source: (bool, bool),
+            placeholder: bool,
+            renders: usize,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let source = self.source;
+                let image = img(move |window: &mut Window, cx: &mut App| {
+                    window.use_asset::<SlowImage>(&source, cx).map(Ok)
+                })
+                .id(TEST_IMG_ID)
+                .size(px(16.));
+                if self.placeholder {
+                    image.with_loading(|| div().size_full().bg(crate::black()).into_any_element())
+                } else {
+                    image
+                }
+            }
+        }
+
+        for (initial, pending) in [(false, false), (true, true), (true, false), (false, true)] {
+            let window = cx.open_window(size(px(100.), px(100.)), |_, _| View {
+                source: (initial, pending),
+                placeholder: initial,
+                renders: 0,
+            });
+            let snapshot = |cx: &mut TestAppContext| {
+                cx.run_until_parked();
+                window
+                    .update(cx, |view, window, _| {
+                        let scene = &window.rendered_frame.scene;
+                        (
+                            view.renders,
+                            scene.quads.len(),
+                            scene.polychrome_sprites.len(),
+                        )
+                    })
+                    .unwrap()
+            };
+            assert_eq!(snapshot(cx), (1, 0, 0));
+            cx.executor().advance_clock(LOADING_DELAY / 2);
+            if initial != pending {
+                window
+                    .update(cx, |view, _, cx| {
+                        view.placeholder = pending;
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            let before = 1 + usize::from(initial != pending);
+            assert_eq!(snapshot(cx), (before, 0, 0));
+            cx.executor().advance_clock(LOADING_DELAY / 2);
+            let after = before + usize::from(pending);
+            assert_eq!(
+                snapshot(cx),
+                (after, usize::from(pending), 0),
+                "{initial} -> {pending}"
+            );
+            cx.executor().advance_clock(LOADING_DELAY);
+            assert_eq!(snapshot(cx), (after + 1, 0, 1));
+        }
     }
 
     #[gpui::test]
