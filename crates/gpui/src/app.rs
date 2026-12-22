@@ -1044,6 +1044,8 @@ pub struct App {
     quit_observers: SingleSubscriberSet<QuitHandler>,
     restart_observers: SingleSubscriberSet<Handler>,
     window_closed_observers: SingleSubscriberSet<WindowClosedHandler>,
+    /// Closed windows that `window_closed_observers` still have to be told about.
+    closed_windows: VecDeque<WindowId>,
 
     /// Per-App element arena. This isolates element allocations between different
     /// App instances (important for tests where multiple Apps run concurrently).
@@ -1204,6 +1206,7 @@ impl App {
                 restart_path: None,
                 restart_arguments: Vec::new(),
                 window_closed_observers: SingleSubscriberSet::new(),
+                closed_windows: VecDeque::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
                 prompt_builder: Some(PromptBuilder::Default),
@@ -3443,6 +3446,22 @@ impl App {
         self.set_global(GlobalColors(Arc::new(Colors::default())));
     }
 
+    /// An observer can close another window. The observers are borrowed while they run, so a
+    /// nested call only queues the window and the outermost call reports it.
+    fn notify_window_closed(&mut self, window_id: WindowId) {
+        self.closed_windows.push_back(window_id);
+        if self.closed_windows.len() > 1 {
+            return;
+        }
+        while let Some(&window_id) = self.closed_windows.front() {
+            self.window_closed_observers.clone().retain(|callback| {
+                callback(self, window_id);
+                true
+            });
+            self.closed_windows.pop_front();
+        }
+    }
+
     #[inline(never)]
     fn update_window_erased(
         &mut self,
@@ -3486,10 +3505,7 @@ impl App {
                         }
                     }
 
-                    cx.window_closed_observers.clone().retain(|callback| {
-                        callback(cx, window_id);
-                        true
-                    });
+                    cx.notify_window_closed(window_id);
 
                     let quit_on_empty = match cx.quit_mode {
                         QuitMode::Explicit => false,
@@ -3919,6 +3935,30 @@ mod test {
         let entity = closed.insert_entity(reservation, |_| Created);
         assert_eq!(observed.get(), 2);
         assert!(cx.with_window(entity.entity_id(), |_, _| ()).is_none());
+    }
+
+    #[gpui::test]
+    fn window_closed_from_a_window_closed_observer_is_reported(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let closed = closed.clone();
+            app.on_window_closed(move |cx, window_id| {
+                closed.borrow_mut().push(window_id);
+                if window_id == first.window_id() {
+                    second
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                }
+            })
+        });
+
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        assert_eq!(*closed.borrow(), [first.window_id(), second.window_id()]);
     }
 
     #[cfg(target_os = "macos")]
