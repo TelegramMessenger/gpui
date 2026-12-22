@@ -8,9 +8,10 @@
 //! If all of your elements are the same height, see [`crate::UniformList`] for a simpler API
 
 use crate::{
-    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
-    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
-    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px, size,
+    Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Display,
+    Edges, Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
+    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window,
+    point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -1651,23 +1652,25 @@ impl Element for List {
         }
 
         let mut autoscroll = true;
-        let layout = window.with_text_style(style.text_style().cloned(), |window| {
-            loop {
-                match state.prepaint_items(
-                    bounds,
-                    padding,
-                    autoscroll,
-                    &mut self.render_item,
-                    window,
-                    cx,
-                ) {
-                    Ok(layout) => break layout,
-                    Err(autoscroll_request) => {
-                        state.scroll_to(autoscroll_request);
-                        autoscroll = false;
+        let layout = window.with_element_opacity(style.opacity, |window| {
+            window.with_text_style(style.text_style().cloned(), |window| {
+                loop {
+                    match state.prepaint_items(
+                        bounds,
+                        padding,
+                        autoscroll,
+                        &mut self.render_item,
+                        window,
+                        cx,
+                    ) {
+                        Ok(layout) => break layout,
+                        Err(autoscroll_request) => {
+                            state.scroll_to(autoscroll_request);
+                            autoscroll = false;
+                        }
                     }
                 }
-            }
+            })
         });
 
         state.last_layout_bounds = Some(bounds);
@@ -1685,6 +1688,12 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        if style.display == Display::None || style.visibility == Visibility::Hidden {
+            return;
+        }
+
         let current_view = window.current_view();
 
         // Register the scroll listener before painting children so that, in
@@ -1718,13 +1727,15 @@ impl Element for List {
             }
         });
 
-        let mut style = Style::default();
-        style.refine(&self.style);
-        window.with_text_style(style.text_style().cloned(), |window| {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                for item in &mut prepaint.layout.item_layouts {
-                    item.element.paint(window, cx);
-                }
+        window.with_element_opacity(style.opacity, |window| {
+            style.paint(bounds, window, cx, |window, cx| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        for item in &mut prepaint.layout.item_layouts {
+                            item.element.paint(window, cx);
+                        }
+                    });
+                });
             });
         });
     }
@@ -1816,10 +1827,10 @@ mod test {
     use std::rc::Rc;
 
     use crate::{
-        self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
-        InteractiveElement, IntoElement, ListOffset, ListSizingBehavior, ListState, ParentElement,
-        Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, canvas, div, list,
-        point, px, size,
+        self as gpui, AnyElement, AppContext, Bounds, BoxShadow, Context, Element, FollowMode,
+        InteractiveElement, IntoElement, List, ListOffset, ListSizingBehavior, ListState,
+        ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, black,
+        canvas, div, list, point, px, size, white,
     };
 
     #[gpui::test]
@@ -4559,6 +4570,108 @@ mod test {
         for &(index, top, bottom) in painted.iter() {
             let bounds = state.bounds_for_item(index).unwrap();
             assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+        }
+    }
+
+    #[gpui::test]
+    fn test_list_applies_its_own_paint_styles(cx: &mut TestAppContext) {
+        struct StyledList {
+            state: ListState,
+            style: fn(List) -> List,
+            row_opacities: Rc<RefCell<Vec<f32>>>,
+            painted_rows: Rc<Cell<usize>>,
+        }
+        impl Render for StyledList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let row_opacities = self.row_opacities.clone();
+                let painted_rows = self.painted_rows.clone();
+                let rows = list(self.state.clone(), move |_, _, _| {
+                    let row_opacities = row_opacities.clone();
+                    let painted_rows = painted_rows.clone();
+                    canvas(
+                        move |_, window, _| {
+                            row_opacities.borrow_mut().push(window.element_opacity())
+                        },
+                        move |_, _, _, _| painted_rows.set(painted_rows.get() + 1),
+                    )
+                    .w_full()
+                    .h(px(25.))
+                    .into_any()
+                });
+                (self.style)(
+                    rows.size_full()
+                        .bg(black())
+                        .border_1()
+                        .border_color(white())
+                        // A spread shadow shows even around the empty bounds of a
+                        // hidden list.
+                        .shadow(vec![
+                            BoxShadow::new(px(0.), px(0.), black()).spread_radius(px(2.)),
+                        ]),
+                )
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        // Style, row opacities, painted rows, lightness and alpha of the painted
+        // quads, whether a shadow is painted, and the top item after a wheel
+        // scroll.
+        type Case = (
+            fn(List) -> List,
+            Vec<f32>,
+            usize,
+            Vec<(f32, f32)>,
+            bool,
+            usize,
+        );
+        let cases: [Case; 3] = [
+            (
+                |list| list.opacity(0.5),
+                vec![0.5; 4],
+                4,
+                vec![(0., 0.5), (1., 0.5)],
+                true,
+                1,
+            ),
+            (Styled::invisible, vec![1.; 4], 0, Vec::new(), false, 0),
+            (Styled::hidden, Vec::new(), 0, Vec::new(), false, 0),
+        ];
+        for (style, opacities, painted, quads, shadowed, scrolled_to) in cases {
+            let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+            let row_opacities = Rc::new(RefCell::new(Vec::new()));
+            let painted_rows = Rc::new(Cell::new(0));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| StyledList {
+                    state: state.clone(),
+                    style,
+                    row_opacities: row_opacities.clone(),
+                    painted_rows: painted_rows.clone(),
+                })
+                .into_any_element()
+            });
+
+            assert_eq!(row_opacities.take(), opacities);
+            assert_eq!(painted_rows.get(), painted);
+            cx.update(|window, _| {
+                let mut painted_quads = window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .map(|quad| (quad.background.solid.l, quad.background.solid.a))
+                    .collect::<Vec<_>>();
+                // The border is split into one quad per side.
+                painted_quads.dedup();
+                assert_eq!(painted_quads, quads);
+                assert_eq!(!window.rendered_frame.scene.shadows.is_empty(), shadowed);
+            });
+
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+                ..Default::default()
+            });
+            assert_eq!(state.logical_scroll_top().item_ix, scrolled_to);
         }
     }
 
