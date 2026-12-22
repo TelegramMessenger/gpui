@@ -230,6 +230,9 @@ impl Element for Div {
                 child_max = child_max.max(&child_bounds.bottom_right());
                 children.push(child_bounds);
             }
+            if has_prepaint_listener {
+                children_bounds.extend_from_slice(&children);
+            }
             scroll_handle.set_children(children);
             (child_max - child_min).into()
         } else {
@@ -320,5 +323,38 @@ impl Element for Div {
                 },
             )
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, IntoElement, Pixels, Render, ScrollHandle, TestAppContext, Window, div,
+        prelude::*, px,
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn children_bounds_are_reported_with_a_tracked_scroll_handle(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<Pixels>>>, ScrollHandle);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let heights = self.0.clone();
+                div()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        *heights.borrow_mut() =
+                            bounds.iter().map(|bounds| bounds.size.height).collect();
+                    })
+                    .id("scroll")
+                    .track_scroll(&self.1)
+                    .children([px(10.), px(20.)].map(|height| div().h(height)))
+            }
+        }
+
+        let heights = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
     }
 }
