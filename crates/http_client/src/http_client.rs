@@ -308,6 +308,10 @@ impl HttpClient for HttpClientWithUrl {
 }
 
 pub fn read_proxy_from_env() -> Option<Url> {
+    proxy_from_vars(|name| std::env::var(name).ok())
+}
+
+fn proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Url> {
     const ENV_VARS: &[&str] = &[
         "ALL_PROXY",
         "all_proxy",
@@ -319,7 +323,7 @@ pub fn read_proxy_from_env() -> Option<Url> {
 
     ENV_VARS
         .iter()
-        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
+        .find_map(|name| var(name).filter(|value| !value.is_empty()))
         .and_then(|value| {
             if value.contains("://") {
                 value.parse().ok()
@@ -463,5 +467,48 @@ impl HttpClient for FakeHttpClient {
 
     fn as_fake(&self) -> &FakeHttpClient {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_from_vars_skips_empty_values_and_defaults_to_http() {
+        let cases: [(&[(&str, &str)], Option<&str>); 9] = [
+            (&[], None),
+            (&[("HTTPS_PROXY", "")], None),
+            (
+                &[("ALL_PROXY", ""), ("HTTPS_PROXY", "http://proxy.test:3128")],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[("ALL_PROXY", "socks5://proxy.test:1080")],
+                Some("socks5://proxy.test:1080"),
+            ),
+            (
+                &[("HTTPS_PROXY", "proxy.test:3128")],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[("HTTPS_PROXY", "127.0.0.1:3128")],
+                Some("http://127.0.0.1:3128/"),
+            ),
+            (&[("HTTPS_PROXY", "[::1]:3128")], Some("http://[::1]:3128/")),
+            (&[("HTTP_PROXY", "proxy.test")], Some("http://proxy.test/")),
+            (
+                &[("HTTP_PROXY", "user@proxy.test:3128")],
+                Some("http://user@proxy.test:3128/"),
+            ),
+        ];
+        for (vars, expected) in cases {
+            let proxy = proxy_from_vars(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value.to_string())
+            });
+            assert_eq!(proxy.as_ref().map(Url::as_str), expected, "{vars:?}");
+        }
     }
 }
