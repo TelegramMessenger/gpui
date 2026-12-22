@@ -1,4 +1,8 @@
 #[cfg(target_os = "ios")]
+#[allow(unused_imports)]
+#[path = "../src/ios/bidi.rs"]
+mod bidi;
+#[cfg(target_os = "ios")]
 #[path = "../src/ios/text_input.rs"]
 mod text_input;
 

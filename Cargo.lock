@@ -2337,6 +2337,7 @@ dependencies = [
  "parking_lot",
  "raw-window-handle",
  "slotmap",
+ "unicode-bidi",
  "uuid",
 ]
 
