@@ -1243,8 +1243,8 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        App, AppContext as _, EventEmitter, PathPromptOptions, SystemNotification,
-        SystemNotificationAction, SystemNotificationResponse, TestAppContext,
+        App, AppContext as _, EventEmitter, Modifiers, PathPromptOptions, SystemNotification,
+        SystemNotificationAction, SystemNotificationResponse, TestAppContext, point, px, size,
     };
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
@@ -1289,6 +1289,17 @@ mod tests {
         assert!(cx.platform().window(window.into()).is_none());
         assert_eq!(cx.platform().active_window(), None);
         drop(inspection);
+    }
+
+    #[gpui::test]
+    fn resizing_a_test_window_keeps_the_mouse_position(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let position = point(px(40.), px(30.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+
+        cx.simulate_resize(size(px(500.), px(400.)));
+
+        cx.update(|window, _| assert_eq!(window.mouse_position(), position));
     }
 
     #[gpui::test]
