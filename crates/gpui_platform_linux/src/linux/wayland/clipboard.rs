@@ -142,6 +142,18 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+/// Tracks a newly announced offer. Returns the oldest one when there are more than two,
+/// for the caller to destroy.
+pub(super) fn push_offer<T: ReceiveData>(offers: &mut Vec<DataOffer<T>>, offer: T) -> Option<T> {
+    offers.push(DataOffer::new(offer));
+    (offers.len() > 2).then(|| offers.remove(0).inner)
+}
+
+/// Stops tracking an offer that belongs to a drag, so that it cannot push out the clipboard's.
+pub(super) fn remove_offer<T: ReceiveData + PartialEq>(offers: &mut Vec<DataOffer<T>>, offer: &T) {
+    offers.retain(|tracked| tracked.inner != *offer);
+}
+
 impl Clipboard {
     pub(super) fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
         Self {
@@ -310,6 +322,25 @@ mod tests {
         assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
         let text = ClipboardItem::new_string("hello".into());
         assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn drags_do_not_push_out_the_clipboard_offer() {
+        #[derive(Debug, PartialEq)]
+        struct Offer(u32);
+
+        impl ReceiveData for Offer {
+            fn receive_data(&self, _mime_type: String, _fd: BorrowedFd<'_>) {}
+        }
+
+        let mut offers = Vec::new();
+        assert_eq!(push_offer(&mut offers, Offer(1)), None);
+        for drag in [2, 3, 4] {
+            assert_eq!(push_offer(&mut offers, Offer(drag)), None);
+            remove_offer(&mut offers, &Offer(drag));
+        }
+        assert_eq!(push_offer(&mut offers, Offer(5)), None);
+        assert_eq!(push_offer(&mut offers, Offer(6)), Some(Offer(1)));
     }
 
     #[test]
