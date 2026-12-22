@@ -749,7 +749,7 @@ impl ListState {
         if let Some(&ListItem::Measured { size, .. }) = cursor.item()
             && cursor.start().count == ix
         {
-            let top = bounds.top() + cursor.start().height - scroll_top;
+            let top = bounds.top() + padding.top + cursor.start().height - scroll_top;
             return Some(Bounds::from_corners(
                 point(bounds.left() + padding.left, top),
                 point(bounds.right() - padding.right, top + size.height),
@@ -2259,6 +2259,44 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_bounds_for_item_include_top_border_and_padding(cx: &mut TestAppContext) {
+        struct InsetList {
+            state: ListState,
+            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
+        }
+        impl Render for InsetList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted = self.painted.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    painted_item(index, 20., &painted)
+                })
+                .border_t_4()
+                .pt(px(6.))
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        state.scroll_to(list_offset(1, 5.));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| InsetList {
+                state: state.clone(),
+                painted: painted.clone(),
+            })
+            .into_any_element()
+        });
+
+        let painted = painted.borrow();
+        assert_eq!(painted.first(), Some(&(1, px(5.), px(25.))));
+        for &(index, top, bottom) in painted.iter() {
+            let bounds = state.bounds_for_item(index).unwrap();
+            assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+        }
     }
 
     #[gpui::test]
