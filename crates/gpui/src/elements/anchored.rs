@@ -231,26 +231,35 @@ impl Element for Anchored {
             }
         } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
             let mut anchor = self.anchor;
+            let mut offset = self.offset.unwrap_or_default();
 
             if desired.left() < limits.left() || desired.right() > limits.right() {
+                let switched_anchor = anchor.other_side_along(Axis::Horizontal);
+                let switched_offset = point(-offset.x, offset.y);
                 let switched = Bounds::from_anchor_and_size(
-                    anchor.other_side_along(Axis::Horizontal),
-                    origin,
+                    switched_anchor,
+                    origin + switched_offset,
                     children_bounds.size,
                 );
-                if !(switched.left() < limits.left() || switched.right() > limits.right()) {
-                    anchor = anchor.other_side_along(Axis::Horizontal);
+                if switched_anchor != anchor
+                    && !(switched.left() < limits.left() || switched.right() > limits.right())
+                {
+                    anchor = switched_anchor;
+                    offset = switched_offset;
                     desired = switched
                 }
             }
 
             if desired.top() < limits.top() || desired.bottom() > limits.bottom() {
+                let switched_anchor = anchor.other_side_along(Axis::Vertical);
                 let switched = Bounds::from_anchor_and_size(
-                    anchor.other_side_along(Axis::Vertical),
-                    origin,
+                    switched_anchor,
+                    origin + point(offset.x, -offset.y),
                     children_bounds.size,
                 );
-                if !(switched.top() < limits.top() || switched.bottom() > limits.bottom()) {
+                if switched_anchor != anchor
+                    && !(switched.top() < limits.top() || switched.bottom() > limits.bottom())
+                {
                     desired = switched;
                 }
             }
@@ -494,6 +503,72 @@ mod tests {
                 menu_bounds(window, cx).origin,
                 expected_origin,
                 "parent_origin: {parent_origin:?}"
+            );
+        }
+    }
+
+    struct OffsetTestView {
+        position: Point<Pixels>,
+        anchor: Anchor,
+    }
+
+    impl Render for OffsetTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(deferred(
+                super::anchored()
+                    .position(self.position)
+                    .anchor(self.anchor)
+                    .offset(point(px(20.), px(4.)))
+                    .child(menu()),
+            ))
+        }
+    }
+
+    #[gpui::test]
+    fn test_anchored_keeps_the_offset_when_switching_anchor(cx: &mut TestAppContext) {
+        for (anchor, position, expected_origin) in [
+            (
+                Anchor::TopLeft,
+                point(px(100.), px(100.)),
+                point(px(120.), px(104.)),
+            ),
+            (
+                Anchor::TopLeft,
+                point(px(100.), px(500.)),
+                point(px(120.), px(196.)),
+            ),
+            (
+                Anchor::TopLeft,
+                point(px(700.), px(100.)),
+                point(px(480.), px(104.)),
+            ),
+            (
+                Anchor::TopLeft,
+                point(px(700.), px(500.)),
+                point(px(480.), px(196.)),
+            ),
+            // A centered anchor has no other side to move to, so the menu slides back into
+            // the window.
+            (
+                Anchor::TopCenter,
+                point(px(700.), px(100.)),
+                point(px(600.), px(104.)),
+            ),
+            (
+                Anchor::LeftCenter,
+                point(px(100.), px(448.)),
+                point(px(120.), px(300.)),
+            ),
+        ] {
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| OffsetTestView {
+                position,
+                anchor,
+            });
+
+            assert_eq!(
+                menu_bounds(window, cx).origin,
+                expected_origin,
+                "anchor: {anchor:?}, position: {position:?}"
             );
         }
     }
