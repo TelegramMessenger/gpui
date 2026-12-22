@@ -697,15 +697,7 @@ impl X11WindowState {
                 }
             }
 
-            let parent = if params.kind == WindowKind::Dialog
-                && let Some(parent) = parent_window
-            {
-                parent.add_child(x_window);
-
-                Some(parent)
-            } else {
-                None
-            };
+            let parent = parent_window.filter(|_| params.kind == WindowKind::Dialog);
 
             let mut initial_state = Vec::new();
             if params.kind == WindowKind::Dialog {
@@ -1047,6 +1039,11 @@ impl X11Window {
 
         let state = ptr.state.borrow_mut();
         ptr.set_wm_properties(state)?;
+
+        // The parent ignores input while a dialog is open, so only add one that opened.
+        if let Some(parent) = &ptr.state.borrow().parent {
+            parent.add_child(x_window);
+        }
 
         Ok(Self(ptr))
     }

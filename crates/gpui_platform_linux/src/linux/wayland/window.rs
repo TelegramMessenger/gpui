@@ -285,17 +285,11 @@ impl WaylandSurfaceState {
         }
 
         let dialog = if params.kind == WindowKind::Dialog {
-            let dialog = globals.dialog.as_ref().map(|dialog| {
+            globals.dialog.as_ref().map(|dialog| {
                 let xdg_dialog = dialog.get_xdg_dialog(&toplevel, &globals.qh, ());
                 xdg_dialog.set_modal();
                 xdg_dialog
-            });
-
-            if let Some(parent) = parent.as_ref() {
-                parent.add_child(surface.id(), true);
-            }
-
-            dialog
+            })
         } else {
             None
         };
@@ -917,6 +911,7 @@ impl WaylandWindow {
             .map(|viewporter| viewporter.get_viewport(&surface, &globals.qh, ()));
 
         let frame_ping = globals.frame_ping.clone();
+        let is_dialog = params.kind == WindowKind::Dialog;
         let this = Self(WaylandWindowStatePtr {
             state: Rc::new(RefCell::new(WaylandWindowState::new(
                 handle,
@@ -935,6 +930,11 @@ impl WaylandWindow {
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
             frame_ping,
         });
+
+        // The parent ignores input while a dialog is open, so only add one that opened.
+        if is_dialog && let Some(parent) = &this.borrow().parent {
+            parent.add_child(surface.id(), true);
+        }
 
         // Kick things off
         surface.commit();

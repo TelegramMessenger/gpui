@@ -91,6 +91,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
+        check_failed_dialog(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_incremental_paste(cx).await;
@@ -160,6 +162,29 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+#[cfg(feature = "x11")]
+async fn check_failed_dialog(
+    handle: WindowHandle<Probe>,
+    received: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    // The icon does not fit in an X11 request, so the dialog cannot be created.
+    let icon = gpui::BgraImage::from_bgra(2048, 2048, vec![0; 2048 * 2048 * 4]).unwrap();
+    let options = WindowOptions {
+        kind: gpui::WindowKind::Dialog,
+        icon: Some(std::sync::Arc::new(icon)),
+        ..Default::default()
+    };
+    let dialog = cx
+        .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+        .await;
+    assert!(dialog.is_err());
+
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(received.next().await, Some(Event::Up("f8".into())));
 }
 
 #[cfg(feature = "x11")]
