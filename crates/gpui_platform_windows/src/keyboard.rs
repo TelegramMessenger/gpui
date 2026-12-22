@@ -129,26 +129,31 @@ impl WindowsKeyboardMapper {
         let mut key_to_vkey = FxHashMap::default();
         let mut vkey_to_key = FxHashMap::default();
         let mut vkey_to_shifted = FxHashMap::default();
+        let mut aliases = Vec::new();
+        let mut register = |key: String, vkey: VIRTUAL_KEY, shifted: bool| {
+            let binding = (vkey.0, shifted);
+            let name = latin_key(key.clone(), vkey, shifted);
+            if name != key {
+                aliases.push((name.clone(), binding));
+            }
+            key_to_vkey.insert(key, binding);
+            name
+        };
         for vkey in CANDIDATE_VKEYS {
             if let Some(key) = get_layout_key(*vkey) {
-                key_to_vkey.insert(key, (vkey.0, false));
-            }
-            if let Some(key) = get_key_from_vkey(*vkey) {
-                key_to_vkey.insert(key.clone(), (vkey.0, false));
-                vkey_to_key.insert(vkey.0, key);
+                vkey_to_key.insert(vkey.0, register(key, *vkey, false));
             }
             let scan_code = unsafe { MapVirtualKeyW(vkey.0 as u32, MAPVK_VK_TO_VSC) };
             if scan_code == 0 {
                 continue;
             }
             if let Some(key) = get_layout_shifted_key(*vkey, scan_code) {
-                key_to_vkey.insert(key, (vkey.0, true));
-            }
-            if let Some(shifted_key) = get_shifted_key(*vkey, scan_code) {
-                key_to_vkey.insert(shifted_key.clone(), (vkey.0, true));
-                vkey_to_shifted.insert(vkey.0, shifted_key);
+                vkey_to_shifted.insert(vkey.0, register(key, *vkey, true));
             }
         }
+        // A shortcut like Ctrl+Shift+, needs the comma key, even when another
+        // key on the layout types a comma with Shift.
+        key_to_vkey.extend(aliases);
         Self {
             key_to_vkey,
             vkey_to_key,
@@ -606,6 +611,29 @@ mod tests {
                 press(vkey, Modifiers::control()).should_match(&mapped),
                 "{binding} with use_key_equivalents = {use_key_equivalents}"
             );
+        }
+    }
+
+    #[test]
+    fn shifted_punctuation_bindings_on_russian_layout() {
+        activate_layout(w!("00000419"));
+        let mapper = WindowsKeyboardMapper::new();
+
+        for (binding, vkey) in [
+            ("ctrl-shift-,", VK_OEM_COMMA),
+            ("ctrl-shift-.", VK_OEM_PERIOD),
+            ("ctrl-shift-;", VK_OEM_1),
+        ] {
+            let mapped = mapper.map_key_equivalent(Keystroke::parse(binding).unwrap(), false);
+            assert!(
+                press(vkey, Modifiers::control_shift()).should_match(&mapped),
+                "{binding} mapped to {:?}",
+                mapped.inner()
+            );
+            let plain = press(vkey, Modifiers::control());
+            assert!(!plain.should_match(&mapped));
+            assert_eq!(mapped.key(), plain.key);
+            assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
         }
     }
 

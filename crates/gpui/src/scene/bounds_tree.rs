@@ -297,14 +297,6 @@ impl BoundsLanes {
             && self.min_y[slot] <= inner.min_y
             && inner.max_y <= self.max_y[slot]
     }
-
-    #[inline(always)]
-    fn is_contained_by(&self, slot: usize, outer: &NodeBounds) -> bool {
-        outer.min_x <= self.min_x[slot]
-            && self.max_x[slot] <= outer.max_x
-            && outer.min_y <= self.min_y[slot]
-            && self.max_y[slot] <= outer.max_y
-    }
 }
 
 /// An entry being moved into a page.
@@ -468,8 +460,18 @@ impl LeafPage {
     /// Best effort: other pages aren't checked and only the first match is
     /// replaced, so redundant bounds can remain.
     fn subsumed_slot(&self, bounds: &NodeBounds, key: Key) -> Option<usize> {
-        (0..self.len())
-            .find(|&slot| self.keys[slot] <= key && self.lanes.is_contained_by(slot, bounds))
+        let mut mask = 0u8;
+        for slot in 0..PAGE_CAPACITY {
+            let hit = (bounds.min_x <= self.lanes.min_x[slot])
+                & (self.lanes.max_x[slot] <= bounds.max_x)
+                & (bounds.min_y <= self.lanes.min_y[slot])
+                & (self.lanes.max_y[slot] <= bounds.max_y);
+            mask |= (hit as u8) << slot;
+        }
+        // Slots ascend by key. If the first contained entry is too new,
+        // all later matches are too, and unused slots follow the live ones.
+        let slot = mask.trailing_zeros() as usize;
+        (slot < self.len() && self.keys[slot] <= key).then_some(slot)
     }
 
     #[inline(always)]

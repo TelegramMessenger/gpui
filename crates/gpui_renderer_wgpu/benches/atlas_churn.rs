@@ -1,7 +1,10 @@
 //! Scrolls 10,000 distinct 64x64 sprites through a `WgpuAtlas` in windows of 100, five
 //! passes, and reports the cost of uploading each frame's new sprites.
 
-use gpui::{AtlasKey, DevicePixels, ImageId, PlatformAtlas, RenderImageParams, Size};
+use gpui::{
+    AtlasKey, DevicePixels, FontId, GlyphId, ImageId, Pixels, PlatformAtlas, Point,
+    RenderGlyphParams, RenderImageParams, Size,
+};
 use gpui_renderer_wgpu::WgpuAtlas;
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
@@ -33,11 +36,18 @@ fn main() {
 
     // A full window per frame is a fling; eight sprites per frame is a slow scroll.
     for step in [WINDOW, 8] {
-        run(step, &device, &queue);
+        for glyph_interval in [None, Some(8), Some(1)] {
+            run(step, glyph_interval, &device, &queue);
+        }
     }
 }
 
-fn run(step: usize, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
+fn run(
+    step: usize,
+    glyph_interval: Option<usize>,
+    device: &Arc<wgpu::Device>,
+    queue: &Arc<wgpu::Queue>,
+) {
     let atlas = WgpuAtlas::new(
         device.clone(),
         queue.clone(),
@@ -54,10 +64,25 @@ fn run(step: usize, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
             frame_index: 0,
         })
     };
+    let glyph_size = gpui::size(DevicePixels(16), DevicePixels(16));
+    let mask = [0x80; 16 * 16];
+    let glyph_key = |sprite: usize| {
+        AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(sprite as u32 + 1),
+            font_size: Pixels::from(16.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        })
+    };
     let mut wall = Vec::new();
     let mut cpu = Vec::new();
 
     for _ in 0..PASSES {
+        let mut glyph_misses = 0;
         let (mut first, mut end) = (0, 0);
         while end < SPRITES {
             let next_end = if end == 0 { WINDOW } else { end + step }.min(SPRITES);
@@ -75,6 +100,15 @@ fn run(step: usize, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
                     })
                     .expect("atlas insert")
                     .expect("atlas tile");
+                if glyph_interval.is_some_and(|interval| sprite.is_multiple_of(interval)) {
+                    atlas
+                        .get_or_insert_with(glyph_key(sprite), &mut || {
+                            glyph_misses += 1;
+                            Ok(Some((glyph_size, Cow::Borrowed(mask.as_slice()))))
+                        })
+                        .expect("glyph insert")
+                        .expect("glyph tile");
+                }
             }
             atlas.before_frame();
             queue.submit([]);
@@ -92,9 +126,19 @@ fn run(step: usize, device: &Arc<wgpu::Device>, queue: &Arc<wgpu::Queue>) {
         for sprite in first..end {
             atlas.remove(&key(sprite));
         }
+        if let Some(interval) = glyph_interval {
+            assert_eq!(glyph_misses, SPRITES.div_ceil(interval));
+            for sprite in (0..SPRITES).step_by(interval) {
+                atlas.remove(&glyph_key(sprite));
+            }
+        }
+        assert_eq!(atlas.memory_stats().total_bytes(), 0);
     }
 
     let stats = atlas.memory_stats();
+    if let Some(interval) = glyph_interval {
+        println!("one new A8 glyph per {interval} images");
+    }
     println!("step {step}: {} frames", wall.len());
     report("wall", &mut wall);
     report("thread cpu", &mut cpu);

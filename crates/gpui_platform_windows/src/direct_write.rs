@@ -1849,7 +1849,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
-                let is_emoji = face_info.is_color_glyph(id);
+                let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
+                let is_emoji = face_info.is_color_glyph(id)
+                    && !requests_text_presentation(
+                        &context.text_system.layout_line_scratch,
+                        utf16_idx,
+                    );
                 let glyph_advance = glyph_advances[glyph_idx];
                 let offset = glyph_offsets[glyph_idx];
                 let x = if is_rtl {
@@ -1857,7 +1862,6 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 } else {
                     baselineoriginx + advance + offset.advanceOffset
                 };
-                let utf16_idx = desc.textPosition as usize + glyph_utf16_starts[glyph_idx];
                 advance += glyph_advance;
                 ShapedGlyph {
                     id,
@@ -1962,6 +1966,12 @@ fn design_advances(
         .into_iter()
         .map(|advance| advance as f32 * scale)
         .collect())
+}
+
+/// DirectWrite can choose a color glyph even when the base character is followed by VS15.
+fn requests_text_presentation(text: &[u16], cluster_start: usize) -> bool {
+    text.get(cluster_start..)
+        .is_some_and(|tail| char::decode_utf16(tail.iter().copied()).nth(1) == Some(Ok('\u{FE0E}')))
 }
 
 /// The color emoji font that comes with Windows.
@@ -3473,6 +3483,25 @@ mod tests {
                 "{text:?} is drawn in color"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn text_presentation_only_affects_the_selected_glyph() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI Emoji".into(),
+            ..Default::default()
+        })?;
+        let text = "\u{2B50}\u{FE0F}\u{1F5A5}\u{FE0E}\u{2B50}\u{FE0E}\u{2B50}";
+        let run = FontRun {
+            font_id,
+            len: text.len(),
+        };
+        assert_eq!(
+            is_emoji_by_grapheme(&fonts, text, &[run]),
+            [(0, true), (6, false), (13, false), (19, true)]
+        );
         Ok(())
     }
 

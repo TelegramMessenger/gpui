@@ -96,9 +96,12 @@ impl TestScheduler {
         mut future: Pin<&mut dyn Future<Output = ()>>,
         timeout: Option<Duration>,
     ) -> bool {
-        if let Some(session_id) = session_id {
+        let _blocked_session = session_id.map(|session_id| {
             self.state.lock().blocked_sessions.push(session_id);
-        }
+            mem::DropGuard::new(&self.state, |state| {
+                state.lock().blocked_sessions.pop();
+            })
+        });
 
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let awoken = Arc::new(AtomicBool::new(false));
@@ -144,10 +147,6 @@ impl TestScheduler {
             if !stepped && !awoken && !self.park(deadline) {
                 break;
             }
-        }
-
-        if session_id.is_some() {
-            self.state.lock().blocked_sessions.pop();
         }
 
         completed

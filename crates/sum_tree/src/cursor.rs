@@ -51,7 +51,7 @@ where
 }
 
 pub struct Iter<'a, T: Item> {
-    tree: &'a SumTree<T>,
+    tree: Option<&'a SumTree<T>>,
     stack: ArrayVec<StackEntry<'a, T, ()>, 16, u8>,
 }
 
@@ -572,7 +572,7 @@ where
 impl<'a, T: Item> Iter<'a, T> {
     pub(crate) fn new(tree: &'a SumTree<T>) -> Self {
         Self {
-            tree,
+            tree: Some(tree),
             stack: Default::default(),
         }
     }
@@ -587,7 +587,7 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
         if self.stack.is_empty() {
             self.stack
                 .push(StackEntry {
-                    tree: self.tree,
+                    tree: self.tree?,
                     index: 0,
                     position: (),
                 })
@@ -633,18 +633,24 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
             }
         }
 
+        self.tree = None;
         None
     }
 
     fn last(mut self) -> Option<Self::Item> {
-        self.stack.clear();
-        self.tree.rightmost_leaf().last()
+        if !self.stack.is_empty() {
+            self.next()?;
+        }
+        self.tree?.last()
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let lower_bound = match self.stack.last() {
-            Some(top) => top.tree.0.child_summaries().len() - top.index as usize,
-            None => self.tree.0.child_summaries().len(),
+            Some(top) => top.tree.0.child_summaries().len() - top.index() - 1,
+            None => match self.tree {
+                Some(tree) => tree.0.child_summaries().len(),
+                None => return (0, Some(0)),
+            },
         };
 
         (lower_bound, None)

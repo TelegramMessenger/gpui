@@ -472,6 +472,14 @@ impl WindowsPlatform {
     }
 }
 
+/// The command that runs `script` without the user's PowerShell profile, which could delay the
+/// script or change what it does.
+fn restart_command(powershell: &str, script: &str) -> std::process::Command {
+    let mut command = new_std_command(powershell);
+    command.arg("-NoProfile").arg("-command").arg(script);
+    command
+}
+
 pub(crate) fn encode_arguments(arguments: &[OsString]) -> OsString {
     // `Start-Process` and shell links take a single native command line, so quote each argument
     // according to the Windows argv parsing rules.
@@ -671,11 +679,9 @@ impl Platform for WindowsPlatform {
         };
         self.foreground_executor
             .spawn(async move {
-                let mut command = new_std_command(powershell);
+                let mut command = restart_command(&powershell, script);
                 let arguments = encode_arguments(&arguments);
                 command
-                    .arg("-command")
-                    .arg(script)
                     .env("GPUI_RESTART_PID", pid.to_string())
                     .env("GPUI_RESTART_EXECUTABLE", app_path)
                     .env("GPUI_RESTART_ARGUMENTS", arguments);
@@ -1916,7 +1922,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{credential_target_name, encode_arguments, username_and_password};
+    use super::{credential_target_name, encode_arguments, restart_command, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -2425,6 +2431,16 @@ mod tests {
         assert_eq!(platform.power_mode(), PowerMode::LowPower);
         pump();
         assert_eq!(*events.borrow(), ["power mode"]);
+    }
+
+    #[test]
+    fn restart_command_does_not_load_the_powershell_profile() {
+        let command = restart_command("powershell", "exit");
+
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-NoProfile", "-command", "exit"]
+        );
     }
 
     #[test]

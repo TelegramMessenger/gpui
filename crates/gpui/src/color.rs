@@ -66,11 +66,14 @@ impl Rgba {
         } else if other.a <= 0.0 {
             *self
         } else {
+            let alpha = other.a + self.a * (1.0 - other.a);
+            let foreground = other.a / alpha;
+            let background = 1.0 - foreground;
             Rgba {
-                r: (self.r * (1.0 - other.a)) + (other.r * other.a),
-                g: (self.g * (1.0 - other.a)) + (other.g * other.a),
-                b: (self.b * (1.0 - other.a)) + (other.b * other.a),
-                a: self.a,
+                r: self.r * background + other.r * foreground,
+                g: self.g * background + other.g * foreground,
+                b: self.b * background + other.b * foreground,
+                a: alpha,
             }
         }
     }
@@ -680,6 +683,14 @@ impl From<Rgba> for Hsla {
         let g = color.g;
         let b = color.b;
 
+        // Hsla compares signed zeros separately. Only shortcut positive zero.
+        if r.to_bits() | g.to_bits() | b.to_bits() == 0 {
+            return Hsla {
+                a: color.a,
+                ..Default::default()
+            };
+        }
+
         let max = r.max(g.max(b));
         let min = r.min(g.min(b));
         let delta = max - min;
@@ -1034,6 +1045,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_black_to_hsla_preserves_alpha_and_signed_zero() {
+        for channel in [0.0, -0.0] {
+            let color = Rgba {
+                r: channel,
+                g: channel,
+                b: channel,
+                a: 0.25,
+            };
+            assert_eq!(Hsla::from(color), hsla(0.0, 0.0, channel, color.a));
+        }
+    }
+
+    #[test]
     fn test_deserialize_three_value_hex_to_rgba() {
         let actual: Rgba = serde_json::from_value(json!("#f09")).unwrap();
 
@@ -1124,6 +1148,66 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[track_caller]
+    fn assert_rgba_close(actual: Rgba, expected: [f32; 4]) {
+        let channels = [
+            ("r", actual.r),
+            ("g", actual.g),
+            ("b", actual.b),
+            ("a", actual.a),
+        ];
+        for ((channel, actual), expected) in channels.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{channel}: ожидалось {expected}, получено {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rgba_blend_ignores_transparent_background_rgb() {
+        let background = rgb(0xff0000).alpha(0.0);
+        let foreground = rgb(0x00ffff).alpha(0.25);
+        assert_eq!(background.blend(foreground), foreground);
+    }
+
+    #[test]
+    fn test_rgba_blend_composites_translucent_colors() {
+        let background = rgb(0xff0000).alpha(0.5);
+        let foreground = rgb(0x00ffff).alpha(0.25);
+        assert_rgba_close(background.blend(foreground), [0.6, 0.4, 0.4, 0.625]);
+    }
+
+    #[test]
+    fn test_rgba_blend_keeps_white_channels_in_range() {
+        let white = rgba(0xffffff01).blend(rgba(0xffffff24));
+        assert_eq!([white.r, white.g, white.b], [1.0; 3]);
+    }
+
+    #[test]
+    fn test_rgba_blend_opaque_background_and_source_endpoints() {
+        let background = rgb(0xff0000);
+        let foreground = rgb(0x00ffff);
+        assert_rgba_close(
+            background.blend(foreground.alpha(0.25)),
+            [0.75, 0.25, 0.25, 1.0],
+        );
+
+        let translucent = background.alpha(0.5);
+        assert_eq!(translucent.blend(foreground.alpha(0.0)), translucent);
+        assert_eq!(translucent.blend(foreground), foreground);
+    }
+
+    #[test]
+    fn test_hsla_blend_composites_translucent_colors() {
+        let background = hsla(0.0, 1.0, 0.5, 0.5);
+        let foreground = hsla(0.5, 1.0, 0.5, 0.25);
+        assert_rgba_close(
+            Rgba::from(background.blend(foreground)),
+            [0.6, 0.4, 0.4, 0.625],
+        );
     }
 
     #[test]

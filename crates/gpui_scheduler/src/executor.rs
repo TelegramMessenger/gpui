@@ -392,7 +392,7 @@ impl BackgroundExecutor {
     fn spawn_with_dispatch<F>(
         &self,
         future: F,
-        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Copy + Send + Sync + 'static,
     ) -> Task<F::Output>
     where
         F: Future + Send + 'static,
@@ -407,7 +407,7 @@ impl BackgroundExecutor {
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
-        runnable.schedule();
+        dispatch(self.scheduler.as_ref(), runnable);
         Task(TaskState::Spawned(task))
     }
 
@@ -523,6 +523,11 @@ impl DedicatedExecutor {
         let (sender, receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
         let session = builder.spawn(move |_executor| async move {
             while let Ok(runnable) = receiver.recv_async().await {
+                // Queued work is received without yielding, so cancelling this
+                // task alone doesn't stop the loop once the handle is dropped.
+                if receiver.is_disconnected() {
+                    break;
+                }
                 runnable.run();
             }
         });
@@ -555,7 +560,7 @@ impl DedicatedExecutor {
                     }
                 },
             );
-        runnable.schedule();
+        let _ = self.sender.send(runnable);
         Task(TaskState::Spawned(task))
     }
 }

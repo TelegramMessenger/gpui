@@ -80,6 +80,7 @@ struct CosmicTextSystemState {
     system_rendering_mode: SystemTextRenderingMode,
     font_system: FontSystem,
     scratch: ShapeBuffer,
+    scratch_line: Option<ShapeLine>,
     /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
     shaped_text_len: usize,
     swash_scale_context: ScaleContext,
@@ -249,6 +250,7 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            scratch_line: None,
             shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
             pending_glyph_image: None,
@@ -271,6 +273,7 @@ impl CosmicTextSystem {
             system_rendering_mode: SystemTextRenderingMode::default(),
             font_system,
             scratch: ShapeBuffer::default(),
+            scratch_line: None,
             shaped_text_len: 0,
             swash_scale_context: ScaleContext::new(),
             pending_glyph_image: None,
@@ -1090,7 +1093,7 @@ impl CosmicTextSystemState {
         if contains_paragraph_separator(text) {
             self.layout_line_with_separators(text, font_size, font_runs)
         } else {
-            self.layout_line_no_separators(text, font_size, font_runs)
+            self.layout_line_no_separators(text, font_size, font_runs, true)
         }
     }
 
@@ -1153,8 +1156,12 @@ impl CosmicTextSystemState {
         }
 
         let segment_font_runs = clip_font_runs(font_runs, range.clone());
-        let segment =
-            self.layout_line_no_separators(&text[range.clone()], font_size, &segment_font_runs);
+        let segment = self.layout_line_no_separators(
+            &text[range.clone()],
+            font_size,
+            &segment_font_runs,
+            range.start == 0,
+        );
 
         for mut run in segment.runs {
             run.glyphs.translate(range.start, layout.width);
@@ -1179,6 +1186,7 @@ impl CosmicTextSystemState {
         text: &str,
         font_size: Pixels,
         font_runs: &[FontRun],
+        first_segment: bool,
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
@@ -1252,13 +1260,13 @@ impl CosmicTextSystemState {
         let shared_words = mark_right_to_left_spans(text, offs, &mut attrs_list)
             .then(|| std::mem::take(&mut self.font_system.shape_run_cache));
 
-        let mut line = ShapeLine::new(
-            &mut self.font_system,
-            text,
-            &attrs_list,
-            cosmic_text::Shaping::Advanced,
-            4,
-        );
+        let shaping = cosmic_text::Shaping::Advanced;
+        let mut line = if let Some(mut line) = self.scratch_line.take_if(|_| first_segment) {
+            line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
+            line
+        } else {
+            ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
+        };
         let line_is_rtl = line.rtl;
         if let Some(shared_words) = shared_words {
             self.font_system.shape_run_cache = shared_words;
@@ -1283,6 +1291,10 @@ impl CosmicTextSystemState {
             None,
             cosmic_text::Hinting::Disabled,
         );
+
+        if first_segment {
+            self.scratch_line = (text.len() <= SHAPED_TEXT_BEFORE_TRIM).then_some(line);
+        }
 
         let Some(mut layout) = layout_lines.pop() else {
             return LineLayout {

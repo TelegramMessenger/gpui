@@ -1,11 +1,11 @@
-use std::ops::Deref;
+use std::{ops::Deref, rc::Rc};
 
 use futures::channel::oneshot;
 
 use crate::{
     AnyView, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ParentElement, PromptButton, PromptLevel, Render,
-    StatefulInteractiveElement, Styled, div, opaque_grey, white,
+    StatefulInteractiveElement, Styled, Subscription, div, opaque_grey, white,
 };
 
 use super::Window;
@@ -37,44 +37,50 @@ impl PromptHandle {
         window: &mut Window,
         cx: &mut App,
     ) -> RenderablePromptHandle {
-        let mut sender = Some(self.sender);
         // A prompt that replaces another one returns focus to where the first one found it.
         let previous_focus = match &window.prompt {
             Some(replaced) => replaced.previous_focus.clone(),
             None => window.focused(cx),
         };
         let window_handle = window.window_handle();
-        cx.subscribe(&view, {
-            let previous_focus = previous_focus.clone();
-            move |_: Entity<V>, e: &PromptResponse, cx| {
-                if let Some(sender) = sender.take() {
-                    sender.send(e.0).ok();
-                    window_handle
-                        .update(cx, |_, window, cx| {
-                            window.prompt.take();
-                            if let Some(previous_focus) = &previous_focus {
-                                window.focus(previous_focus, cx);
-                            }
-                        })
-                        .ok();
-                }
-            }
-        })
-        .detach();
-
+        let prompt_view = Rc::new(AnyView::from(view.clone()));
+        // Builder может сохранить созданный handle вне окна.
+        let response_view = Rc::downgrade(&prompt_view);
+        let response_subscription = cx.subscribe(&view, move |_, response: &PromptResponse, cx| {
+            let Some(response_view) = response_view.upgrade() else {
+                return;
+            };
+            window_handle
+                .update(cx, |_, window, cx| {
+                    if let Some(prompt) = window
+                        .prompt
+                        .take_if(|active| Rc::ptr_eq(&active.view, &response_view))
+                    {
+                        prompt.sender.send(response.0).ok();
+                        if let Some(previous_focus) = prompt.previous_focus {
+                            window.focus(&previous_focus, cx);
+                        }
+                    }
+                })
+                .ok();
+        });
         window.focus(&view.focus_handle(cx), cx);
 
         RenderablePromptHandle {
-            view: Box::new(view),
+            _response_subscription: response_subscription,
+            view: prompt_view,
             previous_focus,
+            sender: self.sender,
         }
     }
 }
 
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
-    pub(crate) view: Box<dyn PromptViewHandle>,
+    _response_subscription: Subscription,
+    pub(super) view: Rc<AnyView>,
     previous_focus: Option<FocusHandle>,
+    sender: oneshot::Sender<usize>,
 }
 
 /// Use this function in conjunction with [App::set_prompt_builder] to force
@@ -192,16 +198,6 @@ impl EventEmitter<PromptResponse> for FallbackPromptRenderer {}
 impl Focusable for FallbackPromptRenderer {
     fn focus_handle(&self, _: &crate::App) -> FocusHandle {
         self.focus.clone()
-    }
-}
-
-pub(crate) trait PromptViewHandle {
-    fn any_view(&self) -> AnyView;
-}
-
-impl<V: Prompt + Render> PromptViewHandle for Entity<V> {
-    fn any_view(&self) -> AnyView {
-        self.clone().into()
     }
 }
 

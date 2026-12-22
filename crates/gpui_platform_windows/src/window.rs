@@ -2025,11 +2025,14 @@ impl ClickState {
 
     #[inline]
     fn is_double_click(&self, new_position: Point<DevicePixels>) -> bool {
-        let diff = self.last_position.get() - new_position;
+        // SM_CXDOUBLECLK and SM_CYDOUBLECLK give the full size of a rectangle centered
+        // on the first click. As in Win32 RECT, the right and bottom edges are excluded.
+        let inside = |offset: i32, size: i32| (0..size).contains(&(offset + size / 2));
+        let offset = new_position - self.last_position.get();
 
         self.last_click.get().elapsed() < self.double_click_interval.get()
-            && diff.x.0.abs() <= self.double_click_spatial_tolerance_width.get()
-            && diff.y.0.abs() <= self.double_click_spatial_tolerance_height.get()
+            && inside(offset.x.0, self.double_click_spatial_tolerance_width.get())
+            && inside(offset.y.0, self.double_click_spatial_tolerance_height.get())
     }
 }
 
@@ -5017,24 +5020,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_double_click_spatial_tolerance() {
-        let state = ClickState::new();
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(-3), DevicePixels(0))),
-            1
-        );
-        assert_eq!(
-            state.update(MouseButton::Left, point(DevicePixels(0), DevicePixels(3))),
-            2
-        );
-        assert_eq!(
-            state.update(MouseButton::Right, point(DevicePixels(3), DevicePixels(2))),
-            1
-        );
-        assert_eq!(
-            state.update(MouseButton::Right, point(DevicePixels(10), DevicePixels(0))),
-            1
-        );
+    fn double_click_uses_the_system_rectangle() {
+        for (width, height, dx, dy, expected) in [
+            (4, 6, 3, 0, 1),
+            (4, 6, -3, 0, 1),
+            (4, 6, -2, -3, 2),
+            (4, 6, 1, 2, 2),
+            (4, 6, 2, 0, 1),
+            (4, 6, 0, 3, 1),
+            (4, 6, 0, -4, 1),
+            (3, 1, 1, 0, 2),
+            (3, 1, 0, 1, 1),
+        ] {
+            let state = ClickState::new();
+            state.double_click_spatial_tolerance_width.set(width);
+            state.double_click_spatial_tolerance_height.set(height);
+            state.double_click_interval.set(Duration::MAX);
+            let first = point(DevicePixels(-10), DevicePixels(10));
+            let second = first + point(DevicePixels(dx), DevicePixels(dy));
+            assert_eq!(state.update(MouseButton::Left, first), 1);
+            assert_eq!(
+                state.update(MouseButton::Left, second),
+                expected,
+                "{width}x{height} at offset ({dx}, {dy})"
+            );
+        }
     }
 
     fn check_reopen(state: fn(Bounds<gpui::Pixels>) -> gpui::WindowBounds) -> anyhow::Result<()> {

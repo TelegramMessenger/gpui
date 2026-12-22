@@ -461,7 +461,8 @@ fn rasterize_tree(
             let width = i32::from(size.width);
             let height =
                 f64::from(width) * f64::from(svg_size.height()) / f64::from(svg_size.width());
-            (width as f32, height as f32)
+            // A subpixel height still needs one raster row for the full SVG.
+            (width as f32, height.max(1.0) as f32)
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
@@ -814,6 +815,45 @@ mod tests {
         )?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        Ok(())
+    }
+
+    #[test]
+    fn subpixel_svg_mask_covers_one_row() -> Result<()> {
+        let svg = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="1">
+                <rect x="32" width="32" height="1"/>
+            </svg>"#,
+        )?;
+        let requested = size(DevicePixels(16), DevicePixels(16));
+        for limit in [MAX_SIZE, DevicePixels(8)] {
+            let mask = svg.render_alpha_mask(requested, limit)?;
+            let width = requested.width.min(limit);
+            assert_eq!(mask.size, size(width, DevicePixels(1)));
+            assert_eq!(mask.intrinsic_size, size(64., 1.));
+            assert_eq!(mask.bytes.len(), width.0 as usize);
+            let half = width.0 as usize / 2;
+            assert!(mask.bytes[..half].iter().all(|&alpha| alpha == 0));
+            assert!(mask.bytes[half..].iter().all(|&alpha| alpha == 255));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn width_constrained_svg_keeps_a_subpixel_height() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer
+            .parse_svg(br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="1"/>"#)?;
+        let invalid = size(DevicePixels(0), DevicePixels(16));
+        assert!(matches!(
+            renderer.render_parsed(&svg, SvgSize::Size(invalid)),
+            Err(usvg::Error::InvalidSize)
+        ));
+        assert!(svg.render_alpha_mask(invalid, MAX_SIZE).is_err());
+
+        let requested = size(DevicePixels(16), DevicePixels(16));
+        let image = renderer.render_parsed(&svg, SvgSize::Size(requested))?;
+        assert_eq!(image.size(0), size(DevicePixels(16), DevicePixels(1)));
         Ok(())
     }
 
