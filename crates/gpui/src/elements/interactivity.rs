@@ -3,7 +3,7 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    Display, Edges, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
     FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
     KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
@@ -2302,6 +2302,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.border = window.element_border();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -3717,6 +3718,7 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    border: Edges<Pixels>,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -3824,13 +3826,22 @@ impl ChildBounds {
 }
 
 impl ScrollHandleState {
+    /// The bounds without the border, which covers the children under it.
+    fn inner_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            self.bounds.origin + point(self.border.left, self.border.top),
+            self.bounds.bottom_right() - point(self.border.right, self.border.bottom),
+        )
+    }
+
     fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
         let viewport = edge.position(&self.bounds);
         let offset = self.offset.borrow().y;
         match &self.child_bounds {
             ChildBounds::Explicit(children) => {
-                let top = ViewportEdge::Top.position(&self.bounds) - offset;
-                let bottom = ViewportEdge::Bottom.position(&self.bounds) - offset;
+                let inner = self.inner_bounds();
+                let top = ViewportEdge::Top.position(&inner) - offset;
+                let bottom = ViewportEdge::Bottom.position(&inner) - offset;
                 let start =
                     children.partition_point(|child| ViewportEdge::Bottom.position(child) <= top);
                 let end =
@@ -3981,7 +3992,7 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
-                let viewport = state.bounds.map(PrecisePixels::from);
+                let viewport = state.inner_bounds().map(PrecisePixels::from);
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
@@ -4940,8 +4951,8 @@ mod tests {
             }
             let visible = |row: &Bounds<Pixels>| {
                 row.size.height > px(0.)
-                    && row.bottom() > self.origin.y
-                    && row.top() < self.origin.y + self.height
+                    && row.bottom() > self.origin.y + self.border
+                    && row.top() < self.origin.y + self.height - self.border
             };
             if let Some(first) = rows.iter().position(visible) {
                 let last = rows.iter().rposition(visible).unwrap();
@@ -5092,6 +5103,50 @@ mod tests {
         assert_eq!(column.handle.logical_scroll_bottom(), (1, px(-6.)));
         column.handle.scroll_to_bottom();
         column.draw(cx, &rows);
+    }
+
+    #[gpui::test]
+    fn scrolling_to_an_item_keeps_it_inside_the_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        let handle = &column.handle;
+        let rows = [px(40.); 5];
+        column.draw(cx, &rows);
+
+        handle.scroll_to_item(4);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-120.));
+
+        handle.scroll_to_item(1);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-40.));
+        assert_eq!((handle.top_item(), handle.bottom_item()), (1, 2));
+
+        handle.scroll_to_top_of_item(2);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-80.));
+        assert_eq!(handle.top_item(), 2);
+
+        let strip = ScrollHandle::new();
+        for (item, offset) in [(4, px(-120.)), (1, px(-40.))] {
+            strip.scroll_to_item(item);
+            cx.draw(Point::default(), size(px(100.), px(40.)), |_, cx| {
+                let items = div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .border(px(10.))
+                    .overflow_x_scroll()
+                    .track_scroll(&strip)
+                    .children((0..5).map(|_| div().flex_none().w(px(40.))));
+                ScrollView::wrap(items, cx)
+            });
+            assert_eq!(strip.offset().x, offset);
+        }
     }
 
     #[gpui::test]
