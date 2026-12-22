@@ -407,7 +407,8 @@ where
         Target: SeekTarget<'a, T::Summary, D>,
     {
         self.reset();
-        self.seek_internal(pos, bias, &mut ())
+        self.seek_internal(pos, bias, &mut ());
+        self.at_target(pos, bias)
     }
 
     /// Returns whether we found the item you were seeking for.
@@ -420,7 +421,8 @@ where
     where
         Target: SeekTarget<'a, T::Summary, D>,
     {
-        self.seek_internal(pos, bias, &mut ())
+        self.seek_internal(pos, bias, &mut ());
+        self.at_target(pos, bias)
     }
 
     /// Advances the cursor and returns traversed items as a tree.
@@ -430,13 +432,13 @@ where
         Target: SeekTarget<'a, T::Summary, D>,
     {
         let mut slice = SliceSeekAggregate {
-            tree: SumTree::new(self.cx),
+            tree: None,
             leaf_items: ArrayVec::new(),
             leaf_item_summaries: ArrayVec::new(),
             leaf_summary: <T::Summary as Summary>::zero(self.cx),
         };
         self.seek_internal(end, bias, &mut slice);
-        slice.tree
+        slice.tree.unwrap_or_else(|| SumTree::new(self.cx))
     }
 
     #[track_caller]
@@ -455,14 +457,33 @@ where
         summary.0
     }
 
-    /// Returns whether we found the item you were seeking for.
+    #[inline]
     #[track_caller]
-    fn seek_internal(
+    fn at_target<Target>(&self, target: &Target, bias: Bias) -> bool
+    where
+        Target: SeekTarget<'a, T::Summary, D>,
+    {
+        let mut end = self.position.clone();
+        if bias == Bias::Left
+            && let Some(summary) = self.item_summary()
+        {
+            end.add_summary(summary, self.cx);
+        }
+
+        target.cmp(&end, self.cx) == Ordering::Equal
+    }
+
+    #[inline]
+    #[track_caller]
+    fn seek_internal<Target, Aggregate>(
         &mut self,
-        target: &dyn SeekTarget<'a, T::Summary, D>,
+        target: &Target,
         bias: Bias,
-        aggregate: &mut dyn SeekAggregate<'a, T>,
-    ) -> bool {
+        aggregate: &mut Aggregate,
+    ) where
+        Target: SeekTarget<'a, T::Summary, D>,
+        Aggregate: SeekAggregate<'a, T>,
+    {
         assert!(
             target.cmp(&self.position, self.cx).is_ge(),
             "cannot seek backward",
@@ -487,14 +508,13 @@ where
                     ref child_trees,
                     ..
                 } => {
+                    let mut index = entry.index();
                     if ascending {
-                        entry.index += 1;
-                        entry.position = self.position.clone();
+                        index += 1;
                     }
 
-                    for (child_tree, child_summary) in child_trees[entry.index()..]
-                        .iter()
-                        .zip(&child_summaries[entry.index()..])
+                    for (child_tree, child_summary) in
+                        child_trees[index..].iter().zip(&child_summaries[index..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(child_summary, self.cx);
@@ -505,9 +525,10 @@ where
                         {
                             self.position = child_end;
                             aggregate.push_tree(child_tree, child_summary, self.cx);
-                            entry.index += 1;
-                            entry.position = self.position.clone();
+                            index += 1;
                         } else {
+                            entry.index = index as u32;
+                            entry.position = self.position.clone();
                             self.stack
                                 .push(StackEntry {
                                     tree: child_tree,
@@ -525,11 +546,8 @@ where
                     ref item_summaries,
                     ..
                 } => {
-                    aggregate.begin_leaf();
-
-                    for (item, item_summary) in items[entry.index()..]
-                        .iter()
-                        .zip(&item_summaries[entry.index()..])
+                    let mut index = entry.index();
+                    for (item, item_summary) in items[index..].iter().zip(&item_summaries[index..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(item_summary, self.cx);
@@ -540,8 +558,9 @@ where
                         {
                             self.position = child_end;
                             aggregate.push_item(item, item_summary, self.cx);
-                            entry.index += 1;
+                            index += 1;
                         } else {
+                            entry.index = index as u32;
                             aggregate.end_leaf(self.cx);
                             break 'outer;
                         }
@@ -557,15 +576,6 @@ where
 
         self.at_end = self.stack.is_empty();
         debug_assert!(self.stack.is_empty() || self.stack.last().unwrap().tree.0.is_leaf());
-
-        let mut end = self.position.clone();
-        if bias == Bias::Left
-            && let Some(summary) = self.item_summary()
-        {
-            end.add_summary(summary, self.cx);
-        }
-
-        target.cmp(&end, self.cx) == Ordering::Equal
     }
 }
 
@@ -747,7 +757,6 @@ where
 }
 
 trait SeekAggregate<'a, T: Item> {
-    fn begin_leaf(&mut self);
     fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>);
     fn push_item(
         &mut self,
@@ -764,7 +773,7 @@ trait SeekAggregate<'a, T: Item> {
 }
 
 struct SliceSeekAggregate<T: Item> {
-    tree: SumTree<T>,
+    tree: Option<SumTree<T>>,
     leaf_items: ArrayVec<T, { 2 * TREE_BASE }, u8>,
     leaf_item_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }, u8>,
     leaf_summary: T::Summary,
@@ -773,7 +782,6 @@ struct SliceSeekAggregate<T: Item> {
 struct SummarySeekAggregate<D>(D);
 
 impl<T: Item> SeekAggregate<'_, T> for () {
-    fn begin_leaf(&mut self) {}
     fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
     fn push_item(&mut self, _: &T, _: &T::Summary, _: <T::Summary as Summary>::Context<'_>) {}
     fn push_tree(
@@ -786,16 +794,19 @@ impl<T: Item> SeekAggregate<'_, T> for () {
 }
 
 impl<T: Item> SeekAggregate<'_, T> for SliceSeekAggregate<T> {
-    fn begin_leaf(&mut self) {}
     fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>) {
-        self.tree.append(
-            SumTree(Arc::new(Node::Leaf {
-                summary: mem::replace(&mut self.leaf_summary, <T::Summary as Summary>::zero(cx)),
-                items: mem::take(&mut self.leaf_items),
-                item_summaries: mem::take(&mut self.leaf_item_summaries),
-            })),
-            cx,
-        );
+        if self.leaf_items.is_empty() {
+            return;
+        }
+        let leaf = SumTree(Arc::new(Node::Leaf {
+            summary: mem::replace(&mut self.leaf_summary, <T::Summary as Summary>::zero(cx)),
+            items: mem::take(&mut self.leaf_items),
+            item_summaries: mem::take(&mut self.leaf_item_summaries),
+        }));
+        match &mut self.tree {
+            Some(tree) => tree.append(leaf, cx),
+            None => self.tree = Some(leaf),
+        }
     }
     fn push_item(
         &mut self,
@@ -813,7 +824,10 @@ impl<T: Item> SeekAggregate<'_, T> for SliceSeekAggregate<T> {
         _: &T::Summary,
         cx: <T::Summary as Summary>::Context<'_>,
     ) {
-        self.tree.append(tree.clone(), cx);
+        match &mut self.tree {
+            Some(existing) => existing.append(tree.clone(), cx),
+            None => self.tree = Some(tree.clone()),
+        }
     }
 }
 
@@ -821,7 +835,6 @@ impl<'a, T: Item, D> SeekAggregate<'a, T> for SummarySeekAggregate<D>
 where
     D: Dimension<'a, T::Summary>,
 {
-    fn begin_leaf(&mut self) {}
     fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
     fn push_item(
         &mut self,
