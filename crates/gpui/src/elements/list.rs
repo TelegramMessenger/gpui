@@ -2268,51 +2268,6 @@ mod test {
     }
 
     #[gpui::test]
-    fn test_rows_inherit_the_list_text_style(cx: &mut TestAppContext) {
-        struct StyledList {
-            state: ListState,
-            colors: Rc<RefCell<Vec<crate::Hsla>>>,
-        }
-        impl Render for StyledList {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let colors = self.colors.clone();
-                list(self.state.clone(), move |_, _, _| {
-                    let prepaint_colors = colors.clone();
-                    let paint_colors = colors.clone();
-                    div()
-                        .child("row")
-                        .child(canvas(
-                            move |_, window, _| {
-                                prepaint_colors.borrow_mut().push(window.text_style().color)
-                            },
-                            move |_, _, window, _| {
-                                paint_colors.borrow_mut().push(window.text_style().color)
-                            },
-                        ))
-                        .into_any()
-                })
-                .line_height(px(40.))
-                .text_color(crate::red())
-                .size_full()
-            }
-        }
-
-        let cx = cx.add_empty_window();
-        let state = ListState::new(1, crate::ListAlignment::Top, px(0.));
-        let colors = Rc::new(RefCell::new(Vec::new()));
-        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
-            cx.new(|_| StyledList {
-                state: state.clone(),
-                colors: colors.clone(),
-            })
-            .into_any_element()
-        });
-
-        assert_eq!(state.bounds_for_item(0).unwrap().size.height, px(40.));
-        assert_eq!(*colors.borrow(), [crate::red(), crate::red()]);
-    }
-
-    #[gpui::test]
     fn test_item_viewport_queries_return_none_before_layout(_cx: &mut TestAppContext) {
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -4003,6 +3958,51 @@ mod test {
              the bottom of its track, even when content has grown during the drag \
              (so frozen_bottom < live_bottom)"
         );
+    }
+
+    #[gpui::test]
+    fn test_rows_inherit_the_list_text_style(cx: &mut TestAppContext) {
+        struct StyledList {
+            state: ListState,
+            colors: Rc<RefCell<Vec<crate::Hsla>>>,
+        }
+        impl Render for StyledList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let colors = self.colors.clone();
+                list(self.state.clone(), move |_, _, _| {
+                    let prepaint_colors = colors.clone();
+                    let paint_colors = colors.clone();
+                    div()
+                        .child("row")
+                        .child(canvas(
+                            move |_, window, _| {
+                                prepaint_colors.borrow_mut().push(window.text_style().color)
+                            },
+                            move |_, _, window, _| {
+                                paint_colors.borrow_mut().push(window.text_style().color)
+                            },
+                        ))
+                        .into_any()
+                })
+                .line_height(px(40.))
+                .text_color(crate::red())
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(1, crate::ListAlignment::Top, px(0.));
+        let colors = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| StyledList {
+                state: state.clone(),
+                colors: colors.clone(),
+            })
+            .into_any_element()
+        });
+
+        assert_eq!(state.bounds_for_item(0).unwrap().size.height, px(40.));
+        assert_eq!(*colors.borrow(), [crate::red(), crate::red()]);
     }
 
     #[gpui::test]
