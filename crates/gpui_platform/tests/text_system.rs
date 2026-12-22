@@ -2540,6 +2540,43 @@ fn color_glyphs_are_shaped_as_emoji() -> Result<()> {
     Ok(())
 }
 
+/// The polychrome atlas holds straight alpha, so a partly covered pixel keeps the color of its
+/// layer.
+#[test]
+fn color_glyphs_keep_their_color_at_antialiased_edges() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(16.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+
+    // The glyph is one red square whose sides fall between pixels.
+    let edges = pixels
+        .chunks_exact(4)
+        .filter(|pixel| (1..=230).contains(&pixel[3]))
+        .collect::<Vec<_>>();
+    assert!(!edges.is_empty());
+    for pixel in edges {
+        assert!(
+            matches!(pixel, [0, 0, 254..=255, _]),
+            "expected straight red in BGRA, got {pixel:?}"
+        );
+    }
+    Ok(())
+}
+
 /// How a text system draws a color glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorGlyphDrawing {

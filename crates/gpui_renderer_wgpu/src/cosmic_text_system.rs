@@ -10,7 +10,7 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size,
+    ShapedRun, SharedString, Size, TextRenderingMode, point, size, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{ResultExt as _, collections::FxHashMap};
@@ -966,9 +966,17 @@ impl CosmicTextSystemState {
         let bitmap_size = glyph_bounds.size;
         match image.content {
             swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
-                // Convert from RGBA to BGRA.
+                // Convert from RGBA to BGRA. Swash blends color layers into premultiplied pixels.
+                let premultiplied = match image.source {
+                    Source::ColorOutline(_) => true,
+                    Source::ColorBitmap(_) | Source::Bitmap(_) | Source::Outline => false,
+                };
                 for pixel in image.data.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
+                    if premultiplied {
+                        swap_rgba_pa_to_bgra(pixel);
+                    } else {
+                        pixel.swap(0, 2);
+                    }
                 }
                 Ok((bitmap_size, image.data))
             }
