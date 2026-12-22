@@ -6525,6 +6525,13 @@ mod tests {
         assert_eq!(column.handle.max_offset().y, px(120.));
         column.draw(cx, &[]);
         assert_eq!(column.handle.max_offset().y, px(0.));
+        let padded = ScrollColumn {
+            height: px(100.),
+            padding: px(10.),
+            ..Default::default()
+        };
+        padded.draw(cx, &[]);
+        assert_eq!(padded.handle.max_offset().y, px(0.));
 
         let list = UniformListScrollHandle::new();
         cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
