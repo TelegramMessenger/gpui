@@ -378,7 +378,7 @@ impl ParsedSvg {
 }
 
 fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
-    let (size, image_scale_factor) = match size {
+    let (size, mut image_scale_factor) = match size {
         SvgSize::Size(size) => (SvgSize::Size(size), 1.0),
         SvgSize::ExactSize(size) => (SvgSize::ExactSize(size), 1.0),
         SvgSize::ScaleFactor(scale_factor) => (
@@ -386,6 +386,13 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
             SMOOTH_SVG_SCALE_FACTOR,
         ),
     };
+    // A capped raster covers the same logical size with fewer pixels.
+    if let SvgSize::ScaleFactor(scale_factor) = size {
+        let longest_side = tree.size().width().max(tree.size().height()) * scale_factor;
+        if longest_side > MAX_SIZE.0 as f32 {
+            image_scale_factor *= MAX_SIZE.0 as f32 / longest_side;
+        }
+    }
     let pixmap = rasterize_tree(tree, size, MAX_SIZE)?;
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
@@ -694,6 +701,17 @@ mod tests {
             )),
             0
         );
+    }
+
+    #[test]
+    fn capped_svg_image_keeps_its_layout_size() -> Result<()> {
+        let image = test_renderer().render_single_frame(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="100"></svg>"#,
+            1.0,
+        )?;
+
+        assert_eq!(image.render_size(0).width, crate::px(10_000.));
+        Ok(())
     }
 
     #[test]
