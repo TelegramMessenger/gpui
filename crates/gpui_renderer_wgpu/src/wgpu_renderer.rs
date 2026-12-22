@@ -2,9 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedFrame, PaintedPath, PathCurve, PathPaint,
-    PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedFrame, PaintedPath, PathCurve,
+    PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -144,8 +144,9 @@ struct WgpuPipelines {
 }
 
 /// One frame allocation of instance data, ready to bind.
+#[derive(Default)]
 struct InstanceBinding {
-    bind_group: wgpu::BindGroup,
+    bind_group: Option<wgpu::BindGroup>,
     /// Index of the allocation's first instance within the bound data. Always
     /// zero on the storage-buffer path, where the binding offset already
     /// positions the array; on the texture path the shader indexes the
@@ -154,6 +155,7 @@ struct InstanceBinding {
     first_instance: u32,
 }
 
+#[derive(Default)]
 struct PathTileBinding {
     tiles: InstanceBinding,
     paint_base: u32,
@@ -1816,7 +1818,7 @@ impl WgpuRendererCore {
                 let mut emit_opaque_run = |run: Range<usize>| {
                     if !bound_opaque {
                         pass.set_pipeline(&self.resources().pipelines.opaque_quads);
-                        pass.set_bind_group(1, &instance_bindings.quads.bind_group, &[]);
+                        pass.set_bind_group(1, instance_bindings.quads.bind_group.as_ref(), &[]);
                         bound_opaque = true;
                     }
                     let range = instance_range(run);
@@ -1921,7 +1923,7 @@ impl WgpuRendererCore {
                                     pass.set_pipeline(&self.resources().pipelines.path_tiles);
                                     pass.set_bind_group(
                                         1,
-                                        &instance_bindings.path_tiles.tiles.bind_group,
+                                        instance_bindings.path_tiles.tiles.bind_group.as_ref(),
                                         &[],
                                     );
                                     bound = true;
@@ -2213,7 +2215,7 @@ impl WgpuRendererCore {
         for_each_visible_run(items, range, damage, is_visible, |run| {
             if !bound {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, &instances.bind_group, &[]);
+                pass.set_bind_group(1, instances.bind_group.as_ref(), &[]);
                 bound = true;
             }
             let range = instance_range(run);
@@ -2245,7 +2247,7 @@ impl WgpuRendererCore {
         for_each_visible_run(items, range, damage, is_visible, |run| {
             if !bound {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
+                pass.set_bind_group(1, sprite_instances.bind_group.as_ref(), &[]);
                 pass.set_bind_group(2, &texture.bind_group, &[]);
                 bound = true;
             }
@@ -2271,8 +2273,7 @@ impl WgpuRendererCore {
     /// The alignment of an allocation of `byte_len` bytes of `stride`-sized
     /// records, and the bytes it takes up from that aligned offset.
     fn instance_allocation_layout(&self, stride: u64, byte_len: u64) -> (u64, u64) {
-        // wgpu rejects zero-sized bindings, so empty primitive arrays still
-        // reserve the 16-byte minimum.
+        // wgpu rejects zero-sized bindings, including empty arrays in a bound path group.
         let size = byte_len.max(16);
         if self.uses_texture_instance_data {
             // The texture transport has no binding offset: the shader indexes
@@ -2298,16 +2299,30 @@ impl WgpuRendererCore {
             .checked_add(allocation_size)
     }
 
+    fn advance_primitive_offset<T>(&self, offset: u64, instances: &[T]) -> Option<u64> {
+        if instances.is_empty() {
+            return Some(offset);
+        }
+        self.advance_instance_offset(offset, instances)
+    }
+
+    fn advance_path_offset(&self, offset: u64, paths: &PathScratch) -> Option<u64> {
+        if paths.tiles.is_empty() {
+            return Some(offset);
+        }
+        let offset = self.advance_instance_offset(offset, &paths.paints)?;
+        let offset = self.advance_instance_offset(offset, &paths.curves)?;
+        self.advance_instance_offset(offset, &paths.tiles)
+    }
+
     fn frame_instance_data_bytes(&self, scene: &Scene, path_scratch: &PathScratch) -> Option<u64> {
-        let offset = self.advance_instance_offset(0, &scene.quads)?;
-        let offset = self.advance_instance_offset(offset, &scene.shadows)?;
-        let offset = self.advance_instance_offset(offset, &path_scratch.paints)?;
-        let offset = self.advance_instance_offset(offset, &path_scratch.curves)?;
-        let offset = self.advance_instance_offset(offset, &path_scratch.tiles)?;
-        let offset = self.advance_instance_offset(offset, &scene.underlines)?;
-        let offset = self.advance_instance_offset(offset, &scene.monochrome_sprites)?;
-        let offset = self.advance_instance_offset(offset, &scene.subpixel_sprites)?;
-        self.advance_instance_offset(offset, &scene.polychrome_sprites)
+        let offset = self.advance_primitive_offset(0, &scene.quads)?;
+        let offset = self.advance_primitive_offset(offset, &scene.shadows)?;
+        let offset = self.advance_path_offset(offset, path_scratch)?;
+        let offset = self.advance_primitive_offset(offset, &scene.underlines)?;
+        let offset = self.advance_primitive_offset(offset, &scene.monochrome_sprites)?;
+        let offset = self.advance_primitive_offset(offset, &scene.subpixel_sprites)?;
+        self.advance_primitive_offset(offset, &scene.polychrome_sprites)
     }
 
     fn prepare_instance_data_for_frame(
@@ -2424,6 +2439,9 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
         instances: &[T],
     ) -> Result<InstanceBinding> {
+        if instances.is_empty() {
+            return Ok(InstanceBinding::default());
+        }
         let allocation = self.write_instance_data(instance_offset, instances)?;
         let resources = self.resources();
         let bind_group = resources
@@ -2437,7 +2455,7 @@ impl WgpuRendererCore {
                 }],
             });
         Ok(InstanceBinding {
-            bind_group,
+            bind_group: Some(bind_group),
             first_instance: allocation.first_instance,
         })
     }
@@ -2447,18 +2465,17 @@ impl WgpuRendererCore {
         path_scratch: &PathScratch,
         instance_offset: &mut u64,
     ) -> Result<PathTileBinding> {
+        if path_scratch.tiles.is_empty() {
+            return Ok(PathTileBinding::default());
+        }
         // All three arrays are bound together, so they must not be split by a
         // grow partway through.
         let end_offset = self
-            .advance_instance_offset(*instance_offset, &path_scratch.paints)
-            .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.curves))
-            .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.tiles))
+            .advance_path_offset(*instance_offset, path_scratch)
             .context("path tile instance data size overflowed")?;
         if end_offset > self.instance_data_capacity {
             let from_zero = self
-                .advance_instance_offset(0, &path_scratch.paints)
-                .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.curves))
-                .and_then(|offset| self.advance_instance_offset(offset, &path_scratch.tiles))
+                .advance_path_offset(0, path_scratch)
                 .context("path tile instance data size overflowed")?;
             self.grow_instance_data(from_zero)?;
             *instance_offset = 0;
@@ -2504,7 +2521,7 @@ impl WgpuRendererCore {
         };
         Ok(PathTileBinding {
             tiles: InstanceBinding {
-                bind_group,
+                bind_group: Some(bind_group),
                 first_instance: tiles.first_instance,
             },
             paint_base: paints.first_instance,
@@ -4459,6 +4476,61 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_empty_batches_leave_no_gaps_in_instance_data() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let mut offset = 0;
+        let bindings = renderer.core.write_instances(&scene, &mut offset)?;
+        assert_eq!(offset, 0);
+        assert!(bindings.quads.bind_group.is_none());
+        assert!(bindings.path_tiles.tiles.bind_group.is_none());
+        assert!(bindings.polychrome_sprites.bind_group.is_none());
+        let scratch = PathScratch::default();
+        assert_eq!(
+            renderer.core.frame_instance_data_bytes(&scene, &scratch),
+            Some(0)
+        );
+
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+        let expected = renderer.core.advance_instance_offset(0, &scene.quads);
+        renderer.core.write_instances(&scene, &mut offset)?;
+        assert_eq!(Some(offset), expected);
+        assert_eq!(
+            renderer.core.frame_instance_data_bytes(&scene, &scratch),
+            expected
+        );
+
+        let viewport = device_size(16, 8);
+        let red = renderer.render_scene_to_image(&scene, viewport)?;
+        let empty = renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        let restored = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(red.pixels()[0], [0, 0, 255, 255]);
+        assert_eq!(empty.pixels()[0], [0, 0, 0, 255]);
+        assert_eq!(red, restored);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_a_frame_that_fits_does_not_grow_for_empty_batches() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let capacity = renderer.instance_data_capacity();
+        let count = capacity as usize / std::mem::size_of::<Quad>();
+        let mut scene = Scene::default();
+        for x in 0..count {
+            scene.insert_primitive(composite_quad(x as f32, 0., 1., 1.));
+        }
+        scene.finish();
+        let viewport = device_size(count as i32, 1);
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.pixels()[count - 1], [0, 0, 255, 255]);
+        assert_eq!(renderer.instance_data_capacity(), capacity);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
