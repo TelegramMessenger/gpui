@@ -7552,6 +7552,13 @@ impl Window {
             if !cx.is_propagating() {
                 continue 'replay;
             }
+            cx.dispatch_keystroke_observers(
+                &replay.keystroke,
+                InputPreference::KeyBindings,
+                None,
+                self.context_stack(),
+                self,
+            );
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
                 && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {

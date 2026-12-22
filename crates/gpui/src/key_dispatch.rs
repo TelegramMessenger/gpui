@@ -1794,6 +1794,43 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_replayed_unbound_keystrokes_are_observed(cx: &mut TestAppContext) {
+        let (cx, _, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-j k", TestAction, Some("Terminal")),
+                KeyBinding::new("shift f1", TestAction, Some("Terminal")),
+            ],
+        );
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+        let observed = |key| ObservedKeystroke {
+            keystroke: Keystroke::parse(key).expect("valid key"),
+            action_name: None,
+            context_stack: vec![terminal_context()],
+        };
+
+        // Another key breaks the chord.
+        cx.simulate_keystrokes("ctrl-j");
+        assert!(observed_keystrokes.borrow().is_empty());
+        cx.simulate_keystrokes("f2");
+        assert_eq!(
+            observed_keystrokes.borrow().as_slice(),
+            &[observed("ctrl-j"), observed("f2")]
+        );
+
+        // The chord times out.
+        observed_keystrokes.borrow_mut().clear();
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert!(observed_keystrokes.borrow().is_empty());
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(
+            observed_keystrokes.borrow().as_slice(),
+            &[observed("shift")]
+        );
+    }
+
+    #[crate::test]
     fn test_combined_shortcut_has_no_standalone_modifier(cx: &mut TestAppContext) {
         let (cx, action_count, _) = setup_pending_input_test(
             cx,
