@@ -3499,11 +3499,11 @@ impl App {
                             {
                                 windows.remove(&window_id);
                             }
-                            if cx.current_window_by_entity.get(&entity_id) == Some(&window_id) {
-                                cx.current_window_by_entity.remove(&entity_id);
-                            }
                         }
                     }
+                    // `tracked_entities` covers only the last frame, so check every entity.
+                    cx.current_window_by_entity
+                        .retain(|_, current_window| *current_window != window_id);
 
                     cx.notify_window_closed(window_id);
 
@@ -4094,6 +4094,39 @@ mod test {
             assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
             assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
         });
+    }
+
+    #[gpui::test]
+    fn unrendered_entity_moves_to_an_open_window_after_its_window_closes(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<()> for Source {}
+
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let source = cx.new(|_| Source);
+        let owner = first.update(cx, |_, _, cx| cx.new(|_| Vec::new())).unwrap();
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        let _subscription = second
+            .update(cx, |_, window, cx| {
+                owner.update(cx, |_, cx| {
+                    cx.subscribe_in(
+                        &source,
+                        window,
+                        |windows: &mut Vec<_>, _, _: &(), window, _| {
+                            windows.push(window.window_handle());
+                        },
+                    )
+                })
+            })
+            .unwrap();
+        source.update(cx, |_, cx| cx.emit(()));
+        assert_eq!(
+            owner.read_with(cx, |windows, _| windows.clone()),
+            [second.into()]
+        );
     }
 
     #[gpui::test]
