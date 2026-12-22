@@ -6264,6 +6264,89 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tracked_focus_uses_only_the_last_visible_tab_stop(cx: &mut TestAppContext) {
+        struct CachedField {
+            handle: FocusHandle,
+            renders: usize,
+        }
+
+        impl Render for CachedField {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().id("early").track_focus(&self.handle)
+            }
+        }
+
+        struct Form {
+            cached: Entity<CachedField>,
+            handles: [FocusHandle; 3],
+            last_index: Option<isize>,
+        }
+
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [shared, first, second] = &self.handles;
+                let last = div().id("late").track_focus(shared).tab_group();
+                div()
+                    .child(
+                        self.cached
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(20.))),
+                    )
+                    .child(div().id("second").track_focus(second))
+                    .child(div().id("first").track_focus(first))
+                    .child(match self.last_index {
+                        Some(index) => last.tab_index(index),
+                        None => last.hidden(),
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let shared = cx.focus_handle().tab_stop(true);
+            Form {
+                cached: cx.new(|_| CachedField {
+                    handle: shared.clone(),
+                    renders: 0,
+                }),
+                handles: [
+                    shared,
+                    cx.focus_handle().tab_index(1).tab_stop(true),
+                    cx.focus_handle().tab_index(2).tab_stop(true),
+                ],
+                last_index: Some(3),
+            }
+        });
+
+        let [shared, first, second] = cx.update(|_, cx| view.read(cx).handles.clone());
+        for (last_index, start) in [(Some(3), &first), (None, &shared), (Some(0), &shared)] {
+            view.update(cx, |form, cx| {
+                form.last_index = last_index;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                let cached = view.read(cx).cached.clone();
+                window.draw(cx).clear(cx);
+                let renders = cached.read(cx).renders;
+                window.draw(cx).clear(cx);
+                assert_eq!(cached.read(cx).renders, renders);
+                window.focus(&shared, cx);
+                for expected in [&first, &second, &shared] {
+                    window.focus_next(cx);
+                    assert_eq!(window.focused(cx).as_ref(), Some(expected));
+                }
+                for expected in [&second, &first, &shared] {
+                    window.focus_prev(cx);
+                    assert_eq!(window.focused(cx).as_ref(), Some(expected));
+                }
+                window.blur(cx);
+                window.focus_next(cx);
+                assert_eq!(window.focused(cx).as_ref(), Some(start));
+            });
+        }
+    }
+
+    #[gpui::test]
     fn hidden_element_is_left_out_of_the_tab_order(cx: &mut TestAppContext) {
         struct HiddenTabStop {
             handles: [FocusHandle; 3],
