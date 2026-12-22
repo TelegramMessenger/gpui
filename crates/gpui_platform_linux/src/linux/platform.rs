@@ -1021,15 +1021,7 @@ impl Platform for LinuxPlatform {
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
-            keyring
-                .create_item(
-                    &key,
-                    &[(CREDENTIAL_KEY_ATTRIBUTE, &key), ("username", &username)],
-                    password,
-                    true,
-                )
-                .await?;
-            Ok(())
+            write_keyring_credentials(&keyring, &key, &username, password).await
         })
     }
 
@@ -1062,15 +1054,7 @@ impl Platform for LinuxPlatform {
         executor.spawn(async move {
             let keyring = oo7::Keyring::new().await?;
             keyring.unlock().await?;
-
-            let items = keyring
-                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, &key)])
-                .await?;
-            if let Some(item) = items.first() {
-                item.delete().await?;
-            }
-
-            Ok(())
+            delete_keyring_credentials(&keyring, &key).await
         })
     }
 
@@ -1123,6 +1107,37 @@ impl Platform for LinuxPlatform {
     }
 
     fn add_recent_document(&self, _path: &Path) {}
+}
+
+async fn write_keyring_credentials(
+    keyring: &oo7::Keyring,
+    key: &str,
+    username: &str,
+    password: Vec<u8>,
+) -> Result<()> {
+    keyring
+        .create_item(
+            key,
+            &[(CREDENTIAL_KEY_ATTRIBUTE, key), ("username", username)],
+            password,
+            true,
+        )
+        .await?;
+    // `create_item` only replaces an item that has the same username.
+    for item in keyring
+        .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, key)])
+        .await?
+    {
+        if item.attributes().await?.get("username").map(String::as_str) != Some(username) {
+            item.delete().await?;
+        }
+    }
+    Ok(())
+}
+
+async fn delete_keyring_credentials(keyring: &oo7::Keyring, key: &str) -> Result<()> {
+    keyring.delete(&[(CREDENTIAL_KEY_ATTRIBUTE, key)]).await?;
+    Ok(())
 }
 
 /// Linux appends ` (deleted)` to the path of the running executable once it has been removed, for
@@ -1806,6 +1821,50 @@ mod tests {
             *calls.borrow(),
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn credential_key_holds_one_username() -> Result<()> {
+        async fn usernames(keyring: &oo7::Keyring, key: &str) -> Result<Vec<String>> {
+            let mut usernames = Vec::new();
+            for item in keyring
+                .search_items(&[(CREDENTIAL_KEY_ATTRIBUTE, key)])
+                .await?
+            {
+                usernames.extend(item.attributes().await?.remove("username"));
+            }
+            usernames.sort();
+            Ok(usernames)
+        }
+
+        let directory = env::temp_dir().join(format!("gpui-credentials-{}", std::process::id()));
+        async_io::block_on(async {
+            let keyring = oo7::Keyring::sandboxed_with_path(
+                directory.join("test.keyring"),
+                oo7::Secret::text("keyring password"),
+            )
+            .await?;
+            write_keyring_credentials(&keyring, "other", "carol", b"3".to_vec()).await?;
+            write_keyring_credentials(&keyring, "service", "alice", b"1".to_vec()).await?;
+            write_keyring_credentials(&keyring, "service", "bob", b"2".to_vec()).await?;
+            assert_eq!(usernames(&keyring, "service").await?, ["bob"]);
+
+            // Earlier releases left an item for every username written.
+            keyring
+                .create_item(
+                    "service",
+                    &[(CREDENTIAL_KEY_ATTRIBUTE, "service"), ("username", "alice")],
+                    b"1".to_vec(),
+                    true,
+                )
+                .await?;
+            delete_keyring_credentials(&keyring, "service").await?;
+            assert_eq!(usernames(&keyring, "service").await?, [""; 0]);
+            assert_eq!(usernames(&keyring, "other").await?, ["carol"]);
+            anyhow::Ok(())
+        })?;
+        std::fs::remove_dir_all(directory)?;
         Ok(())
     }
 
