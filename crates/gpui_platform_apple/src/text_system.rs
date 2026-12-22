@@ -9,7 +9,7 @@ use core_foundation::{
 };
 use core_foundation_sys::{
     base::{CFIndex, kCFAllocatorDefault},
-    string::CFStringCreateWithCharacters,
+    string::{CFStringCreateWithBytes, CFStringCreateWithCharacters, kCFStringEncodingASCII},
 };
 use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
@@ -801,8 +801,9 @@ impl AppleTextSystemState {
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
 
+        let text_is_ascii = text.is_ascii();
         {
-            string.replace_str(&utf16_cf_string(text), CFRange::init(0, 0));
+            string.replace_str(&utf16_cf_string_with_ascii(text, text_is_ascii), CFRange::init(0, 0));
             let mut text = text;
             let mut utf16_start = 0;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
@@ -815,7 +816,7 @@ impl AppleTextSystemState {
                 let text_run;
                 (text_run, text) = text.split_at(run.len);
 
-                let length = if text_run.is_ascii() {
+                let length = if text_is_ascii || text_run.is_ascii() {
                     text_run.len() as CFIndex
                 } else {
                     text_run.encode_utf16().count() as CFIndex
@@ -958,18 +959,23 @@ impl AppleTextSystemState {
                     continue;
                 }
                 let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
-                if ix_converter.utf16_ix > glyph_utf16_ix {
-                    // We cannot reuse current index converter, as it can only seek forward. Restart the search.
-                    ix_converter = StringIndexConverter::new(text);
-                }
-                ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                let utf8_ix = if text_is_ascii {
+                    glyph_utf16_ix
+                } else {
+                    if ix_converter.utf16_ix > glyph_utf16_ix {
+                        // We cannot reuse current index converter, as it can only seek forward. Restart the search.
+                        ix_converter = StringIndexConverter::new(text);
+                    }
+                    ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                    ix_converter.utf8_ix
+                };
                 if is_last_resort || glyph_id == 0 {
-                    missing_text_indices.push(ix_converter.utf8_ix);
+                    missing_text_indices.push(utf8_ix);
                 }
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
-                    index: ix_converter.utf8_ix,
+                    index: utf8_ix,
                     is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
                 });
             }
@@ -1009,7 +1015,25 @@ const INVALID_GLYPH: CGGlyph = 0xFFFF;
 /// `text` as a `CFString` of its UTF-16 code units. `CFString::new` decodes UTF-8 and drops a
 /// leading U+FEFF as a byte order mark, which would shift every UTF-16 index after it.
 pub(crate) fn utf16_cf_string(text: &str) -> CFString {
-    let utf16: Vec<u16> = text.encode_utf16().collect();
+    utf16_cf_string_with_ascii(text, text.is_ascii())
+}
+
+fn utf16_cf_string_with_ascii(text: &str, is_ascii: bool) -> CFString {
+    if is_ascii {
+        // SAFETY: `text` contains only ASCII bytes (no leading U+FEFF) and outlives the call, which copies them.
+        let string = unsafe {
+            CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                text.as_ptr(),
+                text.len() as CFIndex,
+                kCFStringEncodingASCII,
+                0,
+            )
+        };
+        // SAFETY: `CFStringCreateWithBytes` returns a new string the caller owns.
+        return unsafe { CFString::wrap_under_create_rule(string) };
+    }
+    let utf16: SmallVec<[u16; 128]> = text.encode_utf16().collect();
     // SAFETY: `utf16` holds `utf16.len()` code units and outlives the call, which copies them.
     let string = unsafe {
         CFStringCreateWithCharacters(kCFAllocatorDefault, utf16.as_ptr(), utf16.len() as CFIndex)
