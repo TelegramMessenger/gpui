@@ -81,16 +81,19 @@ impl Asset for ImageAssetLoader {
                 Resource::Uri(uri) => {
                     fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?
                 }
-                Resource::Embedded(path) => {
-                    let data = asset_source.load(path).ok().flatten();
-                    if let Some(data) = data {
-                        data.to_vec()
-                    } else {
+                Resource::Embedded(path) => match asset_source.load(path) {
+                    Ok(Some(data)) => data.to_vec(),
+                    Ok(None) => {
                         return Err(ImageCacheError::Asset(
                             format!("Embedded resource not found: {}", path).into(),
                         ));
                     }
-                }
+                    Err(error) => {
+                        return Err(ImageCacheError::Asset(
+                            format!("Failed to load embedded resource {path}: {error:#}").into(),
+                        ));
+                    }
+                },
             };
 
             if let Some(image) = decoder.decode(&bytes, None, ImageDecodeLimits::default())? {
@@ -509,5 +512,51 @@ mod remote {
             *timeout.lock().unwrap(),
             Some(RequestTimeout(REMOTE_IMAGE_TIMEOUT))
         );
+    }
+}
+
+#[cfg(test)]
+mod embedded {
+    use super::*;
+    use crate::{AssetSource, NoopTextSystem, TestApp};
+    use std::borrow::Cow;
+
+    struct Assets;
+
+    impl AssetSource for Assets {
+        fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+            match path {
+                "missing.png" => Ok(None),
+                _ => Err(anyhow!("the asset bundle is corrupt")),
+            }
+        }
+
+        fn list(&self, _: &str) -> anyhow::Result<Vec<SharedString>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn load_errors_name_the_cause() {
+        let mut app =
+            TestApp::with_text_system_and_assets(Arc::new(NoopTextSystem), Arc::new(Assets));
+        for (path, expected) in [
+            (
+                "missing.png",
+                "asset error: Embedded resource not found: missing.png",
+            ),
+            (
+                "logo.png",
+                "asset error: Failed to load embedded resource logo.png: the asset bundle is corrupt",
+            ),
+        ] {
+            let resource = Resource::Embedded(path.into());
+            app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
+            let result = app.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource));
+            let Some(Err(error)) = result else {
+                panic!("expected {path} to fail, got {result:?}");
+            };
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }
