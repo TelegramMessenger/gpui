@@ -8061,6 +8061,14 @@ impl Window {
                     .filter(|bounds| !bounds.is_empty());
                 if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
+                    // Something in front of the node, such as the backdrop of a dialog, would
+                    // receive the click in its place.
+                    if let Some(hitbox_id) = self.a11y.node_hitboxes.get(&request.target_node) {
+                        let hit_test = self.rendered_frame.hit_test(center);
+                        if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
+                            return;
+                        }
+                    }
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
                         position: center,
@@ -11112,6 +11120,73 @@ mod tests {
             ("scrolled out", vec![]),
             ("underneath", vec!["underneath"]),
         ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
+        }
+    }
+
+    struct CoveredButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for CoveredButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .on_click(move |_, _, _| clicked.borrow_mut().push(name))
+            };
+            let dismissed = self.clicked.clone();
+
+            div()
+                .size_full()
+                .child(button("covered").size(px(40.)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            dismissed.borrow_mut().push("backdrop")
+                        })
+                        .child(button("in dialog").mt(px(100.)).size(px(40.)).occlude()),
+                )
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_does_not_reach_what_covers_a_node(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| CoveredButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [("covered", vec![]), ("in dialog", vec!["in dialog"])] {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let update = window.last_a11y_tree_update().unwrap();

@@ -104,7 +104,7 @@ pub(crate) mod debug;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
-use crate::{App, Bounds, ContentMask, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, ContentMask, FocusId, HitboxId, Pixels, SharedString, Window};
 #[cfg(doc)]
 use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -156,6 +156,8 @@ pub(crate) struct A11y {
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     /// The content mask each node in [`Self::node_bounds`] was prepainted under.
     pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
+    /// The hitbox of each node whose element has one.
+    pub(crate) node_hitboxes: FxHashMap<NodeId, HitboxId>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
@@ -204,6 +206,7 @@ impl A11y {
             undo_log: Vec::new(),
             node_bounds: FxHashMap::default(),
             node_content_masks: FxHashMap::default(),
+            node_hitboxes: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
@@ -266,6 +269,13 @@ impl A11y {
         true
     }
 
+    /// Records the hitbox of the element being prepainted if it has a node.
+    pub(crate) fn set_hitbox_if_current(&mut self, node_id: NodeId, hitbox_id: HitboxId) {
+        if self.nodes.ids_stack.last() == Some(&node_id) {
+            self.node_hitboxes.insert(node_id, hitbox_id);
+        }
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         let previous = self.focus_ids.insert(node_id, focus_id);
         if self.transaction_depth > 0 {
@@ -314,6 +324,7 @@ impl A11y {
             nodes.seen_ids.remove(&id);
             self.node_bounds.remove(&id);
             self.node_content_masks.remove(&id);
+            self.node_hitboxes.remove(&id);
             #[cfg(debug_assertions)]
             nodes.node_info.remove(&id);
         }
@@ -410,6 +421,7 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.node_content_masks.clear();
+        self.node_hitboxes.clear();
         self.action_listeners.clear();
         self.nodes
             .begin_frame(self.window_title.as_ref(), root_bounds);
