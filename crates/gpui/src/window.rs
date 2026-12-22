@@ -2158,7 +2158,6 @@ impl Window {
                                     window.refresh();
                                 }
                                 let arena_clear_needed = window.draw(cx);
-                                window.advance_scene_animations(cx);
                                 draw_outcome = Some(window.present(should_present || force_render));
                                 arena_clear_needed.clear(cx);
                             })
@@ -4038,6 +4037,7 @@ impl Window {
                 );
             }
             self.rendered_frame.scene.finish();
+            self.advance_scene_animations(cx);
         } else {
             self.rendered_frame.scene.clear();
             self.rendered_frame.tab_stops.clear();

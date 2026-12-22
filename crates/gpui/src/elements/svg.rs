@@ -183,8 +183,8 @@ impl Element for Svg {
                 let transformation = pose
                     .map(|pose| pose.into_matrix(center, scale_factor))
                     .unwrap_or_default();
-                // The scene applies an animated sprite's alpha before each present,
-                // on top of the color it is inserted with.
+                // The scene applies an animated sprite's alpha after each draw and before
+                // each present, on top of the color it is inserted with.
                 let alpha = match animation {
                     Some(_) => 1.,
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
@@ -622,6 +622,31 @@ mod tests {
         let second_beat = pose_after(Duration::from_millis(200)).rotation_scale[0][0];
         assert!(second_beat > 1.05 && second_beat < 1.09);
         assert!((pose_after(Duration::from_millis(599)).rotation_scale[0][0] - 1.).abs() < 1e-3);
+    }
+
+    #[crate::test]
+    fn test_drawn_scene_shows_the_current_pose(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| AnimatedSvgView {
+            transformation: TimedTransformation::new(Duration::from_secs(1))
+                .from(Transformation::alpha(0.4))
+                .to(Transformation::scale(size(2., 2.)).with_alpha(0.)),
+            renders: Default::default(),
+        });
+        let mut drawn_after = |advance: Duration| {
+            cx.executor().advance_clock(advance);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let [sprite] = window.rendered_frame.scene.monochrome_sprites.as_slice() else {
+                    panic!("the SVG should be painted as one sprite");
+                };
+                (sprite.transformation.rotation_scale[0][0], sprite.color.a)
+            })
+        };
+
+        // Nothing presents these frames, as when a test captures a screenshot.
+        assert_eq!(drawn_after(Duration::ZERO), (1., 0.4));
+        assert_eq!(drawn_after(Duration::from_millis(500)), (1.5, 0.2));
     }
 
     #[crate::test]
