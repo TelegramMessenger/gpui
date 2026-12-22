@@ -2292,6 +2292,18 @@ impl Interactivity {
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
 
+        if style.display == Display::None {
+            // A hidden element has no layout to clamp to. Keep the offset and any
+            // pending scroll request for when it is shown again.
+            if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
+                let mut scroll_handle_state = scroll_handle.0.borrow_mut();
+                scroll_handle_state.max_offset = Point::default();
+                scroll_handle_state.bounds = bounds;
+            }
+            self.scroll_max = Point::default();
+            return Point::default();
+        }
+
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
@@ -7109,5 +7121,65 @@ mod tests {
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
         assert!(paints.get() > 0);
+    }
+
+    #[gpui::test]
+    fn hidden_scroll_container_keeps_its_position(cx: &mut TestAppContext) {
+        struct Panel {
+            handle: ScrollHandle,
+            tracked: bool,
+            hidden: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("panel")
+                        .size(px(100.))
+                        .overflow_scroll()
+                        .when(self.tracked, |panel| panel.track_scroll(&self.handle))
+                        .when(self.hidden, |panel| panel.hidden())
+                        .child(div().size(px(400.)).debug_selector(|| "content".into())),
+                )
+            }
+        }
+
+        for tracked in [false, true] {
+            let handle = ScrollHandle::new();
+            let (panel, cx) = cx.add_window_view(|_, _| Panel {
+                handle: handle.clone(),
+                tracked,
+                hidden: false,
+            });
+            scroll_content(
+                cx,
+                ScrollDelta::Pixels(point(px(-30.), px(0.))),
+                TouchPhase::Moved,
+            );
+            let scrolled = scroll_content(
+                cx,
+                ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                TouchPhase::Moved,
+            );
+            assert_eq!(scrolled, point(px(-30.), px(-60.)));
+            let mut set_hidden = |hidden| {
+                panel.update(cx, |panel, cx| {
+                    panel.hidden = hidden;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.debug_bounds("content").map(|bounds| bounds.origin)
+            };
+            set_hidden(true);
+            assert_eq!(set_hidden(false), Some(scrolled), "tracked: {tracked}");
+            if tracked {
+                set_hidden(true);
+                assert_eq!(handle.max_offset(), Point::default());
+                handle.scroll_to_bottom();
+                set_hidden(true);
+                assert_eq!(set_hidden(false), Some(point(px(-30.), px(-300.))));
+            }
+        }
     }
 }
