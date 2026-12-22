@@ -809,6 +809,7 @@ impl MetalRenderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut last_depth: Option<(f64, f64)> = None;
         for batch in scene.batches() {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -818,14 +819,17 @@ impl MetalRenderer {
                 let depth = quad_depth(quad_cursor, depth_scale) as f64;
                 (depth, depth)
             };
-            command_encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: i32::from(viewport_size.width) as f64,
-                height: i32::from(viewport_size.height) as f64,
-                znear,
-                zfar,
-            });
+            if last_depth != Some((znear, zfar)) {
+                command_encoder.setViewport(MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: i32::from(viewport_size.width) as f64,
+                    height: i32::from(viewport_size.height) as f64,
+                    znear,
+                    zfar,
+                });
+                last_depth = Some((znear, zfar));
+            }
 
             match batch {
                 PrimitiveBatch::Shadows(range) => {
@@ -871,6 +875,7 @@ impl MetalRenderer {
                         viewport_size,
                         znear,
                     );
+                    last_depth = None;
                 }
                 PrimitiveBatch::Surfaces(range) => {
                     if let Err(error) = self.draw_surfaces(

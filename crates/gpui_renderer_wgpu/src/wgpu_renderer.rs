@@ -1522,6 +1522,7 @@ impl WgpuRendererCore {
             let viewport_height = size.height.0 as f32;
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
+            let mut last_depth: Option<(f32, f32)> = None;
             for batch in scene.batches() {
                 // Quad shaders assign each quad its own depth.
                 // In every other batch type, the depth is fixed to the position of the quad cursor.
@@ -1531,14 +1532,17 @@ impl WgpuRendererCore {
                     let depth = quad_depth(quad_cursor, depth_scale);
                     (depth, depth)
                 };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    viewport_width,
-                    viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
+                if last_depth != Some((minimum_depth, maximum_depth)) {
+                    pass.set_viewport(
+                        0.0,
+                        0.0,
+                        viewport_width,
+                        viewport_height,
+                        minimum_depth,
+                        maximum_depth,
+                    );
+                    last_depth = Some((minimum_depth, maximum_depth));
+                }
 
                 match batch {
                     PrimitiveBatch::Quads(range) => {
@@ -1610,6 +1614,7 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Customs(range) => {
                         custom::draw(&scene.customs[range], &mut pass, size, minimum_depth);
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                        last_depth = None;
                     }
                     // Surfaces are macOS-only for video playback and are not
                     // implemented by the WGPU renderer.
