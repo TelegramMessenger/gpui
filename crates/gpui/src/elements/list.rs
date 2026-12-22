@@ -2157,6 +2157,49 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_scroll_handler_can_call_list_state(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        state.set_scroll_handler({
+            let state = state.clone();
+            let calls = calls.clone();
+            move |_, _, _| {
+                calls
+                    .borrow_mut()
+                    .push(("original", state.logical_scroll_top()));
+                if calls.borrow().len() == 2 {
+                    let replacement_state = state.clone();
+                    let calls = calls.clone();
+                    state.set_scroll_handler(move |_, _, _| {
+                        calls
+                            .borrow_mut()
+                            .push(("replacement", replacement_state.logical_scroll_top()));
+                    });
+                }
+            }
+        });
+
+        for _ in 0..3 {
+            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+                ..Default::default()
+            });
+        }
+
+        assert_eq!(
+            *calls.borrow(),
+            [
+                ("original", list_offset(1, 10.)),
+                ("original", list_offset(3, 0.)),
+                ("replacement", list_offset(4, 10.)),
+            ]
+        );
+    }
+
+    #[gpui::test]
     fn test_list_applies_scroll_events_in_order_between_paints(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Top, px(200.));
@@ -2261,49 +2304,6 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
-    }
-
-    #[gpui::test]
-    fn test_scroll_handler_can_call_list_state(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        state.set_scroll_handler({
-            let state = state.clone();
-            let calls = calls.clone();
-            move |_, _, _| {
-                calls
-                    .borrow_mut()
-                    .push(("original", state.logical_scroll_top()));
-                if calls.borrow().len() == 2 {
-                    let replacement_state = state.clone();
-                    let calls = calls.clone();
-                    state.set_scroll_handler(move |_, _, _| {
-                        calls
-                            .borrow_mut()
-                            .push(("replacement", replacement_state.logical_scroll_top()));
-                    });
-                }
-            }
-        });
-
-        for _ in 0..3 {
-            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
-            cx.simulate_event(ScrollEvent {
-                position: point(px(1.), px(1.)),
-                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
-                ..Default::default()
-            });
-        }
-
-        assert_eq!(
-            *calls.borrow(),
-            [
-                ("original", list_offset(1, 10.)),
-                ("original", list_offset(3, 0.)),
-                ("replacement", list_offset(4, 10.)),
-            ]
-        );
     }
 
     #[gpui::test]
