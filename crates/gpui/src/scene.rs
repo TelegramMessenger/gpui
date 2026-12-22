@@ -95,6 +95,8 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    culled_primitives: usize,
+    culled_layers: usize,
 }
 
 #[expect(missing_docs)]
@@ -115,6 +117,16 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.culled_primitives = 0;
+        self.culled_layers = 0;
+    }
+
+    pub fn culled_primitives(&self) -> usize {
+        self.culled_primitives
+    }
+
+    pub fn culled_layers(&self) -> usize {
+        self.culled_layers
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -202,6 +214,7 @@ impl Scene {
 
     fn insert_layer(&mut self, layer: Layer, paint_operations: &[PaintOperation]) {
         if layer.primitives.is_empty() {
+            self.culled_layers = self.culled_layers.saturating_add(1);
             return;
         }
         if layer.has_native_view {
@@ -276,6 +289,7 @@ impl Scene {
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
+            self.culled_primitives = self.culled_primitives.saturating_add(1);
             return false;
         }
 
@@ -1653,5 +1667,66 @@ mod tests {
         assert_eq!(nested.quads.len(), first.quads.len());
         assert_eq!(nested.underlines.len(), first.underlines.len());
         assert_eq!(nested.native_views.len(), first.native_views.len());
+    }
+
+    #[test]
+    fn fully_clipped_nested_layers_are_culled_without_disturbing_draw_order() {
+        use crate::px;
+        let mut scene = Scene::default();
+        let mut reference = Scene::default();
+
+        for i in 0..100 {
+            scene.push_layer();
+            let hidden = i % 2 == 0;
+            let bounds = Bounds {
+                origin: point(px(if hidden { 2500. } else { i as f32 }), px(0.)),
+                size: size(px(10.), px(10.)),
+            };
+            let content_mask = ContentMask {
+                bounds: Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(1920.), px(1080.)),
+                },
+            };
+            scene.insert_primitive(Quad {
+                order: 0,
+                border_style: BorderStyle::Solid,
+                bounds: bounds.scale(1.),
+                content_mask: content_mask.scale(1.),
+                background: Hsla::default().into(),
+                border_color: Hsla::default(),
+                corner_radii: Corners::default(),
+                border_widths: Edges::default(),
+            });
+            scene.pop_layer();
+
+            if !hidden {
+                reference.push_layer();
+                reference.insert_primitive(Quad {
+                    order: 0,
+                    border_style: BorderStyle::Solid,
+                    bounds: bounds.scale(1.),
+                    content_mask: content_mask.scale(1.),
+                    background: Hsla::default().into(),
+                    border_color: Hsla::default(),
+                    corner_radii: Corners::default(),
+                    border_widths: Edges::default(),
+                });
+                reference.pop_layer();
+            }
+        }
+
+        scene.finish();
+        reference.finish();
+
+        assert_eq!(scene.culled_primitives(), 50);
+        assert_eq!(scene.culled_layers(), 50);
+        assert_eq!(scene.quads.len(), 50);
+        assert_eq!(scene.quads.len(), reference.quads.len());
+        assert_eq!(draw_orders(&scene), draw_orders(&reference));
+
+        scene.clear();
+        assert_eq!(scene.culled_primitives(), 0);
+        assert_eq!(scene.culled_layers(), 0);
     }
 }
