@@ -99,14 +99,15 @@ impl Animation {
             now - start
         };
 
+        if self.oneshot && elapsed >= self.duration {
+            return (1.0, NextFrame::Done);
+        }
+
         if let Some(steps) = self.steps {
             // Steps rarely start on a whole nanosecond, so count them in integers.
             let (elapsed, duration) = (elapsed.as_nanos(), self.duration.as_nanos());
             let steps = steps.get() as u128;
             let step = elapsed * steps / duration;
-            if self.oneshot && step >= steps {
-                return (1.0, NextFrame::Done);
-            }
             let delta = (step % steps) as f32 / steps as f32;
             let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
             let deadline = now + Duration::from_nanos(starts_in as u64);
@@ -115,9 +116,6 @@ impl Animation {
 
         let mut delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
         if delta > 1.0 {
-            if self.oneshot {
-                return (1.0, NextFrame::Done);
-            }
             delta %= 1.0;
         }
         let next = match self.max_fps {
@@ -961,6 +959,28 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(105));
         cx.run_until_parked();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
+    }
+
+    #[gpui::test]
+    fn capped_oneshot_stops_on_its_last_frame(cx: &mut TestAppContext) {
+        let (deltas, _window) =
+            open_test_window_with_animations(cx, vec![one_second().with_max_fps(2.)]);
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.5, 1.0]);
+    }
+
+    #[gpui::test]
+    fn capped_oneshot_hands_off_at_its_deadline(cx: &mut TestAppContext) {
+        let chain = vec![one_second().with_max_fps(1.), one_second()];
+        let (deltas, window) = open_test_window_with_animations(cx, chain);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 1.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*deltas.borrow(), [0.0, 1.0, 0.0]);
     }
 
     #[gpui::test]
