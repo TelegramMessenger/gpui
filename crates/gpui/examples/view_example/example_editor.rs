@@ -23,6 +23,7 @@ pub(super) struct Editor {
     pub(super) value: Entity<String>,
     pub(super) focus_handle: FocusHandle,
     pub(super) cursor: usize,
+    marked_range: Option<Range<usize>>,
     cursor_visible: bool,
     _blink_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -63,6 +64,10 @@ impl Editor {
                 cursor -= 1;
             }
             this.cursor = cursor;
+            this.marked_range = this
+                .marked_range
+                .take()
+                .filter(|range| content.get(range.clone()).is_some());
             cx.notify();
         });
 
@@ -70,6 +75,7 @@ impl Editor {
             value,
             focus_handle,
             cursor: 0,
+            marked_range: None,
             cursor_visible: false,
             _blink_task: Task::ready(()),
             _subscriptions: vec![focus_sub, blur_sub, value_sub],
@@ -271,12 +277,15 @@ impl EntityInputHandler for Editor {
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        None
+        let range = self.marked_range.as_ref()?;
+        Some(range_to_utf16(&self.text(cx), range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marked_range = None;
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -286,9 +295,11 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let content = self.text(cx);
+        let marked_range = self.marked_range.take();
         let range = range_utf16
             .as_ref()
             .map(|r| range_from_utf16(&content, r))
+            .or(marked_range)
             .unwrap_or(self.cursor..self.cursor);
 
         let new_content = content[..range.start].to_owned() + new_text + &content[range.end..];
@@ -310,6 +321,8 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         self.replace_text_in_range(range_utf16, new_text, window, cx);
+        self.marked_range =
+            (!new_text.is_empty()).then(|| self.cursor - new_text.len()..self.cursor);
     }
 
     fn bounds_for_range(
