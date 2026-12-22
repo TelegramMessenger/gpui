@@ -283,6 +283,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
         }),
         AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
             order: 0,
+            corner_curve: Default::default(),
             pad: 0,
             tile,
             grayscale: PaddedBool32::from(false),

@@ -2414,6 +2414,12 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
         }
         run.glyphs.refresh_position_order();
     }
+
+    // The line ends after the last cell, or after the last glyph when that is wider.
+    if glyph_pos > 0 {
+        let last_advance = layout.width - last_base_shaped_x;
+        layout.width = last_base_actual_x + last_advance.max(force_width);
+    }
 }
 
 /// A run of text with a single font.
@@ -4284,6 +4290,27 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    #[test]
+    fn test_force_width_line_ends_after_its_last_cell() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape = |text: &'static str, cell_width: Pixels| {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font("Lilex"),
+                ..Default::default()
+            }];
+            text_system.shape_line(text.into(), px(10.), &runs, Some(cell_width))
+        };
+
+        // At 10px this text system advances 6px per character and 12px per emoji.
+        // The emoji is wider than its cell and still fits inside the line.
+        let widths = [("abc", 10.), ("ab😀", 10.), ("abc", 4.), ("", 10.)]
+            .map(|(text, cell_width)| shape(text, px(cell_width)).width());
+        assert_eq!(widths, [px(30.), px(32.), px(14.), px(0.)]);
+        assert_eq!(shape("abc", px(10.)).x_for_index(3), px(30.));
     }
 
     #[test]

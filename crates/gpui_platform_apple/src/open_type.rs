@@ -448,7 +448,9 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
     for field in [count, search_range, entry_selector, range_shift] {
         data.extend(field.to_be_bytes());
     }
-    data.resize(12 + tags.len() * 16, 0);
+    let directory_len = 12 + tags.len() * 16;
+    data.resize(directory_len, 0);
+    let mut tables_checksum = 0_u32;
 
     let mut adjustment_offset = 0;
     for (index, tag) in tags.into_iter().enumerate() {
@@ -464,6 +466,7 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
             data[adjustment_offset..adjustment_offset + 4].fill(0);
         }
         let checksum = sfnt_checksum(&data[offset..]);
+        tables_checksum = tables_checksum.wrapping_add(checksum);
         let offset = u32::try_from(offset).ok()?;
         let length = u32::try_from(table.bytes().len()).ok()?;
         let record = 12 + index * 16;
@@ -472,7 +475,8 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
             data[start..start + 4].copy_from_slice(&value.to_be_bytes());
         }
     }
-    let adjustment = 0xb1b0_afba_u32.wrapping_sub(sfnt_checksum(&data));
+    let checksum = sfnt_checksum(&data[..directory_len]).wrapping_add(tables_checksum);
+    let adjustment = 0xb1b0_afba_u32.wrapping_sub(checksum);
     data[adjustment_offset..adjustment_offset + 4].copy_from_slice(&adjustment.to_be_bytes());
     Some(data)
 }

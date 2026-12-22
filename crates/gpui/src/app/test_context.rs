@@ -1292,6 +1292,15 @@ mod tests {
     }
 
     #[gpui::test]
+    fn simulate_close_follows_the_close_handler(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        assert!(cx.simulate_close());
+
+        cx.update(|window, cx| window.on_window_should_close(cx, |_, _| false));
+        assert!(!cx.simulate_close());
+    }
+
+    #[gpui::test]
     fn entity_streams_unsubscribe_on_drop(cx: &mut TestAppContext) {
         let entity = cx.new(|_| StreamEmitter);
         drop(cx.notifications(&entity));

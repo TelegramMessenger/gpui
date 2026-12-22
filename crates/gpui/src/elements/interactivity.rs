@@ -3,14 +3,15 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
-    FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
-    IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
+    InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
+    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility, Window,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2148,6 +2149,16 @@ impl Interactivity {
             global_id,
             |mut element_state, window| {
                 let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
+
+                if style.display == Display::None
+                    && window.a11y.is_active()
+                    && let Some(global_id) = global_id
+                {
+                    window
+                        .a11y
+                        .nodes
+                        .hide_if_current(global_id.accesskit_node_id());
+                }
 
                 if let Some(element_state) = element_state.as_mut() {
                     // Identified elements are inactive until a press, even before
@@ -5796,6 +5807,53 @@ mod tests {
         let mut list_node = accesskit::Node::new(accesskit::Role::List);
         list.write_a11y_info(&mut list_node);
         assert_eq!(list_node.size_of_set(), Some(3));
+    }
+
+    #[gpui::test]
+    fn test_a11y_hides_the_nodes_of_hidden_elements(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |label: &'static str| {
+                    div()
+                        .id(label)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                        .size(px(20.))
+                };
+
+                div()
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .aria_label("toolbar")
+                    .child(button("shown"))
+                    .child(button("invisible").invisible())
+                    .child(button("hidden").hidden())
+                    // Has no node, so hiding it must not hide its parent's node.
+                    .child(div().id("no-role").hidden())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            for (label, hidden) in [
+                ("toolbar", false),
+                ("shown", false),
+                ("invisible", false),
+                ("hidden", true),
+            ] {
+                let (_, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                assert_eq!(node.is_hidden(), hidden, "{label:?}");
+            }
+        });
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

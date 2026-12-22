@@ -234,6 +234,8 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
     let mut config = Config {
         include_guard: Some("SCENE_H".into()),
         language: cbindgen::Language::C,
+        // Metal is C++, where an enum with a fixed size cannot also be a typedef.
+        cpp_compat: true,
         no_includes: true,
         ..Default::default()
     };
@@ -259,6 +261,7 @@ fn generate_shader_bindings(crate_dir: &Path, out_dir: &Path) -> PathBuf {
         "UnderlineInputIndex".into(),
         "Quad".into(),
         "BorderStyle".into(),
+        "CornerCurve".into(),
         "SpriteInputIndex".into(),
         "MonochromeSprite".into(),
         "PolychromeSprite".into(),

@@ -365,14 +365,52 @@ fn pick_corner_radius(center_to_point: vec2<f32>, radii: Corners) -> f32 {
 //
 // See comments on similar code using `quad_sdf_impl` in `fs_quad` for
 // explanation.
-fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
+fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners, corner_curve: u32) -> f32 {
     let half_size = bounds.size / 2.0;
     let center = bounds.origin + half_size;
     let center_to_point = point - center;
     let corner_radius = pick_corner_radius(center_to_point, corner_radii);
     let corner_to_point = abs(center_to_point) - half_size;
+    if (corner_curve == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0) {
+        return continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+    }
     let corner_center_to_point = corner_to_point + corner_radius;
     return quad_sdf_impl(corner_center_to_point, corner_radius);
+}
+
+const CORNER_CURVE_CONTINUOUS: u32 = 1u;
+const CONTINUOUS_CORNER_REACH: f32 = 1.528665;
+
+// The signed distance from a point to the edge of a box whose corners follow Core Animation's
+// continuous curve, scaled so that `saturate(0.5 - distance)` is the coverage that Core
+// Animation gives the pixel. The scale is the sum of the gradient's components, not its length.
+//
+// The curve is a circle whose coordinates bend near the edges, so that it leaves an edge
+// `CONTINUOUS_CORNER_REACH` radii before the corner instead of one. The bend is fitted to
+// renders of `CALayer` and stays within 0.0003 radii of them. Along a side whose half is
+// shorter than that reach, Core Animation blends the curve with the circle.
+//
+// `corner_to_point` is the vector from the corner to the point, after mirroring the point into
+// the bottom right quadrant.
+fn continuous_corner_sdf(corner_to_point: vec2<f32>, half_size: vec2<f32>, radii: vec2<f32>) -> f32 {
+    let extension = CONTINUOUS_CORNER_REACH - 1.0;
+    let circle = corner_to_point / radii + 1.0;
+    let bend = saturate((1.14 - extension - circle) / 1.14);
+    let bend_squared = bend * bend;
+    let curve = max(vec2<f32>(0.0), circle + bend_squared *
+        (0.28182 + bend * (0.672913 - 0.426068 * bend_squared)));
+    let curve_slope = 1.0 - bend * (0.494421 + bend * (1.770824 - 1.868719 * bend_squared));
+
+    let arc = max(vec2<f32>(0.0), circle);
+    let blend = saturate((half_size / radii - 1.0) / extension);
+    let squares = mix(arc * arc, curve * curve, blend);
+    let slopes = mix(arc, curve * curve_slope, blend) / radii;
+
+    let square = squares.x + squares.y;
+    if (square == 0.0) {
+        return max(corner_to_point.x, corner_to_point.y);
+    }
+    return (square - sqrt(square)) / (slopes.x + slopes.y);
 }
 
 fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
@@ -509,13 +547,22 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
 
 struct Quad {
     order: u32,
-    border_style: u32,
+    // The border style in the low 16 bits and the corner curve in the high 16 bits.
+    styles: u32,
     bounds: Bounds,
     content_mask: Bounds,
     background: Background,
     border_color: Hsla,
     corner_radii: Corners,
     border_widths: Edges,
+}
+
+fn border_style(quad: Quad) -> u32 {
+    return quad.styles & 0xffffu;
+}
+
+fn corner_curve(quad: Quad) -> u32 {
+    return quad.styles >> 16u;
 }
 
 fn has_rounded_corners(corner_radii: Corners) -> bool {
@@ -566,7 +613,7 @@ struct QuadVarying {
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
     // The gradient angle or pattern height, and the two color stops' percentages.
     @location(8) @interpolate(flat) background_params: vec3<f32>,
-    // The background's color space and the border style.
+    // The background's color space, and the border style and corner curve.
     @location(9) @interpolate(flat) styles: vec2<u32>,
 }
 
@@ -598,7 +645,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
         quad.border_widths.bottom, quad.border_widths.left);
     out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
         quad.background.colors[0].percentage, quad.background.colors[1].percentage);
-    out.styles = vec2<u32>(quad.background.color_space, quad.border_style);
+    out.styles = vec2<u32>(quad.background.color_space, quad.styles);
     return out;
 }
 
@@ -613,7 +660,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.corner_radii = vec4_to_corners(input.corner_radii);
     quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
         input.border_widths.z, input.border_widths.w);
-    quad.border_style = input.styles.y;
+    quad.styles = input.styles.y;
     quad.background.tag = input.background_tag;
     quad.background.color_space = input.styles.x;
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;
@@ -680,19 +727,30 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         straight_border_inner_corner_to_point.x < -antialias_threshold &&
         straight_border_inner_corner_to_point.y < -antialias_threshold;
 
+    let continuous = corner_curve(quad) == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0;
+
     // Fast path for points that must be part of the background.
     //
     // This could be optimized further for large rounded corners by including
     // points in an inscribed rectangle, or some other quick linear check.
     // However, that might negatively impact performance in the case of
     // reasonable sizes for rounded corners.
-    if (is_within_inner_straight_border && !is_near_rounded_corner) {
+    var is_near_curve = is_near_rounded_corner;
+    if (continuous) {
+        is_near_curve = all(corner_to_point >= vec2<f32>(-CONTINUOUS_CORNER_REACH * corner_radius));
+    }
+    if (is_within_inner_straight_border && !is_near_curve) {
         return blend_color(background, 1.0);
     }
 
     // Signed distance of the point to the outside edge of the quad's border. It
     // is positive outside this edge, and negative inside.
-    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    var outer_sdf: f32;
+    if (continuous) {
+        outer_sdf = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+    } else {
+        outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    }
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and
@@ -702,8 +760,19 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // * The rounded portions with varying border width use an approximation of
     //   nearest-point-on-ellipse.
     // * When it is quickly known to be outside the edge, -1.0 is used.
+    // * Continuous corners scale it, as `continuous_corner_sdf` describes.
     var inner_sdf = 0.0;
-    if (corner_center_to_point.x <= 0 || corner_center_to_point.y <= 0) {
+    if (continuous) {
+        // The inner edge is a box with continuous corners of its own.
+        let inner_radii = corner_radius - reduced_border;
+        if (all(inner_radii > vec2<f32>(0.0))) {
+            inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
+                half_size - reduced_border, inner_radii);
+        } else {
+            inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                             straight_border_inner_corner_to_point.y);
+        }
+    } else if (corner_center_to_point.x <= 0 || corner_center_to_point.y <= 0) {
         // Fast paths for straight borders.
         inner_sdf = -max(straight_border_inner_corner_to_point.x,
                          straight_border_inner_corner_to_point.y);
@@ -726,7 +795,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         var border_color = input.border_color;
 
         // Dashed border logic when border_style == 1
-        if (quad.border_style == 1) {
+        if (border_style(quad) == 1u) {
             // Position along the perimeter in "dash space", where each dash
             // period has length 1
             var t = 0.0;
@@ -1027,7 +1096,7 @@ struct Shadow {
     shape_corner_radii: Corners,
     // 0 = drop shadow, 1 = inset shadow.
     inset: u32,
-    pad: u32, // align to 8 bytes
+    corner_curve: u32,
 }
 
 struct ShadowVarying {
@@ -1045,8 +1114,9 @@ struct ShadowVarying {
     @location(7) @interpolate(flat) corner_radii: vec4<f32>,
     @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
     @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
-    // The blur radius, and whether the shadow is inset.
-    @location(10) @interpolate(flat) blur_radius_and_inset: vec2<f32>,
+    // Whether the shadow is inset, and the corner curve.
+    @location(10) @interpolate(flat) styles: vec2<u32>,
+    @location(11) @interpolate(flat) blur_radius: f32,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1065,15 +1135,21 @@ fn erf7(input: f32) -> f32 {
 
 // Raph Levien's blurred rounded rectangle approximation, whose blur s is sigma * sqrt(2):
 // https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
-fn prepare_blurred_rounded_rect(size: vec2<f32>, corner_radii: Corners, sigma: f32) -> PreparedBlurredRoundedRect {
+//
+// Continuous corners start their bend earlier and are flatter in the middle. Scaling the radii
+// that set the rectangle's extent and roundness brings the approximation close to them.
+fn prepare_blurred_rounded_rect(size: vec2<f32>, corner_radii: Corners, corner_curve: u32, sigma: f32) -> PreparedBlurredRoundedRect {
     let s = max(sigma * sqrt(2.0), 1e-6);
     let s_inv = 1.0 / s;
     let min_edge = min(size.x, size.y);
     let r_max = 0.5 * min_edge;
     let radii = vec4<f32>(corner_radii.top_left, corner_radii.top_right,
                           corner_radii.bottom_right, corner_radii.bottom_left);
-    let r0 = min(sqrt(radii * radii + 1.15 * 1.15 * s * s), vec4<f32>(r_max));
-    let r1 = min(sqrt(radii * radii + 4.0 * s * s), vec4<f32>(r_max));
+    let continuous = corner_curve == CORNER_CURVE_CONTINUOUS;
+    let radii0 = select(radii, radii * 0.955, continuous);
+    let radii1 = select(radii, radii * 1.3, continuous);
+    let r0 = min(sqrt(radii0 * radii0 + 1.15 * 1.15 * s * s), vec4<f32>(r_max));
+    let r1 = min(sqrt(radii1 * radii1 + 4.0 * s * s), vec4<f32>(r_max));
 
     let half_extent = 0.5 * s_inv * size;
     let delta = 1.25 * s * (exp(-half_extent.x * half_extent.x) - exp(-half_extent.y * half_extent.y));
@@ -1124,7 +1200,7 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
     let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
-                                            shadow.blur_radius);
+                                            shadow.corner_curve, shadow.blur_radius);
     out.blur_shape = blur.shape;
     out.blur_r1 = blur.r1;
     out.blur_exponent = blur.exponent;
@@ -1133,15 +1209,17 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     out.corner_radii = corners_to_vec4(shadow.corner_radii);
     out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
     out.shape_corner_radii = corners_to_vec4(shadow.shape_corner_radii);
-    out.blur_radius_and_inset = vec2<f32>(shadow.blur_radius, f32(shadow.inset));
+    out.styles = vec2<u32>(shadow.inset, shadow.corner_curve);
+    out.blur_radius = shadow.blur_radius;
     return out;
 }
 
 @fragment
 fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     var shadow: Shadow;
-    shadow.blur_radius = input.blur_radius_and_inset.x;
-    shadow.inset = u32(input.blur_radius_and_inset.y);
+    shadow.blur_radius = input.blur_radius;
+    shadow.inset = input.styles.x;
+    shadow.corner_curve = input.styles.y;
     shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
     shadow.corner_radii = vec4_to_corners(input.corner_radii);
     shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
@@ -1149,7 +1227,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii,
+                                shadow.corner_curve);
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
@@ -1162,7 +1241,8 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        let element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii,
+                                        shadow.corner_curve);
         alpha *= saturate(0.5 - element_distance);
     }
 
@@ -1467,7 +1547,7 @@ fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
 
 struct PolychromeSprite {
     order: u32,
-    pad: u32,
+    corner_curve: u32,
     tile: AtlasTile,
     grayscale: u32,
     opacity: f32,
@@ -1488,7 +1568,8 @@ struct PolySpriteVarying {
     // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
-    @location(6) @interpolate(flat) grayscale: u32,
+    // Whether the sprite is drawn in grayscale, and the corner curve.
+    @location(6) @interpolate(flat) styles: vec2<u32>,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1515,7 +1596,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.tile_texel_centers = tile_texel_centers(sprite.tile);
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
-    out.grayscale = sprite.grayscale;
+    out.styles = vec2<u32>(sprite.grayscale, sprite.corner_curve);
     return out;
 }
 
@@ -1529,11 +1610,11 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
         return blend_color(color, input.opacity);
     }
 
-    if (input.grayscale != 0u) {
+    if (input.styles.x != 0u) {
         color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
     }
     let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
-        vec4_to_corners(input.corner_radii));
+        vec4_to_corners(input.corner_radii), input.styles.y);
     return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 

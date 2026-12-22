@@ -467,7 +467,9 @@ impl<E: Element> Drawable<E> {
                             let scale = window.scale_factor();
                             node.set_bounds(a11y_device_rect(bounds, scale));
                             self.element.write_a11y_info(&mut node);
-                            pushed_a11y_node = window.a11y.push_node(node_id, node, bounds);
+                            let content_mask = window.content_mask();
+                            pushed_a11y_node =
+                                window.a11y.push_node(node_id, node, bounds, content_mask);
                             #[cfg(debug_assertions)]
                             if pushed_a11y_node {
                                 let view = window

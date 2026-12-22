@@ -336,6 +336,7 @@ mod tests {
         Quad {
             order: 0,
             border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
             bounds,
             content_mask: ContentMask { bounds },
             background: color.into(),
@@ -418,6 +419,7 @@ mod tests {
             scene.insert_primitive(gpui::Quad {
                 order: 0,
                 border_style: gpui::BorderStyle::Solid,
+                corner_curve: gpui::CornerCurve::Circular,
                 bounds,
                 content_mask: gpui::ContentMask { bounds },
                 background,
@@ -512,6 +514,7 @@ mod tests {
                     shape_bounds: bounds,
                     shape_corner_radii: corner_radii,
                     inset: false.into(),
+                    corner_curve: Default::default(),
                     pad: 0,
                 }
                 .into(),
@@ -527,6 +530,7 @@ mod tests {
                 .into(),
                 2 => gpui::PolychromeSprite {
                     order: 0,
+                    corner_curve: Default::default(),
                     pad: 0,
                     tile,
                     grayscale: false.into(),
@@ -539,6 +543,7 @@ mod tests {
                 _ => gpui::Quad {
                     order: 0,
                     border_style: gpui::BorderStyle::Solid,
+                    corner_curve: Default::default(),
                     bounds,
                     content_mask,
                     background: color.into(),
@@ -633,6 +638,7 @@ mod tests {
         let sprite = |tile| {
             gpui::Primitive::from(gpui::PolychromeSprite {
                 order: 0,
+                corner_curve: Default::default(),
                 pad: 0,
                 tile,
                 grayscale: false.into(),

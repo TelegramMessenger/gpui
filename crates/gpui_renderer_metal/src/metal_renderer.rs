@@ -3142,6 +3142,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                         shape_corner_radii: Default::default(),
                         inset: Default::default(),
                         order: Default::default(),
+                        corner_curve: Default::default(),
                         pad: 0,
                     });
                 }
@@ -3313,6 +3314,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                         shape_corner_radii: Default::default(),
                         inset: Default::default(),
                         order: Default::default(),
+                        corner_curve: Default::default(),
                         pad: 0,
                     });
                 }
@@ -3423,6 +3425,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 shape_corner_radii: Default::default(),
                 inset: Default::default(),
                 order: Default::default(),
+                corner_curve: Default::default(),
                 pad: 0,
             });
             scene.insert_primitive(gpui::Quad {
