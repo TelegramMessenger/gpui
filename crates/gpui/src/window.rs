@@ -3007,8 +3007,10 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        match self.rendered_entity_stack.last().copied() {
+            Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
+            None => self.on_next_frame(|window, _| window.refresh()),
+        }
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -10473,6 +10475,30 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    #[gpui::test]
+    fn animation_frame_requested_outside_a_view_draw_redraws_the_window(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<usize>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        let render_count = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View(render_count.clone()));
+        cx.run_until_parked();
+        let initial_render_count = render_count.get();
+
+        cx.update(|window, cx| {
+            window.request_animation_frame();
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(render_count.get(), initial_render_count + 1);
     }
 
     #[gpui::test]
