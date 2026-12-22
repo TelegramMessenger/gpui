@@ -1,6 +1,8 @@
 use std::{
     cell::RefCell,
     env,
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -989,7 +991,13 @@ impl Platform for LinuxPlatform {
     fn app_path(&self) -> Result<PathBuf> {
         // get the path of the executable of the current process
         let app_path = env::current_exe()?;
-        Ok(app_path)
+        // Linux appends ` (deleted)` once an update has removed the running executable.
+        Ok(
+            match app_path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+                Some(original) if !app_path.exists() => PathBuf::from(OsStr::from_bytes(original)),
+                _ => app_path,
+            },
+        )
     }
 
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
@@ -2167,5 +2175,75 @@ mod display_mode_tests {
             format!("{error:#}").contains(expected),
             "expected an error containing {expected:?}, got: {error:#}"
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod restart_tests {
+    use std::{
+        fs, io,
+        os::unix::fs::PermissionsExt as _,
+        process::{Command, Stdio},
+    };
+
+    use super::*;
+
+    /// Set in the child process, which runs from a copy of the test executable.
+    const CHILD_ENV: &str = "GPUI_LINUX_RESTART_CHILD";
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the test thread has nothing else to do while the child runs"
+    )]
+    fn restart_runs_the_executable_that_replaced_the_running_one() {
+        if env::var_os(CHILD_ENV).is_some() {
+            replace_executable_and_restart();
+            return;
+        }
+
+        let test_executable = env::current_exe().expect("current test executable");
+        let directory =
+            test_executable.with_file_name(format!("gpui-restart-{}", std::process::id()));
+        fs::create_dir_all(&directory).expect("create a directory for the executable");
+        let executable = directory.join("app");
+        fs::hard_link(&test_executable, &executable).expect("link the test executable");
+
+        // Test names don't include the crate's name.
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name =
+            format!("{module}::restart_runs_the_executable_that_replaced_the_running_one");
+        let mut child = Command::new(&executable)
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run the scenario in a child process");
+        // The restart script waits until the child is reaped, and it holds the pipe open until the
+        // restarted executable exits.
+        let status = child.wait().expect("wait for the child process");
+        let stdout = child.stdout.take().expect("the child's stdout is piped");
+        let stdout = io::read_to_string(stdout).expect("read the child's stdout");
+        fs::remove_dir_all(&directory).expect("remove the directory");
+
+        assert!(status.success() && stdout.contains("1 passed"), "{stdout}");
+        assert!(stdout.contains("replacement started"), "{stdout}");
+    }
+
+    fn replace_executable_and_restart() {
+        let executable = env::current_exe().expect("current test executable");
+        fs::remove_file(&executable).expect("remove the running executable");
+        fs::write(&executable, "#!/bin/sh\necho replacement started\n")
+            .expect("write the new executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("make the new executable runnable");
+
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        display_mode_tests::run_app(platform, |cx| {
+            Box::pin(async move { cx.update(|cx| cx.restart()) })
+        });
     }
 }
