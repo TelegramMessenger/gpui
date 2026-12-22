@@ -916,13 +916,7 @@ impl WindowTextSystem {
                 last_run.len += run.len as u32;
                 continue;
             }
-            decoration_runs.push(DecorationRun {
-                len: run.len as u32,
-                color: run.color,
-                background_color: run.background_color,
-                underline: run.underline,
-                strikethrough: run.strikethrough,
-            });
+            decoration_runs.push(run.decoration(run.len));
         }
 
         let layout = self.layout_line(&text, font_size, runs, force_width);
@@ -948,6 +942,28 @@ impl WindowTextSystem {
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
+        }
+        if let [run] = runs
+            && run.len == text.len()
+            && !text.is_empty()
+            && !text.contains('\n')
+        {
+            let font_run = FontRun {
+                len: run.len,
+                font_id: self.resolve_font(&run.font),
+            };
+            let layout = self.line_layout_cache.layout_wrapped_line(
+                &text,
+                font_size,
+                &[font_run],
+                wrap_width,
+                line_clamp,
+            );
+            return Ok(SmallVec::from_buf([WrappedLine {
+                text,
+                layout,
+                decoration_runs: SmallVec::from_buf([run.decoration(run.len)]),
+            }]));
         }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
@@ -977,13 +993,7 @@ impl WindowTextSystem {
                     last_run.len += run_len_within_line as u32;
                     false
                 } else {
-                    decoration_runs.push(DecorationRun {
-                        len: run_len_within_line as u32,
-                        color: run.color,
-                        background_color: run.background_color,
-                        underline: run.underline,
-                        strikethrough: run.strikethrough,
-                    });
+                    decoration_runs.push(run.decoration(run_len_within_line));
                     true
                 };
 
@@ -1344,8 +1354,18 @@ pub struct TextRun {
     pub strikethrough: Option<StrikethroughStyle>,
 }
 
-#[cfg(all(target_os = "macos", test))]
 impl TextRun {
+    fn decoration(&self, len: usize) -> DecorationRun {
+        DecorationRun {
+            len: len as u32,
+            color: self.color,
+            background_color: self.background_color,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+        }
+    }
+
+    #[cfg(all(target_os = "macos", test))]
     fn with_len(&self, len: usize) -> Self {
         let mut this = self.clone();
         this.len = len;
