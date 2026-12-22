@@ -206,7 +206,20 @@ fn decode_static_image(
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
     image.apply_orientation(orientation);
 
-    let frame = ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?;
+    let frame = match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let pixels = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[r, g, b]| [b, g, r, 255])
+                .collect::<Vec<_>>()
+                .into_flattened();
+            ImageFrame::from_bgra(width, height, pixels, Duration::ZERO)?
+        }
+        image => ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?,
+    };
     Ok(RenderImage::from_frames([frame]))
 }
 

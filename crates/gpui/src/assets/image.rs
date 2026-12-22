@@ -189,6 +189,13 @@ mod image_tests {
     }
 
     #[test]
+    fn test_rgb8_decodes_to_opaque_bgra() {
+        let bytes = b"P6\n2 1\n255\n\x01\x02\x03\xfe\x80\x00";
+        let image = decode(bytes, 8, 0).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), [3, 2, 1, 255, 0, 128, 254, 255]);
+    }
+
+    #[test]
     fn test_static_image_over_limit_is_rejected() {
         // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
         let bytes = include_bytes!("../../examples/image/exif-orientation-rotate-180.jpg");
