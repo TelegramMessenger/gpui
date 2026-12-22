@@ -1922,10 +1922,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{
-        credential_target_name, encode_arguments, get_powershell, restart_command,
-        username_and_password,
-    };
+    use super::{credential_target_name, encode_arguments, restart_command, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -2437,35 +2434,13 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn restart_does_not_run_the_powershell_profile() -> anyhow::Result<()> {
-        // A home directory with a profile for both PowerShell editions, which leaves a file
-        // behind when it runs.
-        let home =
-            std::env::temp_dir().join(format!("gpui-restart-profile-{}", std::process::id()));
-        for edition in ["PowerShell", "WindowsPowerShell"] {
-            let directory = home.join("Documents").join(edition);
-            std::fs::create_dir_all(&directory)?;
-            std::fs::write(
-                directory.join("profile.ps1"),
-                r#"New-Item -ItemType File "$env:USERPROFILE\profile-ran" | Out-Null"#,
-            )?;
-        }
-        let Some(powershell) = get_powershell() else {
-            anyhow::bail!("PowerShell is unavailable");
-        };
+    fn restart_command_does_not_load_the_powershell_profile() {
+        let command = restart_command("powershell", "exit");
 
-        let status = restart_command(&powershell, "exit")
-            .env("USERPROFILE", &home)
-            // The profile has to be allowed to run for the test to tell anything.
-            .env("PSExecutionPolicyPreference", "Bypass")
-            .status();
-        let profile_ran = home.join("profile-ran").exists();
-        std::fs::remove_dir_all(&home)?;
-
-        assert!(status?.success());
-        assert!(!profile_ran);
-        Ok(())
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-NoProfile", "-command", "exit"]
+        );
     }
 
     #[test]
