@@ -136,6 +136,7 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
+        let mut deferred = false;
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
@@ -145,6 +146,7 @@ impl WindowImageAtlasCache {
             if rendered_painted.contains(&key) || records.contains_painted_image(key) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
                     tile.drop_requested = true;
+                    deferred = true;
                 }
             } else {
                 self.resident_tiles.remove(&key);
@@ -158,13 +160,16 @@ impl WindowImageAtlasCache {
                 }
                 if rendered_painted.contains(key) || records.contains_painted_image(*key) {
                     tile.drop_requested = true;
+                    deferred = true;
                     return true;
                 }
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
                 false
             });
         }
-        self.prune_dead_live_images();
+        if !deferred {
+            self.live_images.remove(&data.id);
+        }
     }
 
     pub(super) fn finish_frame(
@@ -1139,6 +1144,33 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
+    }
+
+    #[test]
+    fn dropping_an_animation_releases_its_weak_reference_with_the_last_tile() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let image = make_test_render_image(2, 8, 8);
+        let keys = [0, 1].map(|frame_index| {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            };
+            let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+            let key = super::ImageTileKey::Frame(params);
+            cache.record_tile(&image, key, params, &atlas, tile);
+            key
+        });
+
+        let records = super::FrameRecords::default();
+        cache.request_drop(&image, &atlas, &keys[..1], &records);
+        assert!(cache.resident_tiles.contains_key(&keys[0]));
+        assert!(!cache.resident_tiles.contains_key(&keys[1]));
+        assert_eq!(Arc::weak_count(&image), 1);
+
+        cache.request_drop(&image, &atlas, &[], &records);
+        assert!(cache.resident_tiles.is_empty());
+        assert_eq!(Arc::weak_count(&image), 0);
     }
 
     #[test]
