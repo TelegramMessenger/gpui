@@ -6556,6 +6556,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scrolling_to_the_end_reveals_content_pushed_by_the_first_child_margin(
+        cx: &mut TestAppContext,
+    ) {
+        struct Viewport;
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("viewport")
+                    .size(px(100.))
+                    .border(px(5.))
+                    .p(px(5.))
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .mt(px(20.))
+                            .ml(px(30.))
+                            .size(px(200.))
+                            .debug_selector(|| "content".into()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Viewport);
+        for delta in [point(px(-500.), px(0.)), point(px(0.), px(-500.))] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+        }
+
+        // The border and padding leave the content ending 10px inside the box.
+        assert_eq!(
+            cx.debug_bounds("content").unwrap().bottom_right(),
+            point(px(90.), px(90.))
+        );
+    }
+
+    #[gpui::test]
     fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.75));
