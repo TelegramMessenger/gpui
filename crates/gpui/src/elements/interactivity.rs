@@ -6067,6 +6067,60 @@ mod tests {
         assert_eq!(handle.max_offset().y, px(0.));
     }
 
+    #[gpui::test]
+    fn scroll_extent_includes_border_widths(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        column.draw(cx, &[px(200.)]);
+        assert_eq!(column.handle.max_offset().y, px(120.));
+        column.draw(cx, &[]);
+        assert_eq!(column.handle.max_offset().y, px(0.));
+        let padded = ScrollColumn {
+            height: px(100.),
+            padding: px(10.),
+            ..Default::default()
+        };
+        padded.draw(cx, &[]);
+        assert_eq!(padded.handle.max_offset().y, px(0.));
+
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().w(px(200.)).h(px(200.))).collect()
+            })
+            .with_horizontal_sizing_behavior(crate::ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&list)
+            .size_full()
+            .border(px(10.));
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(
+            list.0.borrow().base_handle.max_offset(),
+            point(px(120.), px(120.))
+        );
+    }
+
+    #[gpui::test]
+    fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().h(px(20.))).collect()
+            })
+            .track_scroll(&list)
+            .size_full()
+            .border_1();
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(list.0.borrow().base_handle.max_offset().x, px(0.));
+    }
+
     struct ScrollStrip {
         handle: ScrollHandle,
         item_count: usize,
@@ -6511,59 +6565,5 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
-    }
-
-    #[gpui::test]
-    fn scroll_extent_includes_border_widths(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        let column = ScrollColumn {
-            height: px(100.),
-            border: px(10.),
-            ..Default::default()
-        };
-        column.draw(cx, &[px(200.)]);
-        assert_eq!(column.handle.max_offset().y, px(120.));
-        column.draw(cx, &[]);
-        assert_eq!(column.handle.max_offset().y, px(0.));
-        let padded = ScrollColumn {
-            height: px(100.),
-            padding: px(10.),
-            ..Default::default()
-        };
-        padded.draw(cx, &[]);
-        assert_eq!(padded.handle.max_offset().y, px(0.));
-
-        let list = UniformListScrollHandle::new();
-        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
-            let rows = uniform_list("rows", 1, |range, _, _| {
-                range.map(|_| div().w(px(200.)).h(px(200.))).collect()
-            })
-            .with_horizontal_sizing_behavior(crate::ListHorizontalSizingBehavior::Unconstrained)
-            .track_scroll(&list)
-            .size_full()
-            .border(px(10.));
-            ScrollView::wrap(rows, cx)
-        });
-        assert_eq!(
-            list.0.borrow().base_handle.max_offset(),
-            point(px(120.), px(120.))
-        );
-    }
-
-    #[gpui::test]
-    fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        cx.update(|window, _| window.set_scale_factor(1.75));
-        let list = UniformListScrollHandle::new();
-        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
-            let rows = uniform_list("rows", 1, |range, _, _| {
-                range.map(|_| div().h(px(20.))).collect()
-            })
-            .track_scroll(&list)
-            .size_full()
-            .border_1();
-            ScrollView::wrap(rows, cx)
-        });
-        assert_eq!(list.0.borrow().base_handle.max_offset().x, px(0.));
     }
 }
