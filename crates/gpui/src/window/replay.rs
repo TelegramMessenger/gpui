@@ -57,9 +57,9 @@ impl Window {
                     && window.rendered_frame.records.is_reusable(recording.record)
                     && recording.cache_key == cache_key
                     && window.outer_groups_match(recording.record)
-                    && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
                     && !window.is_a11y_active()
+                    && !window.is_view_dirty(entity_id)
                 {
                     window.reuse_prepaint_record(recording.record);
                     cx.replay_accessed_entities(&recording.accessed_entities);

@@ -4150,6 +4150,21 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    /// Whether `view_id` or a view inside it was notified since it was last drawn, including
+    /// by views that rendered earlier in this frame.
+    fn is_view_dirty(&mut self, view_id: EntityId) -> bool {
+        if self.dirty_views.contains(&view_id) {
+            return true;
+        }
+        // Keep the notifications for the next frame, as these views may already be drawn.
+        let views = self.invalidator.take_views();
+        for &entity in &views {
+            self.mark_view_dirty(entity);
+        }
+        self.invalidator.replace_views(views);
+        self.dirty_views.contains(&view_id)
+    }
+
     /// Presents the current scene. Unless `required`, the platform may leave the screen as
     /// it is when it already shows the same picture.
     #[profiling::function]
@@ -13893,6 +13908,58 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_view_notified_while_an_ancestor_renders_is_redrawn(cx: &mut TestAppContext) {
+        struct Badge {
+            color: crate::Hsla,
+        }
+
+        impl Render for Badge {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(self.color)
+            }
+        }
+
+        let color = Rc::new(Cell::new(crate::blue()));
+        let panel_renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let (color, panel_renders) = (color.clone(), panel_renders.clone());
+            move |_, cx| {
+                let badge = cx.new(|_| Badge { color: color.get() });
+                let panel = fn_view(cx, {
+                    let badge = badge.clone();
+                    move |_, _| {
+                        panel_renders.set(panel_renders.get() + 1);
+                        div().child(cached_box(&badge, 20.)).into_any_element()
+                    }
+                });
+                FnView(Box::new(move |_, cx| {
+                    badge.update(cx, |badge, cx| {
+                        if badge.color != color.get() {
+                            badge.color = color.get();
+                            cx.notify();
+                        }
+                    });
+                    cached_box(&panel, 30.)
+                }))
+            }
+        });
+        let badge_color = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background)
+        };
+        cx.run_until_parked();
+        assert_eq!(badge_color(cx), crate::blue().into());
+
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(panel_renders.get(), 1, "an unchanged badge stays cached");
+
+        color.set(crate::red());
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(badge_color(cx), crate::red().into());
     }
 
     #[gpui::test]
