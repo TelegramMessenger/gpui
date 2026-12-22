@@ -926,7 +926,8 @@ impl StateInner {
         scroll_top.item_ix..(cursor.start().count + 1).min(items.summary().count)
     }
 
-    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<ListScrollEvent> {
+    /// Returns the event for the scroll handler, and whether the list moved or stopped following.
+    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<(ListScrollEvent, bool)> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
@@ -987,6 +988,9 @@ impl StateInner {
         }
         drop(cursor);
 
+        let changed = boundary.is_some()
+            || new_scroll_top != current_scroll_top.min(scroll_max)
+            || (delta > px(0.) && self.follow_state.is_following());
         let scroll_top = if let Some((item_ix, pending)) = boundary {
             let position = ListOffset {
                 item_ix,
@@ -1014,7 +1018,7 @@ impl StateInner {
 
         let mut visible_range = Self::visible_range(&self.items, visible_height, &scroll_top);
         visible_range.end = visible_range.end.min(visible_end);
-        Some(ListScrollEvent {
+        let event = ListScrollEvent {
             visible_range,
             count: self.items.summary().count,
             is_scrolled: self.scroll_anchor.is_some(),
@@ -1022,7 +1026,8 @@ impl StateInner {
                 self.follow_state,
                 FollowState::Tail { is_following: true }
             ),
-        })
+        };
+        Some((event, changed))
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1809,7 +1814,8 @@ impl Element for List {
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
-                let Some(scroll_event) = list_state.0.borrow_mut().scroll(height, delta) else {
+                let Some((scroll_event, changed)) = list_state.0.borrow_mut().scroll(height, delta)
+                else {
                     return;
                 };
 
@@ -1825,7 +1831,9 @@ impl Element for List {
                         .get_or_insert(handler);
                 }
 
-                cx.notify(current_view);
+                if changed {
+                    cx.notify(current_view);
+                }
             }
         });
 
