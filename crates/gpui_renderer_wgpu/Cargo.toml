@@ -30,7 +30,7 @@ headless-renderer = ["gpui/headless-renderer"]
 gpui.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
-cosmic-text = { version = "0.19.0", features = ["peniko"] }
+cosmic-text = { version = "0.19.0", features = ["peniko", "shape-run-cache"] }
 etagere.workspace = true
 itertools.workspace = true
 log.workspace = true
