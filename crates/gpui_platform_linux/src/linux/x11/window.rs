@@ -1949,12 +1949,17 @@ impl PlatformWindow for X11Window {
             return gpui::DrawOutcome::Presented;
         }
 
-        renderer.draw(scene);
+        let presented = renderer.draw(scene);
 
         if renderer.needs_redraw() {
             inner.redraw_requested = true;
         }
-        gpui::DrawOutcome::Presented
+        if presented {
+            gpui::DrawOutcome::Presented
+        } else {
+            // The surface refused the frame, so the next refresh has to present it again.
+            gpui::DrawOutcome::Deferred
+        }
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
