@@ -302,10 +302,24 @@ impl WgpuAtlas {
     /// Handles device lost by clearing all textures and cached tiles.
     /// The atlas will lazily recreate textures as needed on subsequent frames.
     pub fn handle_device_lost(&self, context: &WgpuContext) {
+        self.reset_for_device(
+            context.device.clone(),
+            context.queue.clone(),
+            context.color_texture_format(),
+        );
+    }
+
+    fn reset_for_device(
+        &self,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        color_texture_format: wgpu::TextureFormat,
+    ) {
         self.state.lock().clear(|textures| {
-            textures.device = context.device.clone();
-            textures.queue = context.queue.clone();
-            textures.color_texture_format = context.color_texture_format();
+            textures.max_texture_size = device.limits().max_texture_dimension_2d;
+            textures.device = device;
+            textures.queue = queue;
+            textures.color_texture_format = color_texture_format;
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
             textures.pending_upload_bytes = 0;
@@ -1200,6 +1214,55 @@ mod tests {
         assert_eq!(stats.image_bytes, 0);
         assert_eq!(stats.pending_upload_bytes, 0);
         assert_eq!(stats.live_textures, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn device_lost_syncs_limits_and_advances_generation() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let new_limit = device.limits().max_texture_dimension_2d;
+        let atlas = WgpuAtlas::new(device.clone(), queue.clone(), wgpu::TextureFormat::Bgra8Unorm);
+
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(7),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let first_tile = atlas
+            .get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Owned(vec![5u8; 64 * 64 * 4]))))
+            })?
+            .context("first tile should be allocated")?;
+        let first_generation = atlas
+            .get_texture_info(first_tile.texture_id)
+            .context("first texture should exist")?
+            .generation;
+
+        // Simulate a stale limit from a previous adapter before recovery.
+        atlas.state.lock().backend.max_texture_size = 64;
+        atlas.reset_for_device(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        assert_eq!(atlas.state.lock().backend.max_texture_size, new_limit);
+        let after_loss = atlas.memory_stats();
+        assert_eq!(after_loss.total_bytes(), 0);
+        assert_eq!(after_loss.image_bytes, 0);
+        assert_eq!(after_loss.pending_upload_bytes, 0);
+        assert_eq!(after_loss.live_textures, 0);
+        assert!(atlas.get_texture_info(first_tile.texture_id).is_none());
+
+        let second_tile = atlas
+            .get_or_insert_with(key, &mut || {
+                Ok(Some((size, Cow::Owned(vec![6u8; 64 * 64 * 4]))))
+            })?
+            .context("reallocated tile should succeed")?;
+        let second_generation = atlas
+            .get_texture_info(second_tile.texture_id)
+            .context("reallocated texture should exist")?
+            .generation;
+        assert_ne!(second_generation, first_generation);
         Ok(())
     }
 }
