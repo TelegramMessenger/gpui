@@ -202,6 +202,22 @@ impl WgpuContext {
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        let device_id_filter = Self::device_id_filter();
+        #[cfg(target_os = "linux")]
+        if device_id_filter.is_none() {
+            // Vulkan hardware adapters rank ahead of GL. On Linux this lets offscreen
+            // rendering use the hardware without loading the process's EGL drivers.
+            let vulkan = Self::instance_with_backends(None, wgpu::Backends::VULKAN);
+            if let Ok(context) = Self::create_headless_on(vulkan, None, |info| {
+                matches!(
+                    info.device_type,
+                    wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+                )
+            }) {
+                return Ok(context);
+            }
+        }
+
         #[cfg(target_os = "macos")]
         let instance = Self::instance_with_backends(
             None,
@@ -209,7 +225,15 @@ impl WgpuContext {
         );
         #[cfg(not(target_os = "macos"))]
         let instance = Self::instance(None);
-        let device_id_filter = Self::device_id_filter();
+        Self::create_headless_on(instance, device_id_filter, |_| true)
+    }
+
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    fn create_headless_on(
+        instance: wgpu::Instance,
+        device_id_filter: Option<u32>,
+        accept_adapter: impl Fn(&wgpu::AdapterInfo) -> bool,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
@@ -217,6 +241,9 @@ impl WgpuContext {
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if !accept_adapter(&adapter_info) {
+                        continue;
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",
