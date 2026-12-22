@@ -1,14 +1,16 @@
-use std::{borrow::Cow, hint::black_box, rc::Rc, time::Duration};
+use std::{borrow::Cow, cell::RefCell, hint::black_box, rc::Rc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use gpui::{
-    AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ContentMask,
-    Corners, DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
+    AtlasKey, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ContentMask, Corners,
+    DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, RenderImageParams, RenderSvgParams,
     ScaledPixels, Scene, SharedString, Size, TransformationMatrix, size,
 };
+
+const BATCHES_PER_READBACK: u64 = 32;
 
 struct Entry {
     key: AtlasKey,
@@ -16,7 +18,7 @@ struct Entry {
 }
 
 struct Fixture {
-    renderer: Box<dyn PlatformHeadlessRenderer>,
+    renderer: RefCell<Box<dyn PlatformHeadlessRenderer>>,
     atlas: Rc<dyn PlatformAtlas>,
     dimensions: Size<DevicePixels>,
     seed: Entry,
@@ -25,7 +27,6 @@ struct Fixture {
 
 struct Batch<'a> {
     fixture: &'a Fixture,
-    texture_id: AtlasTextureId,
     misses: bool,
     builder_calls: usize,
     tiles: Vec<AtlasTile>,
@@ -58,10 +59,13 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
                     format!("{width}x{height}_{count}"),
                 );
                 group.bench_function(id, |bencher| {
-                    let mut iterations = 0;
+                    let mut iterations = 0u64;
                     report.discard_pending();
                     bencher.iter_batched_ref(
                         || {
+                            if iterations > 0 && iterations.is_multiple_of(BATCHES_PER_READBACK) {
+                                fixture.drain_uploads();
+                            }
                             iterations += 1;
                             fixture.prepare(misses).expect("prepare atlas batch")
                         },
@@ -69,15 +73,7 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
                         BatchSize::PerIteration,
                     );
                     report.record_sample(iterations * count as u64);
-                    if !cfg!(target_os = "macos") {
-                        fixture
-                            .renderer
-                            .render_scene_to_image(
-                                &Scene::default(),
-                                size(DevicePixels(1), DevicePixels(1)),
-                            )
-                            .expect("drain queued atlas uploads");
-                    }
+                    fixture.drain_uploads();
                 });
                 eprintln!("{mode}_{format}/{width}x{height}: secondary metrics per atlas lookup");
                 report.print("  ");
@@ -93,7 +89,7 @@ impl Fixture {
             .context("this platform has no headless renderer")?;
         let atlas = renderer.sprite_atlas();
         Ok(Self {
-            renderer,
+            renderer: RefCell::new(renderer),
             atlas,
             dimensions,
             seed: make_entry(kind, dimensions, count),
@@ -101,6 +97,15 @@ impl Fixture {
                 .map(|index| make_entry(kind, dimensions, index))
                 .collect(),
         })
+    }
+
+    fn drain_uploads(&self) {
+        if !cfg!(target_os = "macos") {
+            self.renderer
+                .borrow_mut()
+                .render_scene_to_image(&Scene::default(), size(DevicePixels(1), DevicePixels(1)))
+                .expect("drain queued atlas uploads");
+        }
     }
 
     fn insert(&self, entry: &Entry, builder_calls: &mut usize) -> Result<AtlasTile> {
@@ -121,18 +126,16 @@ impl Fixture {
         }
         self.atlas.remove(&self.seed.key);
         let mut builder_calls = 0;
-        let seed = self.insert(&self.seed, &mut builder_calls)?;
+        self.insert(&self.seed, &mut builder_calls)?;
         assert_eq!(builder_calls, 1);
         if !misses {
             for entry in &self.entries {
-                let tile = self.insert(entry, &mut builder_calls)?;
-                assert_eq!(tile.texture_id, seed.texture_id);
+                self.insert(entry, &mut builder_calls)?;
             }
             assert_eq!(builder_calls, self.entries.len() + 1);
         }
         Ok(Batch {
             fixture: self,
-            texture_id: seed.texture_id,
             misses,
             builder_calls: 0,
             tiles: Vec::with_capacity(self.entries.len()),
@@ -157,6 +160,7 @@ impl Fixture {
             .context("missing alpha ramp")?;
         let image = self
             .renderer
+            .get_mut()
             .render_scene_to_image(&tile_scene(tile), dimensions)?;
         self.atlas.remove(&key);
         assert_eq!(image.pixels().len(), levels.len());
@@ -181,6 +185,7 @@ impl Fixture {
             let scene = tile_scene(tile);
             let image = self
                 .renderer
+                .get_mut()
                 .render_scene_to_image(&scene, self.dimensions)?;
             match tile.texture_id.kind {
                 AtlasTextureKind::Monochrome => assert!(image.pixels().iter().copied().eq(
@@ -218,9 +223,15 @@ impl Drop for Batch<'_> {
         let count = self.fixture.entries.len();
         assert_eq!(self.tiles.len(), count);
         assert_eq!(self.builder_calls, if self.misses { count } else { 0 });
-        for tile in &self.tiles {
-            assert_eq!(tile.texture_id, self.texture_id);
+        for (entry, tile) in self.fixture.entries.iter().zip(&self.tiles) {
+            assert_eq!(tile.texture_id.kind, entry.key.texture_kind());
             assert_eq!(tile.bounds.size, self.fixture.dimensions);
+            let cached = self
+                .fixture
+                .atlas
+                .get_or_insert_with(entry.key.clone(), &mut || Ok(None))
+                .expect("look up uploaded tile");
+            assert_eq!(cached, Some(*tile));
         }
     }
 }
