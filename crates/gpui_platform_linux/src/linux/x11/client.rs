@@ -52,9 +52,10 @@ use super::{
 };
 
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
+    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -3275,10 +3276,7 @@ fn compose_key_press(
     match compose_state.status() {
         xkbc::Status::Composed => {
             pre_edit_text.take();
-            keystroke.key_char = compose_state.utf8();
-            if let Some(keysym) = compose_state.keysym() {
-                keystroke.key = xkbc::keysym_get_name(keysym);
-            }
+            apply_composed_text(keystroke, compose_state);
         }
         xkbc::Status::Composing => {
             keystroke.key_char = None;
@@ -3482,6 +3480,87 @@ mod tests {
 
         assert_eq!(inserted, ["´", "`"]);
         assert_eq!(pre_edit_text, None);
+    }
+
+    #[test]
+    fn composed_keystrokes_are_named_after_their_character() {
+        let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
+        let table = xkbc::compose::Table::new_from_buffer(
+            &context,
+            "<dead_circumflex> <space> : \"^\" asciicircum\n\
+             <dead_acute> <e> : \"é\" eacute\n\
+             <dead_acute> <E> : \"É\" Eacute\n\
+             <dead_acute> <j> : \"j\u{301}\"\n\
+             <dead_tilde> <space> : \"\u{a0}\" nobreakspace\n",
+            "C",
+            xkbc::compose::FORMAT_TEXT_V1,
+            xkbc::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table should compile");
+        let mut compose_state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
+        let keymap = test_keymap("us");
+        let server_state = xkbc::State::new(&keymap);
+        let unshifted = xproto::KeyButMask::default();
+        let shifted = xproto::KeyButMask::SHIFT;
+
+        for (dead_key, key_name, held, key, shift, key_char) in [
+            // Shift held over from typing the dead key doesn't belong to a symbol.
+            (
+                xkbc::Keysym::dead_circumflex,
+                "SPCE",
+                shifted,
+                "^",
+                false,
+                "^",
+            ),
+            (xkbc::Keysym::dead_acute, "AD03", unshifted, "é", false, "é"),
+            (xkbc::Keysym::dead_acute, "AD03", shifted, "é", true, "É"),
+            // A blank character doesn't name a key.
+            (
+                xkbc::Keysym::dead_tilde,
+                "SPCE",
+                unshifted,
+                "nobreakspace",
+                false,
+                "\u{a0}",
+            ),
+            // No single character to name the key after.
+            (
+                xkbc::Keysym::dead_acute,
+                "AC07",
+                unshifted,
+                "j",
+                false,
+                "j\u{301}",
+            ),
+        ] {
+            let key_event_state = xkb_state_for_key_event(&server_state, held);
+            let keycode = keymap
+                .key_by_name(key_name)
+                .expect("test key should exist in the keymap");
+            let mut keystroke =
+                keystroke_from_xkb(&key_event_state, modifiers_from_state(held), keycode);
+
+            compose_state.feed(dead_key);
+            compose_key_press(
+                &mut compose_state,
+                &mut None,
+                &mut keystroke,
+                key_event_state.key_get_one_sym(keycode),
+            );
+
+            assert_eq!(
+                keystroke,
+                Keystroke {
+                    modifiers: gpui::Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                    key: key.into(),
+                    key_char: Some(key_char.into()),
+                }
+            );
+        }
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

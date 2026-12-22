@@ -1595,6 +1595,32 @@ pub(super) fn keystroke_from_xkb(
     }
 }
 
+/// Updates the keystroke of the key press that finished a compose sequence.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn apply_composed_text(
+    keystroke: &mut gpui::Keystroke,
+    compose_state: &xkb::compose::State,
+) {
+    let text = compose_state.utf8();
+    let mut characters = text.iter().flat_map(|text| text.chars());
+    match (characters.next(), characters.next()) {
+        // Keys are named after the character they type, except for blank ones.
+        (Some(character), None) if !character.is_whitespace() && !character.is_control() => {
+            keystroke.key = character.to_lowercase().collect();
+            // As in `keystroke_from_xkb`, shift is only kept for keys that have a case.
+            if keystroke.key.to_lowercase() == keystroke.key.to_uppercase() {
+                keystroke.modifiers.shift = false;
+            }
+        }
+        _ => {
+            if let Some(keysym) = compose_state.keysym() {
+                keystroke.key = xkb::keysym_get_name(keysym);
+            }
+        }
+    }
+    keystroke.key_char = text;
+}
+
 /**
  * Returns which symbol the dead key represents
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>
