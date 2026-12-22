@@ -299,8 +299,9 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
 }
 
 /// Drops the characters that XML 1.0 can't represent, even escaped, such as an
-/// escape character from terminal output. Windows shows no toast at all for a
-/// document with one of them.
+/// escape character from terminal output, and cuts text that is far longer than
+/// a toast displays. Windows shows no toast at all for a document with one of
+/// those characters, or for one larger than 12 KB.
 fn xml_text(text: &str) -> HSTRING {
     text.chars()
         .filter(|character| {
@@ -309,6 +310,8 @@ fn xml_text(text: &str) -> HSTRING {
                 '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
             )
         })
+        // A title and a body this long fit even if every character is escaped.
+        .take(1024)
         .collect::<String>()
         .into()
 }
@@ -387,5 +390,18 @@ mod tests {
         let document = reparse(&document);
         assert_eq!(texts(&document), [title, body]);
         assert_eq!(action_label(&document), title);
+    }
+
+    #[test]
+    fn toast_with_long_text_fits_the_size_windows_accepts() {
+        // `&` takes the most bytes in a text element.
+        let text = "&".repeat(20_000);
+        let document = toast_document(&notification(&text, &text, "Open")).unwrap();
+        // Windows refuses a larger document with `WPN_E_NOTIFICATION_SIZE`.
+        let size = document.GetXml().unwrap().to_string().len();
+        assert!(size <= 12 * 1024, "{size}");
+        for shown in texts(&reparse(&document)) {
+            assert!(!shown.is_empty() && text.starts_with(&shown));
+        }
     }
 }
