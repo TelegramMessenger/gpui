@@ -204,17 +204,22 @@ impl BenchReport {
 
     /// Records total foreground executor work observed during a measured
     /// interval: task polls, action handlers, and input dispatches, whether
-    /// or not they produced a window draw. Draws and presents are excluded
-    /// here since [`Self::record_frame_timings`] already accounts for them.
+    /// or not they produced a window draw. Draws, the views drawn in them, and
+    /// presents are excluded here since [`Self::record_frame_timings`] already
+    /// accounts for them.
     fn record_foreground_events<'i>(&self, events: impl IntoIterator<Item = &'i ForegroundEvent>) {
         let mut snapshot = self.frame_snapshot.borrow_mut();
         for event in events {
             let duration = match event {
-                ForegroundEvent::Draw(_) | ForegroundEvent::Present(_) => continue,
+                ForegroundEvent::Draw(_)
+                | ForegroundEvent::View(_)
+                | ForegroundEvent::Present(_) => continue,
                 // A flush's span (used by `ForegroundEvent::duration`) is not
                 // the time spent polling; its summary total is.
                 ForegroundEvent::SmallPolls(flush) => flush.summary.total,
-                _ => event.duration(),
+                ForegroundEvent::TaskPoll(_)
+                | ForegroundEvent::Action(_)
+                | ForegroundEvent::Input(_) => event.duration(),
             };
             snapshot.foreground_work.record(duration);
         }
@@ -1553,6 +1558,43 @@ mod tests {
             values.iter().all(|value| *value == 11),
             "PerIteration batches should sum to one per-iteration value: {values:?}"
         );
+    }
+
+    #[test]
+    fn foreground_work_excludes_views_drawn_by_a_window() {
+        let (executor, clock) = crate::profiler::journal::test_executor();
+        let (journal, _journal_guard) = install_test_foreground_journal(64, 4, executor);
+        let mut collector = journal.collector();
+        let mut window_profiler =
+            profiler::WindowProfiler::with_clock(crate::WindowId::from(1), clock.clone())
+                .expect("valid histograms");
+
+        window_profiler.begin_input("MouseMove");
+        clock.advance(Duration::from_millis(5));
+        window_profiler.end_input(true);
+
+        window_profiler.begin_draw();
+        let view_start = window_profiler.begin_view();
+        clock.advance(Duration::from_millis(20));
+        window_profiler.end_view(view_start, "SlowView", profiler::ViewPhase::Paint);
+        window_profiler.end_draw(None, 1);
+
+        let events = TracedEvents {
+            frame_events: Vec::new(),
+            journal_entries: collector.collect_unseen().entries,
+        };
+        assert!(
+            events
+                .foreground_events()
+                .any(|event| matches!(event, ForegroundEvent::View(_))),
+            "the slow view should be journaled"
+        );
+        let report = BenchReport::default();
+        report.record_foreground_events(events.foreground_events());
+
+        let summary = report.foreground_work().expect("the input is reported");
+        assert_eq!(summary.count, 1);
+        assert_eq!(summary.total, Duration::from_millis(5));
     }
 
     #[test]
