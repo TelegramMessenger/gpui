@@ -3677,8 +3677,15 @@ mod tests {
 
         let mut tiles = Vec::new();
         for image in 0..40 {
-            tiles.push((image, insert(&renderer, image, large)?));
+            let size = if image == 1 {
+                device_size(513, 7)
+            } else {
+                large
+            };
+            tiles.push((image, insert(&renderer, image, size)?));
         }
+        assert_ne!(tiles[0].1.texture_id, tiles[1].1.texture_id);
+        assert_eq!(tiles[0].1.texture_id, tiles[2].1.texture_id);
         check(&mut renderer, &tiles)?;
 
         // Evict every third tile, then upload mixed sizes into the holes while their
