@@ -14248,6 +14248,34 @@ mod inspector_tests {
         }
     }
 
+    #[gpui::test]
+    fn picking_an_element_removes_its_highlight(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
+            child: cx.new(|_| InspectorTestView::default()),
+        });
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+        let highlighted = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let highlight = crate::Background::from(crate::rgba(0x61afef4d));
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background == highlight)
+            })
+        };
+
+        let position = point(px(5.), px(5.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        assert!(highlighted(cx), "hovering highlights the element");
+
+        cx.simulate_click(position, Modifiers::default());
+        cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
+        assert!(!highlighted(cx), "the picked element is not highlighted");
+    }
+
     struct InspectorTestRoot {
         child: Entity<InspectorTestView>,
     }
