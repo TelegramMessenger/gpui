@@ -273,7 +273,8 @@ impl AsyncApp {
         app.update(|cx| cx.update_global(update))
     }
 
-    /// Run something using this entity and cx, when the returned struct is dropped
+    /// Run something using this entity and cx, when the returned struct is dropped.
+    /// If it is dropped while the app is being updated, the callback runs after that update.
     pub fn on_drop<T: 'static, Callback: FnOnce(&mut T, &mut Context<T>) + 'static>(
         &self,
         entity: &WeakEntity<T>,
@@ -282,7 +283,19 @@ impl AsyncApp {
         let entity = entity.clone();
         let mut cx = self.clone();
         gpui_util::defer(move || {
-            entity.update(&mut cx, f).ok();
+            let Some(app) = cx.app.upgrade() else {
+                return;
+            };
+            if let Ok(mut app) = app.try_borrow_mut() {
+                entity.update(&mut **app, f).ok();
+                return;
+            }
+            let foreground_executor = cx.foreground_executor.clone();
+            foreground_executor
+                .spawn(async move {
+                    entity.update(&mut cx, f).ok();
+                })
+                .detach();
         })
     }
 }
@@ -458,7 +471,19 @@ impl AppContext for AsyncWindowContext {
         entity_id: EntityId,
         f: impl FnOnce(&mut Window, &mut App) -> R,
     ) -> Option<R> {
-        self.app.with_window(entity_id, f)
+        let app = self.app.app.upgrade()?;
+        let mut app = app.try_borrow_mut().ok()?;
+        if app.quitting {
+            return None;
+        }
+        // An entity created outside a window has no current window until it is rendered.
+        let window_id = app
+            .current_window_by_entity
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(self.window.window_id());
+        app.update_window_id(window_id, |_, window, cx| f(window, cx))
+            .ok()
     }
 
     fn read_window<T, R>(
@@ -510,11 +535,10 @@ impl VisualContext for AsyncWindowContext {
         update: impl FnOnce(&mut T, &mut Window, &mut Context<T>) -> R,
     ) -> Result<R> {
         let view = view.clone();
-        self.app
-            .with_window(view.entity_id(), |window, app| {
-                view.update(app, |entity, cx| update(entity, window, cx))
-            })
-            .context("entity has no current window")
+        self.with_window(view.entity_id(), |window, app| {
+            view.update(app, |entity, cx| update(entity, window, cx))
+        })
+        .context("entity has no current window")
     }
 
     fn replace_root_view<V>(

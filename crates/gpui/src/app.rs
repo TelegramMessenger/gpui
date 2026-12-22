@@ -346,12 +346,13 @@ impl Application {
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();
         platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+            this.borrow_mut().update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
 
         #[cfg(target_family = "wasm")]
@@ -374,12 +375,13 @@ impl Application {
         let this = self.0.clone();
         let platform = self.0.borrow().platform.clone();
         platform.run(Box::new(move || {
-            let cx = &mut *this.borrow_mut();
-            // Some platforms only connect to their display server in `run`.
-            cx.displays_changed();
-            #[cfg(gpui_hot_reload)]
-            crate::hot_reload::init(cx);
-            on_finish_launching(cx);
+            this.borrow_mut().update(|cx| {
+                // Some platforms only connect to their display server in `run`.
+                cx.displays_changed();
+                #[cfg(gpui_hot_reload)]
+                crate::hot_reload::init(cx);
+                on_finish_launching(cx);
+            });
         }));
         ApplicationHandle { app: self.0 }
     }
@@ -561,6 +563,44 @@ pub enum QuitMode {
     LastWindowClosed,
     /// Quit only when requested via [`App::quit`].
     Explicit,
+}
+
+/// The windows requested with [`App::open_window`] that have not opened yet.
+#[derive(Default)]
+struct PendingWindows {
+    count: Cell<usize>,
+    /// The last window closed while a window was pending, so the app quits if none opens.
+    quit_if_none_opens: Cell<bool>,
+}
+
+/// Counts one pending window until its task completes or is canceled.
+struct PendingWindow {
+    pending: Rc<PendingWindows>,
+    // Weak, because the platform's own task queue can hold this.
+    platform: Weak<dyn Platform>,
+}
+
+impl PendingWindow {
+    fn new(pending: &Rc<PendingWindows>, platform: &Rc<dyn Platform>) -> Self {
+        pending.count.set(pending.count.get() + 1);
+        Self {
+            pending: pending.clone(),
+            platform: Rc::downgrade(platform),
+        }
+    }
+}
+
+impl Drop for PendingWindow {
+    fn drop(&mut self) {
+        let count = self.pending.count.get() - 1;
+        self.pending.count.set(count);
+        if count == 0
+            && self.pending.quit_if_none_opens.take()
+            && let Some(platform) = self.platform.upgrade()
+        {
+            platform.quit();
+        }
+    }
 }
 
 /// Controls when GPUI hides the mouse cursor in response to keyboard input.
@@ -1102,6 +1142,7 @@ pub struct App {
     pub(crate) accessibility_force_disabled: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
+    pending_windows: Rc<PendingWindows>,
     quitting: bool,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
@@ -1214,6 +1255,7 @@ impl App {
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
+                pending_windows: Rc::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
@@ -1807,7 +1849,9 @@ impl App {
         if self.quitting {
             return Task::ready(Err(anyhow::anyhow!("app is quitting")));
         }
+        let pending_window = PendingWindow::new(&self.pending_windows, &self.platform);
         self.spawn(async move |cx: &mut AsyncApp| {
+            let _pending_window = pending_window;
             cx.update(|cx| {
                 if cx.quitting {
                     anyhow::bail!("app is quitting");
@@ -1850,6 +1894,7 @@ impl App {
                     }
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    cx.pending_windows.quit_if_none_opens.set(false);
                     Ok(handle)
                 }
                 Err(e) => {
@@ -3497,8 +3542,22 @@ impl App {
                         }
                     }
                     // `tracked_entities` covers only the last frame, so check every entity.
+                    let tracked_entities = &cx.tracked_entities;
                     cx.current_window_by_entity
-                        .retain(|_, current_window| *current_window != window_id);
+                        .retain(|entity_id, current_window| {
+                            if *current_window != window_id {
+                                return true;
+                            }
+                            // Another window may still show the entity without redrawing soon.
+                            let Some((other_window, _)) = tracked_entities
+                                .iter()
+                                .find(|(_, entities)| entities.contains(entity_id))
+                            else {
+                                return false;
+                            };
+                            *current_window = *other_window;
+                            true
+                        });
 
                     cx.notify_window_closed(window_id);
 
@@ -3509,7 +3568,11 @@ impl App {
                     };
 
                     if quit_on_empty && cx.windows.is_empty() {
-                        cx.quit();
+                        if cx.pending_windows.count.get() > 0 {
+                            cx.pending_windows.quit_if_none_opens.set(true);
+                        } else {
+                            cx.quit();
+                        }
                     }
                 } else {
                     cx.windows.get_mut(window_id)?.replace(window);
@@ -3869,7 +3932,7 @@ mod test {
 
     use crate::{
         AppContext, Context, DisplayId, Empty, FallbackFontClass, IntoElement, MissingGlyph,
-        Render, SystemNotificationResponse, TestAppContext, Window, WindowOptions,
+        QuitMode, Render, SystemNotificationResponse, TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -3931,6 +3994,26 @@ mod test {
             cx.with_window(id, |window, _| window.window_handle()),
             Some(second.into())
         );
+    }
+
+    #[gpui::test]
+    async fn spawn_in_updates_an_entity_without_a_window(cx: &mut TestAppContext) {
+        struct Model;
+        let window = cx.add_window(|_, _| Empty);
+        let model = cx.new(|_| Model);
+        let task = window
+            .update(cx, |_, window, cx| {
+                model.update(cx, |_, cx| {
+                    cx.spawn_in(window, async move |this, cx| {
+                        let weak = this.update_in(cx, |_, window, _| window.window_handle())?;
+                        let entity = this.upgrade().unwrap();
+                        let strong = entity.update_in(cx, |_, window, _| window.window_handle())?;
+                        anyhow::Ok([weak, strong])
+                    })
+                })
+            })
+            .unwrap();
+        assert_eq!(task.await.unwrap(), [window.into(); 2]);
     }
 
     #[gpui::test]
@@ -4027,6 +4110,35 @@ mod test {
 
         assert_eq!(counts.take(), [1]);
         assert_eq!(settings.take(), [1]);
+    }
+
+    #[gpui::test]
+    fn closing_the_last_window_waits_for_a_pending_window(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let quit_requests = |cx: &TestAppContext| cx.platform().quit_requests.get();
+        let first = cx.add_window(|_, _| Empty);
+
+        let second = first
+            .update(cx, |_, window, cx| {
+                window.remove_window();
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(quit_requests(cx), 0);
+        assert_eq!(cx.windows().len(), 1);
+        drop(second);
+
+        let canceled = cx.windows()[0]
+            .update(cx, |_, window, cx| {
+                window.remove_window();
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            })
+            .unwrap();
+        drop(canceled);
+        cx.run_until_parked();
+        assert_eq!(quit_requests(cx), 1);
+        assert_eq!(cx.windows().len(), 0);
     }
 
     #[gpui::test]
@@ -4222,6 +4334,43 @@ mod test {
     }
 
     #[gpui::test]
+    fn shared_entity_keeps_its_callbacks_after_one_window_closes(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<()> for Source {}
+
+        struct Reader(crate::Entity<Vec<crate::AnyWindowHandle>>);
+        impl Render for Reader {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.read(cx);
+                Empty
+            }
+        }
+
+        let source = cx.new(|_| Source);
+        let shared = cx.new(|_| Vec::new());
+        let first = cx.add_window(|_, _| Reader(shared.clone()));
+        let second = cx.add_window(|_, _| Reader(shared.clone()));
+        let _subscription = first
+            .update(cx, |_, window, cx| {
+                shared.update(cx, |_, cx| {
+                    cx.subscribe_in(&source, window, |windows, _, _: &(), window, _| {
+                        windows.push(window.window_handle());
+                    })
+                })
+            })
+            .unwrap();
+        second
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        source.update(cx, |_, cx| cx.emit(()));
+        assert_eq!(
+            shared.read_with(cx, |windows, _| windows.clone()),
+            [first.into()]
+        );
+    }
+
+    #[gpui::test]
     fn active_display_is_available_during_window_update(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| Empty);
         window
@@ -4332,6 +4481,20 @@ mod test {
     }
 
     #[gpui::test]
+    fn on_drop_guard_can_be_dropped_during_an_update(cx: &mut TestAppContext) {
+        let runs = cx.new(|_| 0);
+        let guard = cx.update(|cx| {
+            cx.to_async()
+                .on_drop(&runs.downgrade(), |runs: &mut i32, _| *runs += 1)
+        });
+
+        runs.update(cx, |_, _| drop(guard));
+        cx.run_until_parked();
+
+        assert_eq!(runs.read_with(cx, |runs, _| *runs), 1);
+    }
+
+    #[gpui::test]
     fn async_app_refresh_flushes_refresh_effect(cx: &mut TestAppContext) {
         let render_count = Rc::new(Cell::new(0));
 
@@ -4381,6 +4544,25 @@ mod test {
         });
 
         assert_eq!(render_count.get(), render_count_before_response + 1);
+    }
+
+    #[gpui::test]
+    fn launch_callback_flushes_effects(cx: &mut TestAppContext) {
+        struct Settings;
+        impl crate::Global for Settings {}
+
+        let observed = Rc::new(Cell::new(0));
+        let platform = crate::TestPlatform::new(cx.foreground_executor().clone());
+        let _app = crate::Application::with_platform(platform).run_embedded({
+            let observed = observed.clone();
+            move |cx| {
+                cx.observe_global::<Settings>(move |_| observed.set(observed.get() + 1))
+                    .detach();
+                cx.set_global(Settings);
+            }
+        });
+
+        assert_eq!(observed.get(), 1);
     }
 
     #[gpui::test]

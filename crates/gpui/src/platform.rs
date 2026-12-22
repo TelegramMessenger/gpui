@@ -2663,6 +2663,41 @@ impl PlatformInputHandler {
         self.bounds_for_range(Self::ime_anchor(marked_range, &selection))
     }
 
+    fn surrounding_text_bounds(
+        &mut self,
+        selection: &Range<usize>,
+        around: &Range<usize>,
+        fallback_end: Option<usize>,
+    ) -> Option<Range<usize>> {
+        let length = self.text_length_utf16();
+        let bounds = match self.text_input_editable_range() {
+            Some(range) => range.start..range.end.min(length.unwrap_or(range.end)),
+            None => 0..length.or(fallback_end)?,
+        };
+        // Neither a selection nor a composition can be clipped without
+        // changing which text the input method is replacing.
+        let contains = |range: &Range<usize>| {
+            bounds.start <= range.start && range.start <= range.end && range.end <= bounds.end
+        };
+        (contains(selection) && contains(around)).then_some(bounds)
+    }
+
+    fn surrounding_text_slice(
+        &mut self,
+        range: Range<usize>,
+        bounds: &Range<usize>,
+    ) -> Option<String> {
+        let mut adjusted = None;
+        let text = self.text_for_range(
+            range.start.max(bounds.start)..range.end.min(bounds.end),
+            &mut adjusted,
+        )?;
+        if adjusted.is_some_and(|actual| actual.start < bounds.start || actual.end > bounds.end) {
+            return None;
+        }
+        Some(text)
+    }
+
     /// Replaces the bytes `before` and `after` the selection, which may include
     /// marked text, with `text`. Lengths that split a character are rounded
     /// towards the selection.
@@ -2670,21 +2705,26 @@ impl PlatformInputHandler {
         let Some(selection) = self.selected_text_range(true) else {
             return;
         };
-        let around = self.marked_text_range().unwrap_or(selection.range);
-        let length = self.text_length_utf16().unwrap_or(around.end);
-        let mut adjusted = None;
+        let marked = self.marked_text_range();
+        let around = marked.as_ref().unwrap_or(&selection.range);
+        let Some(bounds) = self.surrounding_text_bounds(&selection.range, around, Some(around.end))
+        else {
+            return;
+        };
         let head = self
-            .text_for_range(
-                around.start.saturating_sub(before)..around.start,
-                &mut adjusted,
-            )
+            .surrounding_text_slice(around.start.saturating_sub(before)..around.start, &bounds)
             .unwrap_or_default();
-        let tail_end = around.end.saturating_add(after).min(length);
         let tail = self
-            .text_for_range(around.end..tail_end, &mut adjusted)
+            .surrounding_text_slice(around.end..around.end.saturating_add(after), &bounds)
             .unwrap_or_default();
-        let start = around.start - utf16_units_within(head.chars().rev(), before);
-        let end = around.end + utf16_units_within(tail.chars(), after);
+        let start = around
+            .start
+            .saturating_sub(utf16_units_within(head.chars().rev(), before))
+            .max(bounds.start);
+        let end = around
+            .end
+            .saturating_add(utf16_units_within(tail.chars(), after))
+            .min(bounds.end);
         self.replace_text_in_range(Some(start..end), text);
     }
 
@@ -2692,27 +2732,19 @@ impl PlatformInputHandler {
     /// with the byte offsets of the caret and of the selection anchor.
     pub fn surrounding_text(&mut self, limit: usize) -> Option<(String, usize, usize)> {
         let selection = self.selected_text_range(true)?;
-        let around = match self.marked_text_range() {
-            Some(marked) => marked,
-            None => selection.range.clone(),
-        };
-        let composing = self.marked_text_range().is_some();
-        let length = self.text_length_utf16()?;
-        let mut adjusted = None;
-        let selected = if composing {
+        let marked = self.marked_text_range();
+        let around = marked.as_ref().unwrap_or(&selection.range);
+        let bounds = self.surrounding_text_bounds(&selection.range, around, None)?;
+        let selected = if marked.is_some() {
             String::new()
         } else {
-            self.text_for_range(around.clone(), &mut adjusted)?
+            self.surrounding_text_slice(around.clone(), &bounds)?
         };
         let room = limit.checked_sub(selected.len())? / 2;
-        let head = self.text_for_range(
-            around.start.saturating_sub(room)..around.start,
-            &mut adjusted,
-        )?;
-        let tail = self.text_for_range(
-            around.end..around.end.saturating_add(room).min(length),
-            &mut adjusted,
-        )?;
+        let head =
+            self.surrounding_text_slice(around.start.saturating_sub(room)..around.start, &bounds)?;
+        let tail =
+            self.surrounding_text_slice(around.end..around.end.saturating_add(room), &bounds)?;
         let mut skip = head.len().saturating_sub(room);
         while !head.is_char_boundary(skip) {
             skip += 1;
@@ -2725,7 +2757,7 @@ impl PlatformInputHandler {
         let (start, end) = (head.len(), head.len() + selected.len());
         // Input methods take a C string. A space keeps the byte offsets valid.
         let text = [head, &selected, &tail[..keep]].concat().replace('\0', " ");
-        Some(if selection.reversed && !composing {
+        Some(if selection.reversed && marked.is_none() {
             (text, start, end)
         } else {
             (text, end, start)
@@ -3679,11 +3711,11 @@ pub enum CursorStyle {
     ResizeUpDown,
 
     /// A resize cursor directing up-left and down-right
-    /// corresponds to the CSS cursor value `nesw-resize`
+    /// corresponds to the CSS cursor value `nwse-resize`
     ResizeUpLeftDownRight,
 
     /// A resize cursor directing up-right and down-left
-    /// corresponds to the CSS cursor value `nwse-resize`
+    /// corresponds to the CSS cursor value `nesw-resize`
     ResizeUpRightDownLeft,
 
     /// A cursor indicating that the item/column can be resized horizontally.

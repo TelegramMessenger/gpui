@@ -769,25 +769,39 @@ impl DispatchTree {
         &mut self.nodes[active_node_id.0]
     }
 
+    /// Returns the node that tracks `target`. When one of the nodes tracking it is inside
+    /// another, this is the inner one, even if it belongs to a reused view and was
+    /// therefore registered before the node around it.
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
         self.focusable_node_ids
-            .get(&target)
-            .and_then(|nodes| nodes.last().copied())
+            .get(&target)?
+            .iter()
+            .copied()
+            .reduce(|current, node_id| {
+                if self.node_is_within(current, node_id) {
+                    current
+                } else {
+                    node_id
+                }
+            })
     }
 
     /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
     pub(crate) fn focus_is_within(&self, focus_id: FocusId, subtree_root: DispatchNodeId) -> bool {
-        let Some(nodes) = self.focusable_node_ids.get(&focus_id) else {
-            return false;
-        };
-        for &start in nodes {
-            let mut current = Some(start);
-            while let Some(node_id) = current {
-                if node_id == subtree_root {
-                    return true;
-                }
-                current = self.nodes.get(node_id.0).and_then(|node| node.parent);
+        self.focusable_node_ids.get(&focus_id).is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|&node_id| self.node_is_within(node_id, subtree_root))
+        })
+    }
+
+    fn node_is_within(&self, node_id: DispatchNodeId, subtree_root: DispatchNodeId) -> bool {
+        let mut current = Some(node_id);
+        while let Some(node_id) = current {
+            if node_id == subtree_root {
+                return true;
             }
+            current = self.nodes.get(node_id.0).and_then(|node| node.parent);
         }
         false
     }
@@ -1777,6 +1791,48 @@ mod tests {
                 context_stack: vec![terminal_context()],
             }]
         );
+    }
+
+    #[crate::test]
+    fn test_modifier_bindings_do_not_hide_the_release(cx: &mut TestAppContext) {
+        struct ModifierTrackingView {
+            focus_handle: FocusHandle,
+            shift_held: Rc<Cell<bool>>,
+        }
+
+        impl Render for ModifierTrackingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let shift_held = self.shift_held.clone();
+                crate::div()
+                    .key_context("Terminal")
+                    .track_focus(&self.focus_handle)
+                    .on_action(|_: &TestAction, _, _| {})
+                    .on_modifiers_changed(move |event, _, _| shift_held.set(event.modifiers.shift))
+            }
+        }
+
+        let shift_held = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view(|_, cx| ModifierTrackingView {
+            focus_handle: cx.focus_handle(),
+            shift_held: shift_held.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        for binding in ["shift", "shift shift"] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys([KeyBinding::new(binding, TestAction, Some("Terminal"))]);
+            });
+            cx.simulate_modifiers_change(Modifiers::shift());
+            assert!(shift_held.get());
+            cx.simulate_modifiers_change(Modifiers::none());
+            assert!(!shift_held.get(), "release hidden by {binding:?}");
+        }
     }
 
     #[crate::test]

@@ -7,13 +7,13 @@ use crate::{FocusHandle, FocusId};
 /// Represents a collection of focus handles using the tab-index APIs.
 ///
 /// Every focusable element is inserted on every frame, while the tab order is only needed
-/// when the user moves focus with tab. So insertion just appends the node, and the nodes
-/// are sorted in place the first time the order is needed after an insertion.
+/// when the user moves focus with tab. Record just the operations during paint and
+/// build the sorted paths on the first navigation after an insertion.
 #[derive(Debug, Default)]
 pub(super) struct TabStopMap {
-    current_path: TabStopPath,
     insertion_history: Vec<TabStopOperation>,
-    /// Index into `nodes` of each focus handle's most recent insertion.
+    /// Before sorting, counting uses only the set of seen IDs. After sorting, each ID
+    /// maps to the index of its most recent insertion in `nodes`.
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
     sorted: bool,
@@ -85,39 +85,21 @@ impl PartialOrd for TabStopNode {
 
 impl TabStopMap {
     pub(super) fn insert(&mut self, focus_handle: FocusHandle) {
-        let mut path = self.current_path.clone();
-        path.0
-            .push((focus_handle.tab_index, self.insertion_history.len()));
-        // Several elements can track one handle. Traversal must use the same
-        // last occurrence as the lookup that resumes from the focused handle.
-        if let Some(previous) = self.by_id.insert(focus_handle.id, self.nodes.len()) {
-            self.nodes[previous].tab_stop = false;
-        }
         self.sorted = false;
-        self.nodes.push(TabStopNode {
-            node_insertion_index: self.insertion_history.len(),
-            tab_stop: focus_handle.tab_stop,
-            path,
-        });
         self.insertion_history
             .push(TabStopOperation::Insert(focus_handle));
     }
 
     pub(super) fn begin_group(&mut self, tab_index: isize) {
-        self.current_path
-            .0
-            .push((tab_index, self.insertion_history.len()));
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
     }
 
     pub(super) fn end_group(&mut self) {
         self.insertion_history.push(TabStopOperation::GroupEnd);
-        self.current_path.0.pop();
     }
 
     pub(super) fn clear(&mut self) {
-        self.current_path.0.clear();
         self.insertion_history.clear();
         self.by_id.clear();
         self.nodes.clear();
@@ -153,11 +135,31 @@ impl TabStopMap {
         if self.sorted {
             return;
         }
+        self.nodes.clear();
+        let mut group = TabStopPath::default();
+        for (index, op) in self.insertion_history.iter().enumerate() {
+            match op {
+                TabStopOperation::Group(tab_index) => group.0.push((*tab_index, index)),
+                TabStopOperation::GroupEnd => {
+                    group.0.pop();
+                }
+                TabStopOperation::Insert(handle) => {
+                    let mut path = group.clone();
+                    path.0.push((handle.tab_index, index));
+                    self.nodes.push(TabStopNode {
+                        path,
+                        node_insertion_index: index,
+                        tab_stop: handle.tab_stop,
+                    });
+                }
+            }
+        }
         // Nodes never compare equal, since their insertion indices differ, so an unstable
         // sort gives the same order as a stable one without allocating a scratch buffer.
         self.nodes.sort_unstable();
         self.by_id.clear();
-        for (position, node) in self.nodes.iter().enumerate() {
+        for position in 0..self.nodes.len() {
+            let node = &self.nodes[position];
             let Some(focus_handle) = self
                 .insertion_history
                 .get(node.node_insertion_index)
@@ -166,8 +168,14 @@ impl TabStopMap {
                 continue;
             };
             let latest = self.by_id.entry(focus_handle.id).or_insert(position);
-            if self.nodes[*latest].node_insertion_index < node.node_insertion_index {
-                *latest = position;
+            if *latest != position {
+                let older = if self.nodes[*latest].node_insertion_index < node.node_insertion_index
+                {
+                    std::mem::replace(latest, position)
+                } else {
+                    position
+                };
+                self.nodes[older].tab_stop = false;
             }
         }
         self.sorted = true;
@@ -181,7 +189,20 @@ impl TabStopMap {
         }
     }
 
-    pub(super) fn tab_stop_count(&self) -> usize {
+    pub(super) fn tab_stop_count(&mut self) -> usize {
+        if !self.sorted {
+            self.by_id.clear();
+            let mut count = 0;
+            for (index, op) in self.insertion_history.iter().enumerate().rev() {
+                if let Some(handle) = op.focus_handle()
+                    && self.by_id.insert(handle.id, index).is_none()
+                    && handle.tab_stop
+                {
+                    count += 1;
+                }
+            }
+            return count;
+        }
         self.by_id
             .values()
             .filter(|index| self.nodes.get(**index).is_some_and(|node| node.tab_stop))
@@ -455,9 +476,16 @@ mod tests {
         assert_eq!(tab_index_map.next(None), Some(second.clone()));
 
         tab_index_map.insert(first.clone());
+        assert_eq!(tab_index_map.tab_stop_count(), 2);
         assert_eq!(tab_index_map.next(None), Some(first.clone()));
+        assert_eq!(tab_index_map.tab_stop_count(), 2);
         assert_eq!(tab_index_map.next(Some(&first.id)), Some(second.clone()));
-        assert_eq!(tab_index_map.prev(Some(&first.id)), Some(second));
+        assert_eq!(tab_index_map.prev(Some(&first.id)), Some(second.clone()));
+
+        tab_index_map.insert(first.tab_stop(false));
+        assert_eq!(tab_index_map.tab_stop_count(), 1);
+        assert_eq!(tab_index_map.next(None), Some(second));
+        assert_eq!(tab_index_map.tab_stop_count(), 1);
     }
 
     #[test]

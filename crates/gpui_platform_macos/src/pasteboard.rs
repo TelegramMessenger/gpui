@@ -137,7 +137,11 @@ impl Pasteboard {
 
         let text_bytes = self.data_for_type(&string_type)?;
 
-        let text = String::from_utf8_lossy(&text_bytes).to_string();
+        let text = if text_bytes.is_ascii() {
+            String::from_utf8(text_bytes).expect("ASCII is valid UTF-8")
+        } else {
+            String::from_utf8_lossy_owned(text_bytes)
+        };
         let metadata = self
             .data_for_type(&self.text_hash_type)
             .and_then(|hash_bytes| {

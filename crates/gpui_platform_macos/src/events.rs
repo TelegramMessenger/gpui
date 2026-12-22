@@ -439,54 +439,26 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
             // * Russian          7 | 7    | cmd-7 | cmd-&        (shift-7 is . but when cmd is down, should use cmd layout)
             // * German QWERTZ    ; | ö    | cmd-ö | cmd-Ö        (the shift special case only applies to a-z)
             //
-            let mut chars_ignoring_modifiers =
-                chars_for_modified_key(native_event.keyCode(), NO_MOD);
-            let mut chars_with_shift = chars_for_modified_key(native_event.keyCode(), SHIFT_MOD);
-            let always_use_cmd_layout = always_use_command_layout();
-
-            // Handle Dvorak+QWERTY / Russian / Armenian
-            if command || always_use_cmd_layout {
-                let chars_with_cmd = chars_for_modified_key(native_event.keyCode(), CMD_MOD);
-                let chars_with_both =
-                    chars_for_modified_key(native_event.keyCode(), CMD_MOD | SHIFT_MOD);
-
-                // We don't do this in the case that the shifted command key generates
-                // the same character as the unshifted command key (Norwegian, e.g.)
-                if chars_with_both != chars_with_cmd {
-                    chars_with_shift = chars_with_both;
-
-                // Handle edge-case where cmd-shift-s reports cmd-s instead of
-                // cmd-shift-s (Ukrainian, etc.)
-                } else if chars_with_cmd.to_ascii_uppercase() != chars_with_cmd {
-                    chars_with_shift = chars_with_cmd.to_ascii_uppercase();
-                }
-                chars_ignoring_modifiers = chars_with_cmd;
-            }
-
+            let code = native_event.keyCode();
+            let mut text_mods = NO_MOD;
             if !control && !command && !function {
-                let mut mods = NO_MOD;
                 if shift {
-                    mods |= SHIFT_MOD;
+                    text_mods |= SHIFT_MOD;
                 }
                 if alt {
-                    mods |= OPTION_MOD;
+                    text_mods |= OPTION_MOD;
                 }
-
-                key_char = Some(chars_for_modified_key(native_event.keyCode(), mods));
+                key_char = Some(chars_for_modified_key(code, text_mods));
             }
 
-            if shift
-                && chars_ignoring_modifiers
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase())
-            {
-                chars_ignoring_modifiers
-            } else if shift {
-                shift = false;
-                chars_with_shift
-            } else {
-                chars_ignoring_modifiers
-            }
+            layout_key(command || always_use_command_layout(), &mut shift, |mods| {
+                if mods == text_mods
+                    && let Some(text) = &key_char
+                {
+                    return text.clone();
+                }
+                chars_for_modified_key(code, mods)
+            })
         }
     };
 
@@ -501,6 +473,27 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
         key,
         key_char,
     }
+}
+
+fn layout_key(command_layout: bool, shift: &mut bool, chars: impl Fn(u32) -> String) -> String {
+    let key = chars(if command_layout { CMD_MOD } else { NO_MOD });
+    if !*shift || key.chars().all(|c| c.is_ascii_lowercase()) {
+        return key;
+    }
+
+    *shift = false;
+    if command_layout {
+        let shifted = chars(CMD_MOD | SHIFT_MOD);
+        if shifted != key {
+            return shifted;
+        }
+        // Some layouts report the same character with and without Shift under Command.
+        let upper = key.to_ascii_uppercase();
+        if upper != key {
+            return upper;
+        }
+    }
+    chars(SHIFT_MOD)
 }
 
 fn always_use_command_layout() -> bool {
@@ -584,6 +577,26 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
 mod tests {
     use super::*;
     use gpui::{KeyBinding, NoAction};
+
+    #[test]
+    fn command_shift_respects_the_layout() {
+        const CMD_SHIFT: u32 = CMD_MOD | SHIFT_MOD;
+        for (cmd, both, shifted, expected, keep_shift) in [
+            ("s", "s", "С", "s", true),
+            ("7", "7", "/", "/", false),
+            ("7", "&", ".", "&", false),
+            ("ö", "Ö", "Ö", "Ö", false),
+        ] {
+            let mut shift = true;
+            let key = layout_key(true, &mut shift, |mods| match mods {
+                CMD_MOD => cmd.into(),
+                SHIFT_MOD => shifted.into(),
+                CMD_SHIFT => both.into(),
+                _ => panic!("unexpected modifier mask {mods}"),
+            });
+            assert_eq!((key.as_str(), shift), (expected, keep_shift));
+        }
+    }
 
     #[test]
     fn menu_key_equivalents_for_enter_and_tab() {
