@@ -618,13 +618,21 @@ impl PathCurve {
             }
             // Horizontal curves are kept: upward rays cross them.
             let (p0, p1, sign) = downward(from, to);
-            let ctrl = point(
-                monotone.ctrl.x.clamp(p0.x.min(p1.x), p0.x.max(p1.x)),
-                monotone.ctrl.y.clamp(p0.y, p1.y),
-            );
+            let ctrl = point(monotone.ctrl.x, monotone.ctrl.y);
             curves.push(Self::new(p0, ctrl, p1, sign));
         });
     }
+}
+
+#[test]
+fn quadratic_stays_monotone_at_rounded_extremum() {
+    let mut curves = Vec::new();
+    PathCurve::push_monotone(&mut curves, point(0., 0.), point(4., 3.), point(8., 1.));
+
+    assert_eq!(curves.len(), 2);
+    let first = curves[0];
+    assert_eq!(first.p1, curves[1].p1);
+    assert_eq!(2. * first.a.y + first.b.y, 0.);
 }
 
 fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
