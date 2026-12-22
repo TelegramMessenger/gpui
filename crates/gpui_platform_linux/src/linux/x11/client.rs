@@ -709,16 +709,15 @@ impl X11Client {
                                 windows_to_refresh.insert(expose_event.window);
                             }
                             Event::KeyRelease(_) => {
+                                // Only the latest release can pair with the next press for auto-repeat.
+                                if let Some(release_event) = last_key_release.replace(event) {
+                                    events.push(release_event);
+                                }
                                 if let Some(last_keymap_change_event) =
                                     last_keymap_change_event.take()
                                 {
-                                    if let Some(last_key_release) = last_key_release.take() {
-                                        events.push(last_key_release);
-                                    }
                                     events.push(last_keymap_change_event);
                                 }
-
-                                last_key_release = Some(event);
                             }
                             Event::KeyPress(key_press) => {
                                 if let Some(last_keymap_change_event) =
