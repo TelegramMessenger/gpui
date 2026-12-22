@@ -230,7 +230,7 @@ impl TestWindow {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_should_close(&self) -> bool {
         let Some(mut handler) = self.0.lock().should_close_handler.take() else {
-            return false;
+            return true;
         };
         let should_close = handler();
         self.on_should_close(handler);
