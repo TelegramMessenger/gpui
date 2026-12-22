@@ -627,6 +627,9 @@ impl HitboxId {
     }
 
     fn hit_test(self, window: &Window) -> bool {
+        if window.pointer_left {
+            return false;
+        }
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -1320,6 +1323,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
+    pub(crate) pointer_left: bool,
     /// Buttons whose press this window has received and whose release it has not.
     pub(crate) pressed_buttons: FxHashSet<MouseButton>,
     modifiers: Modifiers,
@@ -2501,6 +2506,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pointer_left: false,
             pressed_buttons: FxHashSet::default(),
             modifiers,
             capslock,
@@ -6969,6 +6975,9 @@ impl Window {
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        if mem::take(&mut self.pointer_left) {
+            self.refresh();
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7004,6 +7013,12 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
+        }
+
+        // Runs after the listeners, which check whether they were hovered.
+        if event.is::<crate::MouseExitEvent>() {
+            self.pointer_left = true;
             self.refresh();
         }
 

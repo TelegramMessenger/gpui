@@ -3264,6 +3264,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.pointer_left
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3283,6 +3284,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.pointer_left
                         && element_state
                             .hover_state
                             .as_ref()
@@ -4595,6 +4597,66 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_ends_when_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
+        struct View {
+            painted_red: Rc<Cell<bool>>,
+            width: Rc<Cell<Pixels>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.painted_red.clone();
+                let width = self.width.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .hover(|style| style.w(px(30.)).text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| width.set(bounds.size.width),
+                            move |_, _, window, _| {
+                                painted_red.set(window.text_style().color == crate::red())
+                            },
+                        )
+                        .size_full(),
+                    )
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let width = Rc::new(Cell::new(px(0.)));
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            painted_red: painted_red.clone(),
+            width: width.clone(),
+            hover_transitions: hover_transitions.clone(),
+        });
+        let position = point(px(10.), px(10.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert!(painted_red.get());
+        assert_eq!(width.get(), px(30.));
+
+        cx.simulate_event(MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+        assert!(!painted_red.get());
+        assert_eq!(width.get(), px(20.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false, true]);
+        assert!(painted_red.get());
+        assert_eq!(width.get(), px(30.));
     }
 
     #[gpui::test]
