@@ -484,7 +484,7 @@ impl ListState {
             return None;
         }
         let scroll_top = state.scroll_top(&state.logical_scroll_top());
-        Some(scroll_top >= scroll_max)
+        Some(scroll_top >= scroll_max - px(1.))
     }
 
     /// Inform the list state that the items in `old_range` have been replaced
@@ -3598,6 +3598,38 @@ mod test {
         draw_list(&state, 200., row, cx);
         assert_eq!(state.max_offset_for_scrollbar().y, px(1800.));
         assert_eq!(state.is_scrolled_to_end(), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_scrolled_to_end_at_fractional_scale_factors(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for count in 6..40 {
+                let state = ListState::new(count, crate::ListAlignment::Top, px(0.)).measure_all();
+                let draw = |cx: &mut VisualTestContext| {
+                    draw_list(&state, 100., |_| div().h(px(21.)).w_full().into_any(), cx);
+                };
+                let message = format!("{count} rows at {scale_factor}x");
+
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(false), "{message}");
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(1.), px(1.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+                    ..Default::default()
+                });
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(true), "{message}");
+
+                state.scroll_by(px(-5.));
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(false), "{message}");
+                state.scroll_to_end();
+                draw(cx);
+                assert_eq!(state.is_scrolled_to_end(), Some(true), "{message}");
+            }
+        }
     }
 
     #[gpui::test]
