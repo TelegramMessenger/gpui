@@ -2685,22 +2685,26 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    let mut listeners = drop_listeners
+                        .iter()
+                        .filter(|(drop_state_type, _)| *drop_state_type == drag_state_type)
+                        .peekable();
+                    if listeners.peek().is_none() {
+                        return;
                     }
+                    cx.dispatch_drag_drop(|value, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (_, listener) in listeners {
+                            listener(value, window, cx);
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .expect("checked for an active drag of this type above");
                 }
             });
         }
@@ -4198,6 +4202,43 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn every_drop_listener_of_the_dragged_type_receives_the_drop(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<(&'static str, u32)>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let drops = self.0.clone();
+                    move |value: &u32, _: &mut Window, _: &mut App| {
+                        drops.borrow_mut().push((name, *value))
+                    }
+                };
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                    .on_drop(record("first"))
+                    .on_drop(record("second"))
+            }
+        }
+
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let drops = drops.clone();
+            |_, _| View(drops)
+        });
+        let target = point(px(30.), px(30.));
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(*drops.borrow(), [("first", 7), ("second", 7)]);
     }
 
     struct GroupHoverTestView {
