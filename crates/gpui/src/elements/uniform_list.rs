@@ -438,7 +438,7 @@ impl Element for UniformList {
             ),
             self.item_count,
             padding.top,
-            padded_bounds.size.height,
+            padded_bounds.size.height + padding.bottom,
             y_flipped,
         );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
@@ -854,7 +854,32 @@ mod test {
         assert_eq!(base.logical_scroll_top(), (1, px(-16.)));
         assert_eq!(base.logical_scroll_bottom(), (6, px(4.)));
         base.set_offset(point(px(0.), px(-36.)));
-        assert_eq!(base.logical_scroll_bottom(), (5, px(-6.)));
+        assert_eq!(base.logical_scroll_bottom(), (6, px(14.)));
+    }
+
+    #[gpui::test]
+    fn rows_are_rendered_behind_both_paddings(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let base = handle.0.borrow().base_handle.clone();
+        // The 20px paddings leave room for three rows, and show one more on each side.
+        for (offset, visible) in [(0., 0..4), (-20., 0..5), (-100., 4..9)] {
+            base.set_offset(point(px(0.), px(offset)));
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestList {
+                    handle: handle.clone(),
+                    count: 100,
+                    row: px(20.),
+                    padding: px(20.),
+                    flipped: false,
+                    rows: rows.clone(),
+                })
+                .into_any_element()
+            });
+            let rows: Vec<_> = rows.take().into_iter().map(|(index, _)| index).collect();
+            assert_eq!(rows, visible.collect::<Vec<_>>());
+        }
     }
 
     #[gpui::test]
