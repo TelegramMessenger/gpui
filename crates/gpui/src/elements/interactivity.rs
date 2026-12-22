@@ -2873,6 +2873,7 @@ impl Interactivity {
                             if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
                                 mouse_down.button == MouseButton::Left
                                     && event.button != MouseButton::Left
+                                    && window.pressed_buttons.contains(&event.button)
                             }) {
                                 return;
                             }
@@ -4196,6 +4197,36 @@ mod tests {
         }
         cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
         assert_eq!(clicks.get(), 1);
+    }
+
+    // macOS reports a release as the right button when Control is down, whatever was pressed.
+    #[gpui::test]
+    fn release_reported_as_an_unpressed_button_completes_the_click(cx: &mut TestAppContext) {
+        struct Button(Rc<Cell<usize>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let inside = point(px(10.), px(10.));
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+
+        // A Control-click released after Control leaves a right press without a right release.
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(clicks.get(), 2);
     }
 
     #[gpui::test]

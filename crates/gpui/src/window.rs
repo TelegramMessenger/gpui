@@ -1315,6 +1315,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// Buttons whose press this window has received and whose release it has not.
+    pub(crate) pressed_buttons: FxHashSet<MouseButton>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2487,6 +2489,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pressed_buttons: FxHashSet::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -6596,6 +6599,7 @@ impl Window {
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
+                self.pressed_buttons.insert(mouse_down.button);
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
@@ -6715,6 +6719,13 @@ impl Window {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
+        }
+        // A release of a button that was never pressed is a held button's release under another
+        // name, so no press can still be held afterwards.
+        if let PlatformInput::MouseUp(mouse_up) = &event
+            && !self.pressed_buttons.remove(&mouse_up.button)
+        {
+            self.pressed_buttons.clear();
         }
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
