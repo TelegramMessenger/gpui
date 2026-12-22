@@ -9,7 +9,7 @@ use gpui::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::keystroke_modifiers;
+use crate::event_translation::{is_modifier_only_key, keystroke_modifiers};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -1324,13 +1324,6 @@ pub(crate) fn platform_info(browser_window: &web_sys::Window) -> gpui::PlatformI
         os,
         target: gpui::PlatformTarget::Web,
     }
-}
-
-fn is_modifier_only_key(key: &str) -> bool {
-    matches!(
-        key,
-        "control" | "alt" | "shift" | "platform" | "capslock" | "compose" | "process"
-    )
 }
 
 /// Whether a keystroke with these modifiers produces text to insert.

@@ -37,6 +37,14 @@ pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifi
     modifiers
 }
 
+/// Whether the key name of a keyboard event is not a keystroke by itself.
+pub(crate) fn is_modifier_only_key(key: &str) -> bool {
+    matches!(
+        key,
+        "control" | "alt" | "altgraph" | "shift" | "platform" | "capslock" | "compose" | "process"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +77,16 @@ mod tests {
             keystroke_modifiers("!", control_shift),
             Modifiers::control()
         );
+    }
+
+    #[test]
+    fn modifier_keys_are_not_keystrokes() {
+        // DOM key names, lowercased as `dom_key_to_gpui_key` does.
+        for key in ["Control", "Alt", "Shift", "CapsLock", "AltGraph"] {
+            assert!(is_modifier_only_key(&key.to_lowercase()), "{key}");
+        }
+        for key in ["a", "enter", "@"] {
+            assert!(!is_modifier_only_key(key), "{key}");
+        }
     }
 }
