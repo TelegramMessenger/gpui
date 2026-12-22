@@ -2011,7 +2011,13 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::Customs(range) => {
-                        custom::draw(&scene.customs[range], &mut pass, size, minimum_depth);
+                        custom::draw(
+                            &scene.customs[range],
+                            &mut pass,
+                            size,
+                            minimum_depth,
+                            scissor,
+                        );
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                         if let Some((x, y, w, h)) = scissor {
                             pass.set_scissor_rect(x, y, w, h);
@@ -4324,6 +4330,66 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_partial_redraw_clips_custom_passes_to_the_damage() -> anyhow::Result<()> {
+        // One triangle that covers the whole viewport.
+        const SHADER: &str = "
+            @group(0) @binding(0) var<uniform> color: vec4<f32>;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return color;
+            }
+        ";
+
+        let viewport = device_size(64, 64);
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = gpui::Bounds {
+            origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+            size: gpui::size(gpui::ScaledPixels(64.), gpui::ScaledPixels(64.)),
+        };
+        let content_mask = gpui::ContentMask { bounds };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask,
+            background: gpui::white().into(),
+            ..Default::default()
+        });
+        // Half transparent black darkens a pixel again each time it is blended over it.
+        renderer.paint_custom(
+            &mut scene,
+            gpui::CustomPass {
+                bounds,
+                content_mask,
+                source: SHADER,
+                vertex: "vertex",
+                fragment: "fragment",
+                uniforms: &[0., 0., 0., 0.5],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        scene.finish();
+
+        let full = renderer.render_scene_to_image(&scene, viewport)?;
+        let damage = gpui::Bounds {
+            origin: gpui::point(DevicePixels(8), DevicePixels(8)),
+            size: gpui::size(DevicePixels(16), DevicePixels(16)),
+        };
+        renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
+        assert_eq!(renderer.read_image()?, full);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]

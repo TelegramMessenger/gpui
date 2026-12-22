@@ -217,6 +217,7 @@ pub(super) fn draw(
     pass: &mut wgpu::RenderPass<'_>,
     size: Size<DevicePixels>,
     depth: f32,
+    damage: Option<(u32, u32, u32, u32)>,
 ) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
     for item in batch {
@@ -225,6 +226,18 @@ pub(super) fn draw(
         };
         let Some([x, y, w, h]) = item.scissor(width, height) else {
             continue;
+        };
+        let (x, y, w, h) = if let Some((damage_x, damage_y, damage_width, damage_height)) = damage {
+            let left = x.max(damage_x);
+            let top = y.max(damage_y);
+            let right = (x + w).min(damage_x + damage_width);
+            let bottom = (y + h).min(damage_y + damage_height);
+            if left >= right || top >= bottom {
+                continue;
+            }
+            (left, top, right - left, bottom - top)
+        } else {
+            (x, y, w, h)
         };
         let b = item.bounds;
         pass.set_scissor_rect(x, y, w, h);
