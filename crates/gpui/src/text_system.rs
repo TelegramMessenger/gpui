@@ -948,14 +948,10 @@ impl WindowTextSystem {
             && !text.is_empty()
             && !text.contains('\n')
         {
-            let font_run = FontRun {
-                len: run.len,
-                font_id: self.resolve_font(&run.font),
-            };
             let layout = self.line_layout_cache.layout_wrapped_line(
                 &text,
                 font_size,
-                &[font_run],
+                &[self.font_run(run)],
                 wrap_width,
                 line_clamp,
             );
@@ -1077,12 +1073,27 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        if let [run] = runs {
+            return self.line_layout_cache.layout_line(
+                text,
+                font_size,
+                &[self.font_run(run)],
+                force_width,
+            );
+        }
         let font_runs = self.font_runs(runs);
         let layout = self
             .line_layout_cache
             .layout_line(text, font_size, &font_runs, force_width);
         self.font_runs_buffer.set(font_runs);
         layout
+    }
+
+    fn font_run(&self, run: &TextRun) -> FontRun {
+        FontRun {
+            len: run.len,
+            font_id: self.resolve_font(&run.font),
+        }
     }
 
     fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
@@ -1708,6 +1719,31 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(system.get_font_for_id(id), Some(direct));
         system.add_fonts(Vec::new()).unwrap();
         assert_eq!(system.get_font_for_id(id), None);
+    }
+
+    #[test]
+    fn single_run_layout_skips_scratch_storage_and_shares_the_merged_cache_entry() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let text = "café";
+        let run = TextRun {
+            len: text.len(),
+            font: font("Test Mono"),
+            ..Default::default()
+        };
+        let width = Some(px(9.));
+        let line = system.layout_line(text, px(14.), std::slice::from_ref(&run), width);
+        assert_eq!(system.font_runs_buffer.take().capacity(), 0);
+
+        let split = [
+            TextRun {
+                len: 3,
+                ..run.clone()
+            },
+            TextRun { len: 2, ..run },
+        ];
+        let merged = system.layout_line(text, px(14.), &split, width);
+        assert!(Arc::ptr_eq(&line, &merged));
     }
 
     #[test]
