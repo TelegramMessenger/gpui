@@ -5,7 +5,15 @@ use calloop::{
 };
 use gpui_util::ResultExt;
 
-use std::{mem::MaybeUninit, thread, time::Duration};
+use std::{
+    mem::MaybeUninit,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use gpui::{
     PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RunnableVariant,
@@ -175,49 +183,64 @@ fn set_high_thread_priority() {
     }
 }
 
+struct PingOnDrop(calloop::ping::Ping);
+
+impl Drop for PingOnDrop {
+    fn drop(&mut self) {
+        self.0.ping();
+    }
+}
+
 pub(crate) struct PriorityQueueCalloopSender<T> {
     sender: PriorityQueueSender<T>,
-    ping: calloop::ping::Ping,
+    wake_posted: Arc<AtomicBool>,
+    // Dropped after `sender` so the receiver observes disconnection after the final ping.
+    ping: PingOnDrop,
 }
 
 impl<T> PriorityQueueCalloopSender<T> {
-    fn new(tx: PriorityQueueSender<T>, ping: calloop::ping::Ping) -> Self {
-        Self { sender: tx, ping }
+    fn new(
+        tx: PriorityQueueSender<T>,
+        wake_posted: Arc<AtomicBool>,
+        ping: calloop::ping::Ping,
+    ) -> Self {
+        Self {
+            sender: tx,
+            wake_posted,
+            ping: PingOnDrop(ping),
+        }
     }
 
     fn send(&self, priority: Priority, item: T) -> Result<(), gpui::queue::SendError<T>> {
         let res = self.sender.send(priority, item);
-        if res.is_ok() {
-            self.ping.ping();
+        if res.is_ok()
+            && !self.wake_posted.load(Ordering::Acquire)
+            && !self.wake_posted.swap(true, Ordering::AcqRel)
+        {
+            self.ping.0.ping();
         }
         res
     }
 }
 
-impl<T> Drop for PriorityQueueCalloopSender<T> {
-    fn drop(&mut self) {
-        self.ping.ping();
-    }
-}
-
 pub(crate) struct PriorityQueueCalloopReceiver<T> {
     receiver: PriorityQueueReceiver<T>,
+    wake_posted: Arc<AtomicBool>,
     source: calloop::ping::PingSource,
-    ping: calloop::ping::Ping,
 }
 
 impl<T> PriorityQueueCalloopReceiver<T> {
     pub(crate) fn new() -> (PriorityQueueCalloopSender<T>, Self) {
         let (ping, source) = calloop::ping::make_ping().expect("Failed to create a Ping.");
-
         let (tx, rx) = PriorityQueueReceiver::new();
+        let wake_posted = Arc::new(AtomicBool::new(false));
 
         (
-            PriorityQueueCalloopSender::new(tx, ping.clone()),
+            PriorityQueueCalloopSender::new(tx, Arc::clone(&wake_posted), ping),
             Self {
                 receiver: rx,
+                wake_posted,
                 source,
-                ping,
             },
         )
     }
@@ -255,45 +278,50 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        let mut clear_readiness = false;
         let mut disconnected = false;
 
         let action = self
             .source
             .process_events(readiness, token, |(), &mut ()| {
-                let mut is_empty = true;
-
-                let receiver = self.receiver.clone();
-                for runnable in receiver.try_iter() {
-                    match runnable {
-                        Ok(r) => {
-                            callback(Event::Msg(r), &mut ());
-                            is_empty = false;
-                        }
-                        Err(_) => {
-                            disconnected = true;
+                loop {
+                    loop {
+                        match self.receiver.try_pop() {
+                            Ok(Some(runnable)) => callback(Event::Msg(runnable), &mut ()),
+                            Ok(None) => break,
+                            Err(_) => {
+                                disconnected = true;
+                                break;
+                            }
                         }
                     }
-                }
 
-                if disconnected {
-                    callback(Event::Closed, &mut ());
-                }
+                    if disconnected {
+                        callback(Event::Closed, &mut ());
+                        break;
+                    }
 
-                if is_empty {
-                    clear_readiness = true;
+                    self.wake_posted.store(false, Ordering::Release);
+
+                    match self.receiver.try_pop() {
+                        Ok(Some(runnable)) => {
+                            self.wake_posted.store(true, Ordering::Release);
+                            callback(Event::Msg(runnable), &mut ());
+                        }
+                        Ok(None) => break,
+                        Err(_) => {
+                            disconnected = true;
+                            callback(Event::Closed, &mut ());
+                            break;
+                        }
+                    }
                 }
             })
             .map_err(ChannelError)?;
 
         if disconnected {
             Ok(PostAction::Remove)
-        } else if clear_readiness {
-            Ok(action)
         } else {
-            // Re-notify the ping source so we can try again.
-            self.ping.ping();
-            Ok(PostAction::Continue)
+            Ok(action)
         }
     }
 
@@ -321,6 +349,52 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::atomic::AtomicUsize, time::Instant};
+
+    struct CountingSource<S> {
+        inner: S,
+        process_calls: Arc<AtomicUsize>,
+    }
+
+    impl<S: calloop::EventSource> calloop::EventSource for CountingSource<S> {
+        type Event = S::Event;
+        type Metadata = S::Metadata;
+        type Ret = S::Ret;
+        type Error = S::Error;
+
+        fn process_events<F>(
+            &mut self,
+            readiness: calloop::Readiness,
+            token: calloop::Token,
+            callback: F,
+        ) -> Result<PostAction, Self::Error>
+        where
+            F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
+        {
+            self.process_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.process_events(readiness, token, callback)
+        }
+
+        fn register(
+            &mut self,
+            poll: &mut calloop::Poll,
+            token_factory: &mut calloop::TokenFactory,
+        ) -> calloop::Result<()> {
+            self.inner.register(poll, token_factory)
+        }
+
+        fn reregister(
+            &mut self,
+            poll: &mut calloop::Poll,
+            token_factory: &mut calloop::TokenFactory,
+        ) -> calloop::Result<()> {
+            self.inner.reregister(poll, token_factory)
+        }
+
+        fn unregister(&mut self, poll: &mut calloop::Poll) -> calloop::Result<()> {
+            self.inner.unregister(poll)
+        }
+    }
 
     #[test]
     fn calloop_works() {
@@ -376,5 +450,180 @@ mod tests {
 
         assert!(data.got_msg);
         assert!(data.got_closed);
+    }
+
+    #[test]
+    fn calloop_drains_burst_with_per_priority_fifo_and_no_spurious_rewake() {
+        let mut event_loop = calloop::EventLoop::try_new().unwrap();
+        let (tx, rx) = PriorityQueueCalloopReceiver::<(usize, usize)>::new();
+        let process_calls = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: rx,
+            process_calls: Arc::clone(&process_calls),
+        };
+
+        struct State {
+            per_priority: [Vec<usize>; 3],
+            total: usize,
+            closed: bool,
+        }
+
+        event_loop
+            .handle()
+            .insert_source(source, |evt, &mut (), state: &mut State| match evt {
+                Event::Msg((bucket, seq)) => {
+                    state.per_priority[bucket].push(seq);
+                    state.total += 1;
+                }
+                Event::Closed => state.closed = true,
+            })
+            .unwrap();
+
+        let mut state = State {
+            per_priority: [Vec::new(), Vec::new(), Vec::new()],
+            total: 0,
+            closed: false,
+        };
+        let mut next_seq = [0usize; 3];
+        for i in 0..64 {
+            let (bucket, priority) = match i % 3 {
+                0 => (0, Priority::High),
+                1 => (1, Priority::Medium),
+                _ => (2, Priority::Low),
+            };
+            let seq = next_seq[bucket];
+            next_seq[bucket] += 1;
+            tx.send(priority, (bucket, seq)).unwrap();
+        }
+
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(state.total, 64);
+        assert!(!state.closed);
+        assert_eq!(process_calls.load(Ordering::Relaxed), 1);
+
+        // A follow-up dispatch with no new sends must not wake the source again.
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), 1);
+
+        // Sending again after idle arms a fresh wake and preserves per-priority FIFO.
+        for (bucket, priority) in [
+            (0, Priority::High),
+            (1, Priority::Medium),
+            (2, Priority::Low),
+        ] {
+            let seq = next_seq[bucket];
+            next_seq[bucket] += 1;
+            tx.send(priority, (bucket, seq)).unwrap();
+        }
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(state.total, 67);
+        assert_eq!(process_calls.load(Ordering::Relaxed), 2);
+
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert_eq!(process_calls.load(Ordering::Relaxed), 2);
+
+        for bucket in 0..3 {
+            let expected: Vec<usize> = (0..next_seq[bucket]).collect();
+            assert_eq!(state.per_priority[bucket], expected);
+        }
+
+        drop(tx);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .unwrap();
+        assert!(state.closed);
+    }
+
+    #[test]
+    fn calloop_delivers_concurrent_sends_without_lost_wakeups() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 500;
+        const TOTAL: usize = THREADS * PER_THREAD;
+
+        let mut event_loop = calloop::EventLoop::try_new().unwrap();
+        let (tx, rx) = PriorityQueueCalloopReceiver::<(usize, usize, usize, usize)>::new();
+        let tx = Arc::new(tx);
+
+        struct State {
+            count: usize,
+            sum: usize,
+            next_seq: [[usize; 3]; THREADS],
+            closed: bool,
+        }
+
+        let mut state = State {
+            count: 0,
+            sum: 0,
+            next_seq: [[0; 3]; THREADS],
+            closed: false,
+        };
+        event_loop
+            .handle()
+            .insert_source(rx, |evt, &mut (), state: &mut State| match evt {
+                Event::Msg((tid, bucket, seq, val)) => {
+                    assert_eq!(seq, state.next_seq[tid][bucket]);
+                    state.next_seq[tid][bucket] += 1;
+                    state.count += 1;
+                    state.sum += val;
+                }
+                Event::Closed => state.closed = true,
+            })
+            .unwrap();
+
+        let workers = (0..THREADS)
+            .map(|tid| {
+                let tx = Arc::clone(&tx);
+                thread::spawn(move || {
+                    let mut next_seq = [0usize; 3];
+                    for i in 0..PER_THREAD {
+                        let val = tid * PER_THREAD + i;
+                        let (bucket, priority) = match i % 3 {
+                            0 => (0, Priority::High),
+                            1 => (1, Priority::Medium),
+                            _ => (2, Priority::Low),
+                        };
+                        let seq = next_seq[bucket];
+                        next_seq[bucket] += 1;
+                        tx.send(priority, (tid, bucket, seq, val)).unwrap();
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        // Keep `tx` alive until all messages arrive so `Drop::drop` cannot mask a lost wakeup.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.count < TOTAL && Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            event_loop
+                .dispatch(Some(remaining.min(Duration::from_secs(2))), &mut state)
+                .unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        assert_eq!(
+            state.count, TOTAL,
+            "all messages must be delivered before sender drop"
+        );
+        assert_eq!(state.sum, TOTAL * (TOTAL - 1) / 2);
+        assert!(!state.closed);
+
+        drop(tx);
+        event_loop
+            .dispatch(Some(Duration::from_millis(100)), &mut state)
+            .unwrap();
+        assert!(
+            state.closed,
+            "receiver must observe closure after all senders drop"
+        );
     }
 }
