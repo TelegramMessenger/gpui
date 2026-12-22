@@ -62,35 +62,20 @@ impl KeyContext {
     /// - separated by whitespace, such as `StatusBar mode = visible`
     pub fn parse(source: &str) -> Result<Self> {
         let mut context = Self::default();
-        let source = skip_whitespace(source);
-        Self::parse_expr(source, &mut context)?;
+        let mut source = skip_whitespace(source);
+        while !source.is_empty() {
+            let (key, rest) = take_identifier(source, is_identifier_char);
+            if let Some(suffix) = rest.strip_prefix('=') {
+                let (value, rest) = take_identifier(skip_whitespace(suffix), is_identifier_char);
+                context.set(key, value);
+                source = rest;
+            } else {
+                anyhow::ensure!(!key.is_empty(), "unexpected character in {rest:?}");
+                context.add(key);
+                source = rest;
+            }
+        }
         Ok(context)
-    }
-
-    fn parse_expr(mut source: &str, context: &mut Self) -> Result<()> {
-        if source.is_empty() {
-            return Ok(());
-        }
-
-        let key = source
-            .chars()
-            .take_while(|c| is_identifier_char(*c))
-            .collect::<String>();
-        source = skip_whitespace(&source[key.len()..]);
-        if let Some(suffix) = source.strip_prefix('=') {
-            source = skip_whitespace(suffix);
-            let value = source
-                .chars()
-                .take_while(|c| is_identifier_char(*c))
-                .collect::<String>();
-            source = skip_whitespace(&source[value.len()..]);
-            context.set(key, value);
-        } else {
-            anyhow::ensure!(!key.is_empty(), "unexpected character in {source:?}");
-            context.add(key);
-        }
-
-        Self::parse_expr(source, context)
     }
 
     /// Check if this context is empty.
@@ -405,23 +390,13 @@ impl KeyBindingContextPredicate {
                 Ok((KeyBindingContextPredicate::Not(Box::new(predicate)), source))
             }
             _ if is_identifier_char(next) => {
-                let len = source
-                    .find(|c: char| !is_identifier_char(c) && !is_vim_operator_char(c))
-                    .unwrap_or(source.len());
-                let (identifier, rest) = source.split_at(len);
-                source = skip_whitespace(rest);
-                Ok((
-                    KeyBindingContextPredicate::Identifier(identifier.to_string().into()),
-                    source,
-                ))
+                let (identifier, rest) =
+                    take_identifier(source, |c| is_identifier_char(c) || is_vim_operator_char(c));
+                Ok((Self::Identifier(identifier.into()), rest))
             }
             _ if is_vim_operator_char(next) => {
                 let (operator, rest) = source.split_at(1);
-                source = skip_whitespace(rest);
-                Ok((
-                    KeyBindingContextPredicate::Identifier(operator.to_string().into()),
-                    source,
-                ))
+                Ok((Self::Identifier(operator.into()), skip_whitespace(rest)))
             }
             _ => anyhow::bail!("unexpected character '{next:?}'"),
         }
@@ -508,6 +483,12 @@ const PRECEDENCE_AND: u32 = 3;
 const PRECEDENCE_EQ: u32 = 4;
 const PRECEDENCE_NOT: u32 = 5;
 
+fn take_identifier(source: &str, is_valid: impl Fn(char) -> bool) -> (&str, &str) {
+    let len = source.find(|c| !is_valid(c)).unwrap_or(source.len());
+    let (identifier, rest) = source.split_at(len);
+    (identifier, skip_whitespace(rest))
+}
+
 fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '-'
 }
@@ -558,6 +539,13 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn test_unicode_context_identifiers() {
+        let context = KeyContext::parse("窗口\u{2003}режим = полный режим=другой").unwrap();
+        let predicate = KeyBindingContextPredicate::parse("窗口 && режим == полный").unwrap();
+        assert!(predicate.eval(&[context]));
     }
 
     #[test]

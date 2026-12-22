@@ -102,9 +102,11 @@ pub(crate) struct DispatchNode {
     parent: Option<DispatchNodeId>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
+    /// A shorter binding can consume several pending keys in one replay.
+    pub(crate) keystroke_count: usize,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
 }
 
@@ -702,6 +704,7 @@ impl DispatchTree {
             if !bindings.is_empty() {
                 to_replay.push(Replay {
                     keystroke: input.drain(0..=last).next_back().unwrap(),
+                    keystroke_count: last + 1,
                     bindings,
                 });
                 break;
@@ -710,7 +713,8 @@ impl DispatchTree {
         if to_replay.is_empty() {
             to_replay.push(Replay {
                 keystroke: input.remove(0),
-                ..Default::default()
+                keystroke_count: 1,
+                bindings: SmallVec::new(),
             });
         }
         (input, to_replay)
@@ -769,25 +773,39 @@ impl DispatchTree {
         &mut self.nodes[active_node_id.0]
     }
 
+    /// Returns the node that tracks `target`. When one of the nodes tracking it is inside
+    /// another, this is the inner one, even if it belongs to a reused view and was
+    /// therefore registered before the node around it.
     pub(crate) fn focusable_node_id(&self, target: FocusId) -> Option<DispatchNodeId> {
         self.focusable_node_ids
-            .get(&target)
-            .and_then(|nodes| nodes.last().copied())
+            .get(&target)?
+            .iter()
+            .copied()
+            .reduce(|current, node_id| {
+                if self.node_is_within(current, node_id) {
+                    current
+                } else {
+                    node_id
+                }
+            })
     }
 
     /// Returns whether `focus_id` belongs to `subtree_root` or any of its descendants.
     pub(crate) fn focus_is_within(&self, focus_id: FocusId, subtree_root: DispatchNodeId) -> bool {
-        let Some(nodes) = self.focusable_node_ids.get(&focus_id) else {
-            return false;
-        };
-        for &start in nodes {
-            let mut current = Some(start);
-            while let Some(node_id) = current {
-                if node_id == subtree_root {
-                    return true;
-                }
-                current = self.nodes.get(node_id.0).and_then(|node| node.parent);
+        self.focusable_node_ids.get(&focus_id).is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|&node_id| self.node_is_within(node_id, subtree_root))
+        })
+    }
+
+    fn node_is_within(&self, node_id: DispatchNodeId, subtree_root: DispatchNodeId) -> bool {
+        let mut current = Some(node_id);
+        while let Some(node_id) = current {
+            if node_id == subtree_root {
+                return true;
             }
+            current = self.nodes.get(node_id.0).and_then(|node| node.parent);
         }
         false
     }
@@ -1780,6 +1798,48 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_modifier_bindings_do_not_hide_the_release(cx: &mut TestAppContext) {
+        struct ModifierTrackingView {
+            focus_handle: FocusHandle,
+            shift_held: Rc<Cell<bool>>,
+        }
+
+        impl Render for ModifierTrackingView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let shift_held = self.shift_held.clone();
+                crate::div()
+                    .key_context("Terminal")
+                    .track_focus(&self.focus_handle)
+                    .on_action(|_: &TestAction, _, _| {})
+                    .on_modifiers_changed(move |event, _, _| shift_held.set(event.modifiers.shift))
+            }
+        }
+
+        let shift_held = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view(|_, cx| ModifierTrackingView {
+            focus_handle: cx.focus_handle(),
+            shift_held: shift_held.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        for binding in ["shift", "shift shift"] {
+            cx.update(|_, cx| {
+                cx.clear_key_bindings();
+                cx.bind_keys([KeyBinding::new(binding, TestAction, Some("Terminal"))]);
+            });
+            cx.simulate_modifiers_change(Modifiers::shift());
+            assert!(shift_held.get());
+            cx.simulate_modifiers_change(Modifiers::none());
+            assert!(!shift_held.get(), "release hidden by {binding:?}");
+        }
+    }
+
+    #[crate::test]
     fn test_pending_modifier_observed_when_binding_resolves(cx: &mut TestAppContext) {
         let (cx, action_count, secondary_action_count) = setup_pending_input_test(
             cx,
@@ -1820,6 +1880,55 @@ mod tests {
                 context_stack: vec![terminal_context()],
             }]
         );
+    }
+
+    #[crate::test]
+    fn a_replayed_key_preserves_its_repeat_flag(cx: &mut TestAppContext) {
+        struct View {
+            focus: FocusHandle,
+            presses: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let presses = self.presses.clone();
+                crate::div()
+                    .track_focus(&self.focus)
+                    .on_key_down(move |event, _, _| {
+                        if event.keystroke.key == "space" {
+                            presses.borrow_mut().push(event.is_held);
+                        }
+                    })
+            }
+        }
+
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("space x", TestAction, None)]));
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            View {
+                focus,
+                presses: presses.clone(),
+            }
+        });
+        cx.run_until_parked();
+        for is_held in [false, true] {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("space").expect("valid key"),
+                        is_held,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        assert_eq!(*presses.borrow(), [false]);
+        cx.simulate_keystrokes("f2");
+        assert_eq!(*presses.borrow(), [false, true]);
     }
 
     #[crate::test]
@@ -2149,6 +2258,79 @@ mod tests {
                 );
             });
         }
+    }
+
+    fn setup_altgr_chord_test(
+        cx: &mut TestAppContext,
+    ) -> (Entity<PendingTextInputTestView>, &mut VisualTestContext) {
+        let (test, cx) = setup_altgr_test(cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-alt-a x",
+                TestAction,
+                Some("Terminal"),
+            )]);
+        });
+        (test, cx)
+    }
+
+    #[crate::test]
+    fn test_altgr_replay_after_chord_timeout(cx: &mut TestAppContext) {
+        let (test, cx) = setup_altgr_chord_test(cx);
+        for (prefer_character_input, accepts_text, text, actions) in [
+            (true, true, "ą", 0),
+            (false, true, "", 1),
+            (true, false, "", 1),
+        ] {
+            test.update(cx, |test, _| {
+                test.accepts_text_input.set(accepts_text);
+                test.action_count.set(0);
+                test.text.borrow_mut().clear();
+            });
+            assert!(!dispatch_altgr_key_down(cx, prefer_character_input).propagate);
+            cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+            test.read_with(cx, |test, _| {
+                assert_eq!(test.text.borrow().as_str(), text);
+                assert_eq!(test.action_count.get(), actions);
+            });
+        }
+    }
+
+    #[crate::test]
+    fn test_altgr_replay_after_chord_mismatch(cx: &mut TestAppContext) {
+        let (test, cx) = setup_altgr_chord_test(cx);
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("b");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąb");
+            assert_eq!(test.action_count.get(), 0);
+        });
+
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("x");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąb");
+            assert_eq!(test.action_count.get(), 1);
+        });
+
+        // One replay consumes both function keys. The remaining AltGr key
+        // keeps its own preference even when it starts a new pending chord.
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new("f1 f2", TestAction, Some("Terminal")),
+                KeyBinding::new("f1 f2 f3", TestAction, Some("Terminal")),
+            ]);
+        });
+        cx.simulate_keystrokes("f1 f2");
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("b");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąbąb");
+            assert_eq!(test.action_count.get(), 2);
+        });
     }
 
     #[crate::test]

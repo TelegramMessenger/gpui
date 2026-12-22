@@ -555,6 +555,7 @@ mod tests {
             text: "aé😀日b".into(),
             selection: 4..4,
             marked: None,
+            editable: None,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.platform().expect_window(window.into());
@@ -604,6 +605,7 @@ mod tests {
             text: "\0a\0b\0".into(),
             selection: 2..3,
             marked: None,
+            editable: None,
         });
         let view = window.root(cx).unwrap();
         let mut test_window = cx.platform().expect_window(window.into());
@@ -619,11 +621,65 @@ mod tests {
         assert_eq!(handler.surrounding_text(4000), Some((" a b ".into(), 3, 2)));
     }
 
+    fn bounded_text_input(
+        cx: &mut TestAppContext,
+    ) -> (Entity<TextTestView>, crate::PlatformInputHandler) {
+        use crate::PlatformWindow as _;
+        let window = cx.add_window(|_, cx| TextTestView {
+            focus_handle: cx.focus_handle(),
+            text: "Lé😀日R".into(),
+            selection: 4..4,
+            marked: None,
+            editable: Some(1..5),
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.platform().expect_window(window.into());
+        cx.update_window(window.into(), |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        (view, test_window.take_input_handler().unwrap())
+    }
+
+    #[gpui::test]
+    fn surrounding_text_respects_the_editable_range(cx: &mut TestAppContext) {
+        let (view, mut handler) = bounded_text_input(cx);
+        assert_eq!(handler.surrounding_text(4000), Some(("é😀日".into(), 6, 6)));
+        assert_eq!(handler.surrounding_text(8), Some(("😀日".into(), 4, 4)));
+        view.update(cx, |view, _| view.marked = Some(2..4));
+        assert_eq!(handler.surrounding_text(4000), Some(("é日".into(), 2, 2)));
+    }
+
+    #[gpui::test]
+    fn replacing_surrounding_text_preserves_adjacent_fields(cx: &mut TestAppContext) {
+        let (view, mut handler) = bounded_text_input(cx);
+        view.update(cx, |view, _| view.marked = Some(2..4));
+        handler.replace_surrounding_text(100, 100, "x");
+        view.read_with(cx, |view, _| assert_eq!(view.text, "LxR"));
+    }
+
+    #[gpui::test]
+    fn surrounding_text_rejects_ranges_crossing_an_editable_boundary(cx: &mut TestAppContext) {
+        let (view, mut handler) = bounded_text_input(cx);
+        for (selection, marked) in [(0..2, None), (4..4, Some(2..6))] {
+            view.update(cx, |view, _| {
+                view.selection = selection;
+                view.marked = marked;
+            });
+            assert_eq!(handler.surrounding_text(4000), None);
+            handler.replace_surrounding_text(1, 1, "x");
+            view.read_with(cx, |view, _| assert_eq!(view.text, "Lé😀日R"));
+        }
+    }
+
     struct TextTestView {
         focus_handle: FocusHandle,
         text: String,
         selection: Range<usize>,
         marked: Option<Range<usize>>,
+        editable: Option<Range<usize>>,
     }
 
     impl TextTestView {
@@ -735,6 +791,14 @@ mod tests {
 
         fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
             Some(self.text.encode_utf16().count())
+        }
+
+        fn text_input_editable_range(
+            &mut self,
+            _: &mut Window,
+            _: &mut Context<Self>,
+        ) -> Option<Range<usize>> {
+            self.editable.clone()
         }
     }
 

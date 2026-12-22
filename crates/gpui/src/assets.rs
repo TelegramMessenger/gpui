@@ -7,7 +7,7 @@ use std::{
     hash::Hash,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -110,7 +110,7 @@ pub struct ImageId(pub usize);
 impl ImageId {
     pub(crate) fn next() -> Self {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        Self(NEXT_ID.fetch_add(1, SeqCst))
+        Self(NEXT_ID.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -232,7 +232,20 @@ impl PartialEq for RenderImage {
 
 impl Eq for RenderImage {}
 
+static IMAGE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for RenderImage {
+    fn drop(&mut self) {
+        // A window on the foreground thread must also notice images dropped by workers.
+        IMAGE_DROPS.fetch_add(1, Ordering::Release);
+    }
+}
+
 impl RenderImage {
+    pub(crate) fn drop_generation() -> usize {
+        IMAGE_DROPS.load(Ordering::Acquire)
+    }
+
     /// Create a still image or animation in playback order.
     pub fn from_frames(data: impl IntoIterator<Item = ImageFrame>) -> Self {
         Self::from_frame_data(data.into_iter().collect())

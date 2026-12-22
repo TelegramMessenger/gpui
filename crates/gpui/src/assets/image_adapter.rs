@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
 use image::error::UnsupportedErrorKind;
+use image::metadata::Orientation;
 use image::{DynamicImage, Frame, Rgba, RgbaImage};
 use smallvec::SmallVec;
 use std::io::Cursor;
@@ -200,13 +201,28 @@ fn decode_static_image(
     max_decoded_bytes: u64,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_decoded_bytes)?;
-    let orientation = decoder
-        .orientation()
-        .context("reading decoder's orientation")?;
+    // Damaged metadata doesn't prevent the pixels from decoding.
+    let orientation = decoder.orientation().unwrap_or_else(|error| {
+        log::warn!("Ignoring unreadable image orientation: {error}");
+        Orientation::NoTransforms
+    });
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
     image.apply_orientation(orientation);
 
-    let frame = ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?;
+    let frame = match image {
+        DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let pixels = rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[r, g, b]| [b, g, r, 255])
+                .collect::<Vec<_>>()
+                .into_flattened();
+            ImageFrame::from_bgra(width, height, pixels, Duration::ZERO)?
+        }
+        image => ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?,
+    };
     Ok(RenderImage::from_frames([frame]))
 }
 
@@ -226,7 +242,11 @@ fn decode_animated_frames<'a>(
         match frame {
             Ok(frame) => {
                 consecutive_errors = 0;
-                let delay = frame.delay().into();
+                let mut delay = Duration::from(frame.delay());
+                // Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
+                if delay <= Duration::from_millis(10) {
+                    delay = Duration::from_millis(100);
+                }
                 frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?);
             }
             // Fail the whole image instead of showing an animation with frames missing.

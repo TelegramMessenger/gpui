@@ -549,6 +549,8 @@ fn paint_line(
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
+        let mut strikethroughs =
+            SmallVec::<[(Point<Pixels>, Pixels, StrikethroughStyle); 1]>::new();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
         for placed in line.rows() {
@@ -638,11 +640,11 @@ fn paint_line(
 
                         if let Some((start, strikethrough_style)) = finished_strikethrough {
                             let start = decoration_start(start, glyph_x, layout.font_size);
-                            window.paint_strikethrough(
+                            strikethroughs.push((
                                 point(start, strikethrough_y),
                                 glyph_x - start,
-                                &strikethrough_style,
-                            );
+                                strikethrough_style,
+                            ));
                         }
                     }
 
@@ -695,8 +697,17 @@ fn paint_line(
             }
             if let Some((start, style)) = current_strikethrough {
                 let start = decoration_start(start, end, layout.font_size);
-                window.paint_strikethrough(point(start, strikethrough_y), end - start, &style);
+                strikethroughs.push((point(start, strikethrough_y), end - start, style));
             }
+        }
+
+        // Strikethroughs cross over the glyphs, so they need a layer above them.
+        if !strikethroughs.is_empty() {
+            window.paint_layer(|window| {
+                for (origin, width, style) in strikethroughs {
+                    window.paint_strikethrough(origin, width, &style);
+                }
+            });
         }
 
         Ok(())
@@ -1302,9 +1313,15 @@ mod tests {
                             black(),
                         ));
                         window.paint_underline(point(x, y + underline_y), width, &underline);
+                    }
+                    // Strikethroughs are painted after every row, above the glyphs.
+                    for row in 0..row_count {
                         window.paint_strikethrough(
-                            point(x, y + strikethrough_y),
-                            width,
+                            point(
+                                origin.x + offsets[row],
+                                origin.y + line_height * row as f32 + strikethrough_y,
+                            ),
+                            [px(24.), px(16.)][row],
                             &strikethrough,
                         );
                     }
@@ -1364,6 +1381,80 @@ mod tests {
             .unwrap();
             assert_eq!(segments, [(0..2, px(14.), px(10.))]);
             assert_eq!(window.flatten_painted_scene().quads.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn strikethrough_crosses_over_glyphs_and_underline_stays_under(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, cx| {
+            let style = DecorationRun {
+                len: 2,
+                color: black(),
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: true,
+                }),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                }),
+            };
+            let line = ShapedLine {
+                layout: Arc::new(LineLayout {
+                    font_size: px(16.),
+                    width: px(16.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(1),
+                        glyphs: [false, true]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, is_emoji)| ShapedGlyph {
+                                id: GlyphId(1),
+                                // Raise the stub glyphs so the strikethrough crosses them.
+                                position: point(px(8.) * index, px(-8.)),
+                                index,
+                                is_emoji,
+                            })
+                            .collect(),
+                    }],
+                    len: 2,
+                }),
+                text: "ab".into(),
+                decoration_runs: SmallVec::from_iter([style]),
+            };
+            window.clear_painted_scene();
+            line.paint(
+                point(px(8.), px(8.)),
+                px(20.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+
+            let scene = window.flatten_painted_scene();
+            let order_of = |wavy: bool| {
+                scene
+                    .underlines
+                    .iter()
+                    .find(|stroke| stroke.wavy.as_bool() == wavy)
+                    .unwrap()
+                    .order
+            };
+            let (underline, strikethrough) = (order_of(true), order_of(false));
+            // At equal order the renderer draws underlines first.
+            for glyph in [
+                scene.monochrome_sprites[0].order,
+                scene.polychrome_sprites[0].order,
+            ] {
+                assert!(strikethrough > glyph, "{strikethrough} vs {glyph}");
+                assert!(underline <= glyph, "{underline} vs {glyph}");
+            }
         });
     }
 
@@ -1793,6 +1884,37 @@ mod tests {
         );
         test_underline_handler_at_scales(&mut cx, paint);
         cx.quit();
+    }
+
+    #[gpui::test]
+    fn emoji_use_both_text_and_element_opacity(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, cx| {
+            let run = |alpha| TextRun {
+                len: "👋".len(),
+                color: black().opacity(alpha),
+                ..TextRun::default()
+            };
+            let line =
+                window
+                    .text_system()
+                    .shape_line("👋👋".into(), px(16.), &[run(0.), run(0.5)], None);
+            let origin = point(px(8.), px(8.));
+            line.paint(origin, px(20.), TextAlign::Left, None, window, cx)
+                .unwrap();
+            let first_run = &line.layout.runs[0];
+            window
+                .paint_emoji(origin, first_run.font_id, first_run.glyphs[0].id, px(16.))
+                .unwrap();
+
+            let element_opacity = window.element_opacity();
+            let opacities = window
+                .flatten_painted_scene()
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.opacity)
+                .collect::<Vec<_>>();
+            assert_eq!(opacities, [0.5 * element_opacity, element_opacity]);
+        });
     }
 
     fn decoration_columns(scene: &Scene) -> Vec<(i32, i32, ScaledPixels, Hsla, Option<bool>)> {
@@ -2244,6 +2366,30 @@ mod tests {
                 "every glyph must land in exactly one half at split={split}"
             );
             assert_eq!(left.width() + right.width(), line.width());
+        }
+    }
+
+    #[test]
+    fn split_right_to_left_line_keeps_its_carets() {
+        let line = make_shaped_line(
+            "אבגד",
+            &[(6, 0.0), (4, 10.0), (2, 20.0), (0, 30.0)],
+            40.0,
+            &[],
+        );
+        let (left, right) = line.split_at(4);
+        let line_height = px(16.0);
+        for piece in [left, right] {
+            for (index, x) in [(0, 20.0), (2, 10.0), (4, 0.0)] {
+                assert_eq!(
+                    piece
+                        .caret_bounds_for_index(index, line_height)
+                        .map(|bounds| bounds.origin.x),
+                    Some(px(x)),
+                    "{:?} at {index}",
+                    piece.text
+                );
+            }
         }
     }
 
