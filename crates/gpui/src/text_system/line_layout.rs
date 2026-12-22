@@ -813,6 +813,7 @@ impl CaretClusters {
                     .order
                     .combine(GlyphIndexOrder::between(last.index, cluster.index));
                 if self.order == GlyphIndexOrder::Unordered {
+                    self.by_offset.reserve(self.paint.capacity());
                     self.by_offset
                         .extend(self.paint.iter().enumerate().map(|(ix, c)| (c.index, ix)));
                 }
@@ -831,9 +832,11 @@ impl CaretClusters {
 }
 
 fn clusters_in_paint_order<'a>(
+    glyph_count: usize,
     runs: impl IntoIterator<Item = (GlyphIndexOrder, &'a [ShapedGlyph])>,
 ) -> CaretClusters {
     let mut clusters = CaretClusters::default();
+    clusters.paint.reserve(glyph_count);
     for (run_order, glyphs) in runs {
         for glyph in glyphs {
             clusters.push(ShapedCluster {
@@ -859,6 +862,7 @@ fn glyph_slice_order(glyphs: &[ShapedGlyph]) -> GlyphIndexOrder {
 
 fn line_clusters(layout: &LineLayout) -> CaretClusters {
     clusters_in_paint_order(
+        layout.runs.iter().map(|run| run.glyphs.len()).sum(),
         layout
             .runs
             .iter()
@@ -1604,6 +1608,7 @@ impl WrappedLineLayout {
     ) -> Option<Vec<usize>> {
         let row = self.rows().nth(row_ix)?;
         let paint = clusters_in_paint_order(
+            row.runs().map(|(_, glyphs)| glyphs.len()).sum(),
             row.runs()
                 .map(|(_, glyphs)| (glyph_slice_order(glyphs), glyphs)),
         );
@@ -3034,6 +3039,23 @@ mod tests {
             layout.visual_index_from(2, VisualCaretDirection::Right, usize::MAX),
             None
         );
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 128,
+            }]),
+            wrap_width: Some(px(1280.)),
+        };
+        for (affinity, expected) in [
+            (WrapAffinity::Upstream, 12),
+            (WrapAffinity::Downstream, 180),
+        ] {
+            assert_eq!(
+                wrapped.visual_index_from(11, VisualCaretDirection::Right, 1, affinity),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
