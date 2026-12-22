@@ -419,61 +419,140 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     Ok(())
 }
 
+// CJK and emoji come from system fallback. Both sides of each comparison run on
+// the same machine, so the result doesn't depend on which fonts it has.
+const MIXED_SCRIPT_LINES: &[&str] = &[
+    "the quick brown fox jumps over the lazy dog",
+    "مرحبا بالعالم، هذه رسالة طويلة بما يكفي للالتفاف",
+    "春眠不覺曉處處聞啼鳥夜來風雨聲花落知多少",
+    "👩‍👩‍👧 🇮🇹 👍🏽 emoji 🎉🎉🎉 between words 🚀",
+    "mixed שלום and مرحبا with 中文 and 🎉",
+];
+const MIXED_SCRIPT_FONTS: &[&[u8]] = &[IBM_PLEX, LILEX, NOTO_ARABIC, NOTO_HEBREW];
+
+fn describe_wrapped(
+    window: &WindowTextSystem,
+    text: &str,
+    family: &'static str,
+    size: f32,
+    width: f32,
+) -> Result<String> {
+    let runs = [TextRun {
+        len: text.len(),
+        font: font(family),
+        ..Default::default()
+    }];
+    let lines = window.shape_text(
+        SharedString::new(text),
+        px(size),
+        &runs,
+        Some(px(width)),
+        None,
+    )?;
+    // `Debug` covers glyph IDs, order, positions, byte indices, metrics and breaks.
+    Ok(lines
+        .iter()
+        .map(|line| format!("{:?}{:?}", line.unwrapped_layout, line.wrap_boundaries()))
+        .collect())
+}
+
 #[test]
 fn cached_mixed_script_layouts_match_uncached_ones() -> Result<()> {
-    // CJK and emoji come from system fallback. Both sides of each comparison
-    // run on the same machine, so the result doesn't depend on which fonts it has.
-    const LINES: &[&str] = &[
-        "the quick brown fox jumps over the lazy dog",
-        "مرحبا بالعالم، هذه رسالة طويلة بما يكفي للالتفاف",
-        "春眠不覺曉處處聞啼鳥夜來風雨聲花落知多少",
-        "👩‍👩‍👧 🇮🇹 👍🏽 emoji 🎉🎉🎉 between words 🚀",
-        "mixed שלום and مرحبا with 中文 and 🎉",
-    ];
     let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
-    system.add_fonts(vec![
-        Cow::Borrowed(IBM_PLEX),
-        Cow::Borrowed(LILEX),
-        Cow::Borrowed(NOTO_ARABIC),
-        Cow::Borrowed(NOTO_HEBREW),
-    ])?;
-    let describe = |window: &WindowTextSystem, text: &str, family, size, width| -> Result<String> {
-        let runs = [TextRun {
-            len: text.len(),
-            font: font(family),
-            ..Default::default()
-        }];
-        let lines = window.shape_text(
-            SharedString::new(text),
-            px(size),
-            &runs,
-            Some(px(width)),
-            None,
-        )?;
-        // `Debug` covers glyph IDs, order, positions, byte indices, metrics and breaks.
-        Ok(lines
+    system.add_fonts(
+        MIXED_SCRIPT_FONTS
             .iter()
-            .map(|line| format!("{:?}{:?}", line.unwrapped_layout, line.wrap_boundaries()))
-            .collect())
-    };
+            .map(|&font| Cow::Borrowed(font))
+            .collect(),
+    )?;
 
     let cached = WindowTextSystem::new(system.clone());
     // Each pass revisits keys that differ from earlier ones in one field only.
     for _ in 0..2 {
-        for &text in LINES {
+        for &text in MIXED_SCRIPT_LINES {
             for family in ["IBM Plex Sans", "Lilex"] {
                 for size in [12., 17.] {
                     for width in [90., 180., 360.] {
                         let fresh = WindowTextSystem::new(system.clone());
                         assert_eq!(
-                            describe(&cached, text, family, size, width)?,
-                            describe(&fresh, text, family, size, width)?,
+                            describe_wrapped(&cached, text, family, size, width)?,
+                            describe_wrapped(&fresh, text, family, size, width)?,
                             "{text:?} {family} {size}px at {width}px"
                         );
                     }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+// Only a window can end a frame outside `gpui`, and `HeadlessAppContext` needs
+// `test-support`. Dev-dependencies leave it off because benchmarks share them.
+#[cfg(feature = "test-support")]
+#[test]
+fn cached_mixed_script_layouts_match_uncached_ones_across_frames() -> Result<()> {
+    use gpui::{AppContext as _, Empty, HeadlessAppContext, size};
+
+    let mut cx = HeadlessAppContext::new(gpui_platform::current_text_system());
+    let system = cx.update(|cx| cx.text_system().clone());
+    system.add_fonts(
+        MIXED_SCRIPT_FONTS
+            .iter()
+            .map(|&font| Cow::Borrowed(font))
+            .collect(),
+    )?;
+    let window = cx.open_window(size(px(100.), px(100.)), |_, cx| cx.new(|_| Empty))?;
+    let cached = cx.update_window(window.into(), |_, window, _| window.text_system().clone())?;
+
+    // Nothing but the cache holds these lines, unlike the ones under a wrapped layout.
+    let mut unwrapped = Vec::new();
+    // The second frame asks for everything in the first one, and a new width.
+    for (frame, widths) in [&[90., 180.][..], &[90., 180., 360.]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut index = 0;
+        for &text in MIXED_SCRIPT_LINES {
+            for family in ["IBM Plex Sans", "Lilex"] {
+                for size in [12., 17.] {
+                    let fresh = WindowTextSystem::new(system.clone());
+                    for &width in widths {
+                        assert_eq!(
+                            describe_wrapped(&cached, text, family, size, width)?,
+                            describe_wrapped(&fresh, text, family, size, width)?,
+                            "frame {frame}: {text:?} {family} {size}px at {width}px"
+                        );
+                    }
+
+                    let runs = [TextRun {
+                        len: text.len(),
+                        font: font(family),
+                        ..Default::default()
+                    }];
+                    // A forced cell width gives this line its own cache key.
+                    let shape = |window: &WindowTextSystem| {
+                        window.layout_line(text, px(size), &runs, Some(px(8.)))
+                    };
+                    let line = shape(&cached);
+                    assert_eq!(
+                        format!("{line:?}"),
+                        format!("{:?}", shape(&fresh)),
+                        "frame {frame}: {text:?} {family} {size}px"
+                    );
+                    if frame == 0 {
+                        unwrapped.push(Arc::downgrade(&line));
+                    } else {
+                        assert!(
+                            std::ptr::eq(unwrapped[index].as_ptr(), Arc::as_ptr(&line)),
+                            "not reused from the previous frame: {text:?} {family} {size}px"
+                        );
+                    }
+                    index += 1;
+                }
+            }
+        }
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))?;
     }
     Ok(())
 }

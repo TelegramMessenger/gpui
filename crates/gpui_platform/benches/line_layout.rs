@@ -94,8 +94,10 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
 }
 
 /// 10,000 distinct chat lines in four scripts, each shaped at three widths. `cold`
-/// starts from an empty cache; `warm` repeats lines the cache already holds.
-#[gpui::bench(inputs = ["cold", "warm"], input_name = "mixed_scripts", group = "LineLayout")]
+/// starts from an empty cache; `warm` repeats lines the cache already holds. `rewrap`
+/// ends a frame after each pass and alternates between two sets of widths, so every
+/// pass wraps already shaped lines at widths the cache no longer holds.
+#[gpui::bench(inputs = ["cold", "warm", "rewrap"], input_name = "mixed_scripts", group = "LineLayout")]
 fn mixed_scripts(case: &&str, cx: &mut BenchAppContext) {
     const SCRIPTS: [&str; 4] = [
         "the quick brown fox jumps over the lazy dog",
@@ -107,14 +109,15 @@ fn mixed_scripts(case: &&str, cx: &mut BenchAppContext) {
     let lines = (0..10_000)
         .map(|i| SharedString::from(format!("{i} {}", SCRIPTS[i % SCRIPTS.len()])))
         .collect::<Vec<_>>();
-    let shape = |window: &WindowTextSystem| {
+    const WIDTHS: [[f32; 3]; 2] = [[120., 240., 480.], [150., 300., 360.]];
+    let shape = |window: &WindowTextSystem, widths: [f32; 3]| {
         for text in &lines {
             let runs = [TextRun {
                 len: text.len(),
                 font: font("Menlo"),
                 ..Default::default()
             }];
-            for width in [120., 240., 480.] {
+            for width in widths {
                 black_box(
                     window
                         .shape_text(text.clone(), px(12.), &runs, Some(px(width)), None)
@@ -123,12 +126,46 @@ fn mixed_scripts(case: &&str, cx: &mut BenchAppContext) {
             }
         }
     };
-    if *case == "cold" {
-        cx.bench_iter(|_| shape(&WindowTextSystem::new(system.clone())));
-    } else {
-        let window = WindowTextSystem::new(system.clone());
-        shape(&window);
-        cx.bench_iter(|_| shape(&window));
+    match *case {
+        "cold" => {
+            cx.bench_iter(|_| shape(&WindowTextSystem::new(system.clone()), WIDTHS[0]));
+        }
+        "warm" => {
+            let window = WindowTextSystem::new(system.clone());
+            shape(&window, WIDTHS[0]);
+            cx.bench_iter(|_| shape(&window, WIDTHS[0]));
+        }
+        "rewrap" => {
+            // Only a window can end a frame outside `gpui`.
+            let mut window = cx.add_empty_window();
+            let text_system = window.update(|window, _| window.text_system().clone());
+            let first_line = |width| {
+                let runs = [TextRun {
+                    len: lines[0].len(),
+                    font: font("Menlo"),
+                    ..Default::default()
+                }];
+                let shaped = text_system
+                    .shape_text(lines[0].clone(), px(12.), &runs, Some(px(width)), None)
+                    .unwrap();
+                shaped[0].unwrapped_layout.clone()
+            };
+            shape(&text_system, WIDTHS[0]);
+            let shaped = Arc::downgrade(&first_line(WIDTHS[0][0]));
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(std::ptr::eq(
+                shaped.as_ptr(),
+                Arc::as_ptr(&first_line(WIDTHS[1][0]))
+            ));
+            let mut pass = 0;
+            cx.bench_iter(|_| {
+                pass += 1;
+                shape(&text_system, WIDTHS[pass % 2]);
+                window.update(|window, cx| window.draw(cx).clear(cx));
+            });
+            window.update(|window, _| window.remove_window());
+        }
+        _ => unreachable!(),
     }
 }
 
