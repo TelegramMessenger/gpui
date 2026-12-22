@@ -1947,6 +1947,31 @@ fn fallback_fonts_without_an_m_shape_characters_the_font_lacks() -> Result<()> {
     Ok(())
 }
 
+/// A font with an axis besides weight, stretch and style has that axis in the family name
+/// DirectWrite matches ("GpuiTestVariable Mono"), so a fallback named by its typographic family
+/// name has to be resolved.
+#[test]
+fn fallback_fonts_are_found_by_their_typographic_family_name() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(VARIABLE_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestVariable".into()])),
+        ..font("GpuiTestColor")
+    })?;
+    let variable_id = text_system.font_id(&font("GpuiTestVariable"))?;
+
+    let layout = text_system.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 1),
+        expected_glyph(&*text_system, variable_id, 'b')
+    );
+    Ok(())
+}
+
 #[test]
 fn fallback_fonts_shape_characters_only_some_of_their_faces_cover() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
