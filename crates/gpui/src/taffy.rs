@@ -722,6 +722,19 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// The space reserved for scrollbars, which is also snapped to device pixels before layout.
+    pub(crate) fn scrollbar_gutter(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let gutter = self
+            .taffy
+            .layout(id.into())
+            .expect(EXPECT_MESSAGE)
+            .scrollbar_size;
+        Size {
+            width: Pixels(gutter.width / scale_factor),
+            height: Pixels(gutter.height / scale_factor),
+        }
+    }
+
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
         if let Some(layout) = self.absolute_layouts.get(&id) {
             return *layout;

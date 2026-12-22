@@ -2312,7 +2312,15 @@ impl Interactivity {
                 .map(|handle| handle.0.borrow_mut());
 
             let insets = window.element_padding() + window.element_border();
-            let insets = size(insets.left + insets.right, insets.top + insets.bottom);
+            let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
+            // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
+            // reach past it too. A uniform list lays out its own rows and doesn't use the gutter.
+            if style.overflow.x == Overflow::Scroll
+                && style.overflow.y == Overflow::Scroll
+                && self.uniform_scroll_max_y.is_none()
+            {
+                insets = insets + window.element_scrollbar_gutter();
+            }
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -6553,6 +6561,25 @@ mod tests {
             list.0.borrow().base_handle.max_offset(),
             point(px(120.), px(120.))
         );
+    }
+
+    #[gpui::test]
+    fn scroll_extent_includes_the_scrollbar_gutter(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (content, max) in [(px(200.), px(110.)), (px(90.), px(0.))] {
+            let handle = ScrollHandle::new();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .overflow_scroll()
+                    .scrollbar_width(px(10.))
+                    .track_scroll(&handle)
+                    .child(div().size(content).flex_none());
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(handle.max_offset(), point(max, max));
+        }
     }
 
     #[gpui::test]
