@@ -1201,7 +1201,8 @@ impl StateInner {
             }
         }
         rendered_height += padding.bottom;
-        let reached_end = scroll_top.item_ix + item_layouts.len() == self.items.summary().count;
+        // Empty items at the end start below the viewport's last pixel, so they are only measured.
+        let reached_end = scroll_top.item_ix + measured_items.len() == self.items.summary().count;
         let at_bottom = reached_end
             && rendered_height + reveal_space - scroll_top.offset_in_item
                 <= available_height + px(1.);
@@ -4094,6 +4095,27 @@ mod test {
             "follow_tail should not falsely re-engage due to an unmeasured item \
              reducing items.summary().height"
         );
+    }
+
+    #[gpui::test]
+    fn test_follow_tail_reengages_above_empty_last_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(11, crate::ListAlignment::Top, px(100.));
+        state.set_follow_mode(FollowMode::Tail);
+        // The last row has nothing to show.
+        let row = |ix| div().h(px(if ix == 10 { 0. } else { 50. })).into_any();
+        draw_list(&state, 200., row, cx);
+        assert!(state.is_following_tail());
+
+        for (dy, following) in [(30., false), (-30., true)] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+            draw_list(&state, 200., row, cx);
+            assert_eq!(state.is_following_tail(), following);
+        }
     }
 
     #[gpui::test]
