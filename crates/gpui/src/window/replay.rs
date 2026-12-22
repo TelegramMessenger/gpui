@@ -21,6 +21,7 @@ struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    image_cache_id: Option<EntityId>,
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
@@ -49,6 +50,10 @@ impl Window {
                     bounds,
                     content_mask: window.content_mask(),
                     text_style: window.text_style(),
+                    image_cache_id: window
+                        .image_cache_stack
+                        .last()
+                        .map(|cache| cache.entity_id()),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
                 };
