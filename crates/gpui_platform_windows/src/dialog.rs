@@ -316,24 +316,8 @@ fn file_save_dialog(
 ) -> Result<Option<PathBuf>> {
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty()
-        && let Some(full_path) = directory
-            .canonicalize()
-            .context("failed to canonicalize directory")
-            .log_err()
-    {
-        let full_path = dunce::simplified(&full_path);
-        let full_path_string = full_path.display().to_string();
-        // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
-        let path_item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path_string), None)? };
-        // SAFETY: Both COM objects belong to this dialog thread.
-        unsafe {
-            dialog
-                .SetFolder(&path_item)
-                .context("failed to set dialog folder")
-                .log_err()
-        };
+    if !directory.to_string_lossy().is_empty() {
+        set_dialog_folder(&dialog, &directory).log_err();
     }
 
     if let Some(suggested_name) = suggested_name {
@@ -362,6 +346,25 @@ fn file_save_dialog(
         dialog.GetResult()?
     };
     shell_item_path(&item).map(Some)
+}
+
+fn set_dialog_folder(dialog: &IFileSaveDialog, directory: &Path) -> Result<()> {
+    let full_path = directory
+        .canonicalize()
+        .context("failed to canonicalize directory")?;
+    // The shell rejects `\\?\` paths, and `dunce` leaves verbatim shares alone.
+    let share = full_path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\UNC\"));
+    let full_path = match share {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => dunce::simplified(&full_path).to_path_buf(),
+    };
+    // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
+    let path_item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path.as_os_str()), None)? };
+    // SAFETY: Both COM objects belong to this dialog thread.
+    unsafe { dialog.SetFolder(&path_item) }.context("failed to set dialog folder")
 }
 
 fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
@@ -563,6 +566,32 @@ mod tests {
         assert!(!cancellation.is_requested());
         cancellation.requested.store(true, Ordering::Release);
         assert!(cancellation.is_requested());
+    }
+
+    #[test]
+    fn save_dialog_opens_in_a_network_folder() -> Result<()> {
+        // Every drive has an administrative share, which only administrators can open.
+        let drive = std::env::var("SystemDrive")?.replace(':', "$");
+        let folder = PathBuf::from(format!(r"\\localhost\{drive}\Users"));
+        if std::fs::metadata(&folder).is_err() {
+            eprintln!("skipped: cannot open {}", folder.display());
+            return Ok(());
+        }
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        // SAFETY: COM is initialized on this thread, and the dialog is never shown.
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+
+        set_dialog_folder(&dialog, &folder)?;
+
+        // SAFETY: The dialog belongs to this thread.
+        let shown = shell_item_path(&unsafe { dialog.GetFolder()? })?;
+        assert!(
+            shown.as_os_str().eq_ignore_ascii_case(folder.as_os_str()),
+            "{}",
+            shown.display()
+        );
+        Ok(())
     }
 
     #[test]
