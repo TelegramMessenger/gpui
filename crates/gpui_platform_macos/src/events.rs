@@ -117,6 +117,15 @@ fn read_modifiers(native_event: &NSEvent) -> Modifiers {
     }
 }
 
+fn touch_phase(phase: NSEventPhase) -> TouchPhase {
+    match phase {
+        NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
+        NSEventPhase::Ended => TouchPhase::Ended,
+        NSEventPhase::Cancelled => TouchPhase::Cancelled,
+        _ => TouchPhase::Moved,
+    }
+}
+
 pub(crate) unsafe fn platform_input_from_native(
     native_event: *mut AnyObject,
     window_height: Option<Pixels>,
@@ -250,11 +259,7 @@ pub(crate) unsafe fn platform_input_from_native(
                 }
             }
             NSEventType::Magnify => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
+                let phase = touch_phase(native_event.phase());
 
                 let magnification = native_event.magnification() as f32;
 
@@ -269,11 +274,7 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
+                let phase = touch_phase(native_event.phase());
 
                 let raw_data = point(
                     native_event.scrollingDeltaX() as f32,
@@ -577,6 +578,41 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
 mod tests {
     use super::*;
     use gpui::{KeyBinding, NoAction};
+    use objc2::rc::Retained;
+    use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
+
+    #[test]
+    fn scroll_reports_every_gesture_phase() {
+        // The values of `CGScrollPhase`.
+        for (scroll_phase, expected) in [
+            (128, TouchPhase::Started),
+            (1, TouchPhase::Started),
+            (2, TouchPhase::Moved),
+            (4, TouchPhase::Ended),
+            (8, TouchPhase::Cancelled),
+        ] {
+            let event =
+                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, 0, 0, 0)
+                    .unwrap();
+            CGEvent::set_integer_value_field(
+                Some(&event),
+                CGEventField::ScrollWheelEventScrollPhase,
+                scroll_phase,
+            );
+            let event = NSEvent::eventWithCGEvent(&event).unwrap();
+            // SAFETY: `event` is a live `NSEvent` for the whole call.
+            let input = unsafe {
+                platform_input_from_native(
+                    Retained::as_ptr(&event).cast_mut().cast(),
+                    Some(px(100.)),
+                )
+            };
+            let Some(PlatformInput::Scroll(scroll)) = input else {
+                panic!("expected a scroll event");
+            };
+            assert_eq!(scroll.touch_phase, expected, "phase {scroll_phase}");
+        }
+    }
 
     #[test]
     fn command_shift_respects_the_layout() {
