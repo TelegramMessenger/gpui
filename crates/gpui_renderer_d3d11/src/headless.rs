@@ -800,6 +800,43 @@ mod tests {
     }
 
     #[test]
+    fn quads_keep_their_order_in_both_depth_formats() -> Result<()> {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+        };
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(16, 16))?;
+        let stack = |count: usize| {
+            let colors = [gpui::red(), gpui::blue(), gpui::green()];
+            let quads = (0..count).map(|index| {
+                let color = colors[(index + 3 - count % 3) % 3];
+                solid_quad(0.0, 0.0, 16.0, 16.0, color).into()
+            });
+            scene(&quads.collect::<Vec<_>>())
+        };
+        let mut images = Vec::new();
+        for (count, depth_format) in [
+            (3, DXGI_FORMAT_D16_UNORM),
+            (32_767, DXGI_FORMAT_D16_UNORM),
+            (32_768, DXGI_FORMAT_D32_FLOAT),
+            (3, DXGI_FORMAT_D16_UNORM),
+        ] {
+            let scene = stack(count);
+            assert_eq!(scene.quads.len(), count);
+            renderer.render(&scene, CLEAR_COLOR)?;
+            assert_eq!(renderer.depth_format(), Some(depth_format), "{count} quads");
+            images.push(renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?);
+        }
+        let top = scene(&[solid_quad(0.0, 0.0, 16.0, 16.0, gpui::green()).into()]);
+        renderer.render(&top, CLEAR_COLOR)?;
+        let expected = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        for image in images {
+            assert!(image == expected, "a covered quad is visible");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn redrawing_changes_matches_redrawing_everything() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
         renderer.try_resize(device_size(128, 128))?;
