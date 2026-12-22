@@ -72,6 +72,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
         }
     }
     if compositor == "X11" {
+        // TARGETS lists both names whenever it lists UTF8_STRING.
+        for target in ["text/plain;charset=utf-8", "text/plain;charset=UTF-8"] {
+            assert_eq!(paste(compositor, target).await, TEXT.as_bytes());
+        }
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);

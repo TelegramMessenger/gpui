@@ -733,7 +733,14 @@ impl Inner {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                let format = if event.target == self.atoms.UTF8_MIME_0
+                    || event.target == self.atoms.UTF8_MIME_1
+                {
+                    self.atoms.UTF8_STRING
+                } else {
+                    event.target
+                };
+                success = match data_list.iter().find(|d| d.format == format) {
                     Some(data) => {
                         self.server
                             .conn
