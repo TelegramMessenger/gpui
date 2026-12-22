@@ -38,8 +38,10 @@ log.workspace = true
 parking_lot.workspace = true
 profiling.workspace = true
 raw-window-handle.workspace = true
+skrifa.workspace = true
 smallvec.workspace = true
 swash.workspace = true
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 unicode-bidi.workspace = true
 unicode-properties = "0.1.3"
 unicode-script.workspace = true

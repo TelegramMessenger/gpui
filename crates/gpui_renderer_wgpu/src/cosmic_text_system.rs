@@ -44,6 +44,8 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::paint_graph;
+
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
 
@@ -268,6 +270,22 @@ impl Rasterizer {
         let raster_font = &self.fonts[params.font_id.0];
         let font_ref = raster_font.font.as_swash();
         let pixel_size = f32::from(params.font_size);
+
+        if params.is_emoji {
+            // Emoji lie on whole pixels, so there is no subpixel offset.
+            let image = paint_graph::render(
+                raster_font.font.data(),
+                raster_font.font.as_peniko().index,
+                &raster_font.coords,
+                glyph_id,
+                pixel_size * params.scale_factor,
+            );
+            // A glyph that can't be drawn gets its plain outline below.
+            if let Some(Some(image)) = image.log_err() {
+                self.scratch_image = image;
+                return Ok(true);
+            }
+        }
 
         let mut scaler = self
             .scale_context
@@ -3080,13 +3098,20 @@ fn face_info_into_properties(
     }
 }
 
-/// The glyphs swash draws in color: it draws `COLR` version 0 layers but not version 1 paint
-/// graphs (<https://github.com/dfrg/swash/issues/21>), so a glyph with only a paint graph is drawn
-/// from its outline, in the text color.
-const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
-    colr: ColrSupport::Layers,
-    bitmaps: ColorBitmapSupport::Drawn,
-};
+/// The glyphs of a face drawn in color: swash draws `COLR` version 0 layers and bitmaps, and
+/// `paint_graph` draws `COLR` version 1 paint graphs if the face has TrueType outlines.
+fn color_glyph_support(data: &[u8], face_index: u32) -> ColorGlyphSupport {
+    let face = FontRef::from_index(data, face_index);
+    let colr = if face.is_ok_and(|face| face.glyf().is_ok()) {
+        ColrSupport::LayersAndPaintGraphs
+    } else {
+        ColrSupport::Layers
+    };
+    ColorGlyphSupport {
+        colr,
+        bitmaps: ColorBitmapSupport::Drawn,
+    }
+}
 
 /// The `cmap` subtable a face maps characters to glyphs with: the one HarfRust shapes with.
 ///
@@ -3403,7 +3428,7 @@ fn charmap_of(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -
 
 fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::ID) -> FontFaceInfo {
     db.with_face_data(id, |data, face_index| {
-        FontFaceInfo::from_font_data(data, face_index, COLOR_GLYPH_SUPPORT)
+        FontFaceInfo::from_font_data(data, face_index, color_glyph_support(data, face_index))
     })
     .unwrap_or_default()
 }
@@ -4009,6 +4034,60 @@ mod tests {
             run_family_at(&text_system, &layout, 0).as_deref(),
             Some("LateEmojiFont")
         );
+        Ok(())
+    }
+
+    const PAINT_GRAPH_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf");
+
+    #[test]
+    fn paint_graph_without_true_type_outlines_is_text() -> Result<()> {
+        let mut font = PAINT_GRAPH_FONT.to_vec();
+        let mut tags = font.windows(4);
+        let tag = tags.position(|tag| tag == b"glyf").context("no outlines")?;
+        // The tables have to stay in the order of their tags.
+        font[tag..tag + 4].copy_from_slice(b"gone");
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![Cow::Owned(font)])?;
+        let font_id = text_system.font_id(&gpui::font("GpuiTestColorV1"))?;
+        let runs = [FontRun { len: 1, font_id }];
+        let layout = text_system.layout_line("A", gpui::px(16.), &runs);
+        assert!(!layout.runs[0].glyphs[0].is_emoji);
+        Ok(())
+    }
+
+    #[test]
+    fn paint_graph_keeps_its_color_at_soft_edges() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![Cow::Borrowed(PAINT_GRAPH_FONT)])?;
+        let font_id = text_system.font_id(&gpui::font("GpuiTestColorV1"))?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: text_system
+                .glyph_for_char(font_id, 'A')
+                .context("no glyph for 'A'")?,
+            font_size: gpui::px(24.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = text_system.glyph_raster_bounds(&params)?;
+        let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+
+        // The glyph is dark red, and its sides fall between pixels.
+        let visible = pixels
+            .chunks_exact(4)
+            .filter(|pixel| pixel[3] > 64)
+            .collect::<Vec<_>>();
+        assert!(visible.iter().any(|pixel| pixel[3] < 255));
+        for pixel in visible {
+            // Pixels are BGRA with straight alpha.
+            assert!(
+                matches!(pixel, [0, 0, 120..=136, _]),
+                "expected dark red, got {pixel:?}"
+            );
+        }
         Ok(())
     }
 
