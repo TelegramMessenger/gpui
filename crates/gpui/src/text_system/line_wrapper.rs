@@ -600,14 +600,19 @@ impl LineWrapper {
             if !matches!(grapheme, "\n" | "\r\n") {
                 width += self.width_for_grapheme(grapheme);
             }
-            if width > budget {
+            // Summing fractional advances across rows can overshoot by a
+            // fraction of a pixel. Only the final wrap decides exact fits.
+            if width.floor() > budget {
                 break;
             }
-            if width + affix_width <= budget {
+            if (width + affix_width).floor() <= budget {
                 min_cut = hard_cut + ix;
             }
         }
-        if hard_cut == 0 && width <= budget && self.wraps_within(&text, wrap_width, max_lines) {
+        if hard_cut == 0
+            && width.floor() <= budget
+            && self.wraps_within(&text, wrap_width, max_lines)
+        {
             return (text, Cow::Borrowed(runs));
         }
 
@@ -1102,6 +1107,24 @@ mod tests {
                 styles.iter().map(|run| run.len).sum::<usize>(),
                 actual.len()
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_start_truncation_preserves_fractional_advances() {
+        let (mut wrapper, _) = fixed_width_system();
+        wrapper.char_widths.ascii[b'a' as usize] = Some(px(6.4));
+        for text in ["aaaaa\naaaaa", "aaaaaa\naaaaa"] {
+            let runs = generate_test_runs(&[text.len()]);
+            let (actual, _) = wrapper.truncate_wrapped_line(
+                text.into(),
+                px(32.),
+                2,
+                "",
+                &runs,
+                TruncateFrom::Start,
+            );
+            assert_eq!(actual, "aaaaa\naaaaa");
         }
     }
 
