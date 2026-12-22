@@ -455,23 +455,34 @@ impl Scene {
             return;
         }
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
+        let mut smallest_index = 0usize;
+        let mut smallest_area = f32::INFINITY;
         for (quad_index, quad) in self.quads.iter().enumerate().rev() {
             if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
+                if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
+                    continue;
+                }
                 if occluders.iter().any(|existing| existing.contains(&occluder)) {
                     continue;
                 }
                 if occluders.len() == MAX_OCCLUDERS {
-                    let (smallest_index, smallest) = occluders
+                    occluders.remove(smallest_index);
+                    occluders.push(occluder);
+                    let (idx, occ) = occluders
                         .iter()
                         .enumerate()
-                        .min_by(|(_, a), (_, b)| a.area().total_cmp(&b.area()))
+                        .min_by(|(_, a), (_, b)| a.area.total_cmp(&b.area))
                         .expect("non-empty occluders");
-                    if occluder.area() <= smallest.area() {
-                        continue;
+                    smallest_index = idx;
+                    smallest_area = occ.area;
+                } else {
+                    let idx = occluders.len();
+                    if occluder.area < smallest_area {
+                        smallest_index = idx;
+                        smallest_area = occluder.area;
                     }
-                    occluders.remove(smallest_index);
+                    occluders.push(occluder);
                 }
-                occluders.push(occluder);
             }
         }
         if occluders.is_empty() {
@@ -1649,14 +1660,10 @@ struct Occluder {
     top: f32,
     right: f32,
     bottom: f32,
+    area: f32,
 }
 
 impl Occluder {
-    #[inline]
-    fn area(&self) -> f32 {
-        (self.right - self.left) * (self.bottom - self.top)
-    }
-
     #[inline]
     fn contains(&self, other: &Self) -> bool {
         other.left >= self.left
@@ -1685,8 +1692,10 @@ impl Occluder {
         let top = clipped.origin.y.0 + 1.0;
         let right = clipped.origin.x.0 + clipped.size.width.0 - 1.0;
         let bottom = clipped.origin.y.0 + clipped.size.height.0 - 1.0;
+        let width = right - left;
+        let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
-        if right - left < 64.0 || bottom - top < 64.0 {
+        if width < 64.0 || height < 64.0 {
             return None;
         }
         Some(Self {
@@ -1696,6 +1705,7 @@ impl Occluder {
             top,
             right,
             bottom,
+            area: width * height,
         })
     }
 }
