@@ -500,6 +500,21 @@ fn test_block() {
     assert_eq!(result, 42);
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn block_on_releases_the_session_after_a_panic() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let foreground = scheduler.foreground();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        foreground.block_on(async { panic!("failed while polling") });
+    }));
+    assert!(result.is_err());
+
+    let task = foreground.spawn(async { 42 });
+    scheduler.run();
+    assert_eq!(task.now_or_never(), Some(42));
+}
+
 #[test]
 #[should_panic(expected = "Parking forbidden.")]
 fn test_parking_panics() {
