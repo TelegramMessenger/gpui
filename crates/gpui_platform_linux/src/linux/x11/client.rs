@@ -2593,8 +2593,15 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
         return Duration::from_millis(16);
     }
 
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
+    let mut dots = mode.htotal as u64 * mode.vtotal as u64;
+    // Each refresh of an interlaced mode scans half of the lines.
+    if mode.mode_flags.contains(randr::ModeFlag::INTERLACE) {
+        dots /= 2;
+    }
+    if mode.mode_flags.contains(randr::ModeFlag::DOUBLE_SCAN) {
+        dots *= 2;
+    }
+    let micros = dots * 1_000_000 / mode.dot_clock as u64;
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
 }
@@ -3307,6 +3314,40 @@ mod tests {
     fn xinput_event_position_decodes_scaled_signed_fractions() {
         let position = xinput_event_position(-(3 << 15), 5 << 15, 2.0);
         assert_eq!(position, point(px(-0.75), px(1.25)));
+    }
+
+    #[test]
+    fn mode_refresh_rate_counts_interlaced_and_doubled_lines() {
+        let progressive = randr::ModeInfo {
+            dot_clock: 148_500_000,
+            htotal: 2200,
+            vtotal: 1125,
+            ..Default::default()
+        };
+        let interlaced = randr::ModeInfo {
+            dot_clock: 74_250_000,
+            mode_flags: randr::ModeFlag::INTERLACE,
+            ..progressive
+        };
+        let double_scan = randr::ModeInfo {
+            dot_clock: 297_000_000,
+            mode_flags: randr::ModeFlag::DOUBLE_SCAN,
+            ..progressive
+        };
+        for mode in [progressive, interlaced, double_scan] {
+            assert_eq!(mode_refresh_rate(&mode).as_micros(), 16_666);
+        }
+    }
+
+    #[test]
+    fn mode_refresh_rate_accepts_a_slow_dot_clock() {
+        let mode = randr::ModeInfo {
+            dot_clock: 1_000,
+            htotal: 2200,
+            vtotal: 1125,
+            ..Default::default()
+        };
+        assert_eq!(mode_refresh_rate(&mode), Duration::from_secs(2475));
     }
 
     #[test]
