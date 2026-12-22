@@ -2605,9 +2605,14 @@ mod tests {
 
         // A wrapped line is smaller than its unwrapped one, so some budgets have
         // room for the first and not for the second.
-        for budget in (0..4096).step_by(16) {
+        let text = "a".repeat(200);
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(1),
+        }];
+        for budget in (0..16 * 1024).step_by(64) {
             let cache = cache_with_budget(budget, Arc::default());
-            shape_numbered(&cache, 0);
+            cache.layout_wrapped_line(&text, px(14.), &runs, Some(Pixels::MAX), None);
             assert_wrapped_lines_are_counted(&cache);
         }
 
