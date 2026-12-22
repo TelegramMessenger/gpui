@@ -81,7 +81,9 @@ impl PaddedBool32 {
 }
 
 struct Layer {
-    primitives: SmallVec<[Range<usize>; 1]>,
+    /// Spans the whole subtree. Direct children delimit the runs painted by this layer.
+    primitives: Range<usize>,
+    subtree_end: usize,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
@@ -201,8 +203,10 @@ impl Scene {
 
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
+        let start = self.layer_primitives.len();
         self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
+            primitives: start..start,
+            subtree_end: self.layers.len() + 1,
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
@@ -227,11 +231,20 @@ impl Scene {
         }
         if self.layer_stack.is_empty() {
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
-            while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer, &layer_primitives);
+            let mut layers = std::mem::take(&mut self.layers);
+            let ordered = layers.make_contiguous();
+            for index in 0..ordered.len() {
+                self.insert_layer(index, ordered, &layer_primitives);
             }
+            layers.clear();
+            self.layers = layers;
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
+        } else if let Some(&parent) = self.layer_stack.last() {
+            let subtree_end = self.layers.len();
+            let parent = &mut self.layers[parent];
+            parent.primitives.end = self.layer_primitives.len();
+            parent.subtree_end = subtree_end;
         }
     }
 
@@ -242,19 +255,38 @@ impl Scene {
         }
     }
 
-    fn insert_layer(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
-        if layer.primitives.is_empty() {
+    fn insert_layer(&mut self, index: usize, layers: &[Layer], layer_primitives: &[Primitive]) {
+        let layer = &layers[index];
+        let mut next_child = index + 1;
+        let mut remaining = layer.primitives.clone();
+        let mut runs = std::iter::from_fn(|| {
+            if remaining.is_empty() {
+                return None;
+            }
+            if next_child == layer.subtree_end {
+                return Some(std::mem::take(&mut remaining));
+            }
+            let child = &layers[next_child];
+            next_child = child.subtree_end;
+            let start = remaining.start;
+            remaining.start = child.primitives.end;
+            Some(start..child.primitives.start)
+        })
+        .filter(|range| !range.is_empty())
+        .peekable();
+
+        if runs.peek().is_none() {
             self.culled_layers = self.culled_layers.saturating_add(1);
             return;
         }
         if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+            self.insert_layer_around_native_views(runs.flat_map(|range| &layer_primitives[range]));
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for range in layer.primitives {
+        for range in runs {
             for primitive in &layer_primitives[range] {
                 self.push_primitive(primitive, order);
             }
@@ -267,10 +299,12 @@ impl Scene {
     /// are drawn by kind and not in the order they were painted. A native
     /// view erases what is drawn before it, so the layer is inserted in parts:
     /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    fn insert_layer_around_native_views<'a>(
+        &mut self,
+        primitives: impl Iterator<Item = &'a Primitive>,
+    ) {
         let mut part = Vec::new();
-        for index in layer.primitives.into_iter().flatten() {
-            let primitive = &layer_primitives[index];
+        for primitive in primitives {
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(&part);
                 part.clear();
@@ -349,12 +383,8 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
+            layer.primitives.end = self.layer_primitives.len();
         } else {
             let order = self
                 .primitive_bounds
@@ -397,12 +427,8 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive);
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
+            layer.primitives.end = self.layer_primitives.len();
         } else {
             let order = self
                 .primitive_bounds
@@ -2398,6 +2424,31 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn layers_skip_whole_subtrees_and_resume_between_siblings() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.push_layer();
+        scene.insert_primitive(quad(1.));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.insert_primitive(quad(2.));
+        scene.push_layer();
+        scene.insert_primitive(quad(3.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(4.));
+        scene.pop_layer();
+
+        assert_eq!(batch_labels(&mut scene), ["quads (5)"]);
+        assert_eq!(scene.culled_layers(), 1);
+        assert_eq!(
+            scene.quads.iter().map(|q| q.bounds).collect::<Vec<_>>(),
+            [square(0.), square(2.), square(4.), square(1.), square(3.)]
+        );
     }
 
     #[test]
