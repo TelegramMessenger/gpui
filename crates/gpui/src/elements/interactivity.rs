@@ -6477,6 +6477,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scroll_extent_does_not_depend_on_the_window_position(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        for origin in [point(px(0.), px(0.)), point(px(-500.), px(-500.))] {
+            handle.scroll_to_bottom();
+            cx.draw(origin, size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&handle)
+                    .child(div().size(px(200.)));
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(
+                (handle.max_offset(), handle.offset().y),
+                (point(px(100.), px(100.)), px(-100.)),
+                "at {origin:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
