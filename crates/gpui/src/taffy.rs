@@ -1009,7 +1009,10 @@ impl LayoutStyle {
             size: self.size.to_taffy(rem_size, scale_factor),
             min_size: self.min_size.to_taffy(rem_size, scale_factor),
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
-            aspect_ratio: self.aspect_ratio,
+            // As in CSS, a ratio that isn't a positive number behaves as `auto`.
+            aspect_ratio: self
+                .aspect_ratio
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             margin: self.margin.to_taffy(rem_size, scale_factor),
             padding: self.padding.to_taffy(rem_size, scale_factor),
             border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
@@ -1561,6 +1564,26 @@ mod tests {
             cx,
             vec![with_rem_size(16.), with_rem_size(13.), with_rem_size(13.)],
         );
+    }
+
+    #[crate::test]
+    fn degenerate_aspect_ratio_behaves_as_auto(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // What `width / height` yields when either or both of them are still zero, and a negative.
+        let following_sibling_tops = [0., f32::INFINITY, f32::NAN, -1.].map(|ratio| {
+            cx.draw(
+                Default::default(),
+                crate::size(px(100.), px(100.)),
+                |_, _| {
+                    div()
+                        .w(px(100.))
+                        .child(div().aspect_ratio(ratio).child(div().h(px(20.))))
+                        .child(div().h(px(10.)).debug_selector(|| "below".into()))
+                },
+            );
+            cx.debug_bounds("below").map(|bounds| bounds.origin.y)
+        });
+        assert_eq!(following_sibling_tops, [Some(px(20.)); 4]);
     }
 
     #[crate::test]
