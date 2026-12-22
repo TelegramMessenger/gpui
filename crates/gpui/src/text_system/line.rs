@@ -558,7 +558,7 @@ fn paint_line(
             let mut current_underline: Option<(Pixels, UnderlineStyle, Range<usize>)> = None;
             let mut current_strikethrough: Option<(Pixels, StrikethroughStyle)> = None;
             let underline_y = row_y + underline_y_offset;
-            let strikethrough_y = row_y + (((layout.ascent * 0.5) + baseline_offset) * 0.5);
+            let strikethrough_y = row_y + baseline_offset - layout.ascent * 0.25;
 
             for (font_id, mut glyphs) in placed.row.runs() {
                 while let Some(glyph) = glyphs.first() {
@@ -1176,6 +1176,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn strikethrough_stays_in_place_on_the_text_as_line_height_grows(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let line = underline_test_line(
+                "abcd",
+                &[DecorationRun {
+                    len: 4,
+                    color: black(),
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                }],
+                false,
+                window,
+            );
+            let [short, tall] = [px(24.), px(40.)].map(|line_height| {
+                window.clear_painted_scene();
+                line.paint(
+                    point(px(10.), px(10.)),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let strokes = &window.flatten_painted_scene().underlines;
+                strokes
+                    .iter()
+                    .map(|stroke| stroke.bounds.origin.y)
+                    .collect::<Vec<_>>()
+            });
+            // Half of the extra 16px goes above the text, which moves it down by 8px.
+            let shift = px(8.).scale(window.scale_factor());
+            assert_eq!(short.len(), 2);
+            assert_eq!(
+                tall,
+                short.iter().map(|&y| y + shift).collect::<Vec<_>>(),
+                "underline and strikethrough move with the text at {}x",
+                window.scale_factor()
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_aligned_wrapped_decorations(cx: &mut TestAppContext) {
         test_underline_handler_at_scales(cx, |window, cx| {
             let underline = UnderlineStyle {
@@ -1204,7 +1254,7 @@ mod tests {
                 );
                 let underline_y = underline_y_offset(line_height, line.ascent, line.descent);
                 let baseline_y = (line_height - line.ascent - line.descent) / 2. + line.ascent;
-                let strikethrough_y = (line.ascent * 0.5 + baseline_y) * 0.5;
+                let strikethrough_y = baseline_y - line.ascent * 0.25;
                 let wrapped = WrappedLine {
                     layout: Arc::new(WrappedLineLayout {
                         unwrapped_layout: line.layout,
@@ -1821,7 +1871,7 @@ mod tests {
                             );
                         }
                         if let Some(strike) = style.strikethrough {
-                            window.paint_strikethrough(point(x, y + px(10.)), px(8.), &strike);
+                            window.paint_strikethrough(point(x, y + px(11.)), px(8.), &strike);
                         }
                         window
                             .paint_glyph(
