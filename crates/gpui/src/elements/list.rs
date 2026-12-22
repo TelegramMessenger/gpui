@@ -1397,7 +1397,9 @@ impl StateInner {
             // Only paint the visible items, if there is actually any space for them (taking padding into account)
             if bounds.size.height > padding.top + padding.bottom {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
-                item_origin.y -= layout.scroll_top.offset_in_item;
+                // Rows are whole device pixels tall, so snapping the scroll position
+                // rather than each row's keeps them from rounding apart.
+                item_origin.y -= window.pixel_snap(layout.scroll_top.offset_in_item);
                 for item in &mut layout.item_layouts {
                     if item.offscreen_focused {
                         // The last visible row can end above the bottom padding.
@@ -4764,6 +4766,27 @@ mod test {
                     assert_eq!(draw(cx)[0], (60, px(top), px(top + 90.)));
                 }
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_rows_stay_adjacent_at_fractional_scale(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.));
+        let draw =
+            |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 35. / 1.5, cx);
+        draw(cx);
+        // One logical pixel of scrolling is one and a half device pixels.
+        state.scroll_to(list_offset(0, 1.));
+        for rows in draw(cx).windows(2) {
+            assert_eq!(
+                (f32::from(rows[1].1) * 1.5).round(),
+                (f32::from(rows[0].2) * 1.5).round(),
+                "rows {} and {}",
+                rows[0].0,
+                rows[1].0,
+            );
         }
     }
 
