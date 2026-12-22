@@ -1,4 +1,6 @@
-use gpui::{CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId, point, px};
+use gpui::{
+    CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point, px,
+};
 use gpui_util::collections::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -96,15 +98,22 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
     }
 }
 
-/// The scroll delta of a wheel event with this DOM `deltaMode`. The DOM and GPUI scroll in
-/// opposite directions.
-pub(crate) fn wheel_delta(delta_mode: u32, x: f64, y: f64, sideways: bool) -> ScrollDelta {
+/// The scroll delta of a wheel event with this DOM `deltaMode` in a window of `page` size.
+/// The DOM and GPUI scroll in opposite directions.
+pub(crate) fn wheel_delta(
+    delta_mode: u32,
+    x: f64,
+    y: f64,
+    sideways: bool,
+    page: Size<Pixels>,
+) -> ScrollDelta {
     let (x, y) = if sideways && x == 0. { (y, x) } else { (x, y) };
     let (x, y) = (-x as f32, -y as f32);
-    if delta_mode == 1 {
-        ScrollDelta::Lines(point(x, y))
-    } else {
-        ScrollDelta::Pixels(point(px(x), px(y)))
+    match delta_mode {
+        1 => ScrollDelta::Lines(point(x, y)),
+        // One screen at a time, a mouse setting on Windows.
+        2 => ScrollDelta::Pixels(point(page.width * x, page.height * y)),
+        _ => ScrollDelta::Pixels(point(px(x), px(y))),
     }
 }
 
@@ -255,9 +264,19 @@ mod tests {
 
     #[test]
     fn shift_turns_the_wheel_sideways() {
-        let pixels = |x, y, shift| wheel_delta(0, x, y, shift).pixel_delta(px(20.));
+        let pixels =
+            |x, y, shift| wheel_delta(0, x, y, shift, Size::default()).pixel_delta(px(20.));
         assert_eq!(pixels(0., 3., true), point(px(-3.), px(0.)));
         assert_eq!(pixels(0., 3., false), point(px(0.), px(-3.)));
         assert_eq!(pixels(1., 3., true), point(px(-1.), px(-3.)));
+    }
+
+    #[test]
+    fn a_page_of_wheel_scrolling_is_the_window_size() {
+        let page = gpui::size(px(800.), px(600.));
+        let pixels = |mode| wheel_delta(mode, 0., 1., false, page).pixel_delta(px(20.));
+        assert_eq!(pixels(0), point(px(0.), px(-1.)));
+        assert_eq!(pixels(1), point(px(0.), px(-20.)));
+        assert_eq!(pixels(2), point(px(0.), px(-600.)));
     }
 }

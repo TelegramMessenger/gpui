@@ -4,8 +4,8 @@ use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent,
-    ScrollSource, TouchEvent, TouchPhase, point, px,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
+    TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
@@ -614,6 +614,7 @@ impl WebWindowInner {
                 event.delta_x(),
                 event.delta_y(),
                 modifiers.shift && !this.is_mac,
+                this.state.borrow().bounds.size,
             );
 
             {
