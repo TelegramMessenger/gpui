@@ -13,7 +13,7 @@ use gpui::{
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
-use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
@@ -22,6 +22,7 @@ use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -98,6 +99,8 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// The available emoji fonts, looked up for the first emoji.
+    emoji_fonts: Option<Arc<[(FontId, SharedString)]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -258,6 +261,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -281,6 +285,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -618,6 +623,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.emoji_fonts = None;
         self.clear_shaped_words();
         let db = self.font_system.db_mut();
         for bytes in fonts {
@@ -1265,6 +1271,7 @@ impl CosmicTextSystemState {
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
             }
+            self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
 
@@ -1397,6 +1404,85 @@ impl CosmicTextSystemState {
         }
     }
 
+    /// Gives the emoji of a run a font that draws them in color, if there is one. The first font
+    /// that has an emoji is often a text font, which draws it as a black outline.
+    fn add_emoji_spans(
+        &mut self,
+        text: &str,
+        run_start: usize,
+        run: &FontRun,
+        properties: &FontMatchProperties,
+        attrs_list: &mut AttrsList,
+    ) {
+        let run_text = text.get(run_start..run_start + run.len);
+        let run_text = run_text.unwrap_or_default();
+        if run_text.is_ascii() || !run_text.contains(asks_for_emoji) {
+            return;
+        }
+        let emoji_fonts = self.emoji_fonts();
+        for (offset, grapheme) in run_text.grapheme_indices(true) {
+            let Some(character) = grapheme.chars().next() else {
+                continue;
+            };
+            if !has_emoji_presentation(grapheme) {
+                continue;
+            }
+            let draws_in_color = |font_id| {
+                self.glyph_for_char(font_id, character)
+                    .is_some_and(|glyph| self.loaded_font(font_id).face_info.is_color_glyph(glyph))
+            };
+            // An application can choose an emoji font without colors on purpose.
+            let is_chosen = |font_id, family: &str| {
+                draws_in_color(font_id)
+                    || (is_emoji_family(family)
+                        && self.glyph_for_char(font_id, character).is_some())
+            };
+            if is_chosen(run.font_id, &properties.primary_family_name) {
+                continue;
+            }
+            let fallback = properties
+                .fallback_chain
+                .iter()
+                .find(|(font_id, family)| is_chosen(*font_id, family))
+                .or_else(|| {
+                    emoji_fonts
+                        .iter()
+                        .find(|(font_id, _)| draws_in_color(*font_id))
+                });
+            if let Some((font_id, family)) = fallback {
+                let start = run_start + offset;
+                attrs_list.add_span(
+                    start..start + grapheme.len(),
+                    &self.fallback_attributes(properties, *font_id, family),
+                );
+            }
+        }
+    }
+
+    fn emoji_fonts(&mut self) -> Arc<[(FontId, SharedString)]> {
+        if let Some(emoji_fonts) = &self.emoji_fonts {
+            return Arc::clone(emoji_fonts);
+        }
+        let faces: SmallVec<[_; 2]> = self
+            .font_system
+            .db()
+            .faces()
+            .filter_map(|face| {
+                let (family, _) = face.families.first()?;
+                is_emoji_family(family)
+                    .then(|| (face.id, face.weight, SharedString::from(family.clone())))
+            })
+            .collect();
+        let emoji_fonts: Arc<[_]> = faces
+            .into_iter()
+            .filter_map(|(id, weight, family)| {
+                Some((self.font_id_for_cosmic_id(id, weight).log_err()?, family))
+            })
+            .collect();
+        self.emoji_fonts = Some(Arc::clone(&emoji_fonts));
+        emoji_fonts
+    }
+
     fn trim_shaped_words(&mut self, text_len: usize) {
         self.shaped_text_len += text_len;
         if text_len > SHAPED_TEXT_BEFORE_TRIM {
@@ -1425,6 +1511,33 @@ impl CosmicTextSystemState {
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         self.loaded_font(font_id).face_info.fallback_class()
+    }
+}
+
+/// Whether a font family is named after emoji, such as Noto Color Emoji, Twemoji and OpenMoji.
+fn is_emoji_family(family: &str) -> bool {
+    family.contains("moji") || family.contains("Moji")
+}
+
+/// Whether `grapheme` is shown as an emoji rather than as text:
+/// <https://www.unicode.org/reports/tr51/#Presentation_Style>.
+fn has_emoji_presentation(grapheme: &str) -> bool {
+    grapheme.contains(asks_for_emoji) && !grapheme.contains('\u{fe0e}')
+}
+
+/// Whether `character` is an emoji by default, or U+FE0F, which turns others into one.
+fn asks_for_emoji(character: char) -> bool {
+    match character {
+        '\u{fe0f}' => true,
+        // No emoji by default comes before U+231A, so most text needs no lookup.
+        '\u{231a}'.. => matches!(
+            character.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        ),
+        _ => false,
     }
 }
 
@@ -2067,6 +2180,87 @@ mod tests {
         assert_eq!(index, 0);
         assert_eq!((*data).as_ref(), COLOR_FONT);
         Ok(())
+    }
+
+    /// Replaces a font's family name with another one of the same length.
+    fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let [from, to] = [from, to].map(|name| {
+            let bytes = name.encode_utf16().flat_map(u16::to_be_bytes);
+            bytes.collect::<Vec<_>>()
+        });
+        let mut data = data.to_vec();
+        for start in 0..data.len() {
+            if data[start..].starts_with(&from) {
+                data[start..start + from.len()].copy_from_slice(&to);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn emoji_use_a_font_that_draws_them_in_color() -> Result<()> {
+        // Its color glyph is "A", and U+FE0F asks for it.
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let text = "AA\u{fe0f}A";
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(COLOR_FONT),
+            Cow::Owned(rename_family(LILEX, "Lilex", "Emoji")),
+            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "GpuiTestEmoji")),
+        ])?;
+        // Loaded as fallbacks first, the fonts would have a second ID.
+        for family in text_system.all_font_names() {
+            text_system.font_id(&gpui::font(family))?;
+        }
+
+        for (family, fallback, emoji_family) in [
+            ("Lilex", Some("GpuiTestColor"), "GpuiTestColor"),
+            ("Lilex", None, "GpuiTestEmoji"),
+            // An emoji font without colors is an application's own choice.
+            ("Emoji", None, "Emoji"),
+            ("Lilex", Some("Emoji"), "Emoji"),
+        ] {
+            let emoji_font_id = text_system.font_id(&gpui::font(emoji_family))?;
+            let font_id = text_system.font_id(&Font {
+                fallbacks: fallback.map(|name| FontFallbacks::from_fonts(vec![name.into()])),
+                ..gpui::font(family)
+            })?;
+            let run = FontRun {
+                len: text.len(),
+                font_id,
+            };
+            let layout = text_system.layout_line(text, gpui::px(16.), &[run]);
+            let font_at = |index| {
+                let mut runs = layout.runs.iter();
+                runs.find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
+                    .map(|run| run.font_id)
+            };
+            assert_eq!(
+                [0, 1, 5].map(font_at),
+                [Some(font_id), Some(emoji_font_id), Some(font_id)],
+                "{family} with {fallback:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_presentation_depends_on_the_whole_grapheme() {
+        for text in [
+            "😀",
+            "🇯🇵",
+            "👩\u{200d}💻",
+            "☹\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "☝🏽",
+            "❤\u{200d}🔥",
+        ] {
+            assert!(has_emoji_presentation(text), "{text}");
+        }
+        for text in ["a", "字", "1", "©", "™", "☹", "❤", "😀\u{fe0e}"] {
+            assert!(!has_emoji_presentation(text), "{text}");
+        }
     }
 
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
