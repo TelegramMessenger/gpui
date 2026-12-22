@@ -351,9 +351,13 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = window.with_text_style(style.text_style().cloned(), |window| {
-            self.measure_item(None, window, cx)
-        });
+        let text_style = self
+            .interactivity
+            .compute_style(global_id, None, window, cx)
+            .text_style()
+            .cloned();
+        let longest_item_size =
+            window.with_text_style(text_style, |window| self.measure_item(None, window, cx));
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
