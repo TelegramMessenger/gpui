@@ -1677,6 +1677,7 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
+    #[doc = "Reserved. Initialize to zero for straight alpha and use `with_premultiplied_alpha` to opt in."]
     pub pad: u32,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
@@ -1684,6 +1685,14 @@ pub struct PolychromeSprite {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,
+}
+
+impl PolychromeSprite {
+    #[doc = "Filter premultiplied BGRA texels before converting the sample to straight alpha."]
+    pub fn with_premultiplied_alpha(mut self) -> Self {
+        self.pad = 1;
+        self
+    }
 }
 
 impl Hash for PolychromeSprite {

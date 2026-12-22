@@ -1489,6 +1489,7 @@ struct PolySpriteVarying {
     @location(4) @interpolate(flat) bounds: vec4<f32>,
     @location(5) @interpolate(flat) corner_radii: vec4<f32>,
     @location(6) @interpolate(flat) grayscale: u32,
+    @location(7) @interpolate(flat) premultiplied: u32,
 }
 
 // The texture coordinates of the centers of a tile's first and last texels. Sampling between
@@ -1516,6 +1517,7 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
     out.corner_radii = corners_to_vec4(sprite.corner_radii);
     out.grayscale = sprite.grayscale;
+    out.premultiplied = sprite.pad;
     return out;
 }
 
@@ -1525,6 +1527,9 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     let tile_position = clamp(
         input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
     var color = textureSample(t_sprite, s_sprite, tile_position);
+    if (input.premultiplied == 1u && color.a > 0.0) {
+        color = vec4<f32>(color.rgb / color.a, color.a);
+    }
     if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
         return blend_color(color, input.opacity);
     }

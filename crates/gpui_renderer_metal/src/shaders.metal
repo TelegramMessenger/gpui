@@ -723,6 +723,7 @@ struct PolychromeSpriteFragmentInput {
   float2 tile_position;
   uint sprite_id [[flat]];
   float opacity [[flat]];
+  uint premultiplied [[flat]];
   float4 tile_texel_centers [[flat]];
 };
 
@@ -748,6 +749,7 @@ vertex PolychromeSpriteFragmentInput polychrome_sprite_vertex(
       tile_position,
       sprite_id | (simple ? SIMPLE_PRIMITIVE_FLAG : 0u),
       sprite.opacity,
+      sprite.pad,
       tile_texel_centers(sprite.tile, atlas_size)};
 }
 
@@ -761,6 +763,9 @@ fragment float4 polychrome_sprite_fragment(
   float2 tile_position = clamp(input.tile_position, input.tile_texel_centers.xy,
                                input.tile_texel_centers.zw);
   float4 color = atlas_texture.sample(atlas_texture_sampler, tile_position);
+  if (input.premultiplied == 1u && color.a > 0.0) {
+    color.rgb /= color.a;
+  }
   if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return float4(color.rgb, color.a * input.opacity);
   }
