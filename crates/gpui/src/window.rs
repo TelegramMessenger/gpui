@@ -11568,6 +11568,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
+        let unrelated = cx.add_window(|_, _| Empty);
+        let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, target) = cx.add_window_view(|_, _| FileDragView {
+            path: std::env::temp_dir().join("target"),
+            observed_drag_moves: moves.clone(),
+            observed_drops: drops.clone(),
+        });
+
+        unrelated
+            .update(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+
+        target
+            .update_window(drag.window, |_, window, _| window.remove_window())
+            .unwrap();
+        let still_dragging = target.update(|_, cx| cx.has_active_drag());
+        let position = point(px(20.), px(20.));
+        target.simulate_mouse_move(position, MouseButton::Left, Default::default());
+        target.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
+        assert!(moves.borrow().is_empty());
+        assert!(!still_dragging);
+    }
+
+    #[gpui::test]
     fn drag_survives_a_click_of_another_button(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join("drag-with-second-button");
         let drag = start_drag(cx, path.clone(), false);

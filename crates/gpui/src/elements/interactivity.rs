@@ -2793,13 +2793,16 @@ impl Interactivity {
                                         as ExternalDragPayloadSource
                                 });
                             window.track_preheld_drag_buttons(mouse_down.button);
-                            cx.start_local_drag(AnyDrag {
-                                view: drag,
-                                value: listener.value,
-                                cursor_offset,
-                                cursor_style: drag_cursor_style,
-                                external_payload_source,
-                            });
+                            cx.start_local_drag(
+                                window.window_handle().window_id(),
+                                AnyDrag {
+                                    view: drag,
+                                    value: listener.value,
+                                    cursor_offset,
+                                    cursor_style: drag_cursor_style,
+                                    external_payload_source,
+                                },
+                            );
                             pending_mouse_down.take();
                             window.refresh();
                             cx.stop_propagation();
