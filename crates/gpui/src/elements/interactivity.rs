@@ -178,7 +178,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MousePressureEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx)
                     }
                 },
@@ -335,7 +337,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseExitEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                     }
                 },
@@ -432,7 +436,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<PinchEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                     }
                 },
@@ -450,7 +456,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<BackGestureEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
@@ -4485,6 +4493,58 @@ mod tests {
         cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
         assert_eq!(clicks.get(), 2);
+    }
+
+    #[gpui::test]
+    fn gestures_reach_the_hovered_element_after_a_key_press(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let events = self.0.clone();
+                    move || events.borrow_mut().push(name)
+                };
+                let (pinch, back) = (record("pinch"), record("back"));
+                let (pressure, exit) = (record("pressure"), record("exit"));
+                div()
+                    .size(px(50.))
+                    .on_pinch(move |_, _, _| pinch())
+                    .on_back_gesture(move |_, _, _| back())
+                    .on_mouse_pressure(move |_, _, _| pressure())
+                    .on_mouse_exit(move |_, _, _| exit())
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View(events.clone()));
+        for (position, expected) in [
+            (
+                point(px(10.), px(10.)),
+                &["pinch", "back", "pressure", "exit"][..],
+            ),
+            (point(px(100.), px(100.)), &[]),
+        ] {
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            cx.simulate_keystrokes("a");
+            cx.simulate_event(PinchEvent {
+                position,
+                ..Default::default()
+            });
+            cx.simulate_event(BackGestureEvent {
+                start_position: position,
+                ..Default::default()
+            });
+            cx.simulate_event(MousePressureEvent {
+                position,
+                ..Default::default()
+            });
+            cx.simulate_event(MouseExitEvent {
+                position,
+                ..Default::default()
+            });
+            assert_eq!(events.take(), expected);
+        }
     }
 
     #[gpui::test]
