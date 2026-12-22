@@ -558,12 +558,11 @@ impl Scene {
             culled += usize::from(hide);
             !hide
         });
-        let unit = TransformationMatrix::unit();
         self.monochrome_sprites.retain(|sprite| {
             if sprite.animation != SpriteAnimationId::NONE || sprite.order >= max_order {
                 return true;
             }
-            let bounds = if sprite.transformation == unit {
+            let bounds = if sprite.transformation.is_unit() {
                 sprite.bounds
             } else {
                 sprite.transformation.transform_bounds(sprite.bounds)
@@ -583,7 +582,7 @@ impl Scene {
             if sprite.order >= max_order {
                 return true;
             }
-            let bounds = if sprite.transformation == unit {
+            let bounds = if sprite.transformation.is_unit() {
                 sprite.bounds
             } else {
                 sprite.transformation.transform_bounds(sprite.bounds)

@@ -17,6 +17,7 @@ pub struct TransformationMatrix {
 }
 
 impl PartialEq for TransformationMatrix {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         let Self {
             rotation_scale,
@@ -34,11 +35,23 @@ impl Eq for TransformationMatrix {}
 
 impl TransformationMatrix {
     /// The unit matrix, has no effect.
+    #[inline]
     pub fn unit() -> Self {
         Self {
             rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
             translation: [0.0, 0.0],
         }
+    }
+
+    /// Returns true if this matrix is the identity transform.
+    #[inline]
+    pub fn is_unit(&self) -> bool {
+        self.rotation_scale[0][0] == 1.0
+            && self.rotation_scale[0][1] == 0.0
+            && self.rotation_scale[1][0] == 0.0
+            && self.rotation_scale[1][1] == 1.0
+            && self.translation[0] == 0.0
+            && self.translation[1] == 0.0
     }
 
     /// Move the origin by a given point
