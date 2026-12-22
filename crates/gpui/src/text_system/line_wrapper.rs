@@ -147,11 +147,14 @@ impl LineWrapper {
                 }
             }
         }
+        let is_ascii = text.is_ascii();
+        let bytes = text.as_bytes();
         let mut break_indices = Self::break_indices(text).peekable();
-        let mut grapheme_indices = text
-            .grapheme_indices(true)
-            .map(|(index, _)| index)
-            .peekable();
+        let mut grapheme_indices = (!is_ascii).then(|| {
+            text.grapheme_indices(true)
+                .map(|(index, _)| index)
+                .peekable()
+        });
         let mut width_for_char = move |character| {
             width_for_char(char_widths, character, text_system, *font_id, *font_size)
         };
@@ -205,11 +208,15 @@ impl LineWrapper {
                 let candidate = candidates.next()?;
                 let ix = index;
                 index += candidate.len_utf8();
-                while grapheme_indices
-                    .next_if(|position| *position < ix)
-                    .is_some()
-                {}
-                let is_grapheme_boundary = grapheme_indices.next_if_eq(&ix).is_some();
+                let is_grapheme_boundary = if let Some(grapheme_indices) = &mut grapheme_indices {
+                    while grapheme_indices
+                        .next_if(|position| *position < ix)
+                        .is_some()
+                    {}
+                    grapheme_indices.next_if_eq(&ix).is_some()
+                } else {
+                    ix == 0 || !(bytes[ix - 1] == b'\r' && bytes[ix] == b'\n')
+                };
                 if is_grapheme_boundary {
                     grapheme_start = (ix, width);
                 }
