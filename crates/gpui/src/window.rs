@@ -2393,12 +2393,15 @@ impl Window {
             let hit_test = Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, _cx| {
-                        for (area, hitbox_id) in &window.rendered_frame.window_control_hitboxes {
-                            if window.mouse_hit_test.ids.contains(hitbox_id) {
-                                return Some(*area);
-                            }
-                        }
-                        None
+                        let areas = &window.rendered_frame.window_control_hitboxes;
+                        // Hit hitboxes are ordered front to back, so a button wins over the
+                        // drag area behind it.
+                        window.mouse_hit_test.ids.iter().find_map(|hit_id| {
+                            areas
+                                .iter()
+                                .find(|(_, hitbox_id)| hitbox_id == hit_id)
+                                .map(|(area, _)| *area)
+                        })
                     })
                     .with_context(|| {
                         format!(
@@ -13309,6 +13312,44 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn window_control_in_front_wins_over_the_drag_area_behind_it(cx: &mut TestAppContext) {
+        use crate::WindowControlArea;
+
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(200.))
+                    .h(px(32.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .window_control_area(WindowControlArea::Close),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TitleBar);
+        let mut platform_window = cx.platform().expect_window(window.into());
+        for (position, expected) in [
+            (point(px(16.), px(16.)), WindowControlArea::Close),
+            (point(px(100.), px(16.)), WindowControlArea::Drag),
+        ] {
+            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                Some(expected)
+            );
+        }
     }
 
     #[gpui::test]
