@@ -402,8 +402,33 @@ define_class!(
         }
         #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
         fn base_writing_direction(&self, position: &UITextPosition, _direction: UITextStorageDirection) -> NSWritingDirection {
-            if self.validated_offset(position).is_none() { return NSWritingDirection::Natural; }
-            NSWritingDirection::Natural
+            let Some(offset) = self.validated_offset(position) else {
+                return NSWritingDirection::Natural;
+            };
+            let direction = self
+                .with_handler(|handler| {
+                    let editable = document_range(handler)?;
+                    if offset < editable.start || offset > editable.end {
+                        return None;
+                    }
+                    let mut adjusted = None;
+                    let text = handler.text_for_range(editable.clone(), &mut adjusted)?;
+                    if adjusted.is_some_and(|adjusted| adjusted != editable) {
+                        return None;
+                    }
+                    let runs = super::bidi::infer_runs(&text);
+                    Some(super::bidi::direction_at_offset(
+                        &runs,
+                        offset - editable.start,
+                    ))
+                })
+                .flatten()
+                .unwrap_or(super::bidi::RunDirection::Natural);
+            match direction {
+                super::bidi::RunDirection::LeftToRight => NSWritingDirection::LeftToRight,
+                super::bidi::RunDirection::RightToLeft => NSWritingDirection::RightToLeft,
+                super::bidi::RunDirection::Natural => NSWritingDirection::Natural,
+            }
         }
         #[unsafe(method(setBaseWritingDirection:forRange:))]
         fn set_base_writing_direction(&self, direction: NSWritingDirection, range: &UITextRange) {
