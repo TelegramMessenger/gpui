@@ -22,6 +22,8 @@ pub(super) struct TabStopMap {
 #[derive(Debug, Clone)]
 pub(super) enum TabStopOperation {
     Insert(FocusHandle),
+    /// The focus handle of the element that began the current group.
+    InsertContainer(FocusHandle),
     Group(TabIndex),
     GroupEnd,
 }
@@ -29,7 +31,8 @@ pub(super) enum TabStopOperation {
 impl TabStopOperation {
     fn focus_handle(&self) -> Option<&FocusHandle> {
         match self {
-            TabStopOperation::Insert(focus_handle) => Some(focus_handle),
+            TabStopOperation::Insert(focus_handle)
+            | TabStopOperation::InsertContainer(focus_handle) => Some(focus_handle),
             TabStopOperation::Group(_) | TabStopOperation::GroupEnd => None,
         }
     }
@@ -90,6 +93,13 @@ impl TabStopMap {
             .push(TabStopOperation::Insert(focus_handle));
     }
 
+    /// The container comes before every tab stop inside its group, whatever their indices.
+    fn insert_container(&mut self, focus_handle: FocusHandle) {
+        self.sorted = false;
+        self.insertion_history
+            .push(TabStopOperation::InsertContainer(focus_handle));
+    }
+
     pub(super) fn begin_group(&mut self, tab_index: isize) {
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
@@ -143,9 +153,13 @@ impl TabStopMap {
                 TabStopOperation::GroupEnd => {
                     group.0.pop();
                 }
-                TabStopOperation::Insert(handle) => {
+                TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
+                    let tab_index = match op {
+                        TabStopOperation::InsertContainer(_) => TabIndex::MIN,
+                        _ => handle.tab_index,
+                    };
                     let mut path = group.clone();
-                    path.0.push((handle.tab_index, index));
+                    path.0.push((tab_index, index));
                     self.nodes.push(TabStopNode {
                         path,
                         node_insertion_index: index,
@@ -184,6 +198,9 @@ impl TabStopMap {
     pub(super) fn apply(&mut self, op: &TabStopOperation) {
         match op {
             TabStopOperation::Insert(focus_handle) => self.insert(focus_handle.clone()),
+            TabStopOperation::InsertContainer(focus_handle) => {
+                self.insert_container(focus_handle.clone())
+            }
             TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
             TabStopOperation::GroupEnd => self.end_group(),
         }
@@ -226,11 +243,13 @@ impl TabStopMap {
         self.insertion_history
             .iter()
             .map(|op| match op {
-                TabStopOperation::Insert(handle) => TabStopSnapshot::Insert(
-                    focus_index(handle.id),
-                    handle.tab_index,
-                    handle.tab_stop,
-                ),
+                TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
+                    TabStopSnapshot::Insert(
+                        focus_index(handle.id),
+                        handle.tab_index,
+                        handle.tab_stop,
+                    )
+                }
                 TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
                 TabStopOperation::GroupEnd => TabStopSnapshot::End,
             })
