@@ -2449,6 +2449,51 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_negated_context_binding_runs_without_key_contexts(cx: &mut TestAppContext) {
+        struct View {
+            plain: FocusHandle,
+            text_input: FocusHandle,
+            action_count: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, ParentElement as _};
+                let action_count = self.action_count.clone();
+                crate::div()
+                    .on_action(move |_: &TestAction, _, _| action_count.set(action_count.get() + 1))
+                    .child(crate::div().track_focus(&self.plain))
+                    .child(
+                        crate::div()
+                            .key_context("TextInput")
+                            .track_focus(&self.text_input),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("space", TestAction, Some("!TextInput"))]);
+        });
+        let action_count = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            plain: cx.focus_handle(),
+            text_input: cx.focus_handle(),
+            action_count: action_count.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.plain, cx);
+            window.activate_window();
+        });
+
+        cx.simulate_keystrokes("space");
+        assert_eq!(action_count.get(), 1);
+
+        view.update_in(cx, |view, window, cx| window.focus(&view.text_input, cx));
+        cx.simulate_keystrokes("space");
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pending_chords_are_disabled_by_context_depth(cx: &mut TestAppContext) {
         struct NestedContextsView {
             focus_handle: FocusHandle,
