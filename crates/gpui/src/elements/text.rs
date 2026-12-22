@@ -720,7 +720,11 @@ impl TextMeasure {
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.clone() {
                 let width = match (known_dimensions.width, text_style.line_clamp, hard_line_end) {
-                    (None, Some(rows), None) => available_width.map(|width| width * rows),
+                    // The clamp hides hard lines, so start and middle truncation cut the
+                    // text as a whole, within the combined width of the visible rows.
+                    (None, Some(rows), None) if text.split('\n').nth(rows).is_some() => {
+                        available_width.map(|width| width * rows)
+                    }
                     _ => width,
                 };
 
@@ -794,8 +798,10 @@ impl TextMeasure {
                     &runs,
                     truncate_from,
                 )
-            } else if text_style.line_clamp.is_none()
-                && text.contains('\n')
+            } else if text.contains('\n')
+                && text_style
+                    .line_clamp
+                    .is_none_or(|max_lines| text.split('\n').nth(max_lines).is_none())
                 && let Some(lines) = window
                     .text_system()
                     .shape_text(text.clone(), font_size, &runs, None, None)
@@ -1676,6 +1682,39 @@ mod tests {
                 assert!(line.decoration_runs.iter().all(|run| run.color == color));
                 let styled: u32 = line.decoration_runs.iter().map(|run| run.len).sum();
                 assert_eq!(styled as usize, line.text.len());
+            }
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_truncates_nowrap_text_with_line_clamp(cx: &mut crate::TestAppContext) {
+        let window = cx.add_empty_window();
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let middle = TextOverflow::TruncateMiddle("…".into());
+        // At 20px a character is 12px wide.
+        for (overflow, clamps, text, expected) in [
+            (&end, 1..4, "abcdefghij", "abc…"),
+            (&start, 1..4, "abcdefghij", "…hij"),
+            (&middle, 1..4, "abcdefghij", "ab…j"),
+            (&end, 3..6, "ab\ncdefghij\nk", "ab\ncde…\nk"),
+            (&start, 3..6, "ab\ncdefghij\nk", "ab\n…hij\nk"),
+            // The clamp hides a hard line.
+            (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…nop\nqrst"),
+        ] {
+            for max_lines in clamps {
+                let text = StyledText::new(text);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(60.), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .whitespace_nowrap()
+                        .text_overflow(overflow.clone())
+                        .line_clamp(max_lines)
+                        .child(text)
+                });
+                assert_eq!(layout.text(), expected, "clamp {max_lines}");
             }
         }
     }
