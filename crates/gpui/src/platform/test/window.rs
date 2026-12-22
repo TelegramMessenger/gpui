@@ -877,9 +877,7 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn minimize(&self) {
-        unimplemented!()
-    }
+    fn minimize(&self) {}
 
     fn zoom(&self) {
         {
@@ -1057,13 +1055,9 @@ impl PlatformWindow for TestWindow {
         unimplemented!()
     }
 
-    fn show_window_menu(&self, _position: Point<Pixels>) {
-        unimplemented!()
-    }
+    fn show_window_menu(&self, _position: Point<Pixels>) {}
 
-    fn start_window_move(&self) {
-        unimplemented!()
-    }
+    fn start_window_move(&self) {}
 
     fn can_start_external_drag(&self) -> bool {
         true
@@ -1140,6 +1134,18 @@ mod tests {
         size,
     };
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn window_management_requests_do_not_panic(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        cx.update(|window, cx| {
+            window.minimize_window();
+            window.start_window_move();
+            window.show_window_menu(point(px(1.), px(1.)));
+            cx.reveal_path(std::path::Path::new("file.txt"));
+        });
+    }
 
     #[gpui::test]
     async fn maximized_window_opens_and_restores(cx: &mut TestAppContext) {
