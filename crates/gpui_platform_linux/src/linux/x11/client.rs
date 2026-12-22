@@ -1045,7 +1045,7 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        u32::MAX / 4,
                     ),
                 )
                 .log_err();

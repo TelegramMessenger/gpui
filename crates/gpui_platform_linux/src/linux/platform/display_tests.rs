@@ -14,6 +14,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 mod compose;
+#[cfg(feature = "x11")]
+mod file_drop;
 
 #[test]
 #[ignore = "requires a private display and input devices"]
@@ -77,6 +79,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_input_region(handle, cx);
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        #[cfg(feature = "x11")]
+        file_drop::check(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())
