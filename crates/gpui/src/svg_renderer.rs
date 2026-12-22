@@ -428,7 +428,21 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
 }
 
 fn convert_to_bgra(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    let (blocks, tail) = pixels.as_chunks_mut::<8>();
+    for block in blocks {
+        // Flat fills and transparent margins repeat the same pixel.
+        if block[1..] == block[..7] {
+            let mut pixel = block[0];
+            swap_rgba_pa_to_bgra(&mut pixel);
+            block.fill(pixel);
+        } else {
+            for pixel in block {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+        }
+    }
+    for pixel in tail {
         swap_rgba_pa_to_bgra(pixel);
     }
 }
@@ -707,6 +721,19 @@ mod tests {
 
         assert_eq!(image.size(0), requested_size);
         Ok(())
+    }
+
+    #[test]
+    fn svg_bgra_matches_per_pixel_conversion() {
+        let mut pixels = [[13, 79, 101, 127]; 19];
+        pixels[15] = [13, 79, 101, 255];
+        pixels[16] = [0; 4];
+        let mut expected = pixels;
+        for pixel in &mut expected {
+            swap_rgba_pa_to_bgra(pixel);
+        }
+        convert_to_bgra(pixels.as_flattened_mut());
+        assert_eq!(pixels, expected);
     }
 
     #[test]
