@@ -402,6 +402,7 @@ define_class!(
         }
         #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
         fn base_writing_direction(&self, position: &UITextPosition, _direction: UITextStorageDirection) -> NSWritingDirection {
+            const WINDOW_UTF16: usize = 4096;
             let Some(offset) = self.validated_offset(position) else {
                 return NSWritingDirection::Natural;
             };
@@ -411,23 +412,24 @@ define_class!(
                     if offset < editable.start || offset > editable.end {
                         return None;
                     }
+                    let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
+                        ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
                     let mut adjusted = None;
-                    let text = handler.text_for_range(editable.clone(), &mut adjusted)?;
-                    if adjusted.is_some_and(|adjusted| adjusted != editable) {
+                    let text = handler.text_for_range(window.clone(), &mut adjusted)?;
+                    if adjusted.is_some_and(|adjusted| adjusted != window) {
                         return None;
                     }
-                    let runs = super::bidi::infer_runs(&text);
-                    Some(super::bidi::direction_at_offset(
-                        &runs,
-                        offset - editable.start,
+                    Some(super::bidi::paragraph_base_direction(
+                        &text,
+                        offset - window.start,
                     ))
                 })
                 .flatten()
-                .unwrap_or(super::bidi::RunDirection::Natural);
+                .unwrap_or(super::bidi::BaseDirection::Natural);
             match direction {
-                super::bidi::RunDirection::LeftToRight => NSWritingDirection::LeftToRight,
-                super::bidi::RunDirection::RightToLeft => NSWritingDirection::RightToLeft,
-                super::bidi::RunDirection::Natural => NSWritingDirection::Natural,
+                super::bidi::BaseDirection::LeftToRight => NSWritingDirection::LeftToRight,
+                super::bidi::BaseDirection::RightToLeft => NSWritingDirection::RightToLeft,
+                super::bidi::BaseDirection::Natural => NSWritingDirection::Natural,
             }
         }
         #[unsafe(method(setBaseWritingDirection:forRange:))]

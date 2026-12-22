@@ -1,122 +1,52 @@
+use unicode_bidi::BidiInfo;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RunDirection {
+pub(crate) enum BaseDirection {
     LeftToRight,
     RightToLeft,
     Natural,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct BidiRun {
-    pub(crate) start_utf16: usize,
-    pub(crate) end_utf16: usize,
-    pub(crate) direction: RunDirection,
-}
-
-impl BidiRun {
-    pub(crate) fn contains(self, offset_utf16: usize) -> bool {
-        offset_utf16 >= self.start_utf16 && offset_utf16 < self.end_utf16
+/// Returns the UAX #9 base writing direction of the paragraph containing
+/// `offset_utf16` inside `text` (bounded by `\n` or `\r`).
+pub(crate) fn paragraph_base_direction(text: &str, offset_utf16: usize) -> BaseDirection {
+    let paragraph = paragraph_slice_at_utf16(text, offset_utf16);
+    if paragraph.is_empty() {
+        return BaseDirection::Natural;
     }
-}
-
-/// Returns the writing direction for a UTF-16 offset within shaped runs.
-/// Falls back to `RunDirection::Natural` when no run covers the offset.
-pub(crate) fn direction_at_offset(runs: &[BidiRun], offset_utf16: usize) -> RunDirection {
-    if let Some(run) = runs.iter().find(|r| r.contains(offset_utf16)) {
-        return run.direction;
-    }
-    if let Some(last) = runs.last()
-        && offset_utf16 == last.end_utf16
-    {
-        return last.direction;
-    }
-    RunDirection::Natural
-}
-
-/// Moves a UTF-16 offset one visual step (`left = true` moves visually left,
-/// `left = false` moves visually right) across LTR and RTL runs.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn move_visually(
-    runs: &[BidiRun],
-    text_utf16_len: usize,
-    offset_utf16: usize,
-    left: bool,
-) -> usize {
-    let clamped = offset_utf16.min(text_utf16_len);
-    let dir = direction_at_offset(runs, clamped);
-    let move_backward = match dir {
-        RunDirection::RightToLeft => !left,
-        RunDirection::LeftToRight | RunDirection::Natural => left,
+    let bidi = BidiInfo::new(paragraph, None);
+    let Some(para) = bidi.paragraphs.first() else {
+        return BaseDirection::Natural;
     };
-    if move_backward {
-        clamped.saturating_sub(1)
+    if para.level.is_rtl() {
+        BaseDirection::RightToLeft
+    } else if unicode_bidi::get_base_direction(paragraph) == unicode_bidi::Direction::Ltr {
+        BaseDirection::LeftToRight
     } else {
-        (clamped + 1).min(text_utf16_len)
+        BaseDirection::Natural
     }
 }
 
-/// Validates that a position token belongs to the active responder session.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn is_current_session(position_session: u64, active_session: u64) -> bool {
-    position_session == active_session
-}
-
-/// Lightweight classifier for a UTF-16 text slice used when shaped run metadata
-/// is unavailable (covers Arabic, Hebrew, and mixed LTR digits/URLs/emoji).
-pub(crate) fn infer_runs(text: &str) -> Vec<BidiRun> {
-    let mut runs: Vec<BidiRun> = Vec::new();
-    let mut utf16_offset = 0usize;
-
-    for ch in text.chars() {
-        let len = ch.len_utf16();
-        let dir = if is_rtl_char(ch) {
-            RunDirection::RightToLeft
-        } else if ch.is_ascii_alphanumeric() || is_strong_ltr(ch) {
-            RunDirection::LeftToRight
-        } else if let Some(prev) = runs.last() {
-            prev.direction
-        } else {
-            RunDirection::Natural
-        };
-
-        if let Some(last) = runs.last_mut()
-            && last.direction == dir
-            && last.end_utf16 == utf16_offset
-        {
-            last.end_utf16 += len;
-        } else {
-            runs.push(BidiRun {
-                start_utf16: utf16_offset,
-                end_utf16: utf16_offset + len,
-                direction: dir,
-            });
+/// Extracts the `\n`/`\r`-delimited paragraph surrounding `offset_utf16`
+/// without scanning beyond the paragraph boundaries.
+fn paragraph_slice_at_utf16(text: &str, offset_utf16: usize) -> &str {
+    let mut byte_at_offset = text.len();
+    let mut utf16 = 0usize;
+    for (byte_idx, ch) in text.char_indices() {
+        if utf16 >= offset_utf16 {
+            byte_at_offset = byte_idx;
+            break;
         }
-        utf16_offset += len;
+        utf16 += ch.len_utf16();
     }
 
-    runs
-}
-
-fn is_rtl_char(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x0590..=0x08FF // Hebrew, Arabic, Syriac, Thaana, Arabic Extended-A
-            | 0xFB1D..=0xFDFF // Hebrew & Arabic Presentation Forms-A
-            | 0xFE70..=0xFEFF // Arabic Presentation Forms-B
-    )
-}
-
-fn is_strong_ltr(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x0041..=0x005A
-            | 0x0061..=0x007A
-            | 0x00C0..=0x02AF
-            | 0x0370..=0x052F
-            | 0x3040..=0x30FF // Hiragana / Katakana
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-    )
+    let start = text[..byte_at_offset]
+        .rfind(['\n', '\r'])
+        .map_or(0, |idx| idx + text[idx..].chars().next().map_or(1, char::len_utf8));
+    let end = text[byte_at_offset..]
+        .find(['\n', '\r'])
+        .map_or(text.len(), |rel| byte_at_offset + rel);
+    &text[start..end]
 }
 
 #[cfg(test)]
@@ -124,60 +54,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arabic_mixed_with_digits_reports_run_directions() {
+    fn arabic_with_digits_has_rtl_paragraph_base() {
         let text = "مرحبا 123";
-        let runs = infer_runs(text);
-        assert_eq!(direction_at_offset(&runs, 0), RunDirection::RightToLeft);
-        assert_eq!(direction_at_offset(&runs, 4), RunDirection::RightToLeft);
-        // Digits "123" start at UTF-16 offset 6.
-        assert_eq!(direction_at_offset(&runs, 6), RunDirection::LeftToRight);
+        assert_eq!(paragraph_base_direction(text, 0), BaseDirection::RightToLeft);
+        assert_eq!(paragraph_base_direction(text, 6), BaseDirection::RightToLeft);
     }
 
     #[test]
-    fn hebrew_with_url_keeps_rtl_and_ltr_segments_distinct() {
-        let text = "שלום https://example.com";
-        let runs = infer_runs(text);
-        assert_eq!(direction_at_offset(&runs, 0), RunDirection::RightToLeft);
-        assert_eq!(direction_at_offset(&runs, 5), RunDirection::LeftToRight);
-        assert_eq!(
-            direction_at_offset(&runs, text.encode_utf16().count()),
-            RunDirection::LeftToRight
-        );
+    fn emoji_prefix_before_arabic_has_rtl_paragraph_base() {
+        let text = "👍 مرحبا";
+        assert_eq!(paragraph_base_direction(text, 0), BaseDirection::RightToLeft);
     }
 
     #[test]
-    fn visual_movement_reverses_inside_rtl_run() {
-        let text = "مرحبا world";
-        let len = text.encode_utf16().count();
-        let runs = infer_runs(text);
-        // Inside RTL (offset 2), moving visually left advances logical offset.
-        assert_eq!(move_visually(&runs, len, 2, true), 3);
-        assert_eq!(move_visually(&runs, len, 2, false), 1);
-        // Inside LTR (offset 7), moving visually left decreases logical offset.
-        assert_eq!(move_visually(&runs, len, 7, true), 6);
-        assert_eq!(move_visually(&runs, len, 7, false), 8);
+    fn arabic_with_korean_has_rtl_base_and_ltr_korean_run() {
+        let text = "مرحبا 안녕";
+        assert_eq!(paragraph_base_direction(text, 6), BaseDirection::RightToLeft);
+        let bidi = BidiInfo::new(text, None);
+        let korean_byte = text.find("안녕").unwrap();
+        assert!(bidi.levels[korean_byte].is_ltr());
     }
 
     #[test]
-    fn joined_emoji_and_japanese_preedit_stay_ltr_and_bounded() {
-        let text = "Hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} かな";
-        let runs = infer_runs(text);
-        let total = text.encode_utf16().count();
-        assert_eq!(direction_at_offset(&runs, 0), RunDirection::LeftToRight);
-        assert_eq!(direction_at_offset(&runs, total), RunDirection::LeftToRight);
-        assert_eq!(move_visually(&runs, total, total, false), total);
-        assert_eq!(move_visually(&runs, total, 0, true), 0);
+    fn multi_paragraph_uses_surrounding_paragraph_only() {
+        let text = "Hello\nمرحبا 123\nWorld";
+        assert_eq!(paragraph_base_direction(text, 2), BaseDirection::LeftToRight);
+        assert_eq!(paragraph_base_direction(text, 12), BaseDirection::RightToLeft);
+        assert_eq!(paragraph_base_direction(text, 18), BaseDirection::LeftToRight);
     }
 
     #[test]
-    fn rejects_stale_positions_across_100_focus_swaps() {
-        let mut rejected = 0usize;
-        for active in 1..=100u64 {
-            assert!(is_current_session(active, active));
-            if !is_current_session(active - 1, active) {
-                rejected += 1;
-            }
-        }
-        assert_eq!(rejected, 100);
+    fn empty_or_neutral_paragraph_is_natural() {
+        assert_eq!(paragraph_base_direction("", 0), BaseDirection::Natural);
+        assert_eq!(paragraph_base_direction("...", 1), BaseDirection::Natural);
     }
 }
