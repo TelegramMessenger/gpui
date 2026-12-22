@@ -2830,6 +2830,10 @@ impl Interactivity {
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
+                                // A repeat belongs to the original press, even if focus moved.
+                                if is_activation_key && event.is_held {
+                                    return;
+                                }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
                             }
@@ -6113,6 +6117,47 @@ mod tests {
         // ...so neither element is clicked: "a" never saw the up, and "b"
         // never saw the down.
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    #[test]
+    fn keyboard_activation_repeats_do_not_start_a_new_click() {
+        for key in ["enter", "space"] {
+            let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+            let repeat = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_event(
+                        KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(),
+                            is_held: true,
+                            prefer_character_input: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+
+            focus_and_draw(&mut cx, window, &focus_a);
+            key_down(&mut cx, window, key);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert_eq!(*clicks.borrow(), ["a"], "holding {key} on a");
+            clicks.borrow_mut().clear();
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} moved from a to b");
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_a);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} returned to b");
+        }
     }
 
     /// A keydown whose flag is left pending because focus moved away before
