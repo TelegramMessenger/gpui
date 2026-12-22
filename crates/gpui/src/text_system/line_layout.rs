@@ -2032,6 +2032,7 @@ impl CachedLine {
 struct FrameCache {
     lines: FxHashMap<Arc<CacheKey>, CachedLine>,
     wrapped_lines: FxHashMap<Arc<CacheKey>, Arc<WrappedLineLayout>>,
+    has_layout_index: bool,
     /// Records uses, not just insertions: a cached view can replay a range that
     /// doesn't include the first request for a layout.
     used_lines: Vec<Arc<CacheKey>>,
@@ -2063,8 +2064,9 @@ impl LineLayoutCache {
 
     pub(super) fn layout_index(&self) -> LineLayoutIndex {
         let font_generation = self.clear_if_font_generation_changed();
-        let state = self.state.borrow();
-        let frame = &state.current_frame;
+        let mut state = self.state.borrow_mut();
+        let frame = &mut state.current_frame;
+        frame.has_layout_index = true;
         LineLayoutIndex {
             font_generation,
             lines_index: frame.used_lines.len(),
@@ -2124,6 +2126,7 @@ impl LineLayoutCache {
             retained_bytes,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
+        current_frame.has_layout_index = false;
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
         // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
         keep_held_layouts(
@@ -2198,12 +2201,16 @@ impl LineLayoutCache {
                 .get_key_value(&unwrapped as &dyn AsCacheKeyRef)
             && Arc::strong_count(&line.layout) == 1
         {
-            current_frame.used_lines.push(key.clone());
+            if current_frame.has_layout_index {
+                current_frame.used_lines.push(key.clone());
+            }
             return line.wrapped_layout(&key.text, wrap_width, max_lines, &self.wrap_scratch);
         }
         let key = &lookup as &dyn AsCacheKeyRef;
         if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
-            current_frame.used_wrapped_lines.push(key.clone());
+            if current_frame.has_layout_index {
+                current_frame.used_wrapped_lines.push(key.clone());
+            }
             return layout.clone();
         }
         if let Some((key, layout)) = previous_frame.wrapped_lines.remove_entry(key) {
@@ -2293,7 +2300,9 @@ impl LineLayoutCache {
         } as &dyn AsCacheKeyRef;
 
         if let Some((key, layout)) = state.current_frame.lines.get_key_value(key) {
-            state.current_frame.used_lines.push(key.clone());
+            if state.current_frame.has_layout_index {
+                state.current_frame.used_lines.push(key.clone());
+            }
             return f(layout, key, true);
         }
         let (key, line) = if let Some(entry) = state.previous_frame.lines.remove_entry(key) {
@@ -2482,6 +2491,34 @@ mod tests {
     use super::*;
     use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
     use proptest::prelude::*;
+
+    #[test]
+    fn repeated_hits_before_the_first_replay_range_keep_bounded_history() {
+        let mut cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let runs = [FontRun {
+            len: 4,
+            font_id: FontId(1),
+        }];
+        cache.layout_wrapped_line("abcd", px(14.), &runs, Some(px(24.)), None);
+        cache.layout_line("efgh", px(14.), &runs, None);
+        cache.byte_budget = measured_bytes(&cache);
+        let shape = || {
+            cache.layout_line("abcd", px(14.), &runs, None);
+            cache.layout_wrapped_line("abcd", px(14.), &runs, Some(px(24.)), None);
+            cache.layout_wrapped_line("efgh", px(14.), &runs, Some(px(24.)), None);
+        };
+        for _ in 0..3 {
+            for _ in 0..1024 {
+                shape();
+            }
+            let start = cache.layout_index();
+            assert_eq!((start.lines_index, start.wrapped_lines_index), (2, 1));
+            shape();
+            let end = cache.layout_index();
+            assert_eq!((end.lines_index, end.wrapped_lines_index), (4, 2));
+            cache.finish_frame();
+        }
+    }
 
     #[test]
     fn layout_buffers_shrink_to_recent_demand_after_a_spike() {
