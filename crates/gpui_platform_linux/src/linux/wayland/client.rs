@@ -1,7 +1,6 @@
 use std::{
     cell::{RefCell, RefMut},
     fs::File,
-    hash::Hash,
     mem,
     ops::Range,
     os::{
@@ -91,10 +90,10 @@ use super::{
 
 use crate::linux::{
     DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
-    reveal_path_internal,
+    SCROLL_LINES, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
+    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -334,11 +333,11 @@ impl Globals {
     }
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Default, Debug, Clone, PartialEq)]
 struct InProgressOutput {
     name: Option<String>,
     scale: Option<i32>,
-    position: Option<Point<DevicePixels>>,
+    position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
     /// Whether the output is turned by 90 or 270 degrees.
     on_its_side: bool,
@@ -363,7 +362,7 @@ impl InProgressOutput {
                 transform,
                 ..
             } => {
-                self.position = Some(point(DevicePixels(x), DevicePixels(y)));
+                self.position = Some(point(px(x as f32), px(y as f32)));
                 self.on_its_side = matches!(
                     transform,
                     WEnum::Value(
@@ -410,7 +409,8 @@ impl InProgressOutput {
             Some(Output {
                 name: self.name.clone(),
                 scale,
-                bounds: Bounds::new(position, size),
+                position,
+                size,
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
             })
@@ -420,13 +420,21 @@ impl InProgressOutput {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Output {
     pub(super) name: Option<String>,
     pub(super) scale: i32,
-    pub(super) bounds: Bounds<DevicePixels>,
+    /// In the compositor's logical coordinates, which the scale does not apply to.
+    position: Point<Pixels>,
+    size: Size<DevicePixels>,
     pub(super) subpixel: Option<wl_output::Subpixel>,
     pub(super) refresh_interval: Option<Duration>,
+}
+
+impl Output {
+    pub(super) fn bounds(&self, scale: f32) -> Bounds<Pixels> {
+        Bounds::new(self.position, self.size.to_pixels(scale))
+    }
 }
 
 pub(crate) struct WaylandClientState {
@@ -469,7 +477,8 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
-    axis_source: AxisSource,
+    /// What is scrolling in the current pointer frame, when the compositor says so.
+    axis_source: Option<AxisSource>,
     pub(super) mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
@@ -1296,7 +1305,7 @@ impl WaylandConnection {
             capslock: Capslock { on: false },
             scroll_event_received: false,
             finger_scroll_stopped: false,
-            axis_source: AxisSource::Wheel,
+            axis_source: None,
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
@@ -1467,7 +1476,7 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.bounds(output.scale as f32),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -1648,13 +1657,13 @@ impl WaylandConnection {
             return;
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
-            state.clipboard.set_primary(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
                     "Skipping Wayland primary selection ownership request because no keyboard or pointer press serial has been received"
                 );
                 return;
             };
+            state.clipboard.set_primary(item);
             let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
@@ -1674,13 +1683,13 @@ impl WaylandConnection {
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
             let mime_types = Clipboard::mime_types(&item);
-            state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
                     "Skipping Wayland clipboard ownership request because no keyboard or pointer press serial has been received"
                 );
                 return;
             };
+            state.clipboard.set(item);
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             for mime_type in mime_types {
@@ -2135,20 +2144,27 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
 
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     fn event(
-        state: &mut Self,
+        this: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            let client = state.get_client();
+            let client = this.get_client();
             let mut state = client.borrow_mut();
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(wl_keyboard) = state.wl_keyboard.take() {
+                    wl_keyboard.release();
+                    // No key release will follow.
+                    state.repeat.current_id += 1;
+                    state.modifiers = Modifiers::default();
+                }
+            } else if state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
 
                 if let Some(text_input) = state.text_input.take() {
@@ -2165,13 +2181,36 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
 
-                if let Some(wl_keyboard) = &state.wl_keyboard {
-                    wl_keyboard.release();
-                }
-
                 state.wl_keyboard = Some(keyboard);
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) {
+            if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(wl_pointer) = state.wl_pointer.take() {
+                    if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
+                        cursor_shape_device.destroy();
+                    }
+                    if let Some(pinch_gesture) = state.pinch_gesture.take() {
+                        pinch_gesture.destroy();
+                    }
+                    let window = state.mouse_focused_window.clone();
+                    drop(state);
+                    // The compositor sends nothing more to this pointer, not even that it left.
+                    if let Some(window) = window {
+                        let leave = wl_pointer::Event::Leave {
+                            serial: 0,
+                            surface: window.surface(),
+                        };
+                        <Self as Dispatch<_, _>>::event(
+                            this,
+                            &wl_pointer,
+                            leave,
+                            &(),
+                            connection,
+                            qh,
+                        );
+                    }
+                    wl_pointer.release();
+                }
+            } else if state.wl_pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
@@ -2184,15 +2223,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
+                if let Some(pinch_gesture) = state.pinch_gesture.take() {
+                    pinch_gesture.destroy();
+                }
                 state.pinch_gesture = state.globals.gesture_manager.as_ref().map(
                     |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
                     },
                 );
-
-                if let Some(wl_pointer) = &state.wl_pointer {
-                    wl_pointer.release();
-                }
 
                 state.wl_pointer = Some(pointer);
             }
@@ -2233,9 +2271,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         return;
                     }
                 };
-                let keymap = keymap_from_fd(&xkb_context, fd, size as usize)
-                    .log_err()
-                    .expect("Failed to create keymap");
+                let Some(keymap) = keymap_from_fd(&xkb_context, fd, size as usize).log_err() else {
+                    return;
+                };
                 state.keymap_state = Some(xkb::State::new(&keymap));
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
@@ -2252,6 +2290,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
+                // Leaving lifts every key, and the client is not told about later releases.
+                state.modifiers = Modifiers::default();
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = keyboard_focused_window {
@@ -2273,13 +2313,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                let old_layout =
-                    keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
-                state.capslock = capslock_from_xkb(keymap_state);
+                let mut layout_changed = false;
+                if let Some(mut keymap_state) = state.keymap_state.take() {
+                    let old_layout =
+                        keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
+                    keymap_state.update_mask(
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        0,
+                        0,
+                        group,
+                    );
+                    layout_changed = group != old_layout;
+                    state.modifiers = modifiers_from_xkb(&keymap_state);
+                    state.capslock = capslock_from_xkb(&keymap_state);
+                    state.keymap_state = Some(keymap_state);
+                }
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2294,7 +2344,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     focused_window.handle_input(input);
                 }
 
-                if group != old_layout {
+                if layout_changed {
                     this.handle_keyboard_layout_change();
                 }
             }
@@ -2321,7 +2371,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
+                let Some(keymap_state) = state.keymap_state.as_ref() else {
+                    return;
+                };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
 
@@ -2329,7 +2381,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
-                        if let Some(mut compose) = state.compose_state.take() {
+                        // Keys with other modifiers insert no text, so they don't compose it
+                        // either.
+                        if state.modifiers.is_subset_of(&Modifiers::shift())
+                            && let Some(mut compose) = state.compose_state.take()
+                        {
                             compose.feed(keysym);
                             match compose.status() {
                                 xkb::Status::Composing => {
@@ -2346,10 +2402,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                                 xkb::Status::Composed => {
                                     state.pre_edit_text.take();
-                                    keystroke.key_char = compose.utf8();
-                                    if let Some(keysym) = compose.keysym() {
-                                        keystroke.key = xkb::keysym_get_name(keysym);
-                                    }
+                                    apply_composed_text(&mut keystroke, &compose);
                                 }
                                 xkb::Status::Cancelled => {
                                     let pre_edit = state.pre_edit_text.take();
@@ -2848,14 +2901,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(axis_source),
             } => {
-                state.axis_source = axis_source;
+                state.axis_source = Some(axis_source);
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                if state.axis_source == AxisSource::Wheel {
+                if state.axis_source == Some(AxisSource::Wheel) {
                     return;
                 }
                 let axis = if state.modifiers.shift {
@@ -2884,7 +2937,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::AxisStop { .. } => {
-                state.finger_scroll_stopped |= state.axis_source == AxisSource::Finger;
+                state.finger_scroll_stopped |= state.axis_source == Some(AxisSource::Finger);
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
@@ -2942,6 +2995,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Frame => {
+                let axis_source = state.axis_source.take();
                 let lifted = std::mem::take(&mut state.finger_scroll_stopped)
                     .then(|| state.mouse_focused_window.clone().zip(state.mouse_location))
                     .flatten()
@@ -2957,8 +3011,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     });
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
+                    // Steps without a source come from a wheel too, and repeat the same distance.
+                    let continuous = state
+                        .continuous_scroll_delta
+                        .take()
+                        .filter(|_| axis_source.is_some() || discrete.is_none());
                     if let Some(continuous) = continuous {
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::Scroll(ScrollEvent {
@@ -3068,14 +3126,18 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             zwp_pointer_gesture_pinch_v1::Event::End {
                 serial: _,
                 time: _,
-                cancelled: _,
+                cancelled,
             } => {
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
                     position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
                     delta: 0.0,
                     modifiers: state.modifiers,
-                    phase: TouchPhase::Ended,
+                    phase: if cancelled == 0 {
+                        TouchPhase::Ended
+                    } else {
+                        TouchPhase::Cancelled
+                    },
                 });
                 drop(state);
                 window.handle_input(input);
@@ -3474,10 +3536,13 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 }
 
 #[cfg(test)]
+mod test_client;
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
-    use super::*;
+    use super::{test_client::TestClient, *};
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -3572,6 +3637,37 @@ mod tests {
     }
 
     #[test]
+    fn input_devices_follow_the_seat_capabilities() {
+        use wl_seat::Capability;
+
+        let client = TestClient::connect();
+        let seat = client.state().wl_seat.clone();
+        let devices_with = |capabilities| {
+            client.send(
+                &seat,
+                wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(capabilities),
+                },
+            );
+            let state = client.state();
+            (
+                state.wl_keyboard.as_ref().map(Proxy::id),
+                state.wl_pointer.as_ref().map(Proxy::id),
+            )
+        };
+
+        let (keyboard, pointer) = devices_with(Capability::Keyboard | Capability::Pointer);
+        assert!(keyboard.is_some() && pointer.is_some());
+        // A touchscreen was plugged in. The other devices stay as they are.
+        assert_eq!(
+            devices_with(Capability::Keyboard | Capability::Pointer | Capability::Touch),
+            (keyboard.clone(), pointer)
+        );
+        assert_eq!(devices_with(Capability::Keyboard), (keyboard, None));
+        assert_eq!(devices_with(Capability::empty()), (None, None));
+    }
+
+    #[test]
     fn rotated_outputs_report_the_mode_on_its_side() {
         use wl_output::Transform;
 
@@ -3596,7 +3692,6 @@ mod tests {
             output
                 .handle_event(wl_output::Event::Done)
                 .expect("a complete output")
-                .bounds
                 .size
         };
         let upright = size(DevicePixels(2560), DevicePixels(1440));
@@ -3617,6 +3712,42 @@ mod tests {
     }
 
     #[test]
+    fn scaled_outputs_keep_their_logical_position() {
+        let client = TestClient::connect();
+        let output = client.state().wl_outputs.values().next().cloned();
+        let output = output.expect("an output");
+        for event in [
+            // To the right of a 1920 pixels wide output.
+            wl_output::Event::Geometry {
+                x: 1920,
+                y: 0,
+                physical_width: 600,
+                physical_height: 340,
+                subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                make: String::new(),
+                model: String::new(),
+                transform: WEnum::Value(wl_output::Transform::Normal),
+            },
+            wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 3840,
+                height: 2160,
+                refresh: 60_000,
+            },
+            wl_output::Event::Scale { factor: 2 },
+            wl_output::Event::Done,
+        ] {
+            client.send(&output, event);
+        }
+
+        let displays = client.wayland.displays();
+        assert_eq!(
+            displays[0].bounds(),
+            Bounds::new(point(px(1920.), px(0.)), size(px(1920.), px(1080.)))
+        );
+    }
+
+    #[test]
     fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
         // A window with a menu open, and a submenu open from that menu.
         let popup_parent = |window: &&str| match *window {
@@ -3627,6 +3758,44 @@ mod tests {
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
         }
+    }
+
+    #[test]
+    fn modifiers_are_released_when_the_keyboard_leaves() {
+        const CONTROL: u32 = 1 << 2;
+
+        let client = TestClient::connect();
+        let backend = client.connection().backend().downgrade();
+        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        let keymap = TEST_KEYMAP.as_bytes();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap),
+                size: keymap.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Modifiers {
+                serial: 1,
+                mods_depressed: CONTROL,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 0,
+            },
+        );
+        assert_eq!(client.state().modifiers, Modifiers::control());
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 2,
+                surface: wl_surface::WlSurface::inert(backend),
+            },
+        );
+        assert_eq!(client.state().modifiers, Modifiers::default());
     }
 
     #[test]
@@ -3651,6 +3820,38 @@ mod tests {
                 expected,
                 "{trailing_nul_bytes} NUL bytes"
             );
+        }
+    }
+
+    #[test]
+    fn a_keyboard_without_a_usable_keymap_is_ignored() {
+        let unusable = b"not a keymap";
+        for format in [
+            wl_keyboard::KeymapFormat::NoKeymap,
+            wl_keyboard::KeymapFormat::XkbV1,
+        ] {
+            let client = TestClient::connect();
+            let keyboard =
+                wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Keymap {
+                    format: WEnum::Value(format),
+                    fd: keymap_file(unusable),
+                    size: unusable.len() as u32,
+                },
+            );
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 1,
+                    mods_depressed: 1,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+            assert_eq!(client.state().modifiers, Modifiers::default(), "{format:?}");
         }
     }
 
@@ -3724,6 +3925,34 @@ mod tests {
         assert_eq!(held.pressed_button(), Some(MouseButton::Left));
         held.release(MouseButton::Left);
         assert_eq!(held.pressed_button(), None);
+    }
+
+    #[test]
+    fn scrolling_without_an_axis_source_is_not_taken_for_a_wheel() {
+        let client = TestClient::connect();
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let axis = || wl_pointer::Event::Axis {
+            time: 0,
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value: 10.0,
+        };
+
+        client.send(&pointer, axis());
+        assert!(client.state().continuous_scroll_delta.is_some());
+        client.send(&pointer, wl_pointer::Event::Frame);
+
+        // A wheel's source describes only its own frame.
+        client.send(
+            &pointer,
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(AxisSource::Wheel),
+            },
+        );
+        client.send(&pointer, axis());
+        assert!(client.state().continuous_scroll_delta.is_none());
+        client.send(&pointer, wl_pointer::Event::Frame);
+        client.send(&pointer, axis());
+        assert!(client.state().continuous_scroll_delta.is_some());
     }
 
     #[test]

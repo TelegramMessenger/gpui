@@ -13,15 +13,16 @@ use gpui::{
     ShapedRun, SharedString, Size, TextRenderingMode, point, size,
 };
 
-use gpui_util::collections::FxHashMap;
+use gpui_util::{ResultExt as _, collections::FxHashMap};
 use itertools::Itertools;
 use parking_lot::RwLock;
 use smallvec::SmallVec;
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{borrow::Cow, iter::Peekable, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
     zeno::{Format, Vector},
 };
+use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -98,6 +99,8 @@ struct CosmicTextSystemState {
     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
     /// for every font face in a family.
     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// The available emoji fonts, looked up for the first emoji.
+    emoji_fonts: Option<Arc<[(FontId, SharedString)]>>,
     system_font_fallback: String,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
@@ -258,6 +261,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -281,6 +285,7 @@ impl CosmicTextSystem {
             loaded_font_ids_by_key: FxHashMap::default(),
             font_ids_by_cosmic_id: FxHashMap::default(),
             font_ids_by_family_cache: FxHashMap::default(),
+            emoji_fonts: None,
             system_font_fallback: system_font_fallback.to_string(),
             missing_glyph_sink: None,
         }))
@@ -618,6 +623,7 @@ impl CosmicTextSystemState {
     #[profiling::function]
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.font_ids_by_family_cache.clear();
+        self.emoji_fonts = None;
         self.clear_shaped_words();
         let db = self.font_system.db_mut();
         for bytes in fonts {
@@ -1122,6 +1128,7 @@ impl CosmicTextSystemState {
             ..Default::default()
         };
         let mut paragraph_start = 0;
+        let mut font_runs = font_runs.iter().copied().peekable();
 
         for (separator_start, separator) in text
             .char_indices()
@@ -1132,14 +1139,14 @@ impl CosmicTextSystemState {
                 text,
                 paragraph_start..separator_start,
                 font_size,
-                font_runs,
+                &mut font_runs,
                 &mut layout,
             );
             self.shape_segment(
                 text,
                 separator_start..separator_end,
                 font_size,
-                font_runs,
+                &mut font_runs,
                 &mut layout,
             );
             paragraph_start = separator_end;
@@ -1149,7 +1156,7 @@ impl CosmicTextSystemState {
             text,
             paragraph_start..text.len(),
             font_size,
-            font_runs,
+            &mut font_runs,
             &mut layout,
         );
 
@@ -1161,14 +1168,14 @@ impl CosmicTextSystemState {
         text: &str,
         range: Range<usize>,
         font_size: Pixels,
-        font_runs: &[FontRun],
+        font_runs: &mut Peekable<impl Iterator<Item = FontRun>>,
         layout: &mut LineLayout,
     ) {
         if range.is_empty() {
             return;
         }
 
-        let segment_font_runs = clip_font_runs(font_runs, range.clone());
+        let segment_font_runs = take_font_runs(font_runs, range.len());
         let segment = self.layout_line_no_separators(
             &text[range.clone()],
             font_size,
@@ -1265,6 +1272,7 @@ impl CosmicTextSystemState {
                 };
                 attrs_list.add_span(span.start..span.end, attrs);
             }
+            self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
 
@@ -1335,6 +1343,12 @@ impl CosmicTextSystemState {
             }
         }
 
+        // GPUI takes the edge of a cluster from its first glyph. A mark can come before its
+        // letter, and is placed away from that edge.
+        for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
+            cluster.sort_by_key(|glyph| glyph.w == 0.);
+        }
+
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
             let mut font_id = span_font_id(glyph.metadata);
@@ -1397,6 +1411,85 @@ impl CosmicTextSystemState {
         }
     }
 
+    /// Gives the emoji of a run a font that draws them in color, if there is one. The first font
+    /// that has an emoji is often a text font, which draws it as a black outline.
+    fn add_emoji_spans(
+        &mut self,
+        text: &str,
+        run_start: usize,
+        run: &FontRun,
+        properties: &FontMatchProperties,
+        attrs_list: &mut AttrsList,
+    ) {
+        let run_text = text.get(run_start..run_start + run.len);
+        let run_text = run_text.unwrap_or_default();
+        if run_text.is_ascii() || !run_text.contains(asks_for_emoji) {
+            return;
+        }
+        let emoji_fonts = self.emoji_fonts();
+        for (offset, grapheme) in run_text.grapheme_indices(true) {
+            let Some(character) = grapheme.chars().next() else {
+                continue;
+            };
+            if !has_emoji_presentation(grapheme) {
+                continue;
+            }
+            let draws_in_color = |font_id| {
+                self.glyph_for_char(font_id, character)
+                    .is_some_and(|glyph| self.loaded_font(font_id).face_info.is_color_glyph(glyph))
+            };
+            // An application can choose an emoji font without colors on purpose.
+            let is_chosen = |font_id, family: &str| {
+                draws_in_color(font_id)
+                    || (is_emoji_family(family)
+                        && self.glyph_for_char(font_id, character).is_some())
+            };
+            if is_chosen(run.font_id, &properties.primary_family_name) {
+                continue;
+            }
+            let fallback = properties
+                .fallback_chain
+                .iter()
+                .find(|(font_id, family)| is_chosen(*font_id, family))
+                .or_else(|| {
+                    emoji_fonts
+                        .iter()
+                        .find(|(font_id, _)| draws_in_color(*font_id))
+                });
+            if let Some((font_id, family)) = fallback {
+                let start = run_start + offset;
+                attrs_list.add_span(
+                    start..start + grapheme.len(),
+                    &self.fallback_attributes(properties, *font_id, family),
+                );
+            }
+        }
+    }
+
+    fn emoji_fonts(&mut self) -> Arc<[(FontId, SharedString)]> {
+        if let Some(emoji_fonts) = &self.emoji_fonts {
+            return Arc::clone(emoji_fonts);
+        }
+        let faces: SmallVec<[_; 2]> = self
+            .font_system
+            .db()
+            .faces()
+            .filter_map(|face| {
+                let (family, _) = face.families.first()?;
+                is_emoji_family(family)
+                    .then(|| (face.id, face.weight, SharedString::from(family.clone())))
+            })
+            .collect();
+        let emoji_fonts: Arc<[_]> = faces
+            .into_iter()
+            .filter_map(|(id, weight, family)| {
+                Some((self.font_id_for_cosmic_id(id, weight).log_err()?, family))
+            })
+            .collect();
+        self.emoji_fonts = Some(Arc::clone(&emoji_fonts));
+        emoji_fonts
+    }
+
     fn trim_shaped_words(&mut self, text_len: usize) {
         self.shaped_text_len += text_len;
         if text_len > SHAPED_TEXT_BEFORE_TRIM {
@@ -1425,6 +1518,33 @@ impl CosmicTextSystemState {
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         self.loaded_font(font_id).face_info.fallback_class()
+    }
+}
+
+/// Whether a font family is named after emoji, such as Noto Color Emoji, Twemoji and OpenMoji.
+fn is_emoji_family(family: &str) -> bool {
+    family.contains("moji") || family.contains("Moji")
+}
+
+/// Whether `grapheme` is shown as an emoji rather than as text:
+/// <https://www.unicode.org/reports/tr51/#Presentation_Style>.
+fn has_emoji_presentation(grapheme: &str) -> bool {
+    grapheme.contains(asks_for_emoji) && !grapheme.contains('\u{fe0e}')
+}
+
+/// Whether `character` is an emoji by default, or U+FE0F, which turns others into one.
+fn asks_for_emoji(character: char) -> bool {
+    match character {
+        '\u{fe0f}' => true,
+        // No emoji by default comes before U+231A, so most text needs no lookup.
+        '\u{231a}'.. => matches!(
+            character.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        ),
+        _ => false,
     }
 }
 
@@ -1535,25 +1655,25 @@ fn contains_paragraph_separator(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(is_paragraph_separator)
 }
 
-fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
+fn take_font_runs(
+    runs: &mut Peekable<impl Iterator<Item = FontRun>>,
+    mut len: usize,
+) -> SmallVec<[FontRun; 4]> {
     let mut clipped = SmallVec::new();
-    let mut offs = 0;
-    for run in font_runs {
-        let run_start = offs;
-        offs += run.len;
-        if offs <= range.start {
-            continue;
-        }
-        if run_start >= range.end {
-            break;
-        }
-        let start = run_start.max(range.start);
-        let end = offs.min(range.end);
-        if start < end {
+    while len > 0
+        && let Some(run) = runs.peek_mut()
+    {
+        let taken = run.len.min(len);
+        if taken > 0 {
             clipped.push(FontRun {
-                len: end - start,
+                len: taken,
                 font_id: run.font_id,
             });
+            len -= taken;
+            run.len -= taken;
+        }
+        if run.len == 0 {
+            runs.next();
         }
     }
     clipped
@@ -2069,6 +2189,87 @@ mod tests {
         Ok(())
     }
 
+    /// Replaces a font's family name with another one of the same length.
+    fn rename_family(data: &[u8], from: &str, to: &str) -> Vec<u8> {
+        let [from, to] = [from, to].map(|name| {
+            let bytes = name.encode_utf16().flat_map(u16::to_be_bytes);
+            bytes.collect::<Vec<_>>()
+        });
+        let mut data = data.to_vec();
+        for start in 0..data.len() {
+            if data[start..].starts_with(&from) {
+                data[start..start + from.len()].copy_from_slice(&to);
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn emoji_use_a_font_that_draws_them_in_color() -> Result<()> {
+        // Its color glyph is "A", and U+FE0F asks for it.
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let text = "AA\u{fe0f}A";
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(COLOR_FONT),
+            Cow::Owned(rename_family(LILEX, "Lilex", "Emoji")),
+            Cow::Owned(rename_family(COLOR_FONT, "GpuiTestColor", "GpuiTestEmoji")),
+        ])?;
+        // Loaded as fallbacks first, the fonts would have a second ID.
+        for family in text_system.all_font_names() {
+            text_system.font_id(&gpui::font(family))?;
+        }
+
+        for (family, fallback, emoji_family) in [
+            ("Lilex", Some("GpuiTestColor"), "GpuiTestColor"),
+            ("Lilex", None, "GpuiTestEmoji"),
+            // An emoji font without colors is an application's own choice.
+            ("Emoji", None, "Emoji"),
+            ("Lilex", Some("Emoji"), "Emoji"),
+        ] {
+            let emoji_font_id = text_system.font_id(&gpui::font(emoji_family))?;
+            let font_id = text_system.font_id(&Font {
+                fallbacks: fallback.map(|name| FontFallbacks::from_fonts(vec![name.into()])),
+                ..gpui::font(family)
+            })?;
+            let run = FontRun {
+                len: text.len(),
+                font_id,
+            };
+            let layout = text_system.layout_line(text, gpui::px(16.), &[run]);
+            let font_at = |index| {
+                let mut runs = layout.runs.iter();
+                runs.find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
+                    .map(|run| run.font_id)
+            };
+            assert_eq!(
+                [0, 1, 5].map(font_at),
+                [Some(font_id), Some(emoji_font_id), Some(font_id)],
+                "{family} with {fallback:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_presentation_depends_on_the_whole_grapheme() {
+        for text in [
+            "😀",
+            "🇯🇵",
+            "👩\u{200d}💻",
+            "☹\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "☝🏽",
+            "❤\u{200d}🔥",
+        ] {
+            assert!(has_emoji_presentation(text), "{text}");
+        }
+        for text in ["a", "字", "1", "©", "™", "☹", "❤", "😀\u{fe0e}"] {
+            assert!(!has_emoji_presentation(text), "{text}");
+        }
+    }
+
     /// Every code point of `Bidi_Class=B`, each of which starts a new bidi
     /// paragraph and so can split one line into mixed-direction paragraphs.
     const SEPARATORS: &[char] = &[
@@ -2383,6 +2584,29 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn marked_letters_start_at_their_own_left_edge() -> Result<()> {
+        let (text_system, font_id) = hebrew_text_system()?;
+        let layout_line = |text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            text_system.layout_line(text, gpui::px(16.), &runs)
+        };
+        // A mark must not move the edge of its letter when the letter reads against the line.
+        let marked = [
+            layout_line("a \u{5d1}\u{5b8}\u{5d1}").x_for_index(2),
+            layout_line("\u{5d0} x\u{301} \u{5d0}").x_for_index(3),
+        ];
+        let plain = [
+            layout_line("a \u{5d1}\u{5d1}").x_for_index(2),
+            layout_line("\u{5d0} x \u{5d0}").x_for_index(3),
+        ];
+        assert_eq!(marked, plain);
+        Ok(())
+    }
+
     fn hebrew_text_system() -> Result<(CosmicTextSystem, FontId)> {
         let text_system = text_system()?;
         text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
@@ -2645,11 +2869,15 @@ mod tests {
     }
 
     #[test]
-    fn font_runs_are_clipped_to_segment() {
+    fn segments_share_font_runs_and_skip_empty_runs() {
         let runs = [
             FontRun {
                 len: 3,
                 font_id: fid(1),
+            },
+            FontRun {
+                len: 0,
+                font_id: fid(3),
             },
             FontRun {
                 len: 4,
@@ -2657,9 +2885,17 @@ mod tests {
             },
         ];
 
-        assert_eq!(clip_font_runs(&runs, 0..7).as_slice(), &runs);
+        let mut runs = runs.into_iter().peekable();
         assert_eq!(
-            clip_font_runs(&runs, 2..5).as_slice(),
+            take_font_runs(&mut runs, 2).as_slice(),
+            &[FontRun {
+                len: 2,
+                font_id: fid(1)
+            }]
+        );
+        assert!(take_font_runs(&mut runs, 0).is_empty());
+        assert_eq!(
+            take_font_runs(&mut runs, 3).as_slice(),
             &[
                 FontRun {
                     len: 1,
@@ -2672,13 +2908,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            clip_font_runs(&runs, 3..7).as_slice(),
+            take_font_runs(&mut runs, 3).as_slice(),
             &[FontRun {
-                len: 4,
+                len: 2,
                 font_id: fid(2)
             }]
         );
-        assert!(clip_font_runs(&runs, 5..5).is_empty());
+        assert!(take_font_runs(&mut runs, 1).is_empty());
     }
 
     #[test]

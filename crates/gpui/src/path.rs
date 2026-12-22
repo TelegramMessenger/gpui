@@ -2,7 +2,7 @@ mod winding;
 
 use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
-use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment};
+use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment, SvgArc};
 use lyon_path::math::{Vector, vector};
 use lyon_path::traits::SvgPathBuilder;
 use lyon_path::{ArcFlags, Event, Polygon};
@@ -208,12 +208,25 @@ impl PathBuilder {
         sweep: bool,
         to: Point<Pixels>,
     ) {
-        self.raw.arc_to(
-            radii.into(),
-            Angle::degrees(x_rotation.into()),
-            ArcFlags { large_arc, sweep },
-            to.into(),
-        );
+        let arc = SvgArc {
+            from: self.raw.current_position(),
+            to: to.into(),
+            radii: radii.into(),
+            x_rotation: Angle::degrees(x_rotation.into()),
+            flags: ArcFlags { large_arc, sweep },
+        };
+        if arc.is_straight_line() {
+            self.raw.line_to(arc.to);
+            return;
+        }
+        // Begins the path here if this is its first segment.
+        self.raw.line_to(arc.from);
+        // `WithSvg::arc_to` starts at the wrong angle when the radii differ.
+        arc.for_each_quadratic_bezier_with_t(&mut |curve, range| {
+            // Rounding can leave the last curve's end next to the requested point.
+            let to = if range.end == 1.0 { arc.to } else { curve.to };
+            self.raw.quadratic_bezier_to(curve.ctrl, to);
+        });
     }
 
     /// Equivalent to `arc_to` in relative coordinates.
@@ -225,12 +238,8 @@ impl PathBuilder {
         sweep: bool,
         to: Point<Pixels>,
     ) {
-        self.raw.relative_arc_to(
-            radii.into(),
-            Angle::degrees(x_rotation.into()),
-            ArcFlags { large_arc, sweep },
-            to.into(),
-        );
+        let to = self.raw.current_position() + Vector::from(to);
+        self.arc_to(radii, x_rotation, large_arc, sweep, to.into());
     }
 
     /// Adds a polygon.
@@ -618,13 +627,21 @@ impl PathCurve {
             }
             // Horizontal curves are kept: upward rays cross them.
             let (p0, p1, sign) = downward(from, to);
-            let ctrl = point(
-                monotone.ctrl.x.clamp(p0.x.min(p1.x), p0.x.max(p1.x)),
-                monotone.ctrl.y.clamp(p0.y, p1.y),
-            );
+            let ctrl = point(monotone.ctrl.x, monotone.ctrl.y);
             curves.push(Self::new(p0, ctrl, p1, sign));
         });
     }
+}
+
+#[test]
+fn quadratic_stays_monotone_at_rounded_extremum() {
+    let mut curves = Vec::new();
+    PathCurve::push_monotone(&mut curves, point(0., 0.), point(4., 3.), point(8., 1.));
+
+    assert_eq!(curves.len(), 2);
+    let first = curves[0];
+    assert_eq!(first.p1, curves[1].p1);
+    assert_eq!(2. * first.a.y + first.b.y, 0.);
 }
 
 fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
@@ -661,4 +678,95 @@ fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
         }
     }
     builder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Points along every curve of the path's outline.
+    fn outline_points(builder: PathBuilder) -> Vec<Point<f32>> {
+        let (curves, _) = builder.outline().unwrap();
+        curves
+            .iter()
+            .flat_map(|curve| {
+                (0..=8).map(|step| {
+                    let t = step as f32 / 8.0;
+                    point(
+                        (curve.a.x * t + curve.b.x) * t + curve.p0.x,
+                        (curve.a.y * t + curve.b.y) * t + curve.p0.y,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn elliptical_arcs_follow_the_requested_ellipse() {
+        let (center_x, center_y) = (200.0, 150.0);
+        let (radius_x, radius_y) = (80.0, 30.0);
+        for rotation in [0.0f32, 30.0, 90.0, 215.0] {
+            let (sin, cos) = rotation.to_radians().sin_cos();
+            let on_ellipse = |degrees: f32| {
+                let (y, x) = degrees.to_radians().sin_cos();
+                let (x, y) = (radius_x * x, radius_y * y);
+                point(
+                    px(center_x + cos * x - sin * y),
+                    px(center_y + sin * x + cos * y),
+                )
+            };
+            for start in [0.0, 40.0, 130.0, 250.0] {
+                for relative in [false, true] {
+                    // Two arcs that go all the way around.
+                    let (from, to) = (on_ellipse(start), on_ellipse(start + 100.0));
+                    let radii = point(px(radius_x), px(radius_y));
+                    let mut builder = PathBuilder::fill();
+                    builder.move_to(from);
+                    if relative {
+                        builder.relative_arc_to(radii, px(rotation), false, true, to - from);
+                        builder.relative_arc_to(radii, px(rotation), true, true, from - to);
+                    } else {
+                        builder.arc_to(radii, px(rotation), false, true, to);
+                        builder.arc_to(radii, px(rotation), true, true, from);
+                    }
+
+                    let mut extent = 0.0f32;
+                    for p in outline_points(builder) {
+                        let (x, y) = (p.x - center_x, p.y - center_y);
+                        let x_on_axis = cos * x + sin * y;
+                        let y_on_axis = cos * y - sin * x;
+                        let distance = (x_on_axis / radius_x).hypot(y_on_axis / radius_y);
+                        assert!(
+                            (distance - 1.0).abs() < 0.01,
+                            "rotation {rotation}, start {start}: {p:?} is off the ellipse"
+                        );
+                        extent = extent.max(x_on_axis.abs());
+                    }
+                    assert!(extent > radius_x * 0.99, "extent {extent}");
+                }
+            }
+        }
+    }
+
+    /// An arc that stops just short of the requested point leaves a tiny
+    /// closing edge, whose joins stick out of the stroke.
+    #[test]
+    fn stroked_circle_closes_without_a_spike() {
+        let (center_x, center_y, radius, width) = (640.0, 480.0, 24.0, 8.0);
+        let (sin, cos) = 5.0f32.to_radians().sin_cos();
+        let from = point(px(center_x + radius * cos), px(center_y + radius * sin));
+        let to = point(px(center_x - radius * cos), px(center_y - radius * sin));
+        let radii = point(px(radius), px(radius));
+        let mut builder = PathBuilder::stroke(px(width));
+        builder.move_to(from);
+        builder.arc_to(radii, px(0.), false, true, to);
+        builder.arc_to(radii, px(0.), false, true, from);
+        builder.close();
+
+        let outer = outline_points(builder)
+            .into_iter()
+            .map(|p| (p.x - center_x).hypot(p.y - center_y))
+            .fold(0.0, f32::max);
+        assert!((outer - (radius + width / 2.0)).abs() < 0.2, "{outer}");
+    }
 }

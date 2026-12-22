@@ -44,7 +44,10 @@ const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
+const INITIAL_INSTANCE_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
+const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -60,13 +63,17 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
+    low_usage_frames: u32,
+    peak_low_usage: usize,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 64 * 1024,
+            buffer_size: INITIAL_INSTANCE_BUFFER_SIZE,
             buffers: Vec::new(),
+            low_usage_frames: 0,
+            peak_low_usage: 0,
         }
     }
 }
@@ -74,6 +81,8 @@ impl Default for InstanceBufferPool {
 struct InstanceBuffer {
     metal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     size: usize,
+    /// How many bytes its last frame wrote, including those in smaller buffers.
+    used: usize,
 }
 
 // SAFETY: Each buffer has one CPU writer and returns to the mutex-protected pool only after GPU completion.
@@ -83,6 +92,8 @@ impl InstanceBufferPool {
     pub(crate) fn reset(&mut self, buffer_size: usize) {
         self.buffer_size = buffer_size;
         self.buffers.clear();
+        self.low_usage_frames = 0;
+        self.peak_low_usage = 0;
     }
 
     fn acquire(
@@ -107,13 +118,31 @@ impl InstanceBufferPool {
         Ok(InstanceBuffer {
             metal_buffer: buffer,
             size: self.buffer_size,
+            used: 0,
         })
     }
 
     fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
-            self.buffers.push(buffer)
+        if buffer.size != self.buffer_size {
+            return;
         }
+        if self.buffer_size > INITIAL_INSTANCE_BUFFER_SIZE
+            && buffer.used <= self.buffer_size / INSTANCE_BUFFER_SHRINK_DIVISOR
+        {
+            self.peak_low_usage = self.peak_low_usage.max(buffer.used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
+                let buffer_size = (self.peak_low_usage * 2)
+                    .next_power_of_two()
+                    .max(INITIAL_INSTANCE_BUFFER_SIZE);
+                self.reset(buffer_size);
+                return;
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.peak_low_usage = 0;
+        }
+        self.buffers.push(buffer)
     }
 }
 
@@ -607,9 +636,13 @@ impl MetalRenderer {
                 .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
             "drawable must come from this renderer's layer"
         );
-        if layer.framebufferOnly() && scene.customs.iter().any(|custom| custom.reads_target) {
+        let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
+        if reads_target && layer.framebufferOnly() {
             layer.setFramebufferOnly(false);
         }
+        // A drawable acquired before the layer changed can't be sampled.
+        let acquired =
+            acquired.filter(|drawable| !reads_target || !drawable.texture().isFramebufferOnly());
         let observer = self.observer.take();
         let waiting = std::time::Instant::now();
         let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
@@ -1745,10 +1778,10 @@ impl MetalRenderer {
             );
 
             let pixel_format = CVPixelBufferGetPixelFormatType(image_buffer);
-            anyhow::ensure!(
-                pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                "unsupported surface pixel format: {pixel_format:#x}"
-            );
+            if pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
+                log::error!("unsupported surface pixel format: {pixel_format:#x}");
+                continue;
+            }
 
             let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
                 let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
@@ -2308,10 +2341,11 @@ impl InstanceBufferWriter {
         let Self {
             unified_memory,
             filled,
-            current,
+            mut current,
             offset,
             ..
         } = self;
+        current.used = offset + filled.iter().map(|(_, written)| written).sum::<usize>();
 
         if !unified_memory {
             for (buffer, written) in &filled {
@@ -2558,6 +2592,37 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn instance_buffers_shrink_after_sustained_low_usage() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(8), DevicePixels(8));
+        let quads = |count: usize| {
+            let mut scene = Scene::default();
+            for _ in 0..count {
+                scene.insert_primitive(solid(0., 0., 8., 8., gpui::red().opacity(0.5)));
+            }
+            scene.finish();
+            scene
+        };
+        let capacity = |renderer: &MetalRenderer| renderer.instance_buffer_pool.lock().buffer_size;
+
+        let count = 1024 * 1024 / mem::size_of::<gpui::Quad>();
+        renderer.render_scene_to_image(&quads(count), viewport)?;
+        assert_eq!(capacity(&renderer), 1024 * 1024);
+
+        // One larger frame starts the count again.
+        for low_frames in [40, 63] {
+            renderer.render_scene_to_image(&quads(count / 2), viewport)?;
+            for _ in 0..low_frames {
+                renderer.render_scene_to_image(&quads(1), viewport)?;
+            }
+            assert_eq!(capacity(&renderer), 1024 * 1024);
+        }
+        renderer.render_scene_to_image(&quads(1), viewport)?;
+        assert_eq!(capacity(&renderer), 64 * 1024);
+        Ok(())
+    }
+
     #[cfg(feature = "bench-support")]
     #[test]
     fn headless_renderer_times_each_rendered_frame_on_the_gpu() -> Result<()> {
@@ -2719,6 +2784,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unsupported_surface_leaves_the_rest_of_the_frame() -> Result<()> {
+        let mut image_buffer = ptr::null_mut();
+        // SAFETY: The output pointer is writable and there are no attributes.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                16,
+                16,
+                objc2_core_video::kCVPixelFormatType_32BGRA,
+                None,
+                ptr::NonNull::from(&mut image_buffer),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let image_buffer = ptr::NonNull::new(image_buffer).context("creating pixel buffer")?;
+        let quad = solid(0., 0., 16., 16., gpui::white());
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad);
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: quad.bounds,
+            content_mask: quad.content_mask,
+            // SAFETY: The successful create call transfers ownership of the buffer.
+            image_buffer: unsafe { CFRetained::from_raw(image_buffer) },
+        });
+        scene.finish();
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == [255; 4]));
+        Ok(())
+    }
+
     const BACKDROP_SHADER: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -2817,6 +2917,15 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 vertex_count: 3,
             };
             renderer.paint_custom(&mut frame, pass, Some(&*second))?;
+            let other_library = gpui::CustomPass {
+                source: BACKDROP_SHADER,
+                ..pass
+            };
+            assert!(
+                renderer
+                    .paint_custom(&mut frame, other_library, Some(&*second))
+                    .is_err()
+            );
             frame.finish();
             let image = renderer.render_scene_to_image(&frame, extent)?;
             assert!(renderer.offscreen.is_none());
@@ -2879,6 +2988,29 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 assert!((red as i32 + blue as i32 - 255).abs() <= 3);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_backdrop_samples_a_drawable_acquired_before_it() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        let acquired = renderer
+            .layer()
+            .context("renderer has no layer")?
+            .nextDrawable()
+            .context("acquiring a drawable")?;
+        assert!(acquired.texture().isFramebufferOnly());
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 64., 64., gpui::red()));
+        insert_backdrop(&mut renderer, &mut scene, [16., 16., 32., 32.], 2.)?;
+        scene.finish();
+        renderer.draw_with_drawable(&scene, Some(acquired));
+        assert!(
+            !renderer.custom.blur_targets.is_empty(),
+            "the backdrop did not sample the drawable"
+        );
         Ok(())
     }
 

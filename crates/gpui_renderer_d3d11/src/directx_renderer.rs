@@ -74,6 +74,8 @@ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shade
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
+const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
 
 /// Where a renderer's frames go.
 #[derive(Clone, Copy)]
@@ -392,7 +394,7 @@ impl D3D11Renderer {
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(count)?;
+        self.draw_opaque_quads(&scene.quads)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
         self.draw_quads(0, count)?;
@@ -678,7 +680,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(&scene.quads)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -850,7 +852,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: &[Quad]) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -859,7 +861,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads,
         )
     }
 
@@ -921,22 +923,19 @@ impl D3D11Renderer {
 
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
+        let mut shrunk = false;
 
-        if !scene.shadows.is_empty() {
-            self.pipelines.shadow_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.shadows,
-            )?;
-        }
+        shrunk |= self.pipelines.shadow_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.shadows,
+        )?;
 
-        if !scene.quads.is_empty() {
-            self.pipelines.quad_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.quads,
-            )?;
-        }
+        shrunk |= self.pipelines.quad_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.quads,
+        )?;
 
         if !scene.paths.is_empty() {
             let mut paints = Vec::with_capacity(scene.paths.len());
@@ -946,21 +945,83 @@ impl D3D11Renderer {
                 path.append_to(&mut paints, &mut curves, &mut tiles);
             }
 
-            self.pipelines.path_tile_pipeline.update_buffer(
+            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
                 &tiles,
             )?;
-            self.pipelines
-                .path_curves
-                .write(&devices.device, &devices.device_context, &curves)?;
-            self.pipelines
-                .path_paints
-                .write(&devices.device, &devices.device_context, &paints)?;
+            shrunk |= self.pipelines.path_curves.write(
+                &devices.device,
+                &devices.device_context,
+                &curves,
+            )?;
+            shrunk |= self.pipelines.path_paints.write(
+                &devices.device,
+                &devices.device_context,
+                &paints,
+            )?;
+        } else {
+            shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &[],
+            )?;
+            shrunk |=
+                self.pipelines
+                    .path_curves
+                    .write(&devices.device, &devices.device_context, &[])?;
+            shrunk |=
+                self.pipelines
+                    .path_paints
+                    .write(&devices.device, &devices.device_context, &[])?;
+        }
+
+        shrunk |= self.pipelines.underline_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.underlines,
+        )?;
+
+        shrunk |= self.pipelines.mono_sprites.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.monochrome_sprites,
+        )?;
+
+        shrunk |= self.pipelines.subpixel_sprites.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.subpixel_sprites,
+        )?;
+
+        shrunk |= self.pipelines.poly_sprites.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &scene.polychrome_sprites,
+        )?;
+
+        if shrunk {
+            // Release any replaced buffers still bound to shader resource slots on the
+            // immediate context. Active passes rebind slot 1 before drawing, and slots
+            // 2..=3 are rebound below whenever this frame draws paths.
+            let unbound = [None, None, None];
+            // SAFETY: the immediate context is live and `unbound` holds three null SRV slots.
+            unsafe {
+                devices
+                    .device_context
+                    .VSSetShaderResources(1, Some(&unbound));
+                devices
+                    .device_context
+                    .PSSetShaderResources(1, Some(&unbound));
+            }
+        }
+
+        if !scene.paths.is_empty() {
             let buffers = [
                 self.pipelines.path_curves.view.clone(),
                 self.pipelines.path_paints.view.clone(),
             ];
+            // SAFETY: the immediate context is live and both SRVs belong to this device.
             unsafe {
                 devices
                     .device_context
@@ -969,38 +1030,6 @@ impl D3D11Renderer {
                     .device_context
                     .PSSetShaderResources(2, Some(&buffers));
             }
-        }
-
-        if !scene.underlines.is_empty() {
-            self.pipelines.underline_pipeline.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.underlines,
-            )?;
-        }
-
-        if !scene.monochrome_sprites.is_empty() {
-            self.pipelines.mono_sprites.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.monochrome_sprites,
-            )?;
-        }
-
-        if !scene.subpixel_sprites.is_empty() {
-            self.pipelines.subpixel_sprites.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.subpixel_sprites,
-            )?;
-        }
-
-        if !scene.polychrome_sprites.is_empty() {
-            self.pipelines.poly_sprites.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.polychrome_sprites,
-            )?;
         }
 
         Ok(())
@@ -1417,18 +1446,24 @@ struct StructuredBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
     capacity: usize,
+    initial_capacity: usize,
+    low_usage_frames: u32,
+    peak_low_len: usize,
     view: Option<ID3D11ShaderResourceView>,
     _marker: std::marker::PhantomData<T>,
 }
 
 impl<T> StructuredBuffer<T> {
-    fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
+    fn new(device: &ID3D11Device, label: &'static str, initial_capacity: usize) -> Result<Self> {
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), initial_capacity)?;
         let view = create_buffer_view(device, &buffer)?;
         Ok(StructuredBuffer {
             label,
             buffer,
-            capacity,
+            capacity: initial_capacity,
+            initial_capacity,
+            low_usage_frames: 0,
+            peak_low_len: 0,
             view,
             _marker: std::marker::PhantomData,
         })
@@ -1439,14 +1474,20 @@ impl<T> StructuredBuffer<T> {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         data: &[T],
-    ) -> Result<()> {
-        self.ensure_capacity(device, data.len())?;
-        update_buffer(device_context, &self.buffer, data)
+    ) -> Result<bool> {
+        let shrunk = self.prepare_capacity(device, data.len())?;
+        if !data.is_empty() {
+            update_buffer(device_context, &self.buffer, data)?;
+        }
+        Ok(shrunk)
     }
 
-    fn ensure_capacity(&mut self, device: &ID3D11Device, len: usize) -> Result<()> {
+    fn prepare_capacity(&mut self, device: &ID3D11Device, len: usize) -> Result<bool> {
         if self.capacity < len {
+            self.low_usage_frames = 0;
+            self.peak_low_len = 0;
             let element_size = std::mem::size_of::<T>().max(1);
+            let max_capacity = MAX_INSTANCE_BUFFER_SIZE / element_size;
             let required_size = len.checked_mul(element_size);
             anyhow::ensure!(
                 required_size.is_some_and(|size| size <= MAX_INSTANCE_BUFFER_SIZE),
@@ -1454,20 +1495,67 @@ impl<T> StructuredBuffer<T> {
                 self.label
             );
             let new_capacity = len
-                .next_power_of_two()
-                .min(MAX_INSTANCE_BUFFER_SIZE / element_size);
+                .checked_next_power_of_two()
+                .unwrap_or(max_capacity)
+                .min(max_capacity);
             log::debug!(
                 "Updating {} buffer size from {} to {}",
                 self.label,
                 self.capacity,
                 new_capacity
             );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
-            let view = create_buffer_view(device, &buffer)?;
-            self.buffer = buffer;
-            self.view = view;
-            self.capacity = new_capacity;
+            self.reallocate(device, new_capacity)?;
+            return Ok(false);
         }
+
+        if let Some(target) = self.shrink_target(len) {
+            log::debug!(
+                "Shrinking {} buffer size from {} to {}",
+                self.label,
+                self.capacity,
+                target
+            );
+            self.reallocate(device, target)?;
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    fn shrink_target(&mut self, len: usize) -> Option<usize> {
+        if self.capacity > self.initial_capacity
+            && len <= self.capacity / INSTANCE_BUFFER_SHRINK_DIVISOR
+        {
+            self.peak_low_len = self.peak_low_len.max(len);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_BUFFER_SHRINK_FRAMES {
+                let element_size = std::mem::size_of::<T>().max(1);
+                let max_capacity = MAX_INSTANCE_BUFFER_SIZE / element_size;
+                let target = self
+                    .peak_low_len
+                    .saturating_mul(2)
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_capacity)
+                    .clamp(self.initial_capacity, max_capacity);
+                self.low_usage_frames = 0;
+                self.peak_low_len = 0;
+                if target < self.capacity {
+                    return Some(target);
+                }
+            }
+        } else {
+            self.low_usage_frames = 0;
+            self.peak_low_len = 0;
+        }
+        None
+    }
+
+    fn reallocate(&mut self, device: &ID3D11Device, new_capacity: usize) -> Result<()> {
+        let buffer = create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
+        let view = create_buffer_view(device, &buffer)?;
+        self.buffer = buffer;
+        self.view = view;
+        self.capacity = new_capacity;
         Ok(())
     }
 }
@@ -1507,7 +1595,7 @@ impl<T> PipelineState<T> {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
         data: &[T],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.instances.write(device, device_context, data)
     }
 
@@ -1582,6 +1670,8 @@ impl<T> PipelineState<T> {
 struct OpaqueQuadPipeline {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
+    gradient_vertex: ID3D11VertexShader,
+    gradient_fragment: ID3D11PixelShader,
     blend_state: ID3D11BlendState,
     depth_stencil_state: ID3D11DepthStencilState,
 }
@@ -1596,9 +1686,19 @@ impl OpaqueQuadPipeline {
             device,
             shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
         )?;
+        let gradient_vertex = create_vertex_shader(
+            device,
+            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Vertex)?,
+        )?;
+        let gradient_fragment = create_fragment_shader(
+            device,
+            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Fragment)?,
+        )?;
         Ok(OpaqueQuadPipeline {
             vertex,
             fragment,
+            gradient_vertex,
+            gradient_fragment,
             blend_state: create_opaque_blend_state(device)?,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
         })
@@ -1611,11 +1711,12 @@ impl OpaqueQuadPipeline {
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: &[Quad],
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
+        let quad_count = quads.len() as u32;
         quad_pipeline.ensure_range(0, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
@@ -1630,6 +1731,16 @@ impl OpaqueQuadPipeline {
             &self.depth_stencil_state,
         );
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        if quads
+            .iter()
+            .any(|quad| quad.background.as_solid().is_none())
+        {
+            unsafe {
+                device_context.VSSetShader(&self.gradient_vertex, None);
+                device_context.PSSetShader(&self.gradient_fragment, None);
+                device_context.DrawInstanced(4, quad_count, 0, 0);
+            }
+        }
         Ok(())
     }
 }
@@ -2093,6 +2204,7 @@ pub(crate) mod shader_resources {
     pub(crate) enum ShaderModule {
         Quad,
         OpaqueQuad,
+        OpaqueGradient,
         Shadow,
         Underline,
         PathTile,
@@ -2119,6 +2231,12 @@ pub(crate) mod shader_resources {
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
+            (ShaderModule::OpaqueGradient, ShaderStage::Vertex) => {
+                compiled_shader!("opaque_gradient_vs")
+            }
+            (ShaderModule::OpaqueGradient, ShaderStage::Fragment) => {
+                compiled_shader!("opaque_gradient_ps")
+            }
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
@@ -2150,5 +2268,290 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        BorderStyle, Bounds, ContentMask, Corners, Edges, PathBuilder, Point, ScaledPixels,
+    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::core::{GUID, IUnknown, Interface};
+
+    const TEST_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    fn test_renderer(width: i32, height: i32) -> Result<D3D11Renderer> {
+        let devices = DirectXDevices::new()?;
+        let font_params = FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        };
+        let mut renderer = D3D11Renderer::new_offscreen(&devices, font_params)?;
+        renderer.try_resize(Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        })?;
+        Ok(renderer)
+    }
+
+    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        }
+    }
+
+    fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> Quad {
+        let bounds = scaled_bounds(x, y, width, height);
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: color,
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    fn test_shadow(x: f32, y: f32) -> Shadow {
+        let bounds = scaled_bounds(x, y, 16.0, 16.0);
+        Shadow {
+            order: 0,
+            blur_radius: 2.0.into(),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds },
+            color: gpui::black().opacity(0.5),
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: false.into(),
+            corner_curve: Default::default(),
+            pad: 0,
+        }
+    }
+
+    fn triangle_path(offset_x: f32, mask: ContentMask<gpui::Pixels>) -> Result<PaintedPath> {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(gpui::point(gpui::px(offset_x), gpui::px(0.0)));
+        builder.line_to(gpui::point(gpui::px(offset_x + 24.0), gpui::px(0.0)));
+        builder.line_to(gpui::point(gpui::px(offset_x + 12.0), gpui::px(24.0)));
+        builder.close();
+        Ok(PaintedPath::new(
+            builder.build()?,
+            1.0,
+            mask,
+            gpui::blue().into(),
+        ))
+    }
+
+    #[test]
+    fn instance_buffers_shrink_after_sustained_low_usage() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+            },
+        };
+
+        let mut spike_scene = Scene::default();
+        for i in 0..4_000u32 {
+            let mut quad = solid_quad(
+                (i % 32) as f32,
+                ((i / 32) % 32) as f32,
+                16.0,
+                16.0,
+                gpui::red(),
+            );
+            quad.order = i;
+            spike_scene.insert_primitive(quad);
+        }
+        for i in 0..64u32 {
+            let mut shadow = test_shadow((i % 32) as f32, 0.0);
+            shadow.order = i;
+            spike_scene.insert_primitive(shadow);
+        }
+        for i in 0..120u32 {
+            spike_scene.insert_primitive(triangle_path((i % 32) as f32, path_mask)?);
+        }
+        spike_scene.finish();
+
+        renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+        assert_eq!(renderer.pipelines.shadow_pipeline.instances.capacity, 64);
+        assert!(renderer.pipelines.path_tile_pipeline.instances.capacity > 64);
+        assert!(renderer.pipelines.path_curves.capacity > 256);
+        assert!(renderer.pipelines.path_paints.capacity > 64);
+
+        let mut small_scene = Scene::default();
+        small_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        small_scene.finish();
+
+        let mut single_path_scene = Scene::default();
+        single_path_scene.insert_primitive(triangle_path(8.0, path_mask)?);
+        single_path_scene.finish();
+
+        renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
+        let expected_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        for _ in 0..29 {
+            renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
+        }
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+
+        let mut medium_scene = Scene::default();
+        for i in 0..1_500u32 {
+            let mut quad = solid_quad(0.0, 0.0, 16.0, 16.0, gpui::green());
+            quad.order = i;
+            medium_scene.insert_primitive(quad);
+        }
+        medium_scene.finish();
+        renderer.render(&medium_scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+
+        for _ in 0..(INSTANCE_BUFFER_SHRINK_FRAMES - 1) {
+            renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
+        }
+        // Quads had their streak reset by `medium_scene`, while unused shadow and
+        // path buffers crossed the low-usage window and already shrank back.
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+        assert_eq!(renderer.pipelines.shadow_pipeline.instances.capacity, 4);
+        assert_eq!(renderer.pipelines.path_tile_pipeline.instances.capacity, 64);
+        assert_eq!(renderer.pipelines.path_curves.capacity, 256);
+        assert_eq!(renderer.pipelines.path_paints.capacity, 64);
+
+        renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 64);
+        let shrunk_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(shrunk_image == expected_image);
+
+        // Drawing paths again after the path buffers shrank rebinds slots 2..=3 cleanly.
+        renderer.render(&single_path_scene, TEST_CLEAR_COLOR)?;
+        let path_image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert!(path_image != expected_image);
+        assert!(path_image.pixels().iter().any(|pixel| pixel[0] > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn instance_buffer_shrinks_to_twice_peak_low_usage() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+
+        let mut spike_scene = Scene::default();
+        for i in 0..4_000u32 {
+            let mut quad = solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red());
+            quad.order = i;
+            spike_scene.insert_primitive(quad);
+        }
+        spike_scene.finish();
+        renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 4_096);
+
+        let mut small_scene = Scene::default();
+        small_scene.insert_primitive(solid_quad(0.0, 0.0, 64.0, 64.0, gpui::blue()));
+        small_scene.finish();
+
+        let mut peak_low_scene = Scene::default();
+        for i in 0..200u32 {
+            let mut quad = solid_quad(0.0, 0.0, 16.0, 16.0, gpui::green());
+            quad.order = i;
+            peak_low_scene.insert_primitive(quad);
+        }
+        peak_low_scene.finish();
+
+        for frame in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            let scene = if frame == 10 {
+                &peak_low_scene
+            } else {
+                &small_scene
+            };
+            renderer.render(scene, TEST_CLEAR_COLOR)?;
+        }
+        // Peak low usage was 200 quads, so target is next_power_of_two(200 * 2) = 512.
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 512);
+
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer.render(&small_scene, TEST_CLEAR_COLOR)?;
+        }
+        assert_eq!(renderer.pipelines.quad_pipeline.instances.capacity, 64);
+        Ok(())
+    }
+
+    #[test]
+    fn shrinking_unused_path_buffers_unbinds_them_from_context() -> Result<()> {
+        const MARKER: GUID = GUID::from_u128(0x9b5a61f3_8d21_44a2_91de_6c2e4b018f77);
+
+        let mut renderer = test_renderer(64, 64)?;
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(64.0), gpui::px(64.0)),
+            },
+        };
+        let mut spike_scene = Scene::default();
+        for i in 0..120u32 {
+            spike_scene.insert_primitive(triangle_path((i % 32) as f32, path_mask)?);
+        }
+        spike_scene.finish();
+        renderer.render(&spike_scene, TEST_CLEAR_COLOR)?;
+        assert!(renderer.pipelines.path_curves.capacity > 256);
+
+        // SAFETY: the call has no preconditions.
+        let marker: IUnknown = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }?.cast()?;
+        let reference_count = || {
+            let reference = std::mem::ManuallyDrop::new(marker.clone());
+            // SAFETY: this releases the reference that `clone` just added.
+            unsafe { (Interface::vtable(&*reference).Release)(Interface::as_raw(&*reference)) }
+        };
+        let unmarked = reference_count();
+        // SAFETY: the SRV is a live COM object belonging to this device.
+        unsafe {
+            renderer
+                .pipelines
+                .path_curves
+                .view
+                .as_ref()
+                .expect("path_curves should have an SRV")
+                .SetPrivateDataInterface(&MARKER, &marker)?;
+        }
+        assert!(reference_count() > unmarked);
+
+        let empty_scene = Scene::default();
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer.render(&empty_scene, TEST_CLEAR_COLOR)?;
+        }
+        assert_eq!(renderer.pipelines.path_curves.capacity, 256);
+
+        // Verify slots 2..=3 were unbound on the immediate context so the old SRV is released.
+        let context = &renderer
+            .devices
+            .as_ref()
+            .expect("devices missing")
+            .device_context;
+        let mut vs_views = [None, None];
+        let mut ps_views = [None, None];
+        // SAFETY: the immediate context is live and both slices hold two output slots.
+        unsafe {
+            context.VSGetShaderResources(2, Some(&mut vs_views));
+            context.PSGetShaderResources(2, Some(&mut ps_views));
+        }
+        assert!(vs_views.iter().all(Option::is_none));
+        assert!(ps_views.iter().all(Option::is_none));
+
+        renderer.flush();
+        assert_eq!(reference_count(), unmarked);
+        Ok(())
     }
 }

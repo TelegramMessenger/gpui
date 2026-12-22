@@ -150,6 +150,11 @@ pub(crate) struct TaffyLayoutEngine {
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    frame_peak_scratch: usize,
+    node_retention: BufferRetention,
+    absolute_layouts_retention: BufferRetention,
+    computed_layouts_retention: BufferRetention,
+    scratch_retention: BufferRetention,
 }
 
 /// Where a node ended up in window coordinates, computed from its ancestors' layouts.
@@ -192,6 +197,9 @@ struct LayoutCache {
     /// misses reuses one before allocating, and those still unused at the end of this
     /// frame are removed.
     free_nodes: Vec<NodeId>,
+    scopes_retention: BufferRetention,
+    requested_scopes_retention: BufferRetention,
+    free_nodes_retention: BufferRetention,
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
@@ -204,10 +212,88 @@ impl Default for LayoutCache {
             requested_scopes: Vec::new(),
             nodes: SecondaryMap::new(),
             free_nodes: Vec::new(),
+            scopes_retention: BufferRetention::default(),
+            requested_scopes_retention: BufferRetention::default(),
+            free_nodes_retention: BufferRetention::default(),
             frame: 1,
             scale_factor: None,
         }
     }
+}
+
+const LAYOUT_BUFFER_SHRINK_DIVISOR: usize = 4;
+const LAYOUT_BUFFER_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_LAYOUT_BUFFER_BYTES: usize = 16 * 1024;
+const MIN_TAFFY_NODE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct BufferRetention {
+    low_usage_frames: u32,
+    peak_low_usage: usize,
+}
+
+impl BufferRetention {
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_usage = 0;
+    }
+
+    fn shrink_target(
+        &mut self,
+        capacity: usize,
+        used: usize,
+        min_capacity: usize,
+    ) -> Option<usize> {
+        if capacity > min_capacity && used <= capacity / LAYOUT_BUFFER_SHRINK_DIVISOR {
+            self.peak_low_usage = self.peak_low_usage.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= LAYOUT_BUFFER_SHRINK_FRAMES {
+                let target = self.peak_low_usage.saturating_mul(2);
+                self.reset();
+                if target <= capacity / 2 {
+                    return Some(target);
+                }
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+}
+
+fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<T>().max(1);
+    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
+        vec.shrink_to(target);
+    }
+}
+
+fn shrink_map<K: Eq + std::hash::Hash, V>(
+    map: &mut FxHashMap<K, V>,
+    retention: &mut BufferRetention,
+    used: usize,
+) {
+    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<(K, V)>().max(1);
+    if let Some(target) = retention.shrink_target(map.capacity(), used, min_capacity) {
+        map.shrink_to(target);
+    }
+}
+
+fn shrink_set<T: Eq + std::hash::Hash>(
+    set: &mut FxHashSet<T>,
+    retention: &mut BufferRetention,
+    used: usize,
+) {
+    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<T>().max(1);
+    if let Some(target) = retention.shrink_target(set.capacity(), used, min_capacity) {
+        set.shrink_to(target);
+    }
+}
+
+fn new_taffy_tree(capacity: usize) -> TaffyTree {
+    let mut taffy = TaffyTree::with_capacity(capacity);
+    taffy.disable_rounding();
+    taffy
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -218,26 +304,35 @@ const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by constructio
 
 impl TaffyLayoutEngine {
     pub(crate) fn new() -> Self {
-        let mut taffy = TaffyTree::new();
-        taffy.disable_rounding();
         TaffyLayoutEngine {
-            taffy,
+            taffy: new_taffy_tree(16),
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
             absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            frame_peak_scratch: 0,
+            node_retention: BufferRetention::default(),
+            absolute_layouts_retention: BufferRetention::default(),
+            computed_layouts_retention: BufferRetention::default(),
+            scratch_retention: BufferRetention::default(),
         }
     }
 
     /// Drops every layout node kept from earlier frames, so the next frame builds its
     /// tree from scratch.
     pub(crate) fn clear_layout_cache(&mut self) {
-        self.taffy.clear();
-        self.contexts.clear();
+        self.taffy = new_taffy_tree(0);
+        self.contexts = SecondaryMap::new();
         self.cache = LayoutCache::default();
-        self.absolute_layouts.clear();
-        self.computed_layouts.clear();
+        self.absolute_layouts = FxHashMap::default();
+        self.computed_layouts = FxHashSet::default();
+        self.layout_bounds_scratch_space = Vec::new();
+        self.frame_peak_scratch = 0;
+        self.node_retention.reset();
+        self.absolute_layouts_retention.reset();
+        self.computed_layouts_retention.reset();
+        self.scratch_retention.reset();
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -263,8 +358,7 @@ impl TaffyLayoutEngine {
     pub(crate) fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts, None);
-        self.absolute_layouts.clear();
-        self.computed_layouts.clear();
+        self.finish_frame();
     }
 
     /// Ends a frame where reused cached views kept their layout nodes: evicts only
@@ -272,8 +366,68 @@ impl TaffyLayoutEngine {
     pub(crate) fn clear_dropping(&mut self, dropped: &[PathHash]) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts, Some(dropped));
+        self.finish_frame();
+    }
+
+    fn finish_frame(&mut self) {
+        let absolute_used = self.absolute_layouts.len();
         self.absolute_layouts.clear();
+        shrink_map(
+            &mut self.absolute_layouts,
+            &mut self.absolute_layouts_retention,
+            absolute_used,
+        );
+
+        let computed_used = self.computed_layouts.len();
         self.computed_layouts.clear();
+        shrink_set(
+            &mut self.computed_layouts,
+            &mut self.computed_layouts_retention,
+            computed_used,
+        );
+
+        let scratch_used = self.frame_peak_scratch;
+        self.frame_peak_scratch = 0;
+        shrink_vec(
+            &mut self.layout_bounds_scratch_space,
+            &mut self.scratch_retention,
+            scratch_used,
+        );
+
+        // `TaffyTree` and `SecondaryMap` never shrink their slot arrays in place, so
+        // rebuild them once live node counts stay low across the hysteresis window.
+        let live_nodes = self.taffy.total_node_count();
+        let node_capacity = self.cache.nodes.capacity().max(self.contexts.capacity());
+        if let Some(raw_target) =
+            self.node_retention
+                .shrink_target(node_capacity, live_nodes, MIN_TAFFY_NODE_CAPACITY)
+        {
+            let target = if raw_target == 0 {
+                0
+            } else {
+                raw_target.max(MIN_TAFFY_NODE_CAPACITY)
+            };
+            if target <= node_capacity / 2 {
+                self.taffy = new_taffy_tree(target);
+                self.contexts = SecondaryMap::new();
+                self.cache.compact_nodes(target);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn node_capacity(&self) -> usize {
+        self.cache.nodes.capacity().max(self.contexts.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn aux_allocated_bytes(&self) -> usize {
+        self.absolute_layouts.capacity() * size_of::<(LayoutId, AbsoluteLayout)>()
+            + self.computed_layouts.capacity() * size_of::<LayoutId>()
+            + self.layout_bounds_scratch_space.capacity() * size_of::<LayoutId>()
+            + self.cache.scopes.capacity() * size_of::<(PathHash, LayoutScope)>()
+            + self.cache.requested_scopes.capacity() * size_of::<PathHash>()
+            + self.cache.free_nodes.capacity() * size_of::<NodeId>()
     }
 
     pub(crate) fn requested_scope_count(&self) -> usize {
@@ -417,8 +571,8 @@ impl TaffyLayoutEngine {
     ///
     /// This is applied to window roots before layout so they behave like the
     /// root element on the web, which stretches to fill the initial containing
-    /// block (the viewport) unless given an explicit size. Explicitly styled
-    /// dimensions are preserved.
+    /// block (the viewport) unless given an explicit size. The node's margins are
+    /// kept inside `size`. Explicitly styled dimensions are preserved.
     pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
@@ -437,13 +591,15 @@ impl TaffyLayoutEngine {
             node.stretched = true;
         }
         let mut style = style.clone();
+        let size = size.map(|length| round_to_device_pixel(length.0, scale_factor));
+        let margin = style.margin.resolve_or_zero(Some(size.width), |_, _| 0.0);
         if stretch_width {
-            style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
+            let width = size.width - margin.left - margin.right;
+            style.size.width = taffy::style::Dimension::length(width.max(0.0));
         }
         if stretch_height {
-            style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
+            let height = size.height - margin.top - margin.bottom;
+            style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
@@ -530,6 +686,7 @@ impl TaffyLayoutEngine {
         if !self.computed_layouts.insert(id) {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
+            self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
             while let Some(id) = stack.pop() {
                 self.absolute_layouts.remove(&id);
                 stack.extend(
@@ -539,6 +696,7 @@ impl TaffyLayoutEngine {
                         .into_iter()
                         .map(LayoutId::from),
                 );
+                self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
             }
         }
 
@@ -574,9 +732,19 @@ impl TaffyLayoutEngine {
                             };
 
                             let to_logical = |d| logical_measurement_limit(d, scale_factor);
+                            // Taffy's known dimensions include padding and border. In an axis
+                            // with a known size, the available space is what is left of it
+                            // for the content.
+                            let content_size =
+                                |known: Option<f32>, available: TaffyAvailableSpace| {
+                                    known.and(available.into_option()).map(to_logical)
+                                };
                             let known_dimensions = Size {
-                                width: known_dimensions.width.map(to_logical),
-                                height: known_dimensions.height.map(to_logical),
+                                width: content_size(known_dimensions.width, available_space.width),
+                                height: content_size(
+                                    known_dimensions.height,
+                                    available_space.height,
+                                ),
                             };
 
                             let available_space: Size<AvailableSpace> = available_space.into();
@@ -754,12 +922,21 @@ impl TaffyLayoutEngine {
 }
 
 impl LayoutCache {
+    fn compact_nodes(&mut self, target_nodes: usize) {
+        self.nodes = SecondaryMap::with_capacity(target_nodes);
+        self.scopes = FxHashMap::default();
+        self.free_nodes = Vec::new();
+        self.scopes_retention.reset();
+        self.free_nodes_retention.reset();
+    }
+
     fn evict_unrequested(
         &mut self,
         taffy: &mut TaffyTree,
         contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
         dropped: Option<&[PathHash]>,
     ) {
+        let mut peak_free_nodes = self.free_nodes.len();
         for id in self.free_nodes.drain(..) {
             self.nodes.remove(node_key(id));
             taffy.remove(id).expect(EXPECT_MESSAGE);
@@ -796,7 +973,16 @@ impl LayoutCache {
                 });
             }
         }
+        let requested_scopes_used = self.requested_scopes.len();
         self.requested_scopes.clear();
+        shrink_vec(
+            &mut self.requested_scopes,
+            &mut self.requested_scopes_retention,
+            requested_scopes_used,
+        );
+
+        let scopes_used = self.scopes.len();
+        shrink_map(&mut self.scopes, &mut self.scopes_retention, scopes_used);
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
@@ -809,6 +995,12 @@ impl LayoutCache {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
             }
         }
+        peak_free_nodes = peak_free_nodes.max(self.free_nodes.len());
+        shrink_vec(
+            &mut self.free_nodes,
+            &mut self.free_nodes_retention,
+            peak_free_nodes,
+        );
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
         self.frame += 1;
     }
@@ -1009,7 +1201,10 @@ impl LayoutStyle {
             size: self.size.to_taffy(rem_size, scale_factor),
             min_size: self.min_size.to_taffy(rem_size, scale_factor),
             max_size: self.max_size.to_taffy(rem_size, scale_factor),
-            aspect_ratio: self.aspect_ratio,
+            // As in CSS, a ratio that isn't a positive number behaves as `auto`.
+            aspect_ratio: self
+                .aspect_ratio
+                .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
             margin: self.margin.to_taffy(rem_size, scale_factor),
             padding: self.padding.to_taffy(rem_size, scale_factor),
             border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
@@ -1268,9 +1463,9 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, px,
+        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        rems,
+        relative, rems,
     };
     use proptest::prelude::*;
     use std::{cell::Cell, rc::Rc};
@@ -1451,6 +1646,29 @@ mod tests {
     }
 
     #[crate::test]
+    fn stretched_root_leaves_room_for_its_margin(cx: &mut TestAppContext) {
+        let root = frame(|_| {
+            div()
+                .mt(px(10.))
+                .mr(px(20.))
+                .mb(px(30.))
+                .ml(relative(0.05))
+                .debug_selector(|| "root".into())
+                .into_any_element()
+        });
+        assert_frames_match_uncached_with(
+            cx,
+            vec![root],
+            |_| {},
+            |window| {
+                let bounds = window.rendered_frame.debug_bounds["root"];
+                assert_eq!(bounds.origin, point(px(40.), px(10.)));
+                assert_eq!(bounds.size, size(px(740.), px(560.)));
+            },
+        );
+    }
+
+    #[crate::test]
     fn root_is_detached_from_a_parent_no_longer_requested(cx: &mut TestAppContext) {
         // The second frame's root reuses the first frame's innermost node, whose parent
         // sat inside padding.
@@ -1542,6 +1760,36 @@ mod tests {
     }
 
     #[crate::test]
+    fn known_width_of_a_measured_leaf_excludes_its_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(200.), px(200.)),
+            |window, cx| {
+                let mut style = Style::default();
+                style.padding = Edges::all(px(10.).into());
+                // Like wrapped text, the content is taller when it is narrower.
+                let leaf = window.request_measured_layout(style, |known, available, _, _| {
+                    let width = known.width.unwrap_or(match available.width {
+                        AvailableSpace::Definite(width) => width,
+                        AvailableSpace::MinContent | AvailableSpace::MaxContent => px(400.),
+                    });
+                    size(width, px(800. / width.0))
+                });
+                let mut style = Style::default();
+                style.display = crate::Display::Flex;
+                style.flex_direction = crate::FlexDirection::Column;
+                style.size.width = px(100.).into();
+                let column = window.request_layout(style, [leaf], cx);
+                window.compute_layout(column, AvailableSpace::min_size(), cx);
+
+                assert_eq!(window.layout_bounds(leaf).size, size(px(100.), px(30.)));
+                div()
+            },
+        );
+    }
+
+    #[crate::test]
     fn rem_size_changes_resolve_lengths_again(cx: &mut TestAppContext) {
         let with_rem_size = |rem_size: f32| {
             frame(move |window| {
@@ -1561,6 +1809,26 @@ mod tests {
             cx,
             vec![with_rem_size(16.), with_rem_size(13.), with_rem_size(13.)],
         );
+    }
+
+    #[crate::test]
+    fn degenerate_aspect_ratio_behaves_as_auto(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // What `width / height` yields when either or both of them are still zero, and a negative.
+        let following_sibling_tops = [0., f32::INFINITY, f32::NAN, -1.].map(|ratio| {
+            cx.draw(
+                Default::default(),
+                crate::size(px(100.), px(100.)),
+                |_, _| {
+                    div()
+                        .w(px(100.))
+                        .child(div().aspect_ratio(ratio).child(div().h(px(20.))))
+                        .child(div().h(px(10.)).debug_selector(|| "below".into()))
+                },
+            );
+            cx.debug_bounds("below").map(|bounds| bounds.origin.y)
+        });
+        assert_eq!(following_sibling_tops, [Some(px(20.)); 4]);
     }
 
     #[crate::test]
@@ -2028,6 +2296,285 @@ mod tests {
         assert_eq!(
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
+        );
+    }
+
+    #[crate::test]
+    fn taffy_layout_engine_shrinks_after_sustained_low_usage(cx: &mut TestAppContext) {
+        let count = Rc::new(Cell::new(2_000usize));
+        let count_for_view = count.clone();
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| {
+            struct DynamicList(Rc<Cell<usize>>);
+            impl Render for DynamicList {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let count = self.0.get();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children((0..count).map(|index| {
+                            div()
+                                .id(index)
+                                .w(px(10.5))
+                                .h(px(4.0))
+                                .debug_selector(move || format!("item-{index}"))
+                        }))
+                        .child(MeasuredLeaf::new(size(px(20.), px(10.))))
+                }
+            }
+            DynamicList(count_for_view)
+        });
+        let draw_and_stats = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let first_bounds = window.rendered_frame.debug_bounds.get("item-0").copied();
+                (
+                    window.layout_node_count(),
+                    window.layout_node_capacity(),
+                    window.layout_aux_allocated_bytes(),
+                    first_bounds,
+                )
+            })
+            .expect("window should remain open")
+        };
+
+        // Spike frame grows both Taffy node storage and auxiliary maps/vecs.
+        let (spike_nodes, peak_node_capacity, peak_aux_bytes, _) = draw_and_stats(cx);
+        assert!(spike_nodes >= 2_000);
+        assert!(peak_node_capacity >= 2_000);
+        assert!(peak_aux_bytes > MAX_IDLE_LAYOUT_BUFFER_BYTES * 4);
+
+        // Drop to 4 items. First frame moves removed nodes to free_nodes; second frame
+        // removes them from Taffy (frame 1 of low usage).
+        count.set(4);
+        let (_, _, _, expected_first_bounds) = draw_and_stats(cx);
+        assert!(expected_first_bounds.is_some());
+        for _ in 0..30 {
+            draw_and_stats(cx);
+        }
+        let (_, mid_capacity, _, _) = draw_and_stats(cx);
+        assert_eq!(mid_capacity, peak_node_capacity);
+
+        // A recovery frame above peak_node_capacity / 4 resets the low-usage streak.
+        count.set(peak_node_capacity / 2);
+        draw_and_stats(cx);
+        let (_, after_recovery_capacity, _, _) = draw_and_stats(cx);
+        assert_eq!(after_recovery_capacity, peak_node_capacity);
+
+        // Drop back to 4 items: 1 frame to queue free_nodes, then SHRINK_FRAMES - 1
+        // low-usage frames must keep capacity intact.
+        count.set(4);
+        draw_and_stats(cx);
+        for _ in 0..(LAYOUT_BUFFER_SHRINK_FRAMES - 1) {
+            draw_and_stats(cx);
+        }
+        let (_, before_shrink_capacity, _, _) = {
+            cx.update_window(window.into(), |_, window, _| {
+                (
+                    window.layout_node_count(),
+                    window.layout_node_capacity(),
+                    window.layout_aux_allocated_bytes(),
+                    (),
+                )
+            })
+            .expect("window should remain open")
+        };
+        assert_eq!(before_shrink_capacity, peak_node_capacity);
+
+        // One more low-usage frame crosses the threshold and compacts node storage
+        // and auxiliary buffers.
+        let (_, shrunk_capacity, shrunk_aux_bytes, _) = draw_and_stats(cx);
+        assert!(
+            shrunk_capacity <= MIN_TAFFY_NODE_CAPACITY,
+            "expected node capacity <= {MIN_TAFFY_NODE_CAPACITY}, got {shrunk_capacity}"
+        );
+        assert!(
+            shrunk_aux_bytes < peak_aux_bytes / 4,
+            "expected aux bytes < {}, got {shrunk_aux_bytes}",
+            peak_aux_bytes / 4
+        );
+
+        // Subsequent frames preserve exact pixel-snapped layout bounds.
+        let (post_nodes, post_capacity, _, post_first_bounds) = draw_and_stats(cx);
+        assert!(post_nodes > 0 && post_nodes < 20);
+        assert!(post_capacity <= MIN_TAFFY_NODE_CAPACITY);
+        assert_eq!(post_first_bounds, expected_first_bounds);
+    }
+
+    #[crate::test]
+    fn taffy_compaction_preserves_cached_views_and_clear_layout_cache_releases_capacity(
+        cx: &mut TestAppContext,
+    ) {
+        let show_heavy = Rc::new(Cell::new(true));
+        let tick = Rc::new(Cell::new(0usize));
+        let panel_renders = Rc::new(Cell::new(0usize));
+        let panel_handle = Rc::new(std::cell::RefCell::new(None));
+
+        struct CachedPanel(Rc<Cell<usize>>);
+        impl Render for CachedPanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+                    .flex()
+                    .w(px(120.))
+                    .h(px(40.))
+                    .debug_selector(|| "cached-panel".to_string())
+                    .children((0..6).map(|i| div().id(i).size(px(10.))))
+            }
+        }
+
+        struct RootView {
+            show_heavy: Rc<Cell<bool>>,
+            tick: Rc<Cell<usize>>,
+            panel: crate::Entity<CachedPanel>,
+        }
+        impl Render for RootView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut root = div()
+                    .size_full()
+                    .bg(if self.tick.get().is_multiple_of(2) {
+                        crate::white()
+                    } else {
+                        crate::black()
+                    })
+                    .child(
+                        self.panel
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(120.))),
+                    );
+                if self.show_heavy.get() {
+                    root = root.children((0..1_500).map(|i| div().id(i + 100).size(px(5.))));
+                }
+                root
+            }
+        }
+
+        let show_heavy_view = show_heavy.clone();
+        let tick_view = tick.clone();
+        let panel_renders_view = panel_renders.clone();
+        let panel_handle_view = panel_handle.clone();
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, cx| {
+            let panel = cx.new(|_| CachedPanel(panel_renders_view));
+            *panel_handle_view.borrow_mut() = Some(panel.clone());
+            RootView {
+                show_heavy: show_heavy_view,
+                tick: tick_view,
+                panel,
+            }
+        });
+        let root = window.root(cx).expect("window should have a root");
+        let panel = panel_handle.borrow().clone().unwrap();
+
+        cx.run_until_parked();
+        let (peak_capacity, expected_panel_bounds) = cx
+            .update_window(window.into(), |_, window, _| {
+                (
+                    window.layout_node_capacity(),
+                    window.rendered_frame.debug_bounds["cached-panel"],
+                )
+            })
+            .expect("window should remain open");
+        assert!(peak_capacity >= 1_500);
+        assert_eq!(panel_renders.get(), 1);
+
+        // Hide the heavy subtree and advance frames using cached-view replay
+        // (`clear_dropping`) without dirtying `panel`.
+        show_heavy.set(false);
+        for next in 1..=(LAYOUT_BUFFER_SHRINK_FRAMES as usize + 3) {
+            tick.set(next);
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(panel_renders.get(), 1);
+        let shrunk_capacity = cx
+            .update_window(window.into(), |_, window, _| window.layout_node_capacity())
+            .expect("window should remain open");
+        assert!(
+            shrunk_capacity <= MIN_TAFFY_NODE_CAPACITY,
+            "expected compacted capacity <= {MIN_TAFFY_NODE_CAPACITY}, got {shrunk_capacity}"
+        );
+
+        // Dirtying the cached view after compaction rebuilds its layout cleanly.
+        panel.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(panel_renders.get(), 2);
+        let panel_bounds_after = cx
+            .update_window(window.into(), |_, window, _| {
+                window.rendered_frame.debug_bounds["cached-panel"]
+            })
+            .expect("window should remain open");
+        assert_eq!(panel_bounds_after, expected_panel_bounds);
+
+        // Explicit `clear_layout_cache()` releases capacity immediately too.
+        show_heavy.set(true);
+        tick.set(tick.get() + 1);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, _| {
+            assert!(window.layout_node_capacity() >= 1_500);
+            window.clear_layout_cache();
+            assert_eq!(window.layout_node_capacity(), 0);
+            assert_eq!(window.layout_aux_allocated_bytes(), 0);
+        })
+        .expect("window should remain open");
+    }
+
+    #[crate::test]
+    fn taffy_shrinks_with_headroom_for_peak_low_usage(cx: &mut TestAppContext) {
+        let count = Rc::new(Cell::new(2_000usize));
+        let count_for_view = count.clone();
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| {
+            struct DynamicList(Rc<Cell<usize>>);
+            impl Render for DynamicList {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    let count = self.0.get();
+                    div()
+                        .flex()
+                        .children((0..count).map(|index| div().id(index).size(px(4.))))
+                }
+            }
+            DynamicList(count_for_view)
+        });
+        let draw_capacity = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                window.layout_node_capacity()
+            })
+            .expect("window should remain open")
+        };
+
+        let peak = draw_capacity(cx);
+        assert!(peak >= 2_000);
+
+        // Evict spike nodes (1 frame queues free_nodes, next frame removes them).
+        count.set(4);
+        draw_capacity(cx);
+
+        // Within the 64-frame low-usage window, include a 200-node frame (still <= peak / 4).
+        for frame in 0..LAYOUT_BUFFER_SHRINK_FRAMES {
+            count.set(if frame == 10 { 200 } else { 4 });
+            draw_capacity(cx);
+        }
+        let stepped = cx
+            .update_window(window.into(), |_, window, _| window.layout_node_capacity())
+            .expect("window should remain open");
+        assert!(
+            (400..=512).contains(&stepped),
+            "expected ~2x headroom for 200 peak low nodes, got {stepped}"
+        );
+
+        // Another 64 frames at 4 nodes shrink all the way down to MIN_TAFFY_NODE_CAPACITY.
+        count.set(4);
+        for _ in 0..LAYOUT_BUFFER_SHRINK_FRAMES {
+            draw_capacity(cx);
+        }
+        let final_capacity = cx
+            .update_window(window.into(), |_, window, _| window.layout_node_capacity())
+            .expect("window should remain open");
+        assert!(
+            final_capacity <= MIN_TAFFY_NODE_CAPACITY,
+            "expected final capacity <= {MIN_TAFFY_NODE_CAPACITY}, got {final_capacity}"
         );
     }
 }

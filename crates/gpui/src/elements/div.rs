@@ -209,7 +209,10 @@ impl Element for Div {
             0
         });
 
-        let mut child_min = point(Pixels::MAX, Pixels::MAX);
+        // The content starts inside the border and padding, so that a margin before
+        // the first child is part of it.
+        let insets = window.element_padding() + window.element_border();
+        let mut child_min = bounds.origin + point(insets.left, insets.top);
         let mut child_max = Point::default();
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);

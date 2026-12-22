@@ -28,6 +28,10 @@ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
 }
 
 impl AnyImageCache {
+    pub(crate) fn entity_id(&self) -> crate::EntityId {
+        self.image_cache.entity_id()
+    }
+
     /// Load an image given a resource
     /// returns the result of loading the image if it has finished loading, or None if it is still loading
     pub fn load(
@@ -244,6 +248,58 @@ mod tests {
             self.renders.set(self.renders.get() + 1);
             img(IMAGE_URI).image_cache(&self.cache)
         }
+    }
+
+    #[gpui::test]
+    fn cached_child_switches_to_the_new_inherited_image_cache(cx: &mut TestAppContext) {
+        use crate::{ParentElement, StyleRefinement, Styled, div, px};
+
+        struct Child(usize);
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                img(IMAGE_URI).size_full()
+            }
+        }
+
+        struct Parent {
+            cache: Entity<RetainAllImageCache>,
+            child: Entity<Child>,
+        }
+
+        impl Render for Parent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().image_cache(self.cache.clone()).child(
+                    self.child
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(40.))),
+                )
+            }
+        }
+
+        cx.update(|cx| cx.set_http_client(FakeHttpClient::create(|_| std::future::pending())));
+        let first = cx.update(RetainAllImageCache::new);
+        let second = cx.update(RetainAllImageCache::new);
+        let child = cx.new(|_| Child(0));
+        let (parent, cx) = cx.add_window_view(|_, _| Parent {
+            cache: first.clone(),
+            child: child.clone(),
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        first.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
+        let renders = child.read_with(cx, |child, _| child.0);
+        parent.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        child.read_with(cx, |child, _| assert_eq!(child.0, renders));
+
+        parent.update(cx, |parent, cx| {
+            parent.cache = second.clone();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        second.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
+        child.read_with(cx, |child, _| assert_eq!(child.0, renders + 1));
     }
 
     #[gpui::test]

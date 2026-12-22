@@ -10,6 +10,7 @@ use http_client::{
 };
 use std::{io, sync::Arc, time::Duration};
 use thiserror::Error;
+use url::Url;
 
 const MAX_REMOTE_IMAGE_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
 
@@ -121,7 +122,9 @@ async fn fetch_remote_image(
         ))
     };
 
-    let request = Request::get(uri.as_ref())
+    // `http::Uri` rejects spaces and international domain names, which a URL parser encodes.
+    let request_uri = Url::parse(uri).map_or_else(|_| uri.to_string(), String::from);
+    let request = Request::get(request_uri)
         .follow_redirects(RedirectPolicy::FollowAll)
         .timeout(REMOTE_IMAGE_TIMEOUT)
         .body(AsyncBody::default())
@@ -457,6 +460,33 @@ mod remote {
                 assert_eq!(body.len() as u64, MAX_ERROR_BODY_BYTES);
             }
             other => panic!("expected a bad status error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_image_request_encodes_the_uri() {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = FakeHttpClient::create({
+            let requested = requested.clone();
+            move |request| {
+                requested.lock().unwrap().push(request.uri().to_string());
+                async { Ok(Response::new(AsyncBody::from(vec![0]))) }
+            }
+        });
+        for (uri, expected) in [
+            (
+                "https://example.com/my photo.png?size=1 x",
+                "https://example.com/my%20photo.png?size=1%20x",
+            ),
+            (
+                "https://пример.рф/a%20b.png",
+                "https://xn--e1afmkfd.xn--p1ai/a%20b.png",
+            ),
+            ("/relative.png", "/relative.png"),
+        ] {
+            block_on(fetch_remote_image(client.clone(), &uri.into(), 1024))
+                .unwrap_or_else(|error| panic!("{uri} should load: {error}"));
+            assert_eq!(requested.lock().unwrap().pop().as_deref(), Some(expected));
         }
     }
 

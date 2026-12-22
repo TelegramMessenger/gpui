@@ -668,7 +668,12 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Stop from inside the loop: `run` clears a stop requested before the loop starts, such
+        // as by the launch callback.
+        let signal = self.with_common(|common| common.signal.clone());
+        self.foreground_executor()
+            .spawn(async move { signal.stop() })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -1595,6 +1600,32 @@ pub(super) fn keystroke_from_xkb(
     }
 }
 
+/// Updates the keystroke of the key press that finished a compose sequence.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn apply_composed_text(
+    keystroke: &mut gpui::Keystroke,
+    compose_state: &xkb::compose::State,
+) {
+    let text = compose_state.utf8();
+    let mut characters = text.iter().flat_map(|text| text.chars());
+    match (characters.next(), characters.next()) {
+        // Keys are named after the character they type, except for blank ones.
+        (Some(character), None) if !character.is_whitespace() && !character.is_control() => {
+            keystroke.key = character.to_lowercase().collect();
+            // As in `keystroke_from_xkb`, shift is only kept for keys that have a case.
+            if keystroke.key.to_lowercase() == keystroke.key.to_uppercase() {
+                keystroke.modifiers.shift = false;
+            }
+        }
+        _ => {
+            if let Some(keysym) = compose_state.keysym() {
+                keystroke.key = xkb::keysym_get_name(keysym);
+            }
+        }
+    }
+    keystroke.key_char = text;
+}
+
 /**
  * Returns which symbol the dead key represents
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>
@@ -1619,7 +1650,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_voiced_sound => Some("゙".to_owned()),
         Keysym::dead_semivoiced_sound => Some("゚".to_owned()),
         Keysym::dead_belowdot => Some("̣".to_owned()),
-        Keysym::dead_hook => Some("̡".to_owned()),
+        Keysym::dead_hook => Some("̉".to_owned()),
         Keysym::dead_horn => Some("̛".to_owned()),
         Keysym::dead_stroke => Some("̶".to_owned()),
         Keysym::dead_abovecomma => Some("̓".to_owned()),
@@ -1631,7 +1662,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_belowtilde => Some("̰".to_owned()),
         Keysym::dead_belowbreve => Some("̮".to_owned()),
         Keysym::dead_belowdiaeresis => Some("̤".to_owned()),
-        Keysym::dead_invertedbreve => Some("̯".to_owned()),
+        Keysym::dead_invertedbreve => Some("̑".to_owned()),
         Keysym::dead_belowcomma => Some("̦".to_owned()),
         Keysym::dead_currency => None,
         Keysym::dead_lowline => None,
@@ -1809,6 +1840,36 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn quit_during_launch_stops_the_run_loop() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        let quit_ignored = Rc::new(std::cell::Cell::new(false));
+        platform.run(Box::new({
+            let platform = platform.clone();
+            let quit_ignored = quit_ignored.clone();
+            move || {
+                platform.quit();
+                // A task spawned by a task runs in a later turn of the loop. It stops a loop
+                // that `quit` didn't, so that the test fails instead of hanging.
+                let signal = platform.common.borrow().signal.clone();
+                let executor = platform.foreground_executor();
+                executor
+                    .clone()
+                    .spawn(async move {
+                        executor
+                            .spawn(async move {
+                                quit_ignored.set(true);
+                                signal.stop();
+                            })
+                            .detach();
+                    })
+                    .detach();
+            }
+        }));
+        assert!(!quit_ignored.get());
+    }
+
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn dead_keys_show_their_combining_mark_once() {
@@ -1820,6 +1881,30 @@ mod tests {
         .map(keystroke_underlying_dead_key);
         let marks = ["\u{323}", "\u{336}", "\u{313}"].map(|mark| Some(mark.to_owned()));
         assert_eq!(shown, marks);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn dead_keys_show_the_mark_they_compose() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let mut compose =
+            compose_state_from_env(&context, |_| None).expect("a compose table should load");
+        for (dead_key, composed, mark) in [
+            // a with U+0309 COMBINING HOOK ABOVE
+            (Keysym::dead_hook, "\u{1ea3}", "\u{309}"),
+            // a with U+0311 COMBINING INVERTED BREVE
+            (Keysym::dead_invertedbreve, "\u{203}", "\u{311}"),
+        ] {
+            compose.reset();
+            compose.feed(dead_key);
+            compose.feed(Keysym::a);
+            assert_eq!(compose.utf8().as_deref(), Some(composed));
+            assert_eq!(
+                keystroke_underlying_dead_key(dead_key).as_deref(),
+                Some(mark),
+                "{dead_key:?}"
+            );
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

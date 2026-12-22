@@ -81,13 +81,106 @@ impl PaddedBool32 {
 }
 
 struct Layer {
-    primitives: SmallVec<[Range<usize>; 1]>,
+    /// Spans the whole subtree. Direct children delimit the runs painted by this layer.
+    primitives: Range<usize>,
+    subtree_end: usize,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
     /// Whether a native view was painted in the layer, which then can't be
     /// drawn as one: what was painted after the view has to cover it.
     has_native_view: bool,
+}
+
+const SCENE_BUFFER_SHRINK_DIVISOR: usize = 4;
+const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default)]
+pub(super) struct BufferRetention {
+    low_usage_frames: u32,
+    peak_low_len: usize,
+}
+
+impl BufferRetention {
+    pub(super) fn shrink_target(
+        &mut self,
+        used: usize,
+        capacity: usize,
+        elem_size: usize,
+    ) -> Option<usize> {
+        let allocated_bytes = capacity.saturating_mul(elem_size);
+        if allocated_bytes > MAX_IDLE_SCENE_BUFFER_BYTES
+            && used <= capacity / SCENE_BUFFER_SHRINK_DIVISOR
+        {
+            self.peak_low_len = self.peak_low_len.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= SCENE_BUFFER_SHRINK_FRAMES {
+                let target = self.peak_low_len.saturating_mul(2);
+                self.reset();
+                return (target < capacity).then_some(target);
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_len = 0;
+    }
+}
+
+pub(super) fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    debug_assert!(vec.is_empty());
+    if let Some(target) = retention.shrink_target(used, vec.capacity(), size_of::<T>()) {
+        vec.shrink_to(target);
+    }
+}
+
+fn shrink_vec_deque<T>(deque: &mut VecDeque<T>, retention: &mut BufferRetention, used: usize) {
+    debug_assert!(deque.is_empty());
+    if let Some(target) = retention.shrink_target(used, deque.capacity(), size_of::<T>()) {
+        deque.shrink_to(target);
+    }
+}
+
+#[derive(Default)]
+struct FramePeaks {
+    layer_primitives: usize,
+    layer_stack: usize,
+    layers: usize,
+    shadows: usize,
+    quads: usize,
+    paths: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    customs: usize,
+    surfaces: usize,
+    native_views: usize,
+    animations: usize,
+}
+
+#[derive(Default)]
+struct SceneRetention {
+    layer_primitives: BufferRetention,
+    layer_stack: BufferRetention,
+    layers: BufferRetention,
+    native_view_paint_order: BufferRetention,
+    shadows: BufferRetention,
+    quads: BufferRetention,
+    paths: BufferRetention,
+    underlines: BufferRetention,
+    monochrome_sprites: BufferRetention,
+    subpixel_sprites: BufferRetention,
+    polychrome_sprites: BufferRetention,
+    customs: BufferRetention,
+    surfaces: BufferRetention,
+    native_views: BufferRetention,
+    animations: BufferRetention,
 }
 
 #[derive(Default)]
@@ -117,6 +210,9 @@ pub struct Scene {
     /// Reusable scratch buffers for index-keyed sorting in [`Self::finish`].
     sort_scratch: SortScratch,
     composite: CompositeState,
+    has_activity: bool,
+    frame_peaks: FramePeaks,
+    retention: SceneRetention,
 }
 
 #[derive(Default)]
@@ -124,30 +220,212 @@ struct SortScratch {
     keys: Vec<(u64, u32)>,
     counts: Vec<u32>,
     perm: Vec<u32>,
+    frame_peak_keys: usize,
+    frame_peak_counts: usize,
+    frame_peak_perm: usize,
+    keys_retention: BufferRetention,
+    counts_retention: BufferRetention,
+    perm_retention: BufferRetention,
+}
+
+impl SortScratch {
+    fn clear_and_shrink(&mut self) {
+        let keys_used = self.frame_peak_keys.max(self.keys.len());
+        let counts_used = self.frame_peak_counts.max(self.counts.len());
+        let perm_used = self.frame_peak_perm;
+        self.frame_peak_keys = 0;
+        self.frame_peak_counts = 0;
+        self.frame_peak_perm = 0;
+
+        self.keys.clear();
+        shrink_vec(&mut self.keys, &mut self.keys_retention, keys_used);
+        self.counts.clear();
+        shrink_vec(&mut self.counts, &mut self.counts_retention, counts_used);
+        if let Some(target) =
+            self.perm_retention
+                .shrink_target(perm_used, self.perm.capacity(), size_of::<u32>())
+        {
+            self.perm.clear();
+            self.perm.shrink_to(target);
+        }
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(u64, u32)>()
+            + self.counts.capacity() * size_of::<u32>()
+            + self.perm.capacity() * size_of::<u32>()
+    }
 }
 
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
-        self.layer_primitives.clear();
-        self.native_view_paint_order.clear();
-        self.primitive_bounds.clear();
-        self.layer_stack.clear();
-        self.layers.clear();
-        self.paths.clear();
-        self.shadows.clear();
-        self.quads.clear();
-        self.underlines.clear();
-        self.monochrome_sprites.clear();
-        self.subpixel_sprites.clear();
-        self.polychrome_sprites.clear();
-        self.customs.clear();
-        self.surfaces.clear();
-        self.native_views.clear();
-        self.animations.clear();
+        let has_activity = self.has_activity
+            || !self.shadows.is_empty()
+            || !self.quads.is_empty()
+            || !self.paths.is_empty()
+            || !self.underlines.is_empty()
+            || !self.monochrome_sprites.is_empty()
+            || !self.subpixel_sprites.is_empty()
+            || !self.polychrome_sprites.is_empty()
+            || !self.customs.is_empty()
+            || !self.surfaces.is_empty()
+            || !self.native_views.is_empty()
+            || !self.animations.is_empty()
+            || !self.layer_primitives.is_empty()
+            || !self.layers.is_empty()
+            || !self.layer_stack.is_empty()
+            || !self.native_view_paint_order.is_empty();
+
+        self.has_activity = false;
         self.culled_primitives = 0;
         self.culled_layers = 0;
         self.composite.reset_frame();
+
+        if !has_activity {
+            return;
+        }
+
+        let peaks = std::mem::take(&mut self.frame_peaks);
+
+        let layer_primitives_used = peaks.layer_primitives.max(self.layer_primitives.len());
+        let layer_stack_used = peaks.layer_stack.max(self.layer_stack.len());
+        let layers_used = peaks.layers.max(self.layers.len());
+        let native_view_order_used = self.native_view_paint_order.len();
+        let shadows_used = peaks.shadows.max(self.shadows.len());
+        let quads_used = peaks.quads.max(self.quads.len());
+        let paths_used = peaks.paths.max(self.paths.len());
+        let underlines_used = peaks.underlines.max(self.underlines.len());
+        let mono_used = peaks.monochrome_sprites.max(self.monochrome_sprites.len());
+        let subpixel_used = peaks.subpixel_sprites.max(self.subpixel_sprites.len());
+        let poly_used = peaks.polychrome_sprites.max(self.polychrome_sprites.len());
+        let customs_used = peaks.customs.max(self.customs.len());
+        let surfaces_used = peaks.surfaces.max(self.surfaces.len());
+        let native_views_used = peaks.native_views.max(self.native_views.len());
+        let animations_used = peaks.animations.max(self.animations.len());
+
+        self.layer_primitives.clear();
+        shrink_vec(
+            &mut self.layer_primitives,
+            &mut self.retention.layer_primitives,
+            layer_primitives_used,
+        );
+
+        self.native_view_paint_order.clear();
+        if self.native_view_paint_order.spilled()
+            && let Some(target) = self.retention.native_view_paint_order.shrink_target(
+                native_view_order_used,
+                self.native_view_paint_order.capacity(),
+                size_of::<(NativeViewId, HitboxId)>(),
+            )
+        {
+            self.native_view_paint_order.shrink_to_fit();
+            if target > self.native_view_paint_order.inline_size() {
+                self.native_view_paint_order.reserve_exact(target);
+            }
+        }
+
+        self.primitive_bounds.clear();
+
+        self.layer_stack.clear();
+        shrink_vec(
+            &mut self.layer_stack,
+            &mut self.retention.layer_stack,
+            layer_stack_used,
+        );
+
+        self.layers.clear();
+        shrink_vec_deque(&mut self.layers, &mut self.retention.layers, layers_used);
+
+        self.paths.clear();
+        shrink_vec(&mut self.paths, &mut self.retention.paths, paths_used);
+
+        self.shadows.clear();
+        shrink_vec(&mut self.shadows, &mut self.retention.shadows, shadows_used);
+
+        self.quads.clear();
+        shrink_vec(&mut self.quads, &mut self.retention.quads, quads_used);
+
+        self.underlines.clear();
+        shrink_vec(
+            &mut self.underlines,
+            &mut self.retention.underlines,
+            underlines_used,
+        );
+
+        self.monochrome_sprites.clear();
+        shrink_vec(
+            &mut self.monochrome_sprites,
+            &mut self.retention.monochrome_sprites,
+            mono_used,
+        );
+
+        self.subpixel_sprites.clear();
+        shrink_vec(
+            &mut self.subpixel_sprites,
+            &mut self.retention.subpixel_sprites,
+            subpixel_used,
+        );
+
+        self.polychrome_sprites.clear();
+        shrink_vec(
+            &mut self.polychrome_sprites,
+            &mut self.retention.polychrome_sprites,
+            poly_used,
+        );
+
+        self.customs.clear();
+        shrink_vec(&mut self.customs, &mut self.retention.customs, customs_used);
+
+        self.surfaces.clear();
+        shrink_vec(
+            &mut self.surfaces,
+            &mut self.retention.surfaces,
+            surfaces_used,
+        );
+
+        self.native_views.clear();
+        shrink_vec(
+            &mut self.native_views,
+            &mut self.retention.native_views,
+            native_views_used,
+        );
+
+        self.animations.clear();
+        shrink_vec(
+            &mut self.animations,
+            &mut self.retention.animations,
+            animations_used,
+        );
+
+        self.sort_scratch.clear_and_shrink();
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        let native_view_order_bytes = if self.native_view_paint_order.spilled() {
+            self.native_view_paint_order.capacity() * size_of::<(NativeViewId, HitboxId)>()
+        } else {
+            0
+        };
+        self.layer_primitives.capacity() * size_of::<Primitive>()
+            + self.primitive_bounds.allocated_bytes()
+            + self.layer_stack.capacity() * size_of::<usize>()
+            + self.layers.capacity() * size_of::<Layer>()
+            + native_view_order_bytes
+            + self.shadows.capacity() * size_of::<Shadow>()
+            + self.quads.capacity() * size_of::<Quad>()
+            + self.paths.capacity() * size_of::<PaintedPath>()
+            + self.underlines.capacity() * size_of::<Underline>()
+            + self.monochrome_sprites.capacity() * size_of::<MonochromeSprite>()
+            + self.subpixel_sprites.capacity() * size_of::<SubpixelSprite>()
+            + self.polychrome_sprites.capacity() * size_of::<PolychromeSprite>()
+            + self.customs.capacity() * size_of::<PaintCustom>()
+            + self.surfaces.capacity() * size_of::<PaintSurface>()
+            + self.native_views.capacity() * size_of::<PaintNativeView>()
+            + self.animations.capacity() * size_of::<SpriteAnimation>()
+            + self.sort_scratch.allocated_bytes()
     }
 
     pub fn culled_primitives(&self) -> usize {
@@ -200,9 +478,12 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        self.has_activity = true;
         self.layer_stack.push(self.layers.len());
+        let start = self.layer_primitives.len();
         self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
+            primitives: start..start,
+            subtree_end: self.layers.len() + 1,
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
@@ -221,17 +502,32 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        self.frame_peaks.layer_stack = self.frame_peaks.layer_stack.max(self.layer_stack.len());
         self.layer_stack.pop();
         if self.composite.recording {
             self.composite.pop_group();
         }
         if self.layer_stack.is_empty() {
+            self.frame_peaks.layers = self.frame_peaks.layers.max(self.layers.len());
+            self.frame_peaks.layer_primitives = self
+                .frame_peaks
+                .layer_primitives
+                .max(self.layer_primitives.len());
             let layer_primitives = std::mem::take(&mut self.layer_primitives);
-            while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer, &layer_primitives);
+            let mut layers = std::mem::take(&mut self.layers);
+            let ordered = layers.make_contiguous();
+            for index in 0..ordered.len() {
+                self.insert_layer(index, ordered, &layer_primitives);
             }
+            layers.clear();
+            self.layers = layers;
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
+        } else if let Some(&parent) = self.layer_stack.last() {
+            let subtree_end = self.layers.len();
+            let parent = &mut self.layers[parent];
+            parent.primitives.end = self.layer_primitives.len();
+            parent.subtree_end = subtree_end;
         }
     }
 
@@ -242,19 +538,38 @@ impl Scene {
         }
     }
 
-    fn insert_layer(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
-        if layer.primitives.is_empty() {
+    fn insert_layer(&mut self, index: usize, layers: &[Layer], layer_primitives: &[Primitive]) {
+        let layer = &layers[index];
+        let mut next_child = index + 1;
+        let mut remaining = layer.primitives.clone();
+        let mut runs = std::iter::from_fn(|| {
+            if remaining.is_empty() {
+                return None;
+            }
+            if next_child == layer.subtree_end {
+                return Some(std::mem::take(&mut remaining));
+            }
+            let child = &layers[next_child];
+            next_child = child.subtree_end;
+            let start = remaining.start;
+            remaining.start = child.primitives.end;
+            Some(start..child.primitives.start)
+        })
+        .filter(|range| !range.is_empty())
+        .peekable();
+
+        if runs.peek().is_none() {
             self.culled_layers = self.culled_layers.saturating_add(1);
             return;
         }
         if layer.has_native_view {
-            self.insert_layer_around_native_views(layer, layer_primitives);
+            self.insert_layer_around_native_views(runs.flat_map(|range| &layer_primitives[range]));
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for range in layer.primitives {
+        for range in runs {
             for primitive in &layer_primitives[range] {
                 self.push_primitive(primitive, order);
             }
@@ -267,10 +582,12 @@ impl Scene {
     /// are drawn by kind and not in the order they were painted. A native
     /// view erases what is drawn before it, so the layer is inserted in parts:
     /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer, layer_primitives: &[Primitive]) {
+    fn insert_layer_around_native_views<'a>(
+        &mut self,
+        primitives: impl Iterator<Item = &'a Primitive>,
+    ) {
         let mut part = Vec::new();
-        for index in layer.primitives.into_iter().flatten() {
-            let primitive = &layer_primitives[index];
+        for primitive in primitives {
             if primitive.kind() == PrimitiveKind::NativeView {
                 self.insert_layer_part(&part);
                 part.clear();
@@ -308,6 +625,7 @@ impl Scene {
     }
 
     pub(crate) fn record_culled_primitive(&mut self) {
+        self.has_activity = true;
         self.culled_primitives = self.culled_primitives.saturating_add(1);
     }
 
@@ -320,6 +638,7 @@ impl Scene {
         primitive: Cow<'_, Primitive>,
         animated_bounds: Option<Bounds<ScaledPixels>>,
     ) -> bool {
+        self.has_activity = true;
         if self.composite.recording {
             return self.try_insert_recorded_primitive(primitive);
         }
@@ -349,12 +668,8 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive.into_owned());
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
+            layer.primitives.end = self.layer_primitives.len();
         } else {
             let order = self
                 .primitive_bounds
@@ -397,12 +712,8 @@ impl Scene {
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.layer_primitives.len();
             self.layer_primitives.push(primitive);
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
+            layer.primitives.end = self.layer_primitives.len();
         } else {
             let order = self
                 .primitive_bounds
@@ -457,6 +768,7 @@ impl Scene {
         mut operations: &[PaintOperation<C>],
         on_child: &mut impl FnMut(&mut Self, C),
     ) {
+        self.has_activity = true;
         while let [operation, rest @ ..] = operations {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -469,7 +781,7 @@ impl Scene {
                 }
                 PaintOperation::FlatLayer(header) => {
                     let body_len = header.len as usize;
-                    if self.layer_stack.is_empty() {
+                    if self.layer_stack.is_empty() && !self.composite.recording {
                         if body_len > 0 {
                             let order = self.primitive_bounds.insert(
                                 header.bounds,
@@ -525,6 +837,7 @@ impl Scene {
     }
 
     pub fn finish(&mut self) {
+        self.has_activity = true;
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
         let scratch = &mut self.sort_scratch;
         sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
@@ -547,6 +860,26 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
+        self.frame_peaks.shadows = self.frame_peaks.shadows.max(self.shadows.len());
+        self.frame_peaks.quads = self.frame_peaks.quads.max(self.quads.len());
+        self.frame_peaks.paths = self.frame_peaks.paths.max(self.paths.len());
+        self.frame_peaks.underlines = self.frame_peaks.underlines.max(self.underlines.len());
+        self.frame_peaks.monochrome_sprites = self
+            .frame_peaks
+            .monochrome_sprites
+            .max(self.monochrome_sprites.len());
+        self.frame_peaks.subpixel_sprites = self
+            .frame_peaks
+            .subpixel_sprites
+            .max(self.subpixel_sprites.len());
+        self.frame_peaks.polychrome_sprites = self
+            .frame_peaks
+            .polychrome_sprites
+            .max(self.polychrome_sprites.len());
+        self.frame_peaks.customs = self.frame_peaks.customs.max(self.customs.len());
+        self.frame_peaks.surfaces = self.frame_peaks.surfaces.max(self.surfaces.len());
+        self.frame_peaks.native_views = self.frame_peaks.native_views.max(self.native_views.len());
+        self.frame_peaks.animations = self.frame_peaks.animations.max(self.animations.len());
         self.cull_occluded();
         if self.composite.recording {
             self.finish_composite();
@@ -860,6 +1193,7 @@ fn sort_in_place<T: Copy>(
         let minor_span = minor_span.unwrap();
         scratch.counts.clear();
         scratch.counts.resize(bucket_count, 0);
+        scratch.frame_peak_counts = scratch.frame_peak_counts.max(bucket_count);
         if minor_span == 1 {
             for primitive in primitives.iter() {
                 let (major, _) = key(primitive);
@@ -884,6 +1218,7 @@ fn sort_in_place<T: Copy>(
         if scratch.perm.len() < len {
             scratch.perm.resize(len, 0);
         }
+        scratch.frame_peak_perm = scratch.frame_peak_perm.max(len);
         let perm = &mut scratch.perm[..len];
         if minor_span == 1 {
             for (index, primitive) in primitives.iter().enumerate() {
@@ -914,6 +1249,7 @@ fn sort_in_place<T: Copy>(
         let (major, minor) = key(primitive);
         ((major as u64) << 32 | minor as u64, index as u32)
     }));
+    scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
 
     // `keys[target].1` is the source index for `target`. Follow each cycle of that
@@ -1907,7 +2243,16 @@ impl PaintedPath {
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
-        let content_mask = content_mask.scale(scale_factor);
+        Self::scaled(path, scale_factor, content_mask.scale(scale_factor), color)
+    }
+
+    /// Like [`Self::new`], with a `content_mask` already in device pixels.
+    pub(crate) fn scaled(
+        path: Path,
+        scale_factor: f32,
+        content_mask: ContentMask<ScaledPixels>,
+        color: Background,
+    ) -> Self {
         let mut tiles = path.bin(scale_factor);
         tiles.retain_visible(content_mask.bounds);
         let paint = PathPaint {
@@ -2398,6 +2743,31 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn layers_skip_whole_subtrees_and_resume_between_siblings() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.push_layer();
+        scene.insert_primitive(quad(1.));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.insert_primitive(quad(2.));
+        scene.push_layer();
+        scene.insert_primitive(quad(3.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(4.));
+        scene.pop_layer();
+
+        assert_eq!(batch_labels(&mut scene), ["quads (5)"]);
+        assert_eq!(scene.culled_layers(), 1);
+        assert_eq!(
+            scene.quads.iter().map(|q| q.bounds).collect::<Vec<_>>(),
+            [square(0.), square(2.), square(4.), square(1.), square(3.)]
+        );
     }
 
     #[test]
@@ -3217,5 +3587,238 @@ mod tests {
             }
             other => panic!("expected monochrome sprites batch, got {other:?}"),
         }
+    }
+
+    fn make_mono_at(x: f32, y: f32, tex: u32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: tex,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: size(ScaledPixels(8.), ScaledPixels(8.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(100_000.), ScaledPixels(100_000.)),
+                },
+            },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 1.0,
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    #[test]
+    fn scene_buffers_shrink_after_sustained_low_usage() {
+        let mut scene = Scene::default();
+
+        // Spike frame exercising quads, nested layers, monochrome sprites, bounds tree,
+        // and counting-sort scratch (`perm` + `counts`).
+        for i in 0..2_000 {
+            let x = (i % 50) as f32 * 20.0;
+            let y = (i / 50) as f32 * 20.0;
+            scene.insert_primitive(test_quad(x, y, 10.0, 10.0, 0.5));
+        }
+        scene.push_layer();
+        for i in 0..1_000 {
+            let x = (i % 50) as f32 * 15.0;
+            let y = 500.0 + (i / 50) as f32 * 15.0;
+            scene.insert_primitive(test_quad(x, y, 10.0, 10.0, 0.5));
+        }
+        scene.pop_layer();
+        // Alternating texture indices in the same order trigger counting sort (`perm` > 16 KiB).
+        for i in 0..5_000u32 {
+            let x = (i % 100) as f32 * 10.0;
+            let y = 4_000.0 + (i / 100) as f32 * 10.0;
+            scene.insert_primitive(make_mono_at(x, y, (i + 1) % 2));
+        }
+        scene.finish();
+
+        let peak_bytes = scene.allocated_bytes();
+        let peak_quads_cap = scene.quads.capacity();
+        let peak_layer_prims_cap = scene.layer_primitives.capacity();
+        let peak_mono_cap = scene.monochrome_sprites.capacity();
+        let peak_bounds_bytes = scene.primitive_bounds.allocated_bytes();
+        let peak_perm_cap = scene.sort_scratch.perm.capacity();
+        assert!(peak_bytes > 512 * 1024, "peak_bytes={peak_bytes}");
+        assert!(
+            peak_layer_prims_cap >= 1_000,
+            "peak_layer_prims_cap={peak_layer_prims_cap}"
+        );
+        assert!(peak_perm_cap * size_of::<u32>() > MAX_IDLE_SCENE_BUFFER_BYTES);
+
+        // First clear records the spike frame without shrinking.
+        scene.clear();
+        assert_eq!(scene.allocated_bytes(), peak_bytes);
+
+        let paint_small_frame = |scene: &mut Scene| {
+            for i in 0..8 {
+                scene.insert_primitive(test_quad(i as f32 * 20.0, 0.0, 10.0, 10.0, 0.5));
+            }
+            scene.push_layer();
+            for i in 0..4 {
+                scene.insert_primitive(test_quad(i as f32 * 20.0, 40.0, 10.0, 10.0, 0.5));
+            }
+            scene.pop_layer();
+            for i in 0..4u32 {
+                scene.insert_primitive(make_mono_at(i as f32 * 10.0, 80.0, i % 2));
+            }
+            scene.finish();
+            scene.clear();
+        };
+
+        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES - 1) {
+            paint_small_frame(&mut scene);
+        }
+        assert_eq!(scene.quads.capacity(), peak_quads_cap);
+        assert_eq!(scene.layer_primitives.capacity(), peak_layer_prims_cap);
+        assert_eq!(scene.monochrome_sprites.capacity(), peak_mono_cap);
+        assert_eq!(scene.sort_scratch.perm.capacity(), peak_perm_cap);
+
+        // Crossing the 64-frame threshold shrinks every over-allocated buffer.
+        paint_small_frame(&mut scene);
+        assert!(
+            scene.quads.capacity() <= 24,
+            "quads cap={}",
+            scene.quads.capacity()
+        );
+        assert!(
+            scene.layer_primitives.capacity() <= 8,
+            "layer_primitives cap={}",
+            scene.layer_primitives.capacity()
+        );
+        assert!(
+            scene.monochrome_sprites.capacity() <= 8,
+            "mono cap={}",
+            scene.monochrome_sprites.capacity()
+        );
+        assert!(scene.primitive_bounds.allocated_bytes() < peak_bounds_bytes / 4);
+        assert!(
+            scene.sort_scratch.perm.capacity() <= 8,
+            "perm cap={}",
+            scene.sort_scratch.perm.capacity()
+        );
+        assert!(
+            scene.allocated_bytes() < peak_bytes / 10,
+            "expected >90% drop from {peak_bytes}, got {}",
+            scene.allocated_bytes()
+        );
+
+        // Verify the scene still sorts and batches accurately after shrinking.
+        scene.insert_primitive(test_quad(0.0, 0.0, 20.0, 20.0, 0.5));
+        scene.insert_primitive(make_mono_at(0.0, 0.0, 1));
+        scene.insert_primitive(make_mono_at(20.0, 0.0, 0));
+        scene.finish();
+        assert_eq!(scene.quads.len(), 1);
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        assert_eq!(scene.batches().count(), 3);
+    }
+
+    #[test]
+    fn scene_does_not_shrink_when_occluded_primitives_need_capacity() {
+        let mut scene = Scene::default();
+
+        let paint_occluded_frame = |scene: &mut Scene| {
+            for i in 0..1_000 {
+                let x = 10.0 + (i % 40) as f32 * 10.0;
+                let y = 10.0 + (i / 40) as f32 * 10.0;
+                scene.insert_primitive(test_quad(x, y, 8.0, 8.0, 0.5));
+            }
+            // Full-cover opaque quad culls all 1,000 quads behind it during finish().
+            scene.insert_primitive(test_quad(0.0, 0.0, 1_000.0, 1_000.0, 1.0));
+            scene.finish();
+            assert_eq!(scene.quads.len(), 1);
+            assert_eq!(scene.culled_primitives(), 1_000);
+            scene.clear();
+        };
+
+        paint_occluded_frame(&mut scene);
+        let steady_quad_cap = scene.quads.capacity();
+        assert!(steady_quad_cap * size_of::<Quad>() > MAX_IDLE_SCENE_BUFFER_BYTES);
+
+        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES + 10) {
+            paint_occluded_frame(&mut scene);
+        }
+        assert_eq!(scene.quads.capacity(), steady_quad_cap);
+    }
+
+    #[test]
+    fn scene_redundant_clear_does_not_advance_shrink_window() {
+        let mut scene = Scene::default();
+
+        for i in 0..2_000 {
+            scene.insert_primitive(test_quad(
+                (i % 50) as f32 * 20.0,
+                (i / 50) as f32 * 20.0,
+                10.0,
+                10.0,
+                0.5,
+            ));
+        }
+        scene.finish();
+        let peak_quads_cap = scene.quads.capacity();
+        scene.clear();
+
+        // Back-to-back clears with no frame activity between them must not advance hysteresis.
+        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES * 2) {
+            scene.clear();
+        }
+        assert_eq!(scene.quads.capacity(), peak_quads_cap);
+
+        // Actual empty frames (finish + clear) do advance hysteresis and release idle memory.
+        for _ in 0..SCENE_BUFFER_SHRINK_FRAMES {
+            scene.finish();
+            scene.clear();
+        }
+        assert_eq!(scene.quads.capacity(), 0);
+    }
+
+    #[test]
+    fn scene_sort_scratch_keys_shrink_after_comparison_sort_spike() {
+        let mut scene = Scene::default();
+
+        // Wide texture index spread exceeds counting sort's bucket limit and uses `scratch.keys`.
+        for i in 0..2_000u32 {
+            let tex = if i % 2 == 0 { 100_000 } else { 0 };
+            scene.insert_primitive(make_mono_at(
+                (i % 100) as f32 * 10.0,
+                (i / 100) as f32 * 10.0,
+                tex,
+            ));
+        }
+        scene.finish();
+        let peak_keys_cap = scene.sort_scratch.keys.capacity();
+        assert!(
+            peak_keys_cap * size_of::<(u64, u32)>() > MAX_IDLE_SCENE_BUFFER_BYTES,
+            "peak_keys_cap={peak_keys_cap}"
+        );
+        scene.clear();
+
+        // Already-sorted small frames leave `scratch.keys` unused and release it after 64 frames.
+        for _ in 0..(SCENE_BUFFER_SHRINK_FRAMES - 1) {
+            scene.insert_primitive(make_mono_at(0.0, 0.0, 0));
+            scene.finish();
+            scene.clear();
+        }
+        assert_eq!(scene.sort_scratch.keys.capacity(), peak_keys_cap);
+
+        scene.insert_primitive(make_mono_at(0.0, 0.0, 0));
+        scene.finish();
+        scene.clear();
+        assert_eq!(scene.sort_scratch.keys.capacity(), 0);
     }
 }

@@ -982,12 +982,6 @@ impl WindowResources {
             ),
         };
         let modal_owner = owner.filter(|_| params.kind == WindowKind::Dialog);
-        if let Some(hwnd) = modal_owner {
-            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
-            unsafe {
-                let _ = EnableWindow(hwnd, false);
-            }
-        }
         let mut context = WindowCreateContext {
             inner: None,
             handle,
@@ -1028,6 +1022,13 @@ impl WindowResources {
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
+        // Only WM_DESTROY enables the owner again, so wait until creation can't fail.
+        if let Some(owner) = modal_owner {
+            // SAFETY: Only a modal dialog disables its owner until WM_DESTROY.
+            unsafe {
+                let _ = EnableWindow(owner, false);
+            }
+        }
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
         let is_popup = params.kind == WindowKind::PopUp;
@@ -1407,6 +1408,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        // A window maximized while fullscreen stays maximized after leaving fullscreen.
+        if self.state.is_fullscreen() {
+            return;
+        }
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
@@ -1726,7 +1731,7 @@ impl accesskit::ActionHandler for A11yActionHandler {
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
-    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless it carries files.
+    /// The answer to the drag over the window: `DROPEFFECT_NONE` unless the source offers files for copying.
     Cell<DROPEFFECT>,
 );
 
@@ -1763,7 +1768,8 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
             self.1.set(DROPEFFECT_NONE);
-            if idata_obj.QueryGetData(&config as _) == S_OK
+            if (*pdweffect & DROPEFFECT_COPY) != DROPEFFECT_NONE
+                && idata_obj.QueryGetData(&config as _) == S_OK
                 && let Some(mut idata) = idata_obj.GetData(&config as _).log_err()
                 && !idata.u.hGlobal.is_invalid()
             {
@@ -3487,6 +3493,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn owner_stays_enabled_when_a_modal_dialog_fails_to_open() -> anyhow::Result<()> {
+        use super::{IsWindowEnabled, SW_SHOWNA, SetActiveWindow, ShowWindow};
+        use crate::graphics::WindowGraphics;
+        use gpui::{WindowBounds, WindowKind, WindowParams};
+        use std::rc::Rc;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, owner, bounds| {
+                let window = platform.window_for_test(owner).unwrap();
+                // SAFETY: The owner belongs to this thread on a private desktop.
+                unsafe {
+                    let _ = ShowWindow(owner, SW_SHOWNA);
+                    let _ = SetActiveWindow(owner);
+                }
+                let params = WindowParams {
+                    window_bounds: WindowBounds::Windowed(bounds),
+                    titlebar: None,
+                    kind: WindowKind::Dialog,
+                    is_movable: true,
+                    app_owns_titlebar_drag: false,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: false,
+                    show: false,
+                    icon: None,
+                    display_id: None,
+                    app_id: None,
+                    window_min_size: None,
+                };
+                let open = |graphics| {
+                    window
+                        .resources
+                        .create_window(window.handle, &params, graphics)
+                };
+                // SAFETY: These calls only query and destroy windows of this thread.
+                unsafe {
+                    anyhow::ensure!(open(WindowGraphics::Unavailable).is_err());
+                    anyhow::ensure!(
+                        IsWindowEnabled(owner).as_bool(),
+                        "the owner stays blocked by a dialog that never opened"
+                    );
+                    let dialog = open(WindowGraphics::Unrendered)?;
+                    anyhow::ensure!(dialog.modal_owner == Some(owner));
+                    anyhow::ensure!(!IsWindowEnabled(owner).as_bool());
+                    super::DestroyWindow(dialog.hwnd)?;
+                    anyhow::ensure!(IsWindowEnabled(owner).as_bool());
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn app_activation_prefers_the_active_window_or_its_modal_dialog() -> anyhow::Result<()> {
         use super::{IsWindowEnabled, SW_HIDE, SW_SHOWNA, SetActiveWindow, ShowWindow};
         use gpui::{Platform, WindowBounds, WindowKind};
@@ -3958,6 +4022,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn returning_from_the_title_bar_dispatches_a_client_move() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE, WM_NCMOUSEMOVE},
+        };
+
+        let moves = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let moves = Rc::new(Cell::new(0));
+            let count = moves.clone();
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                if matches!(event, PlatformInput::MouseMove(_)) {
+                    count.set(count.get() + 1);
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            })));
+            let client = LPARAM(0x0040_0010);
+            // SAFETY: The messages target the live test window and carry only coordinates and a hit code.
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(client));
+                SendMessageW(
+                    hwnd,
+                    WM_NCMOUSEMOVE,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    Some(LPARAM(0x0010_0010)),
+                );
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(client));
+            }
+            moves.get()
+        })?;
+        assert_eq!(moves, 3);
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_mouse_move_keeps_the_cursor_hidden() -> anyhow::Result<()> {
         use gpui::Platform;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
@@ -4265,6 +4369,25 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_is_ignored_while_fullscreen() -> anyhow::Result<()> {
+        let (before, restored) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let before = visible_frame(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                update_and_wait(cx, |window| window.zoom_window()).await;
+                // Deliver the asynchronous show that a maximize would send.
+                minimized_after_pending_shows(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                (before, visible_frame(hwnd))
+            },
+        )?;
+        assert_eq!(restored, before);
         Ok(())
     }
 
@@ -5025,6 +5148,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn move_only_file_drag_is_refused() -> anyhow::Result<()> {
+        use super::{
+            CF_HDROP, DROPEFFECT_MOVE, DROPEFFECT_NONE, DVASPECT_CONTENT, FORMATETC, IDataObject,
+            IDropTarget, MK_LBUTTON, POINTL, SHCreateDataObject, STGMEDIUM, STGMEDIUM_0,
+            TYMED_HGLOBAL, WindowsDragDropHandler,
+        };
+
+        let effects = with_custom_title_bar(|_, hwnd, _, platform| -> anyhow::Result<_> {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let target: IDropTarget = WindowsDragDropHandler::new(inner).into();
+            let paths = FileDragPaths::new([(PathBuf::from(r"C:\Temp\file.txt"), false)]);
+            let global = drop_files_global(&paths)?;
+            let format = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as _,
+            };
+            let medium = STGMEDIUM {
+                tymed: TYMED_HGLOBAL.0 as _,
+                u: STGMEDIUM_0 { hGlobal: *global },
+                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+            };
+            let mut effects = [DROPEFFECT_MOVE; 3];
+            let position = POINTL { x: 64, y: 80 };
+            // SAFETY: SetData takes ownership of the file list on success. Each effect is writable.
+            unsafe {
+                let data: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+                data.SetData(&format, &medium, true)?;
+                std::mem::forget(global);
+                target.DragEnter(&data, MK_LBUTTON, position, &mut effects[0])?;
+                target.DragOver(MK_LBUTTON, position, &mut effects[1])?;
+                target.Drop(&data, MK_LBUTTON, position, &mut effects[2])?;
+            }
+            Ok(effects)
+        })??;
+        assert_eq!(effects, [DROPEFFECT_NONE; 3]);
+        Ok(())
+    }
+
+    #[test]
     fn test_drop_files_global_round_trips_paths() {
         let paths = FileDragPaths::new([
             (PathBuf::from(r"C:\Users\Public\Documents"), true),
@@ -5047,6 +5212,26 @@ pub(crate) mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn test_drop_files_global_writes_paths_the_shell_can_open() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from(r"\\?\C:\Temp\file.txt"), false),
+            (PathBuf::from(r"\\?\UNC\server\share\file.txt"), false),
+            (PathBuf::from("C:/Temp/folder"), true),
+        ]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(name));
+        assert_eq!(
+            names,
+            [
+                r"C:\Temp\file.txt",
+                r"\\server\share\file.txt",
+                r"C:\Temp\folder",
+            ]
+        );
     }
 
     #[test]

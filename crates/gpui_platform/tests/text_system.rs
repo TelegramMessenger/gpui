@@ -456,6 +456,20 @@ fn variable_font_ignores_inverted_weight_bounds() -> Result<()> {
 }
 
 #[test]
+fn macron_rises_over_a_capital_letter() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    let mark_y = |text: &str| -> Result<Pixels> {
+        let layout = layout_text(&*system, text)?;
+        let mut glyphs = layout.runs.iter().flat_map(|run| run.glyphs.iter());
+        let base = glyphs.next().context("missing base")?;
+        let mark = glyphs.next().context("missing macron")?;
+        Ok(mark.position.y - base.position.y)
+    };
+    assert!(mark_y("V\u{0304}")? < mark_y("v\u{0304}")?);
+    Ok(())
+}
+
+#[test]
 fn combining_marks_are_positioned_over_their_base() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
     let layout = layout_text(&*text_system, "v\u{0304}v")?;
@@ -2341,6 +2355,28 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
 }
 
 #[test]
+fn shaped_runs_keep_font_ids_across_feature_changes() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let plain = system.font_id(&font("Lilex"))?;
+    let configured = system.font_id(&Font {
+        features: FontFeatures::disable_ligatures(),
+        ..font("Lilex")
+    })?;
+    assert_ne!(plain, configured);
+
+    let runs = [plain, configured].map(|font_id| FontRun { font_id, len: 1 });
+    let layout = system.layout_line("mm", px(16.), &runs);
+    let ids = layout
+        .runs
+        .iter()
+        .map(|run| run.font_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [plain, configured]);
+    Ok(())
+}
+
+#[test]
 fn features_and_fallbacks_select_their_own_font_id() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(IBM_PLEX)])?;
@@ -2360,6 +2396,25 @@ fn features_and_fallbacks_select_their_own_font_id() -> Result<()> {
         expected_glyph(&*text_system, configured_id, 'm'),
         expected_glyph(&*text_system, plain_id, 'm')
     );
+    Ok(())
+}
+
+#[test]
+fn adding_a_weight_updates_a_cached_primary_font() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(FALLBACK_REGULAR)])?;
+    let request = Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestFallback")
+    };
+    let before = system.font_id(&request)?;
+    let regular = expected_glyph(&*system, before, 'y').context("regular y")?;
+
+    system.add_fonts(vec![Cow::Borrowed(FALLBACK_BOLD)])?;
+    let after = system.font_id(&request)?;
+    let bold = expected_glyph(&*system, after, 'y').context("bold y")?;
+    assert_ne!(bold, regular);
+    assert_eq!(expected_glyph(&*system, before, 'y'), Some(regular));
     Ok(())
 }
 

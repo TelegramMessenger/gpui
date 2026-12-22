@@ -53,6 +53,10 @@ pub struct FocusOutEvent {
 }
 
 impl FocusId {
+    pub(crate) fn containers(self, window: &Window) -> impl Iterator<Item = FocusId> + '_ {
+        window.rendered_frame.dispatch_tree.focus_containers(self)
+    }
+
     /// Obtains whether the element associated with this handle is currently focused.
     pub fn is_focused(&self, window: &Window) -> bool {
         window.focus == Some(*self)
@@ -195,7 +199,7 @@ impl Window {
             return;
         }
 
-        self.end_composition_before_focusing_native_view(handle.id, cx);
+        self.end_composition_when_focus_leaves(cx);
         self.focus = Some(handle.id);
         self.sync_native_view_focus();
         self.focus_generation.advance();
@@ -215,9 +219,26 @@ impl Window {
         if self.focus.is_some() {
             self.focus_generation.advance();
         }
+        self.end_composition_when_focus_leaves(cx);
         self.focus = None;
         self.sync_native_view_focus();
         self.refresh();
+    }
+
+    /// Ends an unfinished composition in a text input that keyboard input is
+    /// about to leave, so that later typing doesn't replace the marked text.
+    ///
+    /// Focus can move from inside an update of the entity that holds the
+    /// composition, so this waits for the update to end.
+    fn end_composition_when_focus_leaves(&mut self, cx: &mut App) {
+        self.defer(cx, |window, cx| {
+            if let Some(mut input_handler) = window.platform_window.take_input_handler() {
+                if input_handler.focus_id() != window.focus {
+                    input_handler.unmark_text_during_update(window, cx);
+                }
+                window.platform_window.set_input_handler(input_handler);
+            }
+        });
     }
 
     /// Blur the window and don't allow anything in it to be focused again.
@@ -338,7 +359,7 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, FocusHandle, IntoElement, Render, TestAppContext, Window, div, prelude::*,
+        Context, Entity, FocusHandle, IntoElement, Render, TestAppContext, Window, div, prelude::*,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -399,5 +420,83 @@ mod tests {
         cx.dispatch_action(PassOn);
 
         assert_eq!((outer_consumes.get(), outer_pass_ons.get()), (0, 1));
+    }
+
+    #[gpui::test]
+    fn notifying_from_a_focus_listener_redraws_the_view(cx: &mut TestAppContext) {
+        struct Field {
+            focus_handle: FocusHandle,
+            focused: bool,
+            drawn_focused: Rc<Cell<bool>>,
+        }
+
+        impl Render for Field {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.drawn_focused.set(self.focused);
+                div().track_focus(&self.focus_handle)
+            }
+        }
+
+        struct Form(Option<Entity<Field>>);
+
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.0.clone())
+            }
+        }
+
+        let drawn_focused = Rc::new(Cell::new(false));
+        let observed_focused = Rc::new(Cell::new(false));
+        let (form, cx) = cx.add_window_view(|window, _| {
+            window.activate_window();
+            Form(None)
+        });
+        cx.run_until_parked();
+
+        // The field is focused in the first frame that draws it.
+        let field = cx.update(|window, cx| {
+            let field = cx.new(|cx| {
+                let focus_handle = cx.focus_handle();
+                cx.on_focus(&focus_handle, window, |field: &mut Field, _, cx| {
+                    field.focused = true;
+                    cx.notify();
+                })
+                .detach();
+                cx.on_blur(&focus_handle, window, |field: &mut Field, _, cx| {
+                    field.focused = false;
+                    cx.notify();
+                })
+                .detach();
+                Field {
+                    focus_handle,
+                    focused: false,
+                    drawn_focused: drawn_focused.clone(),
+                }
+            });
+            let observed_focused = observed_focused.clone();
+            cx.observe(&field, move |field, cx| {
+                observed_focused.set(field.read(cx).focused)
+            })
+            .detach();
+            field.read(cx).focus_handle.clone().focus(window, cx);
+            form.update(cx, |form, cx| {
+                form.0 = Some(field.clone());
+                cx.notify();
+            });
+            field
+        });
+        cx.run_until_parked();
+        assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
+
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            (drawn_focused.get(), observed_focused.get()),
+            (false, false)
+        );
+
+        cx.update(|window, cx| field.read(cx).focus_handle.clone().focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
     }
 }

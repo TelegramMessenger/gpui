@@ -73,11 +73,13 @@ impl App {
             return;
         }
 
-        self.propagate();
+        // Without a window, dispatch runs synchronously inside the caller's handler.
+        let was_propagating = std::mem::replace(&mut self.propagate_event, true);
         self.dispatch_global_action_phase(action, DispatchPhase::Capture, None);
         if self.is_propagating() {
             self.dispatch_global_action_phase(action, DispatchPhase::Bubble, None);
         }
+        self.propagate_event = was_propagating;
     }
 
     pub(crate) fn dispatch_global_action_phase(
@@ -119,13 +121,51 @@ impl App {
 #[cfg(test)]
 mod tests {
     use crate::{
-        self as gpui, Context, FocusHandle, InteractiveElement as _, IntoElement, Modifiers,
+        self as gpui, App, Context, FocusHandle, InteractiveElement as _, IntoElement, Modifiers,
         MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window, div, point,
         px,
     };
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
-    actions!(app_actions_test, [Ping]);
+    actions!(app_actions_test, [Ping, Pong]);
+
+    #[gpui::test]
+    fn nested_global_action_cannot_resume_a_stopped_action(cx: &mut App) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let earlier = calls.clone();
+        cx.on_action(move |_: &Ping, _| earlier.borrow_mut().push("ping"));
+        cx.on_action(|_: &Ping, cx| {
+            cx.stop_propagation();
+            cx.dispatch_action(&Pong);
+        });
+        let nested = calls.clone();
+        cx.on_action(move |_: &Pong, cx| {
+            nested.borrow_mut().push("pong");
+            cx.propagate();
+        });
+
+        cx.dispatch_action(&Ping);
+        assert_eq!(calls.take(), ["pong"]);
+    }
+
+    #[gpui::test]
+    fn nested_global_action_cannot_stop_its_caller(cx: &mut App) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let earlier = calls.clone();
+        cx.on_action(move |_: &Ping, _| earlier.borrow_mut().push("ping"));
+        cx.on_action(|_: &Ping, cx| cx.dispatch_action(&Pong));
+        let nested = calls.clone();
+        cx.on_action(move |_: &Pong, cx| {
+            nested.borrow_mut().push("pong");
+            cx.stop_propagation();
+        });
+
+        cx.dispatch_action(&Ping);
+        assert_eq!(calls.take(), ["pong", "ping"]);
+    }
 
     #[gpui::test]
     fn dispatch_action_from_a_window_listener_reaches_the_window(cx: &mut TestAppContext) {

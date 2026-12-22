@@ -92,6 +92,9 @@ mod conditional {
         pub(crate) fn select(&mut self, id: InspectorElementId, window: &mut Window) {
             self.set_active_element_id(id, window);
             self.pick_depth = None;
+            // The hovered element is usually active already, but the highlight
+            // painted while picking still has to be removed.
+            window.refresh();
         }
 
         pub(crate) fn hover(&mut self, id: InspectorElementId, window: &mut Window) {

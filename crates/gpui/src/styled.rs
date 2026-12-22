@@ -393,14 +393,14 @@ pub trait Styled: Sized {
     /// Sets the element to justify flex items against the start of the container's main axis.
     /// [Docs](https://tailwindcss.com/docs/justify-content#start)
     fn justify_start(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::Start);
+        self.style().justify_content = Some(JustifyContent::FlexStart);
         self
     }
 
     /// Sets the element to justify flex items against the end of the container's main axis.
     /// [Docs](https://tailwindcss.com/docs/justify-content#end)
     fn justify_end(mut self) -> Self {
-        self.style().justify_content = Some(JustifyContent::End);
+        self.style().justify_content = Some(JustifyContent::FlexEnd);
         self
     }
 
@@ -935,8 +935,8 @@ pub trait Styled: Sized {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
-        point, prelude::*, px, size,
+        Context, Div, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window,
+        div, point, prelude::*, px, size,
     };
 
     struct Link;
@@ -954,6 +954,35 @@ mod tests {
 
     fn underline_count(cx: &mut VisualTestContext) -> usize {
         cx.update(|window, _| window.rendered_frame.scene.underlines.len())
+    }
+
+    #[gpui::test]
+    fn justify_start_and_end_follow_a_reversed_main_axis(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut child_origin = |justify: fn(Div) -> Div| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                justify(div().flex().size(px(100.)))
+                    .child(div().size(px(10.)).debug_selector(|| "child".into()))
+            });
+            cx.debug_bounds("child").map(|bounds| bounds.origin)
+        };
+
+        assert_eq!(
+            child_origin(|container| container.flex_row_reverse().justify_start()),
+            Some(point(px(90.), px(0.)))
+        );
+        assert_eq!(
+            child_origin(|container| container.flex_row_reverse().justify_end()),
+            Some(point(px(0.), px(0.)))
+        );
+        assert_eq!(
+            child_origin(|container| container.flex_col_reverse().justify_start()),
+            Some(point(px(0.), px(90.)))
+        );
+        assert_eq!(
+            child_origin(|container| container.flex_col_reverse().justify_end()),
+            Some(point(px(0.), px(0.)))
+        );
     }
 
     #[gpui::test]

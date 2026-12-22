@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use std::{
     cell::{RefCell, RefMut},
     collections::BTreeMap,
-    ops::Deref,
+    ops::{Deref, Range},
     path::PathBuf,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -52,9 +52,10 @@ use super::{
 };
 
 use crate::linux::{
-    DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
-    is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
+    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
+    keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -68,7 +69,7 @@ use gpui::{
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
     RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
-    WindowVisibility, point, px,
+    WindowVisibility, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -276,6 +277,9 @@ pub(crate) struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
+    /// The area and refresh interval of each monitor, as of the last time a window was first
+    /// shown.
+    monitor_refresh_rates: Vec<(Bounds<i32>, Duration)>,
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
     pub(crate) cursor_handle: cursor::Handle,
@@ -478,7 +482,7 @@ impl X11Connection {
             .context("Failed to get XCB atoms")?;
 
         let root = xcb_connection.setup().roots[0].root;
-        let compositor_present = check_compositor_present(&xcb_connection, root);
+        let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
         let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
         let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
         let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
@@ -617,6 +621,7 @@ impl X11Connection {
                 compose_state,
                 pre_edit_text: None,
                 pre_key_char_down: None,
+                monitor_refresh_rates: Vec::new(),
                 held_key: None,
                 composing: false,
 
@@ -1291,6 +1296,9 @@ impl X11Client {
                     .set_bounds(bounds, is_synthetic)
                     .context("X11: Failed to set window bounds")
                     .log_err();
+                self.0
+                    .borrow_mut()
+                    .follow_monitor_refresh_rate(event.window);
             }
             Event::PropertyNotify(event) => {
                 if event.state == xproto::Property::NEW_VALUE {
@@ -1403,7 +1411,10 @@ impl X11Client {
                         return Some(());
                     }
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    // Keys with other modifiers insert no text, so they don't compose it either.
+                    if modifiers.is_subset_of(&Modifiers::shift())
+                        && let Some(mut compose_state) = state.compose_state.take()
+                    {
                         let ime_inputs = compose_key_press(
                             &mut compose_state,
                             &mut state.pre_edit_text,
@@ -1725,8 +1736,8 @@ impl X11Client {
             XimCallbackEvent::XimCommitEvent(window, text) => {
                 self.xim_handle_commit(window, text);
             }
-            XimCallbackEvent::XimPreeditEvent(window, text) => {
-                self.xim_handle_preedit(window, text);
+            XimCallbackEvent::XimPreeditEvent(window, text, caret) => {
+                self.xim_handle_preedit(window, text, caret);
             }
         };
     }
@@ -1774,7 +1785,12 @@ impl X11Client {
         Some(())
     }
 
-    fn xim_handle_preedit(&self, window: xproto::Window, text: String) -> Option<()> {
+    fn xim_handle_preedit(
+        &self,
+        window: xproto::Window,
+        text: String,
+        caret: Option<Range<usize>>,
+    ) -> Option<()> {
         let Some(window) = self.get_window(window) else {
             log::error!("bug: Failed to get window for XIM preedit");
             return None;
@@ -1784,7 +1800,7 @@ impl X11Client {
         let (mut ximc, xim_handler) = state.take_xim()?;
         state.composing = !text.is_empty();
         drop(state);
-        window.handle_ime(ImeInput::SetMarkedText(text, None));
+        window.handle_ime(ImeInput::SetMarkedText(text, caret));
 
         if let Some(scaled_area) = window.get_ime_area() {
             let ic_attributes = ximc
@@ -2350,14 +2366,10 @@ impl X11ClientState {
                 window_ref.refresh_state = Some(RefreshState::Hidden { refresh_rate });
             }
             (true, Some(RefreshState::Hidden { refresh_rate })) => {
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
-                    return;
-                };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
+                let refresh_rate =
+                    refresh_rate_for(window_ref.root_bounds(), &self.monitor_refresh_rates)
+                        .unwrap_or(refresh_rate);
+                self.run_refresh_loop(x_window, refresh_rate);
             }
             (true, None) => {
                 let Some(screen_resources) = get_reply(
@@ -2369,42 +2381,76 @@ impl X11ClientState {
                     return;
                 };
 
-                // Ideally this would be re-queried when the window changes screens, but there
-                // doesn't seem to be an efficient / straightforward way to do this. Should also be
-                // updated when screen configurations change.
-                let mode_info = screen_resources.crtcs.iter().find_map(|crtc| {
-                    let crtc_info = self
-                        .xcb_connection
-                        .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                        .ok()?
-                        .reply()
-                        .ok()?;
+                // Ideally this would be re-queried when screen configurations change.
+                self.monitor_refresh_rates = screen_resources
+                    .crtcs
+                    .iter()
+                    .filter_map(|crtc| {
+                        let crtc_info = self
+                            .xcb_connection
+                            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+                            .ok()?
+                            .reply()
+                            .ok()?;
 
-                    screen_resources
-                        .modes
-                        .iter()
-                        .find(|m| m.id == crtc_info.mode)
-                });
-                let refresh_rate = match mode_info {
-                    Some(mode_info) => mode_refresh_rate(mode_info),
-                    None => {
-                        log::error!(
-                            "Failed to get screen mode info from xrandr, \
-                            defaulting to 60hz refresh rate."
+                        let mode = screen_resources
+                            .modes
+                            .iter()
+                            .find(|m| m.id == crtc_info.mode)?;
+                        let area = Bounds::new(
+                            point(crtc_info.x.into(), crtc_info.y.into()),
+                            size(crtc_info.width.into(), crtc_info.height.into()),
                         );
-                        Duration::from_micros(1_000_000 / 60)
-                    }
-                };
-
-                let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
-                let Some(window_ref) = self.windows.get_mut(&x_window) else {
+                        Some((area, mode_refresh_rate(mode)))
+                    })
+                    .collect();
+                let Some(window_ref) = self.windows.get(&x_window) else {
                     return;
                 };
-                window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
-                    refresh_rate,
-                    event_loop_token,
-                });
+                let refresh_rate =
+                    refresh_rate_for(window_ref.root_bounds(), &self.monitor_refresh_rates)
+                        .unwrap_or_else(|| {
+                            log::error!(
+                                "Failed to get screen mode info from xrandr, \
+                                defaulting to 60hz refresh rate."
+                            );
+                            Duration::from_micros(1_000_000 / 60)
+                        });
+                self.run_refresh_loop(x_window, refresh_rate);
             }
+        }
+    }
+
+    /// Restarts the refresh loop of a window that moved to a monitor with another refresh rate.
+    fn follow_monitor_refresh_rate(&mut self, x_window: xproto::Window) {
+        let Some(window_ref) = self.windows.get(&x_window) else {
+            return;
+        };
+        let Some(RefreshState::PeriodicRefresh {
+            refresh_rate,
+            event_loop_token,
+        }) = window_ref.refresh_state
+        else {
+            return;
+        };
+        let Some(new_rate) =
+            refresh_rate_for(window_ref.root_bounds(), &self.monitor_refresh_rates)
+        else {
+            return;
+        };
+        if new_rate != refresh_rate {
+            self.loop_handle.remove(event_loop_token);
+            self.run_refresh_loop(x_window, new_rate);
+        }
+    }
+
+    fn run_refresh_loop(&mut self, x_window: xproto::Window, refresh_rate: Duration) {
+        let event_loop_token = self.start_refresh_loop(x_window, refresh_rate);
+        if let Some(window_ref) = self.windows.get_mut(&x_window) {
+            window_ref.refresh_state = Some(RefreshState::PeriodicRefresh {
+                refresh_rate,
+                event_loop_token,
+            });
         }
     }
 
@@ -2601,6 +2647,25 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
     Duration::from_micros(micros)
 }
 
+/// The refresh interval of the monitor that shows most of the window, or of the first monitor
+/// when the window is on none.
+fn refresh_rate_for(window: Bounds<i32>, monitors: &[(Bounds<i32>, Duration)]) -> Option<Duration> {
+    let visible_area = |monitor: &Bounds<i32>| {
+        let overlap = monitor.intersect(&window).size;
+        i64::from(overlap.width.max(0)) * i64::from(overlap.height.max(0))
+    };
+    monitors
+        .iter()
+        .reduce(|best, monitor| {
+            if visible_area(&monitor.0) > visible_area(&best.0) {
+                monitor
+            } else {
+                best
+            }
+        })
+        .map(|(_, refresh_rate)| *refresh_rate)
+}
+
 /// Applies a visibility change to the refresh loop and reports the
 /// resulting visibility to the window. Consumes the client borrow because the
 /// visibility callback re-enters GPUI.
@@ -2652,73 +2717,21 @@ fn detect_compositor_gpu(
     crate::linux::compositor_gpu_hint_from_dev_t(metadata.rdev())
 }
 
-fn check_compositor_present(xcb_connection: &XCBConnection, root: xproto::Window) -> bool {
-    // Method 1: Check for _NET_WM_CM_S{root}
-    let atom_name = format!("_NET_WM_CM_S{}", root);
-    let atom1 = get_reply(
+/// EWMH requires a compositing manager to own this selection while it runs.
+fn check_compositor_present(xcb_connection: &XCBConnection, screen_index: usize) -> bool {
+    let atom_name = format!("_NET_WM_CM_S{screen_index}");
+    get_reply(
         || format!("Failed to intern {atom_name}"),
         xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method1 = match atom1.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name} owner"),
-                xcb_connection.get_selection_owner(atom),
-            )
-            .map(|reply| reply.owner != 0)
-            .log_with_level(Level::Debug)
-            .unwrap_or(false)
-        }
-        _ => false,
-    };
-
-    // Method 2: Check for _NET_WM_CM_OWNER
-    let atom_name = "_NET_WM_CM_OWNER";
-    let atom2 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method2 = match atom2.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name}"),
-                xcb_connection.get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 1),
-            )
-            .map(|reply| reply.value_len > 0)
-            .unwrap_or(false)
-        }
-        _ => return false,
-    };
-
-    // Method 3: Check for _NET_SUPPORTING_WM_CHECK
-    let atom_name = "_NET_SUPPORTING_WM_CHECK";
-    let atom3 = get_reply(
-        || format!("Failed to intern {atom_name}"),
-        xcb_connection.intern_atom(false, atom_name.as_bytes()),
-    );
-    let method3 = match atom3.log_with_level(Level::Debug) {
-        Some(reply) if reply.atom != x11rb::NONE => {
-            let atom = reply.atom;
-            get_reply(
-                || format!("Failed to get {atom_name}"),
-                xcb_connection.get_property(false, root, atom, xproto::AtomEnum::WINDOW, 0, 1),
-            )
-            .map(|reply| reply.value_len > 0)
-            .unwrap_or(false)
-        }
-        _ => return false,
-    };
-
-    log::debug!(
-        "Compositor detection: _NET_WM_CM_S?={}, _NET_WM_CM_OWNER={}, _NET_SUPPORTING_WM_CHECK={}",
-        method1,
-        method2,
-        method3
-    );
-
-    method1 || method2 || method3
+    )
+    .and_then(|reply| {
+        get_reply(
+            || format!("Failed to get {atom_name} owner"),
+            xcb_connection.get_selection_owner(reply.atom),
+        )
+    })
+    .log_with_level(Level::Debug)
+    .is_some_and(|reply| reply.owner != x11rb::NONE)
 }
 
 fn read_net_supported(
@@ -3275,10 +3288,7 @@ fn compose_key_press(
     match compose_state.status() {
         xkbc::Status::Composed => {
             pre_edit_text.take();
-            keystroke.key_char = compose_state.utf8();
-            if let Some(keysym) = compose_state.keysym() {
-                keystroke.key = xkbc::keysym_get_name(keysym);
-            }
+            apply_composed_text(keystroke, compose_state);
         }
         xkbc::Status::Composing => {
             keystroke.key_char = None;
@@ -3339,6 +3349,20 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_rate_follows_the_monitor_showing_most_of_the_window() {
+        let monitor = |x, hz: u64| {
+            let area = Bounds::new(point(x, 0), size(1920, 1080));
+            (area, Duration::from_micros(1_000_000 / hz))
+        };
+        let monitors = [monitor(0, 60), monitor(1920, 144)];
+        let rate_at = |x| refresh_rate_for(Bounds::new(point(x, 100), size(800, 600)), &monitors);
+
+        assert_eq!(rate_at(100), Some(monitors[0].1));
+        assert_eq!(rate_at(1600), Some(monitors[1].1));
+        assert_eq!(rate_at(9000), Some(monitors[0].1));
+    }
 
     #[test]
     fn xinput_event_position_keeps_double_click_at_distance_limit() {
@@ -3482,6 +3506,87 @@ mod tests {
 
         assert_eq!(inserted, ["´", "`"]);
         assert_eq!(pre_edit_text, None);
+    }
+
+    #[test]
+    fn composed_keystrokes_are_named_after_their_character() {
+        let context = xkbc::Context::new(xkbc::CONTEXT_NO_FLAGS);
+        let table = xkbc::compose::Table::new_from_buffer(
+            &context,
+            "<dead_circumflex> <space> : \"^\" asciicircum\n\
+             <dead_acute> <e> : \"é\" eacute\n\
+             <dead_acute> <E> : \"É\" Eacute\n\
+             <dead_acute> <j> : \"j\u{301}\"\n\
+             <dead_tilde> <space> : \"\u{a0}\" nobreakspace\n",
+            "C",
+            xkbc::compose::FORMAT_TEXT_V1,
+            xkbc::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table should compile");
+        let mut compose_state = xkbc::compose::State::new(&table, xkbc::compose::STATE_NO_FLAGS);
+        let keymap = test_keymap("us");
+        let server_state = xkbc::State::new(&keymap);
+        let unshifted = xproto::KeyButMask::default();
+        let shifted = xproto::KeyButMask::SHIFT;
+
+        for (dead_key, key_name, held, key, shift, key_char) in [
+            // Shift held over from typing the dead key doesn't belong to a symbol.
+            (
+                xkbc::Keysym::dead_circumflex,
+                "SPCE",
+                shifted,
+                "^",
+                false,
+                "^",
+            ),
+            (xkbc::Keysym::dead_acute, "AD03", unshifted, "é", false, "é"),
+            (xkbc::Keysym::dead_acute, "AD03", shifted, "é", true, "É"),
+            // A blank character doesn't name a key.
+            (
+                xkbc::Keysym::dead_tilde,
+                "SPCE",
+                unshifted,
+                "nobreakspace",
+                false,
+                "\u{a0}",
+            ),
+            // No single character to name the key after.
+            (
+                xkbc::Keysym::dead_acute,
+                "AC07",
+                unshifted,
+                "j",
+                false,
+                "j\u{301}",
+            ),
+        ] {
+            let key_event_state = xkb_state_for_key_event(&server_state, held);
+            let keycode = keymap
+                .key_by_name(key_name)
+                .expect("test key should exist in the keymap");
+            let mut keystroke =
+                keystroke_from_xkb(&key_event_state, modifiers_from_state(held), keycode);
+
+            compose_state.feed(dead_key);
+            compose_key_press(
+                &mut compose_state,
+                &mut None,
+                &mut keystroke,
+                key_event_state.key_get_one_sym(keycode),
+            );
+
+            assert_eq!(
+                keystroke,
+                Keystroke {
+                    modifiers: gpui::Modifiers {
+                        shift,
+                        ..Default::default()
+                    },
+                    key: key.into(),
+                    key_char: Some(key_char.into()),
+                }
+            );
+        }
     }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {

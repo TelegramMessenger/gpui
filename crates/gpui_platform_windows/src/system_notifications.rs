@@ -217,8 +217,11 @@ impl Toasts {
             },
         ))?;
 
-        if let Some(previous) = self.active_toasts.remove(&notification.tag) {
-            notifier.Hide(&previous)?;
+        // Hiding fails for a toast that the user or Windows already removed.
+        if let Some(previous) = self.active_toasts.remove(&notification.tag)
+            && let Err(error) = notifier.Hide(&previous)
+        {
+            log::debug!("the replaced system notification is already gone: {error}");
         }
         notifier.Show(&toast)?;
         self.active_toasts.insert(notification.tag, toast);
@@ -299,8 +302,9 @@ fn toast_document(notification: &SystemNotification) -> windows::core::Result<Xm
 }
 
 /// Drops the characters that XML 1.0 can't represent, even escaped, such as an
-/// escape character from terminal output. Windows shows no toast at all for a
-/// document with one of them.
+/// escape character from terminal output, and cuts text that is far longer than
+/// a toast displays. Windows shows no toast at all for a document with one of
+/// those characters, or for one larger than 12 KB.
 fn xml_text(text: &str) -> HSTRING {
     text.chars()
         .filter(|character| {
@@ -309,6 +313,8 @@ fn xml_text(text: &str) -> HSTRING {
                 '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}'
             )
         })
+        // A title and a body this long fit even if every character is escaped.
+        .take(1024)
         .collect::<String>()
         .into()
 }
@@ -380,6 +386,31 @@ mod tests {
     }
 
     #[test]
+    fn toast_replaces_one_that_is_already_hidden() -> windows::core::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        let (response_sender, _responses) = mpsc::unbounded();
+        let mut toasts = Toasts {
+            notifier: None,
+            active_toasts: FxHashMap::default(),
+            response_sender,
+        };
+        let identity = Some(("gpui.tests.notifications", "GPUI tests"));
+
+        toasts.show(false, identity, notification("first", "", "Open"))?;
+        // The user or Windows can take a toast away at any time.
+        let notifier = toasts.notifier.clone().unwrap();
+        notifier.Hide(&toasts.active_toasts["tag"])?;
+        toasts.show(false, identity, notification("second", "", "Open"))?;
+
+        assert_eq!(
+            texts(&toasts.active_toasts["tag"].Content()?),
+            ["second", ""]
+        );
+        toasts.dismiss("tag");
+        Ok(())
+    }
+
+    #[test]
     fn toast_keeps_other_characters() {
         let title = "Tom & <Jerry> \u{1f600}";
         let body = "first\nsecond\tthird \u{7f}\u{fffd}";
@@ -387,5 +418,18 @@ mod tests {
         let document = reparse(&document);
         assert_eq!(texts(&document), [title, body]);
         assert_eq!(action_label(&document), title);
+    }
+
+    #[test]
+    fn toast_with_long_text_fits_the_size_windows_accepts() {
+        // `&` takes the most bytes in a text element.
+        let text = "&".repeat(20_000);
+        let document = toast_document(&notification(&text, &text, "Open")).unwrap();
+        // Windows refuses a larger document with `WPN_E_NOTIFICATION_SIZE`.
+        let size = document.GetXml().unwrap().to_string().len();
+        assert!(size <= 12 * 1024, "{size}");
+        for shown in texts(&reparse(&document)) {
+            assert!(!shown.is_empty() && text.starts_with(&shown));
+        }
     }
 }

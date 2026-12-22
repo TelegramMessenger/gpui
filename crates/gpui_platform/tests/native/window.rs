@@ -7,9 +7,10 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    AnyWindowHandle, AppContext, AsyncApp, Context, Empty, IntoElement, Render, TitlebarOptions,
-    Window, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Context, Empty, IntoElement, Render,
+    TitlebarOptions, Window, WindowOptions, point, popup::PopupOptions, px, size,
 };
+use libtest_mimic::Completion;
 
 #[test]
 async fn window_title_round_trip(cx: &mut AsyncApp) {
@@ -85,6 +86,41 @@ async fn closing_one_window_keeps_the_other_usable(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.viewport_size())
         .unwrap();
     assert!(viewport.width > px(0.) && viewport.height > px(0.));
+}
+
+#[test]
+async fn closing_a_popup_closes_the_popups_anchored_to_it(cx: &mut AsyncApp) -> Completion {
+    if cx.update(|cx| cx.compositor_name()) != "Wayland" {
+        return Completion::ignored_with("requires anchored popups");
+    }
+
+    let window = AnyWindowHandle::from(open_window(cx).await);
+    let mut popups = Vec::new();
+    for _ in 0..3 {
+        let options = WindowOptions {
+            kind: gpui::WindowKind::AnchoredPopup(PopupOptions {
+                parent: *popups.last().unwrap_or(&window),
+                anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+                anchor: Default::default(),
+                gravity: Default::default(),
+                constraint_adjustment: Default::default(),
+                offset: Default::default(),
+                grab: false,
+            }),
+            ..window_options()
+        };
+        popups.push(AnyWindowHandle::from(open_with_options(options, cx).await));
+    }
+    popups[0]
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+
+    // This needs the connection, which the compositor closes if a popup outlives its parent.
+    open_window(cx).await;
+    let windows = cx.update(|cx| cx.windows());
+    assert_eq!(windows.len(), 2, "a popup stayed open");
+    assert!(windows.contains(&window));
+    Completion::Completed
 }
 
 #[test]

@@ -183,8 +183,8 @@ impl Element for Svg {
                 let transformation = pose
                     .map(|pose| pose.into_matrix(center, scale_factor))
                     .unwrap_or_default();
-                // The scene applies an animated sprite's alpha before each present,
-                // on top of the color it is inserted with.
+                // The scene applies an animated sprite's alpha after each draw and before
+                // each present, on top of the color it is inserted with.
                 let alpha = match animation {
                     Some(_) => 1.,
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
@@ -625,6 +625,31 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_drawn_scene_shows_the_current_pose(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| AnimatedSvgView {
+            transformation: TimedTransformation::new(Duration::from_secs(1))
+                .from(Transformation::alpha(0.4))
+                .to(Transformation::scale(size(2., 2.)).with_alpha(0.)),
+            renders: Default::default(),
+        });
+        let mut drawn_after = |advance: Duration| {
+            cx.executor().advance_clock(advance);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let [sprite] = window.rendered_frame.scene.monochrome_sprites.as_slice() else {
+                    panic!("the SVG should be painted as one sprite");
+                };
+                (sprite.transformation.rotation_scale[0][0], sprite.color.a)
+            })
+        };
+
+        // Nothing presents these frames, as when a test captures a screenshot.
+        assert_eq!(drawn_after(Duration::ZERO), (1., 0.4));
+        assert_eq!(drawn_after(Duration::from_millis(500)), (1.5, 0.2));
+    }
+
+    #[crate::test]
     fn test_scene_presents_as_often_as_its_least_capped_animation(cx: &mut TestAppContext) {
         let spin = TimedTransformation::rotation(Duration::from_secs(1), Transformation::default());
         let (_, cx) = cx.add_window_view(move |_, _| CappedView { spin });
@@ -649,5 +674,25 @@ mod tests {
                 .child(icon().with_timed_transformation(self.spin.with_max_fps(20.)))
                 .child(icon().with_transformation(Transformation::alpha(0.5)))
         }
+    }
+
+    #[gpui::test]
+    fn icon_thinner_than_a_pixel_is_painted(cx: &mut TestAppContext) {
+        struct Line;
+
+        impl Render for Line {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 1"><path d="M0 0h100v1H0z"/></svg>"#)
+                    .size(px(16.))
+                    .text_color(red())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Line);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
+        });
     }
 }
