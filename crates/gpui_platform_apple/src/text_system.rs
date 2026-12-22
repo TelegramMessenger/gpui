@@ -1284,6 +1284,8 @@ mod tests {
         for font_id in font_ids {
             for font_size in [px(12.), px(24.)] {
                 fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
+                assert_eq!(fonts.state.read().tab_paragraph_styles.len(), entry_count);
+                fonts.layout_line("a\tc", font_size, &[FontRun { font_id, len: 3 }]);
                 entry_count += 1;
                 let style = {
                     let state = fonts.state.read();
