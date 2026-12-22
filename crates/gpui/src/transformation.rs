@@ -133,8 +133,9 @@ impl TransformationMatrix {
     }
 
     /// The smallest bounds that contain `bounds` once it is transformed.
+    #[inline]
     pub fn transform_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-        if *self == Self::unit() {
+        if self.is_unit() {
             return bounds;
         }
         let [[xx, xy], [yx, yy]] = self.rotation_scale;
