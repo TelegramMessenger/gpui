@@ -141,16 +141,20 @@ impl Keymap {
     }
 
     /// Returns bindings that dispatch this action in the given context, in registration order.
+    /// Leaves out a multi-keystroke binding if its first keystrokes run another binding.
     pub fn bindings_for_action_in_context<'a>(
         &'a self,
         action: &'a dyn Action,
         context: &'a [KeyContext],
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
-            self.bindings_for_input(binding.keystrokes(), context)
+            let keystrokes = binding.keystrokes();
+            self.bindings_for_input(keystrokes, context)
                 .0
                 .first()
                 .is_some_and(|winner| winner.action().partial_eq(action))
+                && (1..keystrokes.len())
+                    .all(|len| self.bindings_for_input(&keystrokes[..len], context).1)
         })
     }
 

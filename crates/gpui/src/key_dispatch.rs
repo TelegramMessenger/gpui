@@ -1251,6 +1251,35 @@ mod tests {
         assert_eq!(secondary_action_count.get(), 0);
     }
 
+    #[crate::test]
+    fn test_chord_overridden_by_its_first_keystroke_is_not_a_binding_for_its_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("f1", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-k ctrl-s", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-k", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-k ctrl-s");
+        assert_eq!(action_count.get(), 0);
+        assert_eq!(secondary_action_count.get(), 1);
+        cx.simulate_keystrokes("f1");
+        assert_eq!(action_count.get(), 1);
+
+        cx.update(|window, _| {
+            let binding = window
+                .highest_precedence_binding_for_action(&TestAction)
+                .expect("binding for the action");
+            assert_eq!(binding.keystrokes().len(), 1);
+            assert_eq!(binding.keystrokes()[0].key(), "f1");
+            assert_eq!(window.bindings_for_action(&TestAction).len(), 1);
+        });
+    }
+
     /// Models the picker preview footer scenario: a picker action is bound in
     /// `Picker > Editor`, but a base keymap binds the same chord to an editor
     /// action in `Editor`. `Picker > Editor` and `Editor` resolve at the same
