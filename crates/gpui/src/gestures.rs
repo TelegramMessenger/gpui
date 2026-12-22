@@ -19,7 +19,7 @@ use crate::{
     point, px,
 };
 
-const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
+pub(crate) const SCROLL_EVENT_SEPARATION: Duration = Duration::from_millis(28);
 
 fn dominant_axis(delta: Point<Pixels>) -> Axis {
     if delta.x.abs() <= delta.y.abs() {
@@ -56,7 +56,13 @@ impl OngoingScroll {
         self.filter_at(delta, touch_phase, Instant::now())
     }
 
-    fn filter_at(&mut self, delta: &mut Point<Pixels>, touch_phase: TouchPhase, now: Instant) {
+    /// Like [`Self::filter`], with the time of the event.
+    pub(crate) fn filter_at(
+        &mut self,
+        delta: &mut Point<Pixels>,
+        touch_phase: TouchPhase,
+        now: Instant,
+    ) {
         const UNLOCK_PERCENT: f32 = 1.9;
         const UNLOCK_LOWER_BOUND: Pixels = px(6.);
 
