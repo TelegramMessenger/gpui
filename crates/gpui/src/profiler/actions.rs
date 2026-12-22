@@ -105,24 +105,27 @@ impl ActionStatistics {
             std::hint::cold_path(); // most actions are not the worst, optimize for that
 
             if self.longest_runtimes.is_full()
-                && let Some(to_replace) = self
+                && let Some(shortest) = self
                     .longest_runtimes
                     .iter_mut()
-                    .min_by_key(|action| runtime >= action.runtime())
+                    .min_by_key(|action| action.runtime())
             {
-                *to_replace = timing;
+                *shortest = timing;
             } else {
                 self.longest_runtimes
                     .push(timing)
                     .expect("just checked it is not full");
             };
 
-            self.runtime_to_beat = self
-                .longest_runtimes
-                .iter()
-                .map(|action| action.runtime())
-                .min()
-                .expect("never empty");
+            // While there is room, shorter actions belong in the list too.
+            if self.longest_runtimes.is_full() {
+                self.runtime_to_beat = self
+                    .longest_runtimes
+                    .iter()
+                    .map(|action| action.runtime())
+                    .min()
+                    .expect("never empty");
+            }
         }
     }
     #[cfg(not(feature = "profiler"))]
@@ -210,4 +213,26 @@ pub fn take_action_stats() -> ActionStatistics {
 #[cfg(not(feature = "profiler"))]
 pub fn take_action_stats() -> ActionStatistics {
     ActionStatistics::default()
+}
+
+#[cfg(all(test, feature = "profiler"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_longest_actions() {
+        let started = Instant::now();
+        let mut stats = ActionStatistics::new();
+        for millis in [500, 100, 400, 200, 300, 250, 50, 600] {
+            stats.update_running_action("test::Action", started);
+            stats.save_action_timing(started + Duration::from_millis(millis));
+        }
+
+        let kept: Vec<_> = stats
+            .longest_runtimes(false)
+            .map(|action| action.runtime().as_millis())
+            .sorted()
+            .collect();
+        assert_eq!(kept, [250, 300, 400, 500, 600]);
+    }
 }
