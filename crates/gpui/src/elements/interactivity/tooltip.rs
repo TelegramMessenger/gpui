@@ -253,7 +253,9 @@ fn handle_tooltip_mouse_move(
                         return;
                     };
                     cx.update(|window, cx| {
-                        if !check_is_hovered_during_prepaint(window) {
+                        // Tooltips aren't drawn during a drag, so one shown now would pop up as
+                        // soon as the drag ends.
+                        if cx.has_active_drag() || !check_is_hovered_during_prepaint(window) {
                             active_tooltip.borrow_mut().take();
                             return;
                         }

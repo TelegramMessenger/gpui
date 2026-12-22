@@ -5696,6 +5696,73 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
     }
 
+    #[gpui::test]
+    fn tooltip_is_not_shown_by_a_hover_during_a_drag(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.))
+            }
+        }
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(50.))
+                            .on_drag((), |_, _, _, cx| cx.new(|_| Preview)),
+                    )
+                    .child(
+                        div()
+                            .id("target")
+                            .size(px(50.))
+                            .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_mouse_down(
+            point(px(25.), px(25.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        for x in [35., 60.] {
+            cx.simulate_mouse_move(
+                point(px(x), px(25.)),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+        }
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(
+            point(px(60.), px(25.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(cx.debug_bounds("tooltip").is_none());
+
+        cx.simulate_mouse_move(point(px(70.), px(25.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some());
+    }
+
     struct MouseDownOutOwner {
         mouse_down_out_count: Rc<RefCell<usize>>,
     }
