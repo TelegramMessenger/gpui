@@ -59,7 +59,6 @@ impl VSyncProvider {
                 }
                 FrameRequestSource::LocalSchedule
             }
-            WaitDecision::Suspended => FrameRequestSource::LocalSchedule,
         }
     }
 

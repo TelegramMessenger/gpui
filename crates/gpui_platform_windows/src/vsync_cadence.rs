@@ -1,18 +1,17 @@
 use std::time::Duration;
 
-pub const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_nanos(16_666_667); // ~60 Hz
-pub const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
+pub(crate) const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_nanos(16_666_667); // ~60 Hz
+pub(crate) const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const MIN_REFRESH_INTERVAL: Duration = Duration::from_micros(1_000); // 1000 Hz cap
 const MAX_REFRESH_INTERVAL: Duration = Duration::from_millis(100); // 10 Hz floor
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitDecision {
+pub(crate) enum WaitDecision {
     NativeCallback,
     FallbackSleep(Duration),
-    Suspended,
 }
 
-pub fn duration_from_qpc(counts: u64, ticks_per_second: u64) -> Option<Duration> {
+pub(crate) fn duration_from_qpc(counts: u64, ticks_per_second: u64) -> Option<Duration> {
     if ticks_per_second == 0 {
         return None;
     }
@@ -22,11 +21,9 @@ pub fn duration_from_qpc(counts: u64, ticks_per_second: u64) -> Option<Duration>
 }
 
 #[derive(Clone, Debug)]
-pub struct VSyncCadence {
+pub(crate) struct VSyncCadence {
     interval: Duration,
     next_deadline: Option<Duration>,
-    suspended: bool,
-    pending_request: bool,
 }
 
 impl Default for VSyncCadence {
@@ -36,21 +33,19 @@ impl Default for VSyncCadence {
 }
 
 impl VSyncCadence {
-    pub fn new(interval: Duration) -> Self {
+    pub(crate) fn new(interval: Duration) -> Self {
         Self {
             interval: clamp_interval(interval),
             next_deadline: None,
-            suspended: false,
-            pending_request: false,
         }
     }
 
     #[cfg(test)]
-    pub fn interval(&self) -> Duration {
+    pub(crate) fn interval(&self) -> Duration {
         self.interval
     }
 
-    pub fn set_interval(&mut self, interval: Duration) {
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
         let clamped = clamp_interval(interval);
         if clamped != self.interval {
             self.interval = clamped;
@@ -58,50 +53,29 @@ impl VSyncCadence {
         }
     }
 
-    #[cfg(test)]
-    pub fn set_suspended(&mut self, suspended: bool) {
-        self.suspended = suspended;
-        if suspended {
-            self.next_deadline = None;
-            self.pending_request = false;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn request_frame(&mut self) -> bool {
-        if self.suspended || self.pending_request {
-            return false;
-        }
-        self.pending_request = true;
-        true
-    }
-
     /// Evaluates one compositor wait given an injected monotonic `now` timestamp
     /// and the elapsed duration spent inside the native wait call.
-    pub fn on_wait_finished(
+    pub(crate) fn on_wait_finished(
         &mut self,
         now: Duration,
         wait_succeeded: bool,
         elapsed: Duration,
     ) -> WaitDecision {
-        self.pending_request = false;
-        if self.suspended {
-            self.next_deadline = None;
-            return WaitDecision::Suspended;
-        }
-
         if wait_succeeded && elapsed >= VSYNC_INTERVAL_THRESHOLD {
             self.next_deadline = Some(now.saturating_add(self.interval));
             return WaitDecision::NativeCallback;
         }
 
-        // Advance from the previous target deadline when still within one interval
-        // so fallback ticks do not accumulate sleep overshoot or wait time drift.
-        let base = match self.next_deadline {
-            Some(prev) if prev.saturating_add(self.interval) >= now => prev,
-            _ => now,
+        // If the target deadline is still in the future (for instance, on the first
+        // early return after a native callback), sleep until that deadline instead of
+        // adding another full interval on top of it.
+        let target = match self.next_deadline {
+            Some(prev) if prev > now => prev,
+            Some(prev) if prev.saturating_add(self.interval) >= now => {
+                prev.saturating_add(self.interval)
+            }
+            _ => now.saturating_add(self.interval),
         };
-        let target = base.saturating_add(self.interval);
         let sleep = target.saturating_sub(now);
         self.next_deadline = Some(target);
         WaitDecision::FallbackSleep(sleep)
@@ -134,6 +108,25 @@ mod tests {
         assert_eq!(
             duration_from_qpc(100, 10_000_000),
             Some(Duration::from_micros(10))
+        );
+    }
+
+    #[test]
+    fn first_fallback_after_native_callback_sleeps_one_interval() {
+        let interval = Duration::from_nanos(16_666_667);
+        let mut cadence = VSyncCadence::new(interval);
+        assert_eq!(
+            cadence.on_wait_finished(Duration::from_millis(100), true, Duration::from_millis(16)),
+            WaitDecision::NativeCallback
+        );
+        let fallback = cadence.on_wait_finished(
+            Duration::from_micros(100_100),
+            true,
+            Duration::from_micros(100),
+        );
+        assert_eq!(
+            fallback,
+            WaitDecision::FallbackSleep(Duration::from_nanos(16_566_667))
         );
     }
 
@@ -174,23 +167,6 @@ mod tests {
         assert_eq!(cadence.interval(), hz120);
         let d2 = cadence.on_wait_finished(Duration::from_millis(20), false, Duration::ZERO);
         assert_eq!(d2, WaitDecision::FallbackSleep(hz120));
-    }
-
-    #[test]
-    fn coalesce_requests_and_skip_work_when_suspended() {
-        let mut cadence = VSyncCadence::default();
-        assert!(cadence.request_frame());
-        assert!(!cadence.request_frame());
-
-        cadence.set_suspended(true);
-        assert!(!cadence.request_frame());
-        assert_eq!(
-            cadence.on_wait_finished(Duration::from_millis(100), true, Duration::from_millis(16)),
-            WaitDecision::Suspended
-        );
-
-        cadence.set_suspended(false);
-        assert!(cadence.request_frame());
     }
 
     #[test]
