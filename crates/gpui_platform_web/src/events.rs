@@ -86,40 +86,6 @@ impl Drop for EventListenerHandle {
     }
 }
 
-pub(crate) struct ClickState {
-    last_position: Point<Pixels>,
-    last_time: f64,
-    current_count: usize,
-}
-
-impl Default for ClickState {
-    fn default() -> Self {
-        Self {
-            last_position: Point::default(),
-            last_time: 0.0,
-            current_count: 0,
-        }
-    }
-}
-
-impl ClickState {
-    fn register_click(&mut self, position: Point<Pixels>, time: f64) -> usize {
-        let distance = ((f32::from(position.x) - f32::from(self.last_position.x)).powi(2)
-            + (f32::from(position.y) - f32::from(self.last_position.y)).powi(2))
-        .sqrt();
-
-        if (time - self.last_time) < 400.0 && distance < 5.0 {
-            self.current_count += 1;
-        } else {
-            self.current_count = 1;
-        }
-
-        self.last_position = position;
-        self.last_time = time;
-        self.current_count
-    }
-}
-
 impl WebWindowInner {
     pub(crate) fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
         let mut handles = vec![
@@ -266,7 +232,10 @@ impl WebWindowInner {
             let time = js_sys::Date::now();
 
             this.pressed_button.set(Some(button));
-            let click_count = this.click_state.borrow_mut().register_click(position, time);
+            let click_count = this
+                .click_state
+                .borrow_mut()
+                .register_click(button, position, time);
 
             {
                 let mut current_state = this.state.borrow_mut();

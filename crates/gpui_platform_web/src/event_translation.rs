@@ -1,4 +1,4 @@
-use gpui::{CursorStyle, Modifiers, TouchId};
+use gpui::{CursorStyle, Modifiers, MouseButton, Pixels, Point, TouchId};
 use gpui_util::collections::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -96,6 +96,48 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
     }
 }
 
+pub(crate) struct ClickState {
+    last_button: MouseButton,
+    last_position: Point<Pixels>,
+    last_time: f64,
+    pub(crate) current_count: usize,
+}
+
+impl Default for ClickState {
+    fn default() -> Self {
+        Self {
+            last_button: MouseButton::Left,
+            last_position: Point::default(),
+            last_time: 0.0,
+            current_count: 0,
+        }
+    }
+}
+
+impl ClickState {
+    pub(crate) fn register_click(
+        &mut self,
+        button: MouseButton,
+        position: Point<Pixels>,
+        time: f64,
+    ) -> usize {
+        let distance = ((f32::from(position.x) - f32::from(self.last_position.x)).powi(2)
+            + (f32::from(position.y) - f32::from(self.last_position.y)).powi(2))
+        .sqrt();
+
+        if button == self.last_button && (time - self.last_time) < 400.0 && distance < 5.0 {
+            self.current_count += 1;
+        } else {
+            self.current_count = 1;
+        }
+
+        self.last_button = button;
+        self.last_position = position;
+        self.last_time = time;
+        self.current_count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +230,14 @@ mod tests {
             css_cursor(CursorStyle::ResizeUpRightDownLeft),
             "nesw-resize"
         );
+    }
+
+    #[test]
+    fn a_click_with_another_button_starts_a_new_sequence() {
+        let mut clicks = ClickState::default();
+        let position = Point::default();
+        let counts = [MouseButton::Right, MouseButton::Left, MouseButton::Left]
+            .map(|button| clicks.register_click(button, position, 1_000.));
+        assert_eq!(counts, [1, 1, 2]);
     }
 }
