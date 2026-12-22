@@ -1,4 +1,4 @@
-use gpui::{CursorStyle, Modifiers, MouseButton, Pixels, Point, TouchId};
+use gpui::{CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, TouchId, point, px};
 use gpui_util::collections::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -93,6 +93,18 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
         CursorStyle::DragLink => "alias",
         CursorStyle::DragCopy => "copy",
         CursorStyle::ContextualMenu => "context-menu",
+    }
+}
+
+/// The scroll delta of a wheel event with this DOM `deltaMode`. The DOM and GPUI scroll in
+/// opposite directions.
+pub(crate) fn wheel_delta(delta_mode: u32, x: f64, y: f64, sideways: bool) -> ScrollDelta {
+    let (x, y) = if sideways && x == 0. { (y, x) } else { (x, y) };
+    let (x, y) = (-x as f32, -y as f32);
+    if delta_mode == 1 {
+        ScrollDelta::Lines(point(x, y))
+    } else {
+        ScrollDelta::Pixels(point(px(x), px(y)))
     }
 }
 
@@ -239,5 +251,13 @@ mod tests {
         let counts = [MouseButton::Right, MouseButton::Left, MouseButton::Left]
             .map(|button| clicks.register_click(button, position, 1_000.));
         assert_eq!(counts, [1, 1, 2]);
+    }
+
+    #[test]
+    fn shift_turns_the_wheel_sideways() {
+        let pixels = |x, y, shift| wheel_delta(0, x, y, shift).pixel_delta(px(20.));
+        assert_eq!(pixels(0., 3., true), point(px(-3.), px(0.)));
+        assert_eq!(pixels(0., 3., false), point(px(0.), px(-3.)));
+        assert_eq!(pixels(1., 3., true), point(px(-1.), px(-3.)));
     }
 }

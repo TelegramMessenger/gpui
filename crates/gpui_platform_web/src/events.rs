@@ -4,12 +4,12 @@ use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent,
     ScrollSource, TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::{is_modifier_only_key, keystroke_modifiers};
+use crate::event_translation::{is_modifier_only_key, keystroke_modifiers, wheel_delta};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -607,15 +607,14 @@ impl WebWindowInner {
             let position = mouse_position_in_element(mouse_event);
             let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
-            let delta_mode = event.delta_mode();
-            let delta = if delta_mode == 1 {
-                ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
-            } else {
-                ScrollDelta::Pixels(point(
-                    px(-event.delta_x() as f32),
-                    px(-event.delta_y() as f32),
-                ))
-            };
+            // macOS turns the vertical wheel sideways before the browser sees it. Other systems
+            // leave that to the page.
+            let delta = wheel_delta(
+                event.delta_mode(),
+                event.delta_x(),
+                event.delta_y(),
+                modifiers.shift && !this.is_mac,
+            );
 
             {
                 let mut current_state = this.state.borrow_mut();
