@@ -3013,6 +3013,113 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn atlas_tiles_render_unchanged_through_eviction_and_reset() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, AtlasTile, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        fn key(image: usize) -> AtlasKey {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image),
+                frame_index: 0,
+            })
+        }
+
+        // Every pixel depends on the image and its position, and edges are not flat.
+        fn pixels(image: usize, size: Size<DevicePixels>) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for y in 0..size.height.0 as usize {
+                for x in 0..size.width.0 as usize {
+                    let value = (image * 73 + y * 31 + x * 17) as u8;
+                    bytes.extend([value, value.wrapping_add(53), image as u8, 255]);
+                }
+            }
+            bytes
+        }
+
+        fn insert(
+            renderer: &WgpuHeadlessRenderer,
+            image: usize,
+            size: Size<DevicePixels>,
+        ) -> anyhow::Result<AtlasTile> {
+            renderer
+                .core
+                .atlas
+                .get_or_insert_with(key(image), &mut || {
+                    Ok(Some((size, pixels(image, size).into())))
+                })?
+                .ok_or_else(|| anyhow::anyhow!("no tile"))
+        }
+
+        fn check(
+            renderer: &mut WgpuHeadlessRenderer,
+            tiles: &[(usize, AtlasTile)],
+        ) -> anyhow::Result<()> {
+            for &(image, tile) in tiles {
+                let size = tile.bounds.size;
+                let bounds = Bounds {
+                    origin: Point::default(),
+                    size: Size {
+                        width: (size.width.0 as f32).into(),
+                        height: (size.height.0 as f32).into(),
+                    },
+                };
+                let mut scene = Scene::default();
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    pad: 0,
+                    tile,
+                    grayscale: false.into(),
+                    opacity: 1.0,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    corner_radii: Corners::default(),
+                });
+                scene.finish();
+                let rendered = renderer.render_scene_to_image(&scene, size)?;
+                anyhow::ensure!(
+                    rendered.as_bytes() == pixels(image, size),
+                    "image {image} rendered different pixels"
+                );
+            }
+            Ok(())
+        }
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let large = device_size(64, 64);
+        let sizes = [large, device_size(48, 32), device_size(17, 5)];
+
+        let mut tiles = Vec::new();
+        for image in 0..40 {
+            tiles.push((image, insert(&renderer, image, large)?));
+        }
+        check(&mut renderer, &tiles)?;
+
+        // Evict every third tile, then upload mixed sizes into the holes while their
+        // neighbours stay resident.
+        for &(image, _) in tiles.iter().step_by(3) {
+            renderer.core.atlas.remove(&key(image));
+        }
+        tiles.retain(|(image, _)| image % 3 != 0);
+        for image in 40..100 {
+            tiles.push((image, insert(&renderer, image, sizes[image % sizes.len()])?));
+        }
+        check(&mut renderer, &tiles)?;
+
+        // Reuse a region before the first upload to it was ever submitted.
+        insert(&renderer, 100, large)?;
+        renderer.core.atlas.remove(&key(100));
+        tiles.push((101, insert(&renderer, 101, large)?));
+        check(&mut renderer, &tiles)?;
+
+        // A device reset drops every page; the same keys are uploaded again.
+        renderer.core.atlas.handle_device_lost(&renderer.context);
+        for (image, tile) in &mut tiles {
+            *tile = insert(&renderer, *image, tile.bounds.size)?;
+        }
+        check(&mut renderer, &tiles)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn headless_renderer_reuses_target_for_same_size() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         let target_texture = |renderer: &WgpuHeadlessRenderer| {

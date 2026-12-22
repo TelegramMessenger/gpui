@@ -2538,6 +2538,7 @@ dependencies = [
  "gpui_util",
  "itertools 0.14.0",
  "js-sys",
+ "libc",
  "log",
  "naga",
  "parking_lot",

@@ -56,6 +56,9 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = ["HtmlCanvasElement"] }
 wgpu = { workspace = true, features = ["webgl"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }
@@ -64,4 +67,8 @@ naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [[bench]]
 name = "layout_line"
+harness = false
+
+[[bench]]
+name = "atlas_churn"
 harness = false
