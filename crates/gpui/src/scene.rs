@@ -469,7 +469,7 @@ impl Scene {
                 }
                 PaintOperation::FlatLayer(header) => {
                     let body_len = header.len as usize;
-                    if self.layer_stack.is_empty() {
+                    if self.layer_stack.is_empty() && !self.composite.recording {
                         if body_len > 0 {
                             let order = self.primitive_bounds.insert(
                                 header.bounds,

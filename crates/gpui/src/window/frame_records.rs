@@ -1484,6 +1484,44 @@ mod tests {
     }
 
     #[test]
+    fn flat_layer_replay_applies_composite_clipping_and_culling() {
+        use crate::{ContentMask, Quad, point, px, size};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(12.))).scale(1.);
+        let mut records = FrameRecords::default();
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(child);
+        records.push_layer();
+        records.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: crate::red().into(),
+            ..Quad::default()
+        });
+        records.pop_layer();
+        records.end_record();
+
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        let viewport = Bounds::new(point(px(4.), px(2.)), size(px(8.), px(6.))).scale(1.);
+        scene.set_viewport(viewport);
+        records.flatten_record(child, &mut scene);
+        scene.finish();
+        assert_eq!(scene.quads[0].content_mask.bounds, viewport);
+        assert_eq!(scene.composite_groups()[0].visible_bounds, viewport);
+
+        scene.clear();
+        scene.push_composite_group();
+        scene.set_open_layer_opacity(0.);
+        records.flatten_record(child, &mut scene);
+        scene.pop_composite_group();
+        scene.finish();
+        assert!(scene.quads.is_empty());
+        assert_eq!(scene.culled_primitives(), 1);
+    }
+
+    #[test]
     fn finish_frame_sweeps_deep_tree_iteratively() {
         let mut records = FrameRecords::default();
         let prev_root = records.begin_frame();

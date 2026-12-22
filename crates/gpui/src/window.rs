@@ -12262,6 +12262,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_paint_layer_keeps_its_composite_bounds(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| {
+            let renders = renders.clone();
+            let child = fn_view(cx, move |_, _| {
+                renders.set(renders.get() + 1);
+                canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, _| {
+                        window.paint_layer(|window| {
+                            window.paint_quad(crate::fill(bounds, crate::red()));
+                        });
+                    },
+                )
+                .size_full()
+                .into_any_element()
+            });
+            FnView(Box::new(move |_, _| {
+                div()
+                    .size(px(8.))
+                    .overflow_hidden()
+                    .opacity(0.5)
+                    .child(cached_box(&child, 16.))
+                    .into_any_element()
+            }))
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.rendered_frame.scene.set_composite_recording(true);
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                let groups = window.rendered_frame.scene.composite_groups();
+                assert_eq!(groups.len(), 3, "{groups:?}");
+                assert_eq!(groups[2].parent, Some(1));
+                assert_eq!(groups[2].opacity, 0.5);
+                let expected_size = size(px(8.), px(8.)).scale(window.scale_factor());
+                for group in groups {
+                    assert!(!group.hidden);
+                    assert_eq!(group.visible_bounds.size, expected_size);
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(renders.get(), 1);
+    }
+
+    #[gpui::test]
     fn recorded_opacity_is_not_squared_by_paint_layer(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| {
             PaintTestView(Rc::new(|window| {
