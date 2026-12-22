@@ -175,13 +175,22 @@ impl Keystroke {
                 continue;
             }
 
+            // An empty source stays a keystroke without a key: `simulate_input` relies on it.
+            if component.is_empty() && !source.is_empty() {
+                // Splitting a final `-` key leaves exactly two empty components.
+                if components.next() == Some("") && components.next().is_none() {
+                    key = Some(String::from("-"));
+                    break;
+                }
+                return Err(InvalidKeystrokeError {
+                    keystroke: source.to_owned(),
+                });
+            }
+
             let mut key_str = component.to_string();
 
             if let Some(next) = components.peek() {
-                if next.is_empty() && source.ends_with('-') {
-                    key = Some(String::from("-"));
-                    break;
-                } else if next.len() > 1 && next.starts_with('>') {
+                if next.len() > 1 && next.starts_with('>') {
                     key = Some(key_str);
                     key_char = Some(String::from(&next[1..]));
                     components.next();
@@ -820,7 +829,9 @@ fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Keystroke, OperatingSystem};
+    use super::*;
+    use crate::{KeyBinding, NoAction, TestAppContext};
+    use std::{cell::RefCell, rc::Rc};
 
     #[test]
     fn display_keeps_the_function_modifier() {
@@ -831,5 +842,54 @@ mod tests {
             [OperatingSystem::Mac, OperatingSystem::Linux].map(label),
             ["fn^F", "fn-ctrl-F"]
         );
+    }
+
+    #[test]
+    fn test_parse_minus_key() {
+        for (source, modifiers) in [
+            ("-", Modifiers::none()),
+            ("ctrl--", Modifiers::control()),
+            ("ctrl-shift--", Modifiers::control_shift()),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(
+                (keystroke.key.as_str(), keystroke.modifiers),
+                ("-", modifiers)
+            );
+            assert_eq!(keystroke.unparse(OperatingSystem::Linux), source);
+        }
+    }
+
+    #[crate::test]
+    fn test_simulate_input_with_minus(cx: &mut TestAppContext) {
+        let typed = Rc::new(RefCell::new(String::new()));
+        let _observer = cx.update(|cx| {
+            let typed = typed.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                typed.borrow_mut().push_str(&event.keystroke.key);
+            })
+        });
+
+        // `simulate_input` also parses the empty strings around the text.
+        cx.add_empty_window().simulate_input("a-b");
+
+        assert_eq!(typed.borrow().as_str(), "a-b");
+    }
+
+    #[crate::test]
+    fn test_binding_with_misplaced_separator_is_rejected(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            for source in [
+                "ctrl-",
+                "ctrl-shift-",
+                "ctrl-a-",
+                "a-",
+                "ctrl---",
+                "ctrl-k ctrl-",
+            ] {
+                let binding = KeyBinding::load(source, Box::new(NoAction), None, false, None, cx);
+                assert!(binding.is_err(), "{source:?} loaded as {binding:?}");
+            }
+        });
     }
 }
