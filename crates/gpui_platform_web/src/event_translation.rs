@@ -25,6 +25,20 @@ impl TouchIds {
     }
 }
 
+/// `keyCode` of a key press that an input method is handling.
+const INPUT_METHOD_KEY_CODE: u32 = 229;
+
+/// The text that a key with this DOM `key` value types. Named keys such as `Enter` are
+/// longer than one character. A non-ASCII character that an input method is composing
+/// with is left to the composition events.
+pub(crate) fn key_char_from_dom_key(key: &str, key_code: u32) -> Option<String> {
+    let mut characters = key.chars();
+    let character = characters.next()?;
+    let types_text =
+        characters.next().is_none() && (character.is_ascii() || key_code != INPUT_METHOD_KEY_CODE);
+    types_text.then(|| key.to_string())
+}
+
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
 pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifiers {
     // Browsers report the shifted character as the key (Shift+1 arrives as `!`),
@@ -55,6 +69,25 @@ mod tests {
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);
         assert_ne!(reused, concurrent);
+    }
+
+    #[test]
+    fn non_ascii_keys_type_their_character() {
+        let key_chars = [
+            ("a", 65),
+            ("é", 50),
+            ("ф", 65),
+            ("€", 69),
+            // An input method is composing with this one.
+            ("ㅎ", 229),
+            ("Enter", 13),
+        ]
+        .map(|(key, key_code)| key_char_from_dom_key(key, key_code));
+
+        assert_eq!(
+            key_chars.each_ref().map(Option::as_deref),
+            [Some("a"), Some("é"), Some("ф"), Some("€"), None, None]
+        );
     }
 
     #[test]

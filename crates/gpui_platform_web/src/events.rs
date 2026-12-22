@@ -1366,13 +1366,7 @@ fn compute_key_char(
         return Some(" ".to_string());
     }
 
-    let raw_key = event.key();
-
-    if raw_key.len() == 1 {
-        return Some(raw_key);
-    }
-
-    None
+    crate::event_translation::key_char_from_dom_key(&event.key(), event.key_code())
 }
 
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {
