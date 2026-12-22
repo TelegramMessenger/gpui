@@ -575,8 +575,8 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut lock = self.0.lock();
-        lock.bounds.size = size;
+        let origin = self.bounds().origin;
+        self.set_bounds(Bounds::new(origin, size), None);
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {

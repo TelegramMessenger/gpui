@@ -10336,6 +10336,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_window_resize_updates_viewport_size(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let notifications = Rc::new(Cell::new(0));
+        window
+            .update(cx, {
+                let notifications = notifications.clone();
+                |_, window, cx| {
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        notifications.set(notifications.get() + 1)
+                    })
+                    .detach();
+                }
+            })
+            .unwrap();
+        let resized_size = size(px(800.), px(600.));
+
+        window
+            .update(cx, |_, window, _| window.resize(resized_size))
+            .unwrap();
+        cx.run_until_parked();
+
+        let viewport_size = window
+            .update(cx, |_, window, _| window.viewport_size())
+            .unwrap();
+        assert_eq!(viewport_size, resized_size);
+        assert_eq!(notifications.get(), 1);
+    }
+
+    #[gpui::test]
     fn test_fullscreen_toggle_reports_current_bounds(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let handle = AnyWindowHandle::from(window);
