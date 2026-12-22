@@ -315,6 +315,8 @@ impl AnimationState {
 }
 
 struct SpringElementState {
+    /// Positioned relative to `target`. Near a large target, the steps of an
+    /// absolute position round to nothing before the spring has settled.
     spring: SpringState,
     target: f32,
     config: SpringConfig,
@@ -346,11 +348,8 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let now = cx.background_executor().now();
             let initial = self.initial.unwrap_or(self.target);
             let state = state.get_or_insert_with(|| SpringElementState {
-                spring: SpringState {
-                    position: initial,
-                    velocity: 0.0,
-                },
-                target: self.target,
+                spring: SpringState::default(),
+                target: initial,
                 config: self.config,
                 initial,
                 playback: self.playback,
@@ -360,7 +359,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             let elapsed = now.duration_since(state.updated_at).as_secs_f32();
             match state.playback {
                 SpringPlayback::Running => {
-                    state.spring = state.config.step(state.spring, state.target, elapsed);
+                    state.spring = state.config.step(state.spring, 0.0, elapsed);
                 }
                 SpringPlayback::Paused
                 | SpringPlayback::Stopped
@@ -369,29 +368,17 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
             }
 
             state.config = self.config;
+            state.spring.position += state.target - self.target;
             state.target = self.target;
 
             let done = match self.playback {
                 SpringPlayback::Running => {
-                    if cx.reduce_motion() {
-                        state.spring = SpringState {
-                            position: state.target,
-                            velocity: 0.0,
-                        };
-                        true
-                    } else {
-                        let done =
-                            state
-                                .config
-                                .is_settled(state.spring, state.target, self.epsilon);
-                        if done {
-                            state.spring = SpringState {
-                                position: state.target,
-                                velocity: 0.0,
-                            };
-                        }
-                        done
+                    let done = cx.reduce_motion()
+                        || state.config.is_settled(state.spring, 0.0, self.epsilon);
+                    if done {
+                        state.spring = SpringState::default();
                     }
+                    done
                 }
                 SpringPlayback::Paused => true,
                 SpringPlayback::Stopped => {
@@ -399,17 +386,12 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                     true
                 }
                 SpringPlayback::Completed => {
-                    state.spring = SpringState {
-                        position: state.target,
-                        velocity: 0.0,
-                    };
+                    state.spring = SpringState::default();
                     true
                 }
                 SpringPlayback::Cancelled => {
-                    state.spring = SpringState {
-                        position: state.initial,
-                        velocity: 0.0,
-                    };
+                    state.target = state.initial;
+                    state.spring = SpringState::default();
                     true
                 }
             };
@@ -418,7 +400,8 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
 
             let element = self.element.take().expect("should only be called once");
             let animator = self.animator.take().expect("should only be called once");
-            let mut element = animator(element, state.spring.position).into_any_element();
+            let mut element =
+                animator(element, state.target + state.spring.position).into_any_element();
 
             if !done {
                 window.request_animation_frame();
@@ -734,6 +717,42 @@ mod tests {
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_after_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_after_retargeting > value_before_retargeting);
+    }
+
+    #[gpui::test]
+    fn test_spring_settles_at_a_large_target(cx: &mut TestAppContext) {
+        struct LargeTarget(Rc<RefCell<Vec<Pixels>>>);
+
+        impl Render for LargeTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rendered_values = self.0.clone();
+                let animation = SpringAnimation::new(SpringConfig::new(100.0, 20.0, 1.0))
+                    .to(px(10_000.0))
+                    .from(px(0.0));
+                div().with_spring("spring-animation", animation, move |this, value| {
+                    rendered_values.borrow_mut().push(value);
+                    this.left(value)
+                })
+            }
+        }
+
+        let rendered_values = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.0), px(100.0)), {
+            let rendered_values = rendered_values.clone();
+            move |_, _| LargeTarget(rendered_values)
+        });
+        cx.run_until_parked();
+        assert_eq!(*rendered_values.borrow(), vec![px(0.0)]);
+
+        // The spring comes within its tolerance after about two seconds.
+        for _ in 0..300 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            if simulate_next_frame(&window, cx) == 0 {
+                break;
+            }
+        }
+        assert_eq!(*rendered_values.borrow().last().unwrap(), px(10_000.0));
+        assert_eq!(simulate_next_frame(&window, cx), 0);
     }
 
     #[gpui::test]
