@@ -94,7 +94,6 @@ thread_local! {
 // Some clipboard items, like images, may take a very long time to produce a
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
-const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
 const MAX_UNKNOWN_TARGET_NAMES: usize = 256;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -422,8 +421,7 @@ impl Inner {
         let mut incr_data: Vec<u8> = Vec::new();
         let mut using_incr = false;
 
-        let mut timeout_end = deadline;
-        while Instant::now() < timeout_end.min(deadline) {
+        while Instant::now() < deadline {
             let event = reader.conn.poll_for_event().map_err(into_unknown)?;
             let event = match event {
                 Some(e) => e,
@@ -458,7 +456,6 @@ impl Inner {
                         target_format,
                         using_incr,
                         &mut incr_data,
-                        &mut timeout_end,
                         event,
                     )?;
                     if result {
@@ -641,7 +638,6 @@ impl Inner {
         target_format: u32,
         using_incr: bool,
         incr_data: &mut Vec<u8>,
-        timeout_end: &mut Instant,
         event: PropertyNotifyEvent,
     ) -> Result<bool> {
         if event.atom != self.atoms.ARBOARD_CLIPBOARD || event.state != Property::NEW_VALUE {
@@ -676,9 +672,6 @@ impl Inner {
             return Ok(true);
         }
         incr_data.extend(reply.value);
-
-        // Let's reset our timeout, since we received a valid chunk.
-        *timeout_end = Instant::now() + SHORT_TIMEOUT_DUR;
 
         // Not yet complete
         Ok(false)

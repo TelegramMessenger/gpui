@@ -85,6 +85,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_incremental_paste(cx).await;
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
@@ -481,6 +483,135 @@ async fn check_minimize_without_unmapping(cx: &mut AsyncApp) {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+// Offer the clipboard in segments, as an owner does with data too large to send at once.
+#[cfg(feature = "x11")]
+async fn check_incremental_paste(cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event as XEvent,
+            xproto::{
+                AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+                EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
+                WindowClass,
+            },
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let window = connection.generate_id().unwrap();
+    connection
+        .create_window(
+            0,
+            window,
+            connection.setup().roots[screen].root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_ONLY,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+    let atom = |name: &str| {
+        let cookie = connection.intern_atom(false, name.as_bytes()).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let targets = atom("TARGETS");
+    let text = atom("UTF8_STRING");
+    let incr = atom("INCR");
+    connection
+        .set_selection_owner(window, atom("CLIPBOARD"), x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+
+    let owner = cx.background_executor().spawn(async move {
+        let mut segments = [&b"first "[..], b"second", b""].into_iter();
+        let mut transfer = None;
+        loop {
+            match connection.wait_for_event().unwrap() {
+                XEvent::SelectionRequest(request) => {
+                    let (requestor, property) = (request.requestor, request.property);
+                    if request.target == targets {
+                        connection
+                            .change_property32(
+                                PropMode::REPLACE,
+                                requestor,
+                                property,
+                                AtomEnum::ATOM,
+                                &[targets, text],
+                            )
+                            .unwrap();
+                    } else {
+                        // The requestor deletes the property to ask for each segment.
+                        connection
+                            .change_window_attributes(
+                                requestor,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            )
+                            .unwrap();
+                        connection
+                            .change_property32(PropMode::REPLACE, requestor, property, incr, &[0])
+                            .unwrap();
+                        transfer = Some((requestor, property));
+                    }
+                    let notify = SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: request.sequence,
+                        time: request.time,
+                        requestor,
+                        selection: request.selection,
+                        target: request.target,
+                        property,
+                    };
+                    connection
+                        .send_event(false, requestor, EventMask::NO_EVENT, notify)
+                        .unwrap();
+                }
+                XEvent::PropertyNotify(event)
+                    if event.state == Property::DELETE
+                        && transfer == Some((event.window, event.atom)) =>
+                {
+                    let Some(segment) = segments.next() else {
+                        break;
+                    };
+                    // The pause between segments is the behavior under test.
+                    std::thread::sleep(Duration::from_millis(100));
+                    // Wait for the server, so that closing cannot discard the last segment.
+                    connection
+                        .change_property8(
+                            PropMode::REPLACE,
+                            event.window,
+                            event.atom,
+                            text,
+                            segment,
+                        )
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    if segment.is_empty() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            connection.flush().unwrap();
+        }
+    });
+
+    let pasted = cx.update(|cx| cx.read_from_clipboard());
+    assert_eq!(
+        pasted.and_then(|item| item.text()).as_deref(),
+        Some("first second")
+    );
+    owner.await;
 }
 
 fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> String {
