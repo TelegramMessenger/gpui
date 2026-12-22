@@ -55,7 +55,18 @@ pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifi
 pub(crate) fn is_modifier_only_key(key: &str) -> bool {
     matches!(
         key,
-        "control" | "alt" | "altgraph" | "shift" | "platform" | "capslock" | "compose" | "process"
+        "control"
+            | "alt"
+            | "altgraph"
+            | "fn"
+            | "fnlock"
+            | "numlock"
+            | "scrolllock"
+            | "shift"
+            | "platform"
+            | "capslock"
+            | "compose"
+            | "process"
     )
 }
 
@@ -115,7 +126,17 @@ mod tests {
     #[test]
     fn modifier_keys_are_not_keystrokes() {
         // DOM key names, lowercased as `dom_key_to_gpui_key` does.
-        for key in ["Control", "Alt", "Shift", "CapsLock", "AltGraph"] {
+        for key in [
+            "Control",
+            "Alt",
+            "Shift",
+            "CapsLock",
+            "AltGraph",
+            "Fn",
+            "FnLock",
+            "NumLock",
+            "ScrollLock",
+        ] {
             assert!(is_modifier_only_key(&key.to_lowercase()), "{key}");
         }
         for key in ["a", "enter", "@"] {
