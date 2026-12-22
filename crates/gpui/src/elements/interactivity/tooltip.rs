@@ -330,6 +330,31 @@ fn show_tooltip(
     did_show
 }
 
+/// Updates a visible tooltip after the pointer moved to a part of the element that can have another
+/// tooltip or none. The tooltip stays where it was shown.
+pub(in crate::elements) fn rebuild_visible_tooltip(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    build_tooltip: &dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>,
+    current_view: EntityId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let tooltip = match active_tooltip.borrow().as_ref() {
+        Some(ActiveTooltip::Visible { tooltip, .. }) => tooltip.clone(),
+        None
+        | Some(ActiveTooltip::WaitingForShow { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            return;
+        }
+    };
+    let new_tooltip =
+        build_tooltip(window, cx).map(|(view, is_hoverable)| ActiveTooltip::Visible {
+            tooltip: AnyTooltip { view, ..tooltip },
+            is_hoverable,
+        });
+    *active_tooltip.borrow_mut() = new_tooltip;
+    cx.notify(current_view);
+}
+
 /// Returns a callback which will be called by window prepaint to update tooltip visibility. The
 /// purpose of doing this logic here instead of the mouse move handler is that the mouse move
 /// handler won't get called when the element is not painted (e.g. via use of `visible_on_hover`).
