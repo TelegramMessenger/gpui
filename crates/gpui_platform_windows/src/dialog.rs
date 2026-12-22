@@ -316,24 +316,8 @@ fn file_save_dialog(
 ) -> Result<Option<PathBuf>> {
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty()
-        && let Some(full_path) = directory
-            .canonicalize()
-            .context("failed to canonicalize directory")
-            .log_err()
-    {
-        let full_path = dunce::simplified(&full_path);
-        let full_path_string = full_path.display().to_string();
-        // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
-        let path_item: IShellItem =
-            unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path_string), None)? };
-        // SAFETY: Both COM objects belong to this dialog thread.
-        unsafe {
-            dialog
-                .SetFolder(&path_item)
-                .context("failed to set dialog folder")
-                .log_err()
-        };
+    if !directory.to_string_lossy().is_empty() {
+        set_dialog_folder(&dialog, &directory).log_err();
     }
 
     if let Some(suggested_name) = suggested_name {
@@ -362,6 +346,25 @@ fn file_save_dialog(
         dialog.GetResult()?
     };
     shell_item_path(&item).map(Some)
+}
+
+fn set_dialog_folder(dialog: &IFileSaveDialog, directory: &Path) -> Result<()> {
+    let full_path = directory
+        .canonicalize()
+        .context("failed to canonicalize directory")?;
+    // The shell rejects `\\?\` paths, and `dunce` leaves verbatim shares alone.
+    let share = full_path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\UNC\"));
+    let full_path = match share {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => dunce::simplified(&full_path).to_path_buf(),
+    };
+    // SAFETY: The path is null-terminated and lives through the synchronous parsing call.
+    let path_item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(full_path.as_os_str()), None)? };
+    // SAFETY: Both COM objects belong to this dialog thread.
+    unsafe { dialog.SetFolder(&path_item) }.context("failed to set dialog folder")
 }
 
 fn shell_item_path(item: &IShellItem) -> Result<PathBuf> {
@@ -401,12 +404,20 @@ fn task_dialog(
     let mut buttons = Vec::with_capacity(answers.len());
     for (index, answer) in answers.iter().enumerate() {
         let label = button_label(answer.label());
-        let id = match answer {
-            PromptButton::Ok(_) => IDOK.0,
-            PromptButton::Cancel(_) => IDCANCEL.0,
-            // Win32 reserves low positive IDs for standard buttons.
-            PromptButton::Other(_) => -(index as i32) - 1,
+        let standard_id = match answer {
+            PromptButton::Ok(_) => Some(IDOK.0),
+            PromptButton::Cancel(_) => Some(IDCANCEL.0),
+            PromptButton::Other(_) => None,
         };
+        // The clicked answer is found by ID, so only the first of a kind gets the standard one.
+        let id = standard_id
+            .filter(|&id| {
+                buttons
+                    .iter()
+                    .all(|button: &TASKDIALOG_BUTTON| button.nButtonID != id)
+            })
+            // Win32 reserves low positive IDs for standard buttons.
+            .unwrap_or(-(index as i32) - 1);
         buttons.push(TASKDIALOG_BUTTON {
             nButtonID: id,
             pszButtonText: PCWSTR::from_raw(label.as_ptr()),
@@ -566,6 +577,32 @@ mod tests {
     }
 
     #[test]
+    fn save_dialog_opens_in_a_network_folder() -> Result<()> {
+        // Every drive has an administrative share, which only administrators can open.
+        let drive = std::env::var("SystemDrive")?.replace(':', "$");
+        let folder = PathBuf::from(format!(r"\\localhost\{drive}\Users"));
+        if std::fs::metadata(&folder).is_err() {
+            eprintln!("skipped: cannot open {}", folder.display());
+            return Ok(());
+        }
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        // SAFETY: COM is initialized on this thread, and the dialog is never shown.
+        let dialog: IFileSaveDialog =
+            unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
+
+        set_dialog_folder(&dialog, &folder)?;
+
+        // SAFETY: The dialog belongs to this thread.
+        let shown = shell_item_path(&unsafe { dialog.GetFolder()? })?;
+        assert!(
+            shown.as_os_str().eq_ignore_ascii_case(folder.as_os_str()),
+            "{}",
+            shown.display()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prompt_buttons_show_ampersands() -> Result<()> {
         use windows::{
             Win32::{
@@ -623,6 +660,7 @@ mod tests {
             }
         }
 
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
         let _desktop = crate::window::tests::private_desktop()?;
         let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
         // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
@@ -643,6 +681,81 @@ mod tests {
 
         assert_eq!(answer?, Some(2));
         assert_eq!(SHOWN.take(), ["Save & Close", "R&D", "Cancel"]);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_returns_the_index_of_the_clicked_button() -> Result<()> {
+        use std::cell::Cell;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+
+        thread_local! {
+            static TARGET: RefCell<String> = const { RefCell::new(String::new()) };
+            static TICKS: Cell<u32> = const { Cell::new(0) };
+        }
+
+        unsafe extern "system" fn click_button(hwnd: HWND, _: LPARAM) -> BOOL {
+            let mut text = [0u16; 32];
+            // SAFETY: The enumerated child window is live and the buffer is writable.
+            let length = unsafe { GetWindowTextW(hwnd, &mut text) } as usize;
+            if TARGET.with_borrow(|target| *target == String::from_utf16_lossy(&text[..length])) {
+                // SAFETY: The button belongs to this thread.
+                unsafe { SendMessageW(hwnd, BM_CLICK, None, None) };
+                return false.into();
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn click_in_dialog(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: The enumerated window belongs to this thread.
+            unsafe {
+                // `BM_CLICK` can fail while the dialog is inactive.
+                let _ = SetActiveWindow(hwnd);
+                let _ = EnumChildWindows(Some(hwnd), Some(click_button), lparam);
+                // Close the dialog rather than hang if the click never ends it.
+                if TICKS.get() > 50 {
+                    let _ = close_dialog(hwnd, lparam);
+                }
+            }
+            TRUE
+        }
+
+        unsafe extern "system" fn click_target(_: HWND, _: u32, _: usize, _: u32) {
+            TICKS.set(TICKS.get() + 1);
+            // SAFETY: The callback only visits windows of the calling thread.
+            let _ = unsafe {
+                EnumThreadWindows(GetCurrentThreadId(), Some(click_in_dialog), LPARAM(0))
+            };
+        }
+
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        let _desktop = crate::window::tests::private_desktop()?;
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        let answers = [
+            PromptButton::ok("Keep"),
+            PromptButton::ok("Keep all"),
+            PromptButton::cancel("Skip"),
+            PromptButton::cancel("Skip all"),
+        ];
+        let mut returned = Vec::new();
+        for answer in &answers {
+            TARGET.with_borrow_mut(|target| *target = answer.label().to_string());
+            TICKS.set(0);
+            // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
+            let timer = unsafe { SetTimer(None, 0, 100, Some(click_target)) };
+            let clicked = task_dialog(
+                HWND::default(),
+                PromptLevel::Info,
+                "Replace files?",
+                None,
+                &answers,
+            );
+            // SAFETY: The timer was created above on this thread.
+            unsafe { KillTimer(None, timer)? };
+            returned.push(clicked?);
+        }
+
+        assert_eq!(returned, [Some(0), Some(1), Some(2), Some(3)]);
         Ok(())
     }
 }

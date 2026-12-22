@@ -96,7 +96,9 @@ use crate::linux::{
     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{
+            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
+        },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -332,14 +334,73 @@ struct InProgressOutput {
     scale: Option<i32>,
     position: Option<Point<DevicePixels>>,
     size: Option<Size<DevicePixels>>,
+    /// Whether the output is turned by 90 or 270 degrees.
+    on_its_side: bool,
     subpixel: Option<wl_output::Subpixel>,
     refresh_interval: Option<Duration>,
 }
 
 impl InProgressOutput {
+    /// Records a property of the output. Returns the output when `done` ends an update.
+    fn handle_event(&mut self, event: wl_output::Event) -> Option<Output> {
+        match event {
+            wl_output::Event::Name { name } => {
+                self.name = Some(name);
+            }
+            wl_output::Event::Scale { factor } => {
+                self.scale = Some(factor);
+            }
+            wl_output::Event::Geometry {
+                x,
+                y,
+                subpixel,
+                transform,
+                ..
+            } => {
+                self.position = Some(point(DevicePixels(x), DevicePixels(y)));
+                self.on_its_side = matches!(
+                    transform,
+                    WEnum::Value(
+                        wl_output::Transform::_90
+                            | wl_output::Transform::_270
+                            | wl_output::Transform::Flipped90
+                            | wl_output::Transform::Flipped270
+                    )
+                );
+                if let WEnum::Value(subpixel) = subpixel {
+                    self.subpixel = Some(subpixel);
+                }
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => {
+                // Compositors before wl_output v4 may also list modes the
+                // output isn't using.
+                if let WEnum::Value(flags) = flags
+                    && flags.contains(wl_output::Mode::Current)
+                {
+                    self.size = Some(size(DevicePixels(width), DevicePixels(height)));
+                    self.refresh_interval = refresh_interval_from_millihertz(refresh);
+                }
+            }
+            wl_output::Event::Done => return self.complete(),
+            _ => {}
+        }
+        None
+    }
+
     fn complete(&self) -> Option<Output> {
-        if let Some((position, size)) = self.position.zip(self.size) {
+        if let Some((position, mode_size)) = self.position.zip(self.size) {
             let scale = self.scale.unwrap_or(1);
+            // The mode is in the panel's own orientation, before the output transform.
+            let size = if self.on_its_side {
+                size(mode_size.height, mode_size.width)
+            } else {
+                mode_size
+            };
             Some(Output {
                 name: self.name.clone(),
                 scale,
@@ -411,7 +472,7 @@ pub(crate) struct WaylandClientState {
     scroll_event_received: bool,
     finger_scroll_stopped: bool,
     enter_token: Option<()>,
-    button_pressed: Option<MouseButton>,
+    held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
@@ -556,6 +617,34 @@ fn file_uri_list(paths: &FileDragPaths) -> String {
             list.push_str("\r\n");
             list
         })
+}
+
+/// The mouse buttons held down, in the order they were pressed.
+#[derive(Default)]
+struct HeldButtons(SmallVec<[MouseButton; 2]>);
+
+impl HeldButtons {
+    fn press(&mut self, button: MouseButton) {
+        self.0.push(button);
+    }
+
+    fn release(&mut self, button: MouseButton) {
+        self.0.retain(|held| *held != button);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The button that pointer events report. The left button wins, as on X11 and Windows,
+    /// so that clicking another button does not interrupt a drag.
+    fn pressed_button(&self) -> Option<MouseButton> {
+        self.0
+            .iter()
+            .find(|held| **held == MouseButton::Left)
+            .or(self.0.last())
+            .copied()
+    }
 }
 
 struct ClickState {
@@ -1198,7 +1287,7 @@ impl WaylandConnection {
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
-            button_pressed: None,
+            held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
@@ -1857,49 +1946,17 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             return;
         };
 
-        match event {
-            wl_output::Event::Name { name } => {
-                in_progress_output.name = Some(name);
-            }
-            wl_output::Event::Scale { factor } => {
-                in_progress_output.scale = Some(factor);
-            }
-            wl_output::Event::Geometry { x, y, subpixel, .. } => {
-                in_progress_output.position = Some(point(DevicePixels(x), DevicePixels(y)));
-                if let WEnum::Value(subpixel) = subpixel {
-                    in_progress_output.subpixel = Some(subpixel);
-                }
-            }
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                refresh,
-            } => {
-                // Compositors before wl_output v4 may also list modes the
-                // output isn't using.
-                if let WEnum::Value(flags) = flags
-                    && flags.contains(wl_output::Mode::Current)
-                {
-                    in_progress_output.size = Some(size(DevicePixels(width), DevicePixels(height)));
-                    in_progress_output.refresh_interval = refresh_interval_from_millihertz(refresh);
-                }
-            }
-            wl_output::Event::Done => {
-                let Some(complete) = in_progress_output.complete() else {
-                    return;
-                };
-                let id = output.id();
-                state.outputs.insert(id.clone(), complete.clone());
-                let windows = state.windows.values().cloned().collect::<Vec<_>>();
-                drop(state);
-                for window in windows {
-                    window.handle_output_changed(&id, &complete);
-                }
-                this.report_displays_changed();
-            }
-            _ => {}
+        let Some(complete) = in_progress_output.handle_event(event) else {
+            return;
+        };
+        let id = output.id();
+        state.outputs.insert(id.clone(), complete.clone());
+        let windows = state.windows.values().cloned().collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            window.handle_output_changed(&id, &complete);
         }
+        this.report_displays_changed();
     }
 }
 
@@ -2568,7 +2625,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let position = point(px(surface_x as f32), px(surface_y as f32));
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
-                state.button_pressed = None;
+                state.held_buttons.clear();
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -2604,12 +2661,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
-                        pressed_button: state.button_pressed,
+                        pressed_button: state.held_buttons.pressed_button(),
                         modifiers: state.modifiers,
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
-                    state.button_pressed = None;
+                    state.held_buttons.clear();
                     state.cursor_hidden_window = None;
 
                     drop(state);
@@ -2663,7 +2720,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     let input = PlatformInput::MouseMove(MouseMoveEvent {
                         position: state.mouse_location.unwrap(),
-                        pressed_button: state.button_pressed,
+                        pressed_button: state.held_buttons.pressed_button(),
                         modifiers: state.modifiers,
                     });
                     drop(state);
@@ -2734,7 +2791,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.click.last_mouse_button = Some(button);
                         state.click.last_location = state.mouse_location.unwrap();
 
-                        state.button_pressed = Some(button);
+                        state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -2749,7 +2806,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         }
                     }
                     wl_pointer::ButtonState::Released => {
-                        state.button_pressed = None;
+                        state.held_buttons.release(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
@@ -3065,10 +3122,8 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         match event {
             // Clipboard
             wl_data_device::Event::DataOffer { id: data_offer } => {
-                state.data_offers.push(DataOffer::new(data_offer));
-                if state.data_offers.len() > 2 {
-                    // At most we store a clipboard offer and a drag and drop offer.
-                    state.data_offers.remove(0).inner.destroy();
+                if let Some(oldest) = push_offer(&mut state.data_offers, data_offer) {
+                    oldest.destroy();
                 }
             }
             wl_data_device::Event::Selection { id: data_offer } => {
@@ -3094,7 +3149,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
             } => {
                 state.serial_tracker.update(SerialKind::DataDevice, serial);
                 if let Some(data_offer) = data_offer {
+                    remove_offer(&mut state.data_offers, &data_offer);
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                        data_offer.destroy();
                         return;
                     };
                     let uri_read_generation = state.drag.begin_uri_read();
@@ -3131,6 +3188,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                                 Ok(list) => list,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
+                                    data_offer.destroy();
                                     return;
                                 }
                             };
@@ -3493,6 +3551,51 @@ mod tests {
     }
 
     #[test]
+    fn rotated_outputs_report_the_mode_on_its_side() {
+        use wl_output::Transform;
+
+        let mut output = InProgressOutput::default();
+        let mut size_with_transform = |transform| {
+            output.handle_event(wl_output::Event::Geometry {
+                x: 0,
+                y: 0,
+                physical_width: 600,
+                physical_height: 340,
+                subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                make: String::new(),
+                model: String::new(),
+                transform: WEnum::Value(transform),
+            });
+            output.handle_event(wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 2560,
+                height: 1440,
+                refresh: 60_000,
+            });
+            output
+                .handle_event(wl_output::Event::Done)
+                .expect("a complete output")
+                .bounds
+                .size
+        };
+        let upright = size(DevicePixels(2560), DevicePixels(1440));
+        let on_its_side = size(DevicePixels(1440), DevicePixels(2560));
+
+        for (transform, expected) in [
+            (Transform::Normal, upright),
+            (Transform::_90, on_its_side),
+            (Transform::_180, upright),
+            (Transform::_270, on_its_side),
+            (Transform::Flipped, upright),
+            (Transform::Flipped90, on_its_side),
+            (Transform::Flipped180, upright),
+            (Transform::Flipped270, on_its_side),
+        ] {
+            assert_eq!(size_with_transform(transform), expected, "{transform:?}");
+        }
+    }
+
+    #[test]
     fn reads_keymap_up_to_its_nul_terminator() {
         let context = new_xkb_context().expect("xkb context");
         let expected = xkb::Keymap::new_from_string(
@@ -3575,6 +3678,31 @@ mod tests {
         if let Some((window, PlatformInput::FileDrop(FileDropEvent::Entered { .. }))) = input {
             entered_windows.push(window);
         }
+    }
+
+    #[test]
+    fn another_button_does_not_interrupt_a_left_drag() {
+        let mut held = HeldButtons::default();
+        held.press(MouseButton::Left);
+        held.press(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
+        held.release(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
+        held.release(MouseButton::Left);
+        assert_eq!(held.pressed_button(), None);
+    }
+
+    #[test]
+    fn releasing_one_button_keeps_the_others_held() {
+        let mut held = HeldButtons::default();
+        held.press(MouseButton::Right);
+        held.press(MouseButton::Middle);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Middle));
+        held.release(MouseButton::Middle);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Right));
+        held.press(MouseButton::Left);
+        held.release(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
     }
 
     #[test]

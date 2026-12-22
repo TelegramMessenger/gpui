@@ -1206,7 +1206,7 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
-                if this.destroyed.get() {
+                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
                     return;
                 }
                 // SAFETY: The window is still alive and this task runs on its UI thread.
@@ -4181,6 +4181,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn resize_is_ignored_while_fullscreen_or_maximized() -> anyhow::Result<()> {
+        let (fullscreen, maximized) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let requested = size(px(520.), px(360.));
+                let viewport = |cx: &mut gpui::AsyncWindowContext| {
+                    cx.update(|window, _| window.viewport_size()).unwrap()
+                };
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let before = viewport(cx);
+                update_and_wait(cx, |window| window.resize(requested)).await;
+                let fullscreen = (before, viewport(cx));
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+
+                maximize(hwnd);
+                let before = viewport(cx);
+                update_and_wait(cx, |window| window.resize(requested)).await;
+                (fullscreen, (before, viewport(cx)))
+            },
+        )?;
+        assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
+        assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
     fn resizing_a_background_window_keeps_it_in_the_background() -> anyhow::Result<()> {
         use super::{GetActiveWindow, SW_SHOWNA, SetActiveWindow, ShowWindow};
         use gpui::{Platform, WindowBounds, WindowKind};
@@ -4359,6 +4386,50 @@ pub(crate) mod tests {
         assert_eq!(fullscreen, (monitor.size, monitor, monitor));
         assert_eq!(restored, before);
         assert_eq!(notifications, [monitor, requested]);
+        Ok(())
+    }
+
+    #[test]
+    fn dpi_change_keeps_a_fullscreen_window_on_its_monitor() -> anyhow::Result<()> {
+        use windows::Win32::UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{GetWindowRect, SendMessageW, WM_DPICHANGED},
+        };
+
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (monitor, window) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let monitor = inner.state.display.get().physical_bounds();
+                // When the display scale doubles, Windows suggests a window twice the size.
+                let suggested = super::screen_rect(Bounds::new(
+                    monitor.origin,
+                    size(
+                        monitor.size.width + monitor.size.width,
+                        monitor.size.height + monitor.size.height,
+                    ),
+                ));
+                let mut window = super::RECT::default();
+                // SAFETY: The test owns this live HWND, and both rectangles outlive the calls.
+                unsafe {
+                    let dpi = GetDpiForWindow(hwnd) as usize * 2;
+                    SendMessageW(
+                        hwnd,
+                        WM_DPICHANGED,
+                        Some(super::WPARAM(dpi | (dpi << 16))),
+                        Some(super::LPARAM(&suggested as *const _ as isize)),
+                    );
+                    GetWindowRect(hwnd, &mut window).unwrap();
+                }
+                (monitor, super::rect_bounds(window))
+            },
+        )?;
+        assert_eq!(window, monitor);
         Ok(())
     }
 

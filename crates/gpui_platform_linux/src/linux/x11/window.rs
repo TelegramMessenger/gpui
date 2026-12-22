@@ -685,6 +685,7 @@ impl X11WindowState {
                 None
             };
 
+            let mut initial_state = Vec::new();
             if params.kind == WindowKind::Dialog {
                 // _NET_WM_WINDOW_TYPE_DIALOG indicates that this is a dialog (floating) window
                 // https://specifications.freedesktop.org/wm-spec/1.4/ar01s05.html
@@ -702,14 +703,33 @@ impl X11WindowState {
                 // We set the modal state for dialog windows, so that the window manager
                 // can handle it appropriately (e.g., prevent interaction with the parent window
                 // while the dialog is open).
+                initial_state.push(atoms._NET_WM_STATE_MODAL);
+            }
+
+            // Window managers ignore state requests for unmapped windows and read the property
+            // when the window is mapped. They never manage override-redirect pop-ups.
+            if params.kind != WindowKind::PopUp {
+                match params.window_bounds {
+                    WindowBounds::Windowed(_) => {}
+                    WindowBounds::Maximized(_) => initial_state.extend([
+                        atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                        atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                    ]),
+                    WindowBounds::Fullscreen(_) => {
+                        initial_state.push(atoms._NET_WM_STATE_FULLSCREEN);
+                    }
+                }
+            }
+
+            if !initial_state.is_empty() {
                 check_reply(
-                    || "X11 ChangeProperty32 setting modal state for dialog window failed.",
+                    || "X11 ChangeProperty32 setting the initial window state failed.",
                     xcb.change_property32(
                         xproto::PropMode::REPLACE,
                         x_window,
                         atoms._NET_WM_STATE,
                         xproto::AtomEnum::ATOM,
-                        &[atoms._NET_WM_STATE_MODAL],
+                        &initial_state,
                     ),
                 )?;
             }
@@ -1869,6 +1889,18 @@ impl PlatformWindow for X11Window {
 
     fn on_button_layout_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
+    }
+
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let state = self.0.state.borrow();
+        if !state.redraw_requested
+            && let Some(renderer) = &state.renderer
+            && renderer.shows(scene)
+        {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        drop(state);
+        self.draw(scene)
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {

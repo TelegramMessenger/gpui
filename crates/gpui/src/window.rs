@@ -11,20 +11,21 @@ use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -2145,7 +2146,7 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                draw_outcome = Some(window.present());
+                                draw_outcome = Some(window.present(should_present || force_render));
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2160,7 +2161,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.advance_scene_animations(cx);
-                            draw_outcome = Some(window.present());
+                            draw_outcome = Some(window.present(true));
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -3007,8 +3008,10 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
-        self.on_next_frame(move |_, cx| cx.notify(entity));
+        match self.rendered_entity_stack.last().copied() {
+            Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
+            None => self.on_next_frame(|window, _| window.refresh()),
+        }
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -4117,13 +4120,20 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    /// Presents the current scene. Unless `required`, the platform may leave the screen as
+    /// it is when it already shows the same picture.
     #[profiling::function]
-    fn present(&mut self) -> crate::DrawOutcome {
+    fn present(&mut self, required: bool) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        let scene = &self.rendered_frame.scene;
+        let outcome = if required {
+            self.platform_window.draw(scene)
+        } else {
+            self.platform_window.draw_if_changed(scene)
+        };
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]
@@ -4146,6 +4156,18 @@ impl Window {
                 );
                 self.needs_present.set(true);
             }
+            crate::DrawOutcome::Unchanged => {
+                #[cfg(feature = "profiler")]
+                {
+                    self.window_profiler.discard_unchanged_frame();
+                    profiler::journal::record_frame_skipped(
+                        self.handle.id,
+                        self.window_profiler.now(),
+                        profiler::journal::FrameSkipReason::Unchanged,
+                    );
+                }
+                self.needs_present.set(false);
+            }
         }
         outcome
     }
@@ -4154,7 +4176,7 @@ impl Window {
     #[cfg(all(test, feature = "profiler"))]
     pub fn present_if_needed(&mut self) {
         if self.needs_present.get() {
-            self.present();
+            self.present(true);
         }
     }
 
@@ -4368,7 +4390,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
                     );
                 }
             }
@@ -4380,7 +4402,8 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        tooltip_bounds.origin.y
+                            - (tooltip_bounds.bottom() - window_bounds.bottom()),
                     );
                 }
             }
@@ -4520,6 +4543,8 @@ impl Window {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
+                    self.text_style_stack
+                        .clone_from(&deferred_draw.text_style_stack);
                     (
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
@@ -4551,6 +4576,7 @@ impl Window {
                 deferred_draw.accessed_entities.extend(accessed_entities);
                 deferred_draw.paint_layouts = paint_layouts;
                 self.element_id_stack.clear();
+                self.text_style_stack.clear();
             } else {
                 let (mut prepaint_layouts, mut paint_layouts) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
@@ -5228,6 +5254,7 @@ impl Window {
                 shape_bounds,
                 shape_corner_radii: corner_radii.scale(scale_factor),
                 inset: false.into(),
+                corner_curve: CornerCurve::Circular,
                 pad: 0,
             });
         }
@@ -5273,6 +5300,7 @@ impl Window {
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
+                corner_curve: CornerCurve::Circular,
                 pad: 0,
             });
         }
@@ -5348,6 +5376,7 @@ impl Window {
             corner_radii,
             border_widths: snapped_border_widths,
             border_style: quad.border_style,
+            corner_curve: CornerCurve::Circular,
         };
         self.insert_quad(quad);
     }
@@ -5687,6 +5716,7 @@ impl Window {
         )? {
             self.rendered_frame.insert_primitive(PolychromeSprite {
                 order: 0,
+                corner_curve: CornerCurve::Circular,
                 pad: 0,
                 grayscale: false.into(),
                 bounds,
@@ -5895,6 +5925,7 @@ impl Window {
 
         self.rendered_frame.insert_primitive(PolychromeSprite {
             order: 0,
+            corner_curve: CornerCurve::Circular,
             pad: 0,
             grayscale: grayscale.into(),
             bounds: visible_bounds_snapped,
@@ -6110,6 +6141,16 @@ impl Window {
             .as_mut()
             .unwrap()
             .snapped_padding(layout_id, scale_factor)
+    }
+
+    pub(crate) fn element_border(&self) -> Edges<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element border requires prepaint");
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .snapped_border(layout_id, self.scale_factor())
     }
 
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
@@ -7097,14 +7138,6 @@ impl Window {
             self,
         );
         if !cx.is_propagating() {
-            self.finish_dispatch_key_event(
-                event,
-                Some(&keystroke),
-                input_preference,
-                dispatch_path,
-                self.context_stack(),
-                cx,
-            );
             return;
         }
 
@@ -7140,7 +7173,10 @@ impl Window {
                 });
 
             let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
-            let needs_timeout = previous_timeout.is_some()
+            // A single pending keystroke starts a new chord, even if it broke off an earlier one.
+            let continues_timed_chord =
+                previous_timeout.is_some() && currently_pending.keystrokes.len() > 1;
+            let needs_timeout = continues_timed_chord
                 || match_result.pending_has_binding
                 || text_input_requires_timeout
                 || standalone_modifier;
@@ -7943,7 +7979,14 @@ impl Window {
         // Fall back to built-in action handling.
         match request.action {
             accesskit::Action::Click => {
-                if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
+                let visible_bounds = self
+                    .a11y
+                    .node_bounds
+                    .get(&request.target_node)
+                    .zip(self.a11y.node_content_masks.get(&request.target_node))
+                    .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
+                    .filter(|bounds| !bounds.is_empty());
+                if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -9293,6 +9336,59 @@ mod tests {
 
     #[cfg(feature = "profiler")]
     #[gpui::test]
+    fn test_unchanged_frame_is_not_presented_or_retried(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+            .expect("open test window");
+        let platform_window = cx.platform().expect_window(window.into());
+        // An inactive window would throttle the frames instead.
+        platform_window.simulate_active_status_change(true);
+        let request_frame = |require_presentation| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation,
+                ..Default::default()
+            });
+        };
+        let drawn_and_presented = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, w, _| {
+                    let s = w.frame_duration_snapshot();
+                    (
+                        s.draw_duration_histogram.len(),
+                        s.dirty_to_present_histogram.len(),
+                    )
+                })
+                .expect("read frame duration snapshot")
+        };
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(true);
+        let (drawn, presented) = drawn_and_presented(cx);
+        let submitted = platform_window.draw_count();
+
+        // The rebuilt scene is already on screen, so it isn't submitted.
+        platform_window.keep_unchanged_frames(true);
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(false);
+        assert_eq!(drawn_and_presented(cx), (drawn + 1, presented));
+        assert_eq!(platform_window.draw_count(), submitted);
+
+        // Nothing is left to present on the next tick.
+        request_frame(false);
+        assert_eq!(drawn_and_presented(cx), (drawn + 1, presented));
+        assert_eq!(platform_window.draw_count(), submitted);
+
+        // A platform that asks for a presentation gets one.
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(true);
+        assert_eq!(drawn_and_presented(cx), (drawn + 2, presented + 1));
+        assert_eq!(platform_window.draw_count(), submitted + 1);
+    }
+
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
     fn test_throttled_input_records_no_input_latency(cx: &mut TestAppContext) {
         struct NotifiesOnMouseMove;
 
@@ -10255,6 +10351,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_window_resize_updates_viewport_size(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let notifications = Rc::new(Cell::new(0));
+        window
+            .update(cx, {
+                let notifications = notifications.clone();
+                |_, window, cx| {
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        notifications.set(notifications.get() + 1)
+                    })
+                    .detach();
+                }
+            })
+            .unwrap();
+        let resized_size = size(px(800.), px(600.));
+
+        window
+            .update(cx, |_, window, _| window.resize(resized_size))
+            .unwrap();
+        cx.run_until_parked();
+
+        let viewport_size = window
+            .update(cx, |_, window, _| window.viewport_size())
+            .unwrap();
+        assert_eq!(viewport_size, resized_size);
+        assert_eq!(notifications.get(), 1);
+    }
+
+    #[gpui::test]
     fn test_fullscreen_toggle_reports_current_bounds(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let handle = AnyWindowHandle::from(window);
@@ -10392,6 +10517,30 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    #[gpui::test]
+    fn animation_frame_requested_outside_a_view_draw_redraws_the_window(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<usize>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div()
+            }
+        }
+
+        let render_count = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View(render_count.clone()));
+        cx.run_until_parked();
+        let initial_render_count = render_count.get();
+
+        cx.update(|window, cx| {
+            window.request_animation_frame();
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(render_count.get(), initial_render_count + 1);
     }
 
     #[gpui::test]
@@ -10603,6 +10752,84 @@ mod tests {
                     })
                 );
             });
+        }
+    }
+
+    struct ClippedButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for ClippedButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .flex_none()
+                    .w_full()
+                    .h(px(20.))
+                    .on_click(move |_, _, _| clicked.borrow_mut().push(name))
+            };
+
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("scroll")
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w_full()
+                        .h(px(40.))
+                        .overflow_y_scroll()
+                        .child(div().flex_none().h(px(30.)))
+                        .child(button("partly visible"))
+                        .child(button("scrolled out")),
+                )
+                .child(button("underneath").h(px(60.)))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_only_reaches_the_visible_part_of_a_node(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| ClippedButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [
+            ("partly visible", vec!["partly visible"]),
+            ("scrolled out", vec![]),
+            ("underneath", vec!["underneath"]),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
         }
     }
 
@@ -11744,6 +11971,33 @@ mod tests {
                 assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
             });
         });
+    }
+
+    #[gpui::test]
+    fn test_content_masks_ignore_float_error_at_fractional_scales(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(9.))
+                    .top(px(9.))
+                    .size(px(10.))
+                    .overflow_hidden()
+                    .child(div().size(px(20.)).bg(crate::red())),
+            )
+        });
+        let quads = cx.update(|window, _| window.painted_quads());
+        assert_eq!(quads.len(), 1);
+        // Layout puts the clipping div on device pixels 13 to 28.
+        assert_eq!(
+            quads[0].content_mask.bounds,
+            Bounds::from_corners(
+                point(ScaledPixels(13.), ScaledPixels(13.)),
+                point(ScaledPixels(28.), ScaledPixels(28.)),
+            )
+        );
     }
 
     #[gpui::test]
@@ -13372,6 +13626,39 @@ mod tests {
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .w(px(500.))
+                                .h(px(400.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip"),
+            Some(Bounds::new(
+                point(px(300.), px(200.)),
+                size(px(500.), px(400.))
+            ))
         );
     }
 }

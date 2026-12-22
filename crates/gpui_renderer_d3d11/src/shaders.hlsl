@@ -287,6 +287,41 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
     return float4(device_position, 0.0, 1.0);
 }
 
+static const uint CORNER_CURVE_CONTINUOUS = 1u;
+static const float CONTINUOUS_CORNER_REACH = 1.528665;
+
+// The signed distance from a point to the edge of a box whose corners follow Core Animation's
+// continuous curve, scaled so that `saturate(0.5 - distance)` is the coverage that Core
+// Animation gives the pixel. The scale is the sum of the gradient's components, not its length.
+//
+// The curve is a circle whose coordinates bend near the edges, so that it leaves an edge
+// `CONTINUOUS_CORNER_REACH` radii before the corner instead of one. The bend is fitted to
+// renders of `CALayer` and stays within 0.0003 radii of them. Along a side whose half is
+// shorter than that reach, Core Animation blends the curve with the circle.
+//
+// `corner_to_point` is the vector from the corner to the point, after mirroring the point into
+// the bottom right quadrant.
+float continuous_corner_sdf(float2 corner_to_point, float2 half_size, float2 radii) {
+    const float extension = CONTINUOUS_CORNER_REACH - 1.0;
+    float2 circle = corner_to_point / radii + 1.0;
+    float2 bend = saturate((1.14 - extension - circle) / 1.14);
+    float2 bend_squared = bend * bend;
+    float2 curve = max(0.0, circle + bend_squared *
+                   (0.28182 + bend * (0.672913 - 0.426068 * bend_squared)));
+    float2 curve_slope = 1.0 - bend * (0.494421 + bend * (1.770824 - 1.868719 * bend_squared));
+
+    float2 arc = max(0.0, circle);
+    float2 blend = saturate((half_size / radii - 1.0) / extension);
+    float2 squares = lerp(arc * arc, curve * curve, blend);
+    float2 slopes = lerp(arc, curve * curve_slope, blend) / radii;
+
+    float square = squares.x + squares.y;
+    if (square == 0.0) {
+        return max(corner_to_point.x, corner_to_point.y);
+    }
+    return (square - sqrt(square)) / (slopes.x + slopes.y);
+}
+
 // Implementation of quad signed distance field
 float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     if (corner_radius == 0.0) {
@@ -305,12 +340,15 @@ float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     }
 }
 
-float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii) {
+float quad_sdf(float2 pt, Bounds bounds, Corners corner_radii, uint corner_curve) {
     float2 half_size = bounds.size / 2.;
     float2 center = bounds.origin + half_size;
     float2 center_to_point = pt - center;
     float corner_radius = pick_corner_radius(center_to_point, corner_radii);
     float2 corner_to_point = abs(center_to_point) - half_size;
+    if (corner_curve == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0) {
+        return continuous_corner_sdf(corner_to_point, half_size, corner_radius);
+    }
     float2 corner_center_to_point = corner_to_point + corner_radius;
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
@@ -485,7 +523,8 @@ float quarter_ellipse_sdf(float2 pt, float2 radii) {
 
 struct Quad {
     uint order;
-    uint border_style;
+    // The border style in the low 16 bits and the corner curve in the high 16 bits.
+    uint styles;
     Bounds bounds;
     Bounds content_mask;
     Background background;
@@ -493,6 +532,14 @@ struct Quad {
     Corners corner_radii;
     Edges border_widths;
 };
+
+uint border_style(Quad quad) {
+    return quad.styles & 0xffffu;
+}
+
+uint corner_curve(Quad quad) {
+    return quad.styles >> 16u;
+}
 
 bool has_rounded_corners(Corners corner_radii) {
     return corner_radii.top_left != 0.0
@@ -559,10 +606,12 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
 }
 
 float4 quad_fragment(QuadFragmentInput input): SV_Target {
-    [branch] if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        [branch] if (input.background.tag == 0u) {
-            return input.background.color0;
-        }
+    bool simple = (input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u;
+    // Not nested, or WARP spends more on every pixel of a solid rectangle.
+    [branch] if (simple && input.background.tag == 0u) {
+        return input.background.color0;
+    }
+    [branch] if (simple) {
         return linear_gradient_color(input.background, input.position.xy);
     }
 
@@ -625,13 +674,24 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         straight_border_inner_corner_to_point.x < -antialias_threshold &&
         straight_border_inner_corner_to_point.y < -antialias_threshold;
 
+    bool continuous = corner_curve(quad) == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0;
+
     // Fast path for points that must be part of the background
-    [branch] if (is_within_inner_straight_border && !is_near_rounded_corner) {
+    bool is_near_curve = is_near_rounded_corner;
+    if (continuous) {
+        is_near_curve = all(corner_to_point >= -CONTINUOUS_CORNER_REACH * corner_radius);
+    }
+    [branch] if (is_within_inner_straight_border && !is_near_curve) {
         return background;
     }
 
     // Signed distance of the point to the outside edge of the quad's border
-    float outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    float outer_sdf;
+    if (continuous) {
+        outer_sdf = continuous_corner_sdf(corner_to_point, half_size, corner_radius);
+    } else {
+        outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+    }
 
     // Approximate signed distance of the point to the inside edge of the quad's
     // border. It is negative outside this edge (within the border), and
@@ -641,8 +701,19 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     // * The rounded portions with varying border width use an approximation of
     //   nearest-point-on-ellipse.
     // * When it is quickly known to be outside the edge, -1.0 is used.
+    // * Continuous corners scale it, as `continuous_corner_sdf` describes.
     float inner_sdf = 0.0;
-    if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
+    if (continuous) {
+        // The inner edge is a box with continuous corners of its own.
+        float2 inner_radii = corner_radius - reduced_border;
+        if (all(inner_radii > 0.0)) {
+            inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
+                                               half_size - reduced_border, inner_radii);
+        } else {
+            inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                             straight_border_inner_corner_to_point.y);
+        }
+    } else if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
         // Fast paths for straight borders
         inner_sdf = -max(straight_border_inner_corner_to_point.x,
                         straight_border_inner_corner_to_point.y);
@@ -664,7 +735,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     if (border_sdf < antialias_threshold) {
         float4 border_color = input.border_color;
         // Dashed border logic when border_style == 1
-        if (quad.border_style == 1) {
+        if (border_style(quad) == 1) {
             // Position along the perimeter in "dash space", where each dash
             // period has length 1
             float t = 0.0;
@@ -891,7 +962,7 @@ struct Shadow {
     Bounds shape_bounds;
     Corners shape_corner_radii;
     uint inset;
-    uint pad; // align to 8 bytes
+    uint corner_curve;
 };
 
 struct PreparedBlurredRoundedRect {
@@ -919,15 +990,21 @@ float erf7(float x) {
 
 // Raph Levien's blurred rounded rectangle approximation, whose blur s is sigma * sqrt(2):
 // https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
-PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners corner_radii, float sigma) {
+//
+// Continuous corners start their bend earlier and are flatter in the middle. Scaling the radii
+// that set the rectangle's extent and roundness brings the approximation close to them.
+PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners corner_radii, uint corner_curve, float sigma) {
     float s = max(sigma * sqrt(2.), 1e-6);
     float s_inv = 1. / s;
     float min_edge = min(size.x, size.y);
     float r_max = 0.5 * min_edge;
     float4 radii = float4(corner_radii.top_left, corner_radii.top_right,
                           corner_radii.bottom_right, corner_radii.bottom_left);
-    float4 r0 = min(sqrt(radii * radii + 1.15 * 1.15 * s * s), r_max);
-    float4 r1 = min(sqrt(radii * radii + 4. * s * s), r_max);
+    bool continuous = corner_curve == CORNER_CURVE_CONTINUOUS;
+    float4 radii0 = continuous ? radii * 0.955 : radii;
+    float4 radii1 = continuous ? radii * 1.3 : radii;
+    float4 r0 = min(sqrt(radii0 * radii0 + 1.15 * 1.15 * s * s), r_max);
+    float4 r1 = min(sqrt(radii1 * radii1 + 4. * s * s), r_max);
 
     float2 half_extent = 0.5 * s_inv * size;
     float delta = 1.25 * s * (exp(-half_extent.x * half_extent.x) - exp(-half_extent.y * half_extent.y));
@@ -981,7 +1058,7 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     output.position = device_position;
     output.color = color;
     output.shadow_id = shadow_id;
-    output.blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii, shadow.blur_radius);
+    output.blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii, shadow.corner_curve, shadow.blur_radius);
 
     return output;
 }
@@ -991,7 +1068,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 
     float alpha;
     if (shadow.blur_radius == 0.) {
-        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii, shadow.corner_curve);
         alpha = saturate(0.5 - distance);
     } else {
         float2 center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.;
@@ -1002,7 +1079,7 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii, shadow.corner_curve);
         alpha *= saturate(0.5 - element_distance);
     }
 
@@ -1394,7 +1471,7 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
 
 struct PolychromeSprite {
     uint order;
-    uint pad;
+    uint corner_curve;
     AtlasTile tile;
     uint grayscale;
     float opacity;
@@ -1444,7 +1521,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii, sprite.corner_curve);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }

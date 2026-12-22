@@ -595,4 +595,28 @@ mod tests {
         cx.simulate_event(scroll_event);
         assert_eq!(scrolls.get(), 1);
     }
+
+    #[gpui::test]
+    fn test_deferred_draw_paints_with_the_inherited_text_style(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<Option<crate::Hsla>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_color = self.0.clone();
+                div().text_color(crate::red()).child(deferred(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| painted_color.set(Some(window.text_style().color)),
+                )))
+            }
+        }
+
+        let painted_color = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let painted_color = painted_color.clone();
+            |_, _| View(painted_color)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(painted_color.get(), Some(crate::red()));
+    }
 }

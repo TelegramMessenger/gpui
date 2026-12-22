@@ -62,11 +62,13 @@ pub(super) struct TestWindowState {
     frame_scheduled: bool,
     frame_callback_pending: bool,
     next_draw_outcome: Option<DrawOutcome>,
+    keep_unchanged_frames: bool,
     draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
     is_fullscreen: bool,
+    is_maximized: bool,
     scale_factor: f32,
     appearance: WindowAppearance,
     decorations: Decorations,
@@ -210,11 +212,13 @@ impl TestWindow {
             frame_scheduled: false,
             frame_callback_pending: false,
             next_draw_outcome: None,
+            keep_unchanged_frames: false,
             draw_count: 0,
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
             is_fullscreen: false,
+            is_maximized: false,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
             appearance: WindowAppearance::Light,
@@ -228,7 +232,7 @@ impl TestWindow {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_should_close(&self) -> bool {
         let Some(mut handler) = self.0.lock().should_close_handler.take() else {
-            return false;
+            return true;
         };
         let should_close = handler();
         self.on_should_close(handler);
@@ -358,6 +362,20 @@ impl TestWindow {
         self.0.lock().resize_callback = Some(callback);
     }
 
+    fn notify_resize_later(&self) {
+        let Some(platform) = self.0.lock().platform.upgrade() else {
+            return;
+        };
+        let window = self.clone();
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let size = window.0.lock().bounds.size;
+                window.simulate_resize(size);
+            })
+            .detach();
+    }
+
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
@@ -462,6 +480,12 @@ impl TestWindow {
         self.0.lock().next_draw_outcome = Some(outcome);
     }
 
+    /// Makes every scene that isn't required to be presented count as already on screen.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn keep_unchanged_frames(&self, keep: bool) {
+        self.0.lock().keep_unchanged_frames = keep;
+    }
+
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
     #[cfg(any(test, feature = "test-support"))]
     pub fn draw_count(&self) -> usize {
@@ -555,11 +579,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        if self.is_maximized() {
+            WindowBounds::Maximized(self.bounds())
+        } else {
+            WindowBounds::Windowed(self.bounds())
+        }
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        self.0.lock().is_maximized
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -567,8 +595,8 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut lock = self.0.lock();
-        lock.bounds.size = size;
+        let origin = self.bounds().origin;
+        self.set_bounds(Bounds::new(origin, size), None);
     }
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
@@ -824,25 +852,19 @@ impl PlatformWindow for TestWindow {
     }
 
     fn zoom(&self) {
-        unimplemented!()
+        {
+            let mut lock = self.0.lock();
+            lock.is_maximized = !lock.is_maximized;
+        }
+        self.notify_resize_later();
     }
 
     fn toggle_fullscreen(&self) {
-        let platform = {
+        {
             let mut lock = self.0.lock();
             lock.is_fullscreen = !lock.is_fullscreen;
-            lock.platform.upgrade()
-        };
-        if let Some(platform) = platform {
-            let window = self.clone();
-            platform
-                .foreground_executor()
-                .spawn(async move {
-                    let size = window.0.lock().bounds.size;
-                    window.simulate_resize(size);
-                })
-                .detach();
         }
+        self.notify_resize_later();
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -958,6 +980,13 @@ impl PlatformWindow for TestWindow {
         self.0.lock().appearance_change_callback = Some(callback);
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> DrawOutcome {
+        if self.0.lock().keep_unchanged_frames {
+            return DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &Scene) -> DrawOutcome {
         let scale_factor = self.scale_factor();
         let mut state = self.0.lock();
@@ -1045,5 +1074,61 @@ impl PlatformWindow for TestWindow {
         fn set_exclusive_edge(&self, _edge: crate::layer_shell::Anchor) {}
 
         fn set_client_corner_radii(&self, _radii: crate::Corners<Pixels>) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AppContext as _, Bounds, EmptyView, TestAppContext, WindowBounds, WindowOptions, point, px,
+        size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    async fn maximized_window_opens_and_restores(cx: &mut TestAppContext) {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(400.), px(300.)));
+        let window = cx
+            .update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Maximized(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| EmptyView),
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let notifications = Rc::new(Cell::new(0));
+        window
+            .update(cx, {
+                let notifications = notifications.clone();
+                |_, window, cx| {
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        notifications.set(notifications.get() + 1)
+                    })
+                    .detach();
+                }
+            })
+            .unwrap();
+        let state = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| {
+                    (window.is_maximized(), window.window_bounds())
+                })
+                .unwrap()
+        };
+        assert_eq!(state(cx), (true, WindowBounds::Maximized(bounds)));
+
+        window
+            .update(cx, |_, window, _| window.zoom_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(state(cx), (false, WindowBounds::Windowed(bounds)));
+        assert_eq!(notifications.get(), 1);
     }
 }

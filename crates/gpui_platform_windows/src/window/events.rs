@@ -16,7 +16,7 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-use crate::display::WindowsDisplay;
+use crate::display::{WindowsDisplay, get_monitor_info};
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
 use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
@@ -1029,7 +1029,17 @@ impl WindowsWindowInner {
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
-        if is_maximized {
+        if self.state.is_fullscreen() {
+            // The suggested rect would scale the window past the monitor it has to cover.
+            // SAFETY: This is the live HWND receiving WM_DPICHANGED.
+            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
+            get_monitor_info(monitor)
+                .and_then(|info| {
+                    self.state
+                        .place_rect(info.monitorInfo.rcMonitor, SWP_FRAMECHANGED)
+                })
+                .log_err();
+        } else if is_maximized {
             // SAFETY: This is the live HWND receiving WM_DPICHANGED.
             let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
             self.state.place_maximized(monitor).log_err();

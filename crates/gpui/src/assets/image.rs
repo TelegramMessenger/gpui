@@ -262,6 +262,43 @@ mod image_tests {
     }
 
     #[test]
+    fn test_gif_with_unreadable_block_keeps_earlier_frames() {
+        let mut bytes = gif_with_canvas(1, 1);
+        // A stray byte where the trailer belongs. The decoder rejects it on every call.
+        let trailer = bytes.len() - 1;
+        bytes.insert(trailer, 0);
+
+        // Decode on another thread, so that a decoder stuck in a loop fails the test.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(decode(&bytes, 0, 4)));
+        let image = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("decoding should finish")
+            .expect("the frame before the stray byte should decode");
+
+        assert_eq!(image.frame_count(), 1);
+    }
+
+    #[test]
+    fn test_gif_skips_short_frames_between_readable_ones() {
+        // A 1x1 frame whose compressed data ends before its pixel.
+        const SHORT_FRAME: &[u8] = &[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x01, 0x2C, 0x00];
+        let gif = gif_with_canvas(1, 1);
+        // The header and color table take 19 bytes, and the trailer takes the last one.
+        let (header, rest) = gif.split_at(19);
+        let (frame, trailer) = rest.split_at(rest.len() - 1);
+        let mut bytes = header.to_vec();
+        for _ in 0..100 {
+            bytes.extend_from_slice(SHORT_FRAME);
+            bytes.extend_from_slice(frame);
+        }
+        bytes.extend_from_slice(trailer);
+
+        let image = decode(&bytes, 0, 4).expect("readable frames should decode");
+        assert_eq!(image.frame_count(), 100);
+    }
+
+    #[test]
     fn test_oversized_header_is_rejected_before_decoding() {
         // The PNM has no pixel data and the GIF has one 1x1 frame, so only the check of the
         // header against the real limits can produce this error.

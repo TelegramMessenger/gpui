@@ -210,6 +210,9 @@ fn decode_static_image(
     Ok(RenderImage::from_frames([frame]))
 }
 
+/// The GIF decoder can get stuck and return the same error forever.
+const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
+
 fn decode_animated_frames<'a>(
     decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
     format_name: &str,
@@ -217,10 +220,12 @@ fn decode_animated_frames<'a>(
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_frame_bytes)?;
     let mut frames = SmallVec::new();
+    let mut consecutive_errors = 0;
 
     for frame in decoder.into_frames() {
         match frame {
             Ok(frame) => {
+                consecutive_errors = 0;
                 let delay = frame.delay().into();
                 frames.push(ImageFrame::from_rgba(frame.into_buffer(), delay)?);
             }
@@ -230,6 +235,10 @@ fn decode_animated_frames<'a>(
             }
             Err(err) => {
                 log::debug!("Skipping {format_name} frame due to decode error: {err}");
+                consecutive_errors += 1;
+                if consecutive_errors == MAX_CONSECUTIVE_FRAME_ERRORS {
+                    break;
+                }
             }
         }
     }

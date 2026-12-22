@@ -3,14 +3,15 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource, FileDropEvent,
-    FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId,
-    IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
-    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
-    Styled, TooltipId, Visibility, Window, WindowControlArea, element::ElementBox,
-    geometry::PrecisePixels, point, size, window::ElementMouseListener,
+    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
+    InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
+    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
+    SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility, Window,
+    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2149,6 +2150,16 @@ impl Interactivity {
             |mut element_state, window| {
                 let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
 
+                if style.display == Display::None
+                    && window.a11y.is_active()
+                    && let Some(global_id) = global_id
+                {
+                    window
+                        .a11y
+                        .nodes
+                        .hide_if_current(global_id.accesskit_node_id());
+                }
+
                 if let Some(element_state) = element_state.as_mut() {
                     // Identified elements are inactive until a press, even before
                     // paint installs the handlers that allocate clicked_state.
@@ -2252,6 +2263,7 @@ impl Interactivity {
                 drag.drag_listener.is_some()
                     || !drag.drop_listeners.is_empty()
                     || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
             })
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
@@ -2274,8 +2286,8 @@ impl Interactivity {
         style: &Style,
         window: &mut Window,
     ) -> Point<Pixels> {
-        fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
-            let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
+        fn scroll_extent(content: Pixels, insets: Pixels, viewport: Pixels) -> PrecisePixels {
+            let extent = PrecisePixels::from(content) + PrecisePixels::from(insets)
                 - PrecisePixels::from(viewport);
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
@@ -2299,8 +2311,8 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let padding = window.element_padding();
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+            let insets = window.element_padding() + window.element_border();
+            let insets = size(insets.left + insets.right, insets.top + insets.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -2308,9 +2320,9 @@ impl Interactivity {
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
             let scroll_max = point(
-                scroll_extent(content_size.width, padding_size.width, bounds.size.width),
+                scroll_extent(content_size.width, insets.width, bounds.size.width),
                 self.uniform_scroll_max_y.unwrap_or_else(|| {
-                    scroll_extent(content_size.height, padding_size.height, bounds.size.height)
+                    scroll_extent(content_size.height, insets.height, bounds.size.height)
                 }),
             );
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
@@ -2617,12 +2629,13 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
-        if self.hover_style.is_some()
-            && let Some(hover_state) = element_state
+        if self.hover_style.is_some() {
+            let hover_state = element_state
                 .as_ref()
-                .and_then(|state| state.hover_state.clone())
-        {
+                .and_then(|state| state.hover_state.clone());
             let hitbox_id = hitbox.id;
+            // Without an element id there is no state, so compare with what this frame painted.
+            let painted_hovered = hitbox_id.is_hovered(window);
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2630,8 +2643,11 @@ impl Interactivity {
                     return;
                 }
                 let hovered = hitbox_id.is_hovered(window);
-                if hovered != hover_state.borrow().element {
-                    hover_state.borrow_mut().element = hovered;
+                let was_hovered = match &hover_state {
+                    Some(state) => mem::replace(&mut state.borrow_mut().element, hovered),
+                    None => painted_hovered,
+                };
+                if hovered != was_hovered {
                     cx.notify(current_view);
                 }
             });
@@ -2685,22 +2701,26 @@ impl Interactivity {
                         return;
                     };
                     let drag_state_type = value.as_ref().type_id();
-                    for (drop_state_type, listener) in &drop_listeners {
-                        if *drop_state_type != drag_state_type {
-                            continue;
-                        }
-                        cx.dispatch_drag_drop(|value, cx| {
-                            if let Some(predicate) = &can_drop_predicate
-                                && !predicate(value, window, cx)
-                            {
-                                return;
-                            }
-                            listener(value, window, cx);
-                            window.refresh();
-                            cx.stop_propagation();
-                        })
-                        .expect("checked for an active drag of this type above");
+                    let mut listeners = drop_listeners
+                        .iter()
+                        .filter(|(drop_state_type, _)| *drop_state_type == drag_state_type)
+                        .peekable();
+                    if listeners.peek().is_none() {
+                        return;
                     }
+                    cx.dispatch_drag_drop(|value, cx| {
+                        if let Some(predicate) = &can_drop_predicate
+                            && !predicate(value, window, cx)
+                        {
+                            return;
+                        }
+                        for (_, listener) in listeners {
+                            listener(value, window, cx);
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .expect("checked for an active drag of this type above");
                 }
             });
         }
@@ -2751,7 +2771,7 @@ impl Interactivity {
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - origin;
+                            let cursor_offset = mouse_down.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
@@ -2861,6 +2881,12 @@ impl Interactivity {
                         // propagation.
                         DispatchPhase::Capture => {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
+                                mouse_down.button == MouseButton::Left
+                                    && event.button != MouseButton::Left
+                            }) {
+                                return;
+                            }
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
                                 window.refresh();
@@ -4011,9 +4037,9 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, Div, GestureTuning, InputEvent, IntoElement,
-        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        AnyWindowHandle, AppContext as _, Context, Div, ExternalPaths, GestureTuning, InputEvent,
+        IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent,
+        TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -4156,6 +4182,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn releasing_another_button_keeps_the_click_pending(cx: &mut TestAppContext) {
+        struct Button(Rc<Cell<usize>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        for position in [inside, outside] {
+            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            assert_eq!(clicks.get(), 0);
+        }
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui::test]
     fn mouse_listeners_survive_arena_clear_in_dispatch_order(cx: &mut TestAppContext) {
         struct View(Rc<RefCell<Vec<&'static str>>>);
 
@@ -4198,6 +4252,43 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn every_drop_listener_of_the_dragged_type_receives_the_drop(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<(&'static str, u32)>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let drops = self.0.clone();
+                    move |value: &u32, _: &mut Window, _: &mut App| {
+                        drops.borrow_mut().push((name, *value))
+                    }
+                };
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                    .on_drop(record("first"))
+                    .on_drop(record("second"))
+            }
+        }
+
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let drops = drops.clone();
+            |_, _| View(drops)
+        });
+        let target = point(px(30.), px(30.));
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(*drops.borrow(), [("first", 7), ("second", 7)]);
     }
 
     struct GroupHoverTestView {
@@ -4297,6 +4388,52 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn hover_style_follows_the_pointer_without_an_element_id(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<bool>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.0.clone();
+                div().size_full().child(
+                    div()
+                        .ml(px(20.))
+                        .mt(px(20.))
+                        .size(px(10.))
+                        .hover(|style| style.text_color(crate::red()))
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                painted_red.set(window.text_style().color == crate::red())
+                            },
+                        )),
+                )
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let painted_red = painted_red.clone();
+            move |_, _| View(painted_red)
+        });
+        let window = AnyWindowHandle::from(window);
+        let move_mouse = |cx: &mut TestAppContext, position| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_mouse_move(position, cx)
+            })
+            .unwrap();
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(!painted_red.get());
+
+        move_mouse(cx, point(px(25.), px(25.)));
+        assert!(painted_red.get(), "not redrawn when the pointer entered");
+
+        move_mouse(cx, point(px(5.), px(5.)));
+        assert!(!painted_red.get(), "not redrawn when the pointer left");
     }
 
     struct HoverListenerLayoutTestView {
@@ -5621,6 +5758,53 @@ mod tests {
         assert_eq!(list_node.size_of_set(), Some(3));
     }
 
+    #[gpui::test]
+    fn test_a11y_hides_the_nodes_of_hidden_elements(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |label: &'static str| {
+                    div()
+                        .id(label)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                        .size(px(20.))
+                };
+
+                div()
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .aria_label("toolbar")
+                    .child(button("shown"))
+                    .child(button("invisible").invisible())
+                    .child(button("hidden").hidden())
+                    // Has no node, so hiding it must not hide its parent's node.
+                    .child(div().id("no-role").hidden())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            for (label, hidden) in [
+                ("toolbar", false),
+                ("shown", false),
+                ("invisible", false),
+                ("hidden", true),
+            ] {
+                let (_, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                assert_eq!(node.is_hidden(), hidden, "{label:?}");
+            }
+        });
+    }
+
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
     /// Enter/Space -> synthesized click press/release pairing.
     struct KeyboardActivationTest {
@@ -6067,6 +6251,60 @@ mod tests {
         assert_eq!(handle.max_offset().y, px(0.));
     }
 
+    #[gpui::test]
+    fn scroll_extent_includes_border_widths(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        column.draw(cx, &[px(200.)]);
+        assert_eq!(column.handle.max_offset().y, px(120.));
+        column.draw(cx, &[]);
+        assert_eq!(column.handle.max_offset().y, px(0.));
+        let padded = ScrollColumn {
+            height: px(100.),
+            padding: px(10.),
+            ..Default::default()
+        };
+        padded.draw(cx, &[]);
+        assert_eq!(padded.handle.max_offset().y, px(0.));
+
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().w(px(200.)).h(px(200.))).collect()
+            })
+            .with_horizontal_sizing_behavior(crate::ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&list)
+            .size_full()
+            .border(px(10.));
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(
+            list.0.borrow().base_handle.max_offset(),
+            point(px(120.), px(120.))
+        );
+    }
+
+    #[gpui::test]
+    fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().h(px(20.))).collect()
+            })
+            .track_scroll(&list)
+            .size_full()
+            .border_1();
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(list.0.borrow().base_handle.max_offset().x, px(0.));
+    }
+
     struct ScrollStrip {
         handle: ScrollHandle,
         item_count: usize,
@@ -6474,6 +6712,64 @@ mod tests {
         assert_eq!(element_width.get(), px(10.));
     }
 
+    #[gpui::test]
+    fn drag_offset_is_measured_from_the_mouse_down_position(cx: &mut TestAppContext) {
+        struct Preview(Rc<Cell<Point<Pixels>>>);
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let origin = self.0.clone();
+                canvas(
+                    move |bounds, _, _| origin.set(bounds.origin),
+                    |_, _, _, _| {},
+                )
+                .size(px(10.))
+            }
+        }
+
+        struct View {
+            offset: Rc<Cell<Point<Pixels>>>,
+            preview_origin: Rc<Cell<Point<Pixels>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let offset = self.offset.clone();
+                let preview_origin = self.preview_origin.clone();
+                div().size_full().child(
+                    div()
+                        .id("item")
+                        .ml(px(20.))
+                        .mt(px(20.))
+                        .size(px(100.))
+                        .on_drag((), move |_, position, _, cx| {
+                            offset.set(position);
+                            cx.new(|_| Preview(preview_origin.clone()))
+                        }),
+                )
+            }
+        }
+
+        let offset = Rc::new(Cell::new(Point::default()));
+        let preview_origin = Rc::new(Cell::new(Point::default()));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            offset: offset.clone(),
+            preview_origin: preview_origin.clone(),
+        });
+        cx.simulate_mouse_down(
+            point(px(30.), px(40.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(px(60.), px(80.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert_eq!(offset.get(), point(px(10.), px(20.)));
+        assert_eq!(preview_origin.get(), point(px(50.), px(60.)));
+    }
+
     struct ContentSizedGrid;
 
     impl Render for ContentSizedGrid {
@@ -6511,5 +6807,40 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn group_drag_over_alone_styles_the_element(cx: &mut TestAppContext) {
+        struct DropOverlay(Rc<Cell<usize>>);
+
+        impl Render for DropOverlay {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paints = self.0.clone();
+                div().group("dropzone").size(px(100.)).child(
+                    div()
+                        .invisible()
+                        .size_full()
+                        .group_drag_over::<ExternalPaths>("dropzone", |style| style.visible())
+                        .child(
+                            canvas(|_, _, _| {}, move |_, _, _, _| paints.set(paints.get() + 1))
+                                .size_full(),
+                        ),
+                )
+            }
+        }
+
+        let paints = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let paints = paints.clone();
+            |_, _| DropOverlay(paints)
+        });
+        cx.run_until_parked();
+        assert_eq!(paints.get(), 0);
+
+        cx.simulate_event(FileDropEvent::Entered {
+            position: point(px(50.), px(50.)),
+            paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
+        });
+        assert!(paints.get() > 0);
     }
 }

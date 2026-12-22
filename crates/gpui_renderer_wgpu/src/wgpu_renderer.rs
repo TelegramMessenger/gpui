@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PathCurve, PathPaint, PathTile,
-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedFrame, PaintedPath, PathCurve, PathPaint,
+    PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
@@ -384,6 +384,8 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    /// What the surface shows, unless it has to be drawn again.
+    shown: Option<PaintedFrame>,
 }
 
 /// The format of a surface's textures, and the format GPUI draws into them with.
@@ -690,6 +692,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            shown: None,
         })
     }
 }
@@ -1266,6 +1269,7 @@ impl WgpuRenderer {
                 width, height, self.max_texture_size, clamped_width, clamped_height
             );
         }
+        self.shown = None;
         self.surface_config.width = clamped_width.max(1);
         self.surface_config.height = clamped_height.max(1);
 
@@ -1275,6 +1279,7 @@ impl WgpuRenderer {
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
+        self.shown = None;
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
@@ -1290,6 +1295,7 @@ impl WgpuRenderer {
         if new_alpha_mode == self.surface_config.alpha_mode {
             return;
         }
+        self.shown = None;
         self.surface_config.alpha_mode = new_alpha_mode;
         let format = SurfaceFormats::of(&self.surface_config).view;
 
@@ -1335,7 +1341,22 @@ impl WgpuRenderer {
         self.max_texture_size
     }
 
+    /// Whether the surface already shows `scene`, so that drawing it would change nothing.
+    pub fn shows(&self, scene: &Scene) -> bool {
+        matches!(self.state, RendererState::Ready { .. })
+            && !self.needs_redraw
+            && self.last_surface_error.is_none()
+            && self.device_errors.current_generation() == self.observed_error_generation
+            && !self.device_lost()
+            && !self.atlas.changed_since_frame()
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.matches(scene))
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1420,6 +1441,9 @@ impl WgpuRenderer {
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
+        }
+        if shown.record(scene) {
+            self.shown = Some(shown);
         }
         true
     }
@@ -2644,6 +2668,7 @@ impl WgpuRenderer {
     /// (e.g. Android `TerminateWindow`) but you intend to re-create the
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
+        self.shown = None;
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { mut core, surface } => {
                 drop(surface);
@@ -2685,6 +2710,7 @@ impl WgpuRenderer {
         };
         let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
 
+        self.shown = None;
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
@@ -3460,6 +3486,7 @@ mod tests {
         Quad {
             order: 0,
             border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
             bounds,
             content_mask: ContentMask { bounds },
             background: color.into(),
@@ -3602,6 +3629,7 @@ mod tests {
                 let mut scene = Scene::default();
                 scene.insert_primitive(PolychromeSprite {
                     order: 0,
+                    corner_curve: Default::default(),
                     pad: 0,
                     tile,
                     grayscale: false.into(),
@@ -3694,6 +3722,7 @@ mod tests {
             },
         };
         Quad {
+            corner_curve: Default::default(),
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
@@ -4062,6 +4091,7 @@ mod tests {
         let quad = Quad {
             order: 41,
             border_style: BorderStyle::Dashed,
+            corner_curve: gpui::CornerCurve::Continuous,
             bounds: Bounds {
                 origin: Point {
                     x: 1.0.into(),
@@ -4132,7 +4162,7 @@ mod tests {
             words,
             &[
                 41,
-                1,
+                BorderStyle::Dashed as u32 | (gpui::CornerCurve::Continuous as u32) << 16,
                 1.0_f32.to_bits(),
                 2.0_f32.to_bits(),
                 3.0_f32.to_bits(),
@@ -4296,6 +4326,79 @@ mod tests {
         assert_eq!(partial, full);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn continuous_corners_match_core_animation() {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        // The top row of a white box of 120 by 120 pixels whose corners have a radius of 20, as
+        // Core Animation draws it.
+        const TOP_ROW: [u8; 30] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 62, 96, 127, 153, 172, 189, 201, 212,
+            219, 226, 231, 237, 242, 247, 251,
+        ];
+        let bounds = gpui::Bounds {
+            origin: Default::default(),
+            size: gpui::size(gpui::ScaledPixels(120.), gpui::ScaledPixels(120.)),
+        };
+        let content_mask = gpui::ContentMask { bounds };
+        let quad = gpui::Quad {
+            bounds,
+            content_mask,
+            corner_radii: gpui::Corners::all(gpui::ScaledPixels(20.)),
+            corner_curve: gpui::CornerCurve::Continuous,
+            ..Default::default()
+        };
+        let fill = gpui::Quad {
+            background: gpui::white().into(),
+            ..quad
+        };
+        let border = gpui::Quad {
+            border_color: gpui::white(),
+            border_widths: gpui::Edges::all(gpui::ScaledPixels(2.)),
+            ..quad
+        };
+        let shadow = gpui::Shadow {
+            order: 0,
+            blur_radius: Default::default(),
+            bounds,
+            corner_radii: Default::default(),
+            content_mask,
+            color: gpui::white(),
+            shape_bounds: bounds,
+            shape_corner_radii: quad.corner_radii,
+            inset: Default::default(),
+            corner_curve: quad.corner_curve,
+            pad: 0,
+        };
+
+        let viewport = gpui::size(DevicePixels(120), DevicePixels(120));
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        for primitive in [
+            gpui::Primitive::from(fill),
+            gpui::Primitive::from(border),
+            gpui::Primitive::from(shadow),
+        ] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask,
+                background: gpui::black().into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(primitive);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport).unwrap();
+            for (column, &expected) in TOP_ROW.iter().enumerate() {
+                let [actual, ..] = image.pixels()[column];
+                assert!(
+                    actual.abs_diff(expected) <= 8,
+                    "column {column} was {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn wgpu_visible_runs_split_and_respect_content_mask() {
         let mk_quad = |x: f32, y: f32, w: f32, h: f32, mask_x: f32| gpui::Quad {
@@ -4387,6 +4490,7 @@ mod tests {
                         shape_corner_radii: Default::default(),
                         inset: Default::default(),
                         order: Default::default(),
+                        corner_curve: Default::default(),
                         pad: 0,
                     });
                 }
@@ -4485,6 +4589,7 @@ mod tests {
                 corner_radii: Corners::default(),
                 shape_corner_radii: Corners::default(),
                 inset: Default::default(),
+                corner_curve: Default::default(),
                 pad: 0,
             });
         }

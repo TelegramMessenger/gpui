@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WrappedLine, px};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -376,6 +376,45 @@ impl LineWrapper {
         }
     }
 
+    /// Truncates each hard line of `text` that is wider than `truncate_width` on its own.
+    /// `lines` are the shaped hard lines of `text`.
+    pub(crate) fn truncate_hard_lines<'a>(
+        &mut self,
+        text: &str,
+        lines: &[WrappedLine],
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        let mut result = String::from(text);
+        let mut runs = Cow::Borrowed(runs);
+        let mut line_end = text.len();
+        // Go backwards so that the offsets of the earlier lines stay valid.
+        for line in lines.iter().rev() {
+            let line_start = line_end - line.text.len();
+            if line.width() > truncate_width
+                && let Some(removed) = self.truncation_range(
+                    &line.text,
+                    truncate_width,
+                    truncation_affix,
+                    truncate_from,
+                )
+            {
+                let removed = line_start + removed.start..line_start + removed.end;
+                result.replace_range(removed.clone(), truncation_affix);
+                runs = Cow::Owned(truncate_runs(
+                    &runs,
+                    removed,
+                    truncation_affix,
+                    truncate_from,
+                ));
+            }
+            line_end = line_start.saturating_sub(1);
+        }
+        (result.into(), runs)
+    }
+
     /// Truncate text to fit within a given number of wrapped lines.
     ///
     /// Unlike `truncate_line` which treats the text as a flat width budget
@@ -399,12 +438,12 @@ impl LineWrapper {
         }
         match truncate_from {
             TruncateFrom::Start => {
-                return self.truncate_line(
+                return self.truncate_wrapped_line_start(
                     text,
-                    wrap_width * max_lines,
+                    wrap_width,
+                    max_lines,
                     truncation_affix,
                     runs,
-                    truncate_from,
                 );
             }
             TruncateFrom::End => {}
@@ -532,6 +571,67 @@ impl LineWrapper {
             .chars()
             .map(|character| self.width_for_char(character))
             .sum()
+    }
+
+    /// Keeps the longest end of `text` that wraps into `max_lines` rows after the affix.
+    fn truncate_wrapped_line_start<'a>(
+        &mut self,
+        text: SharedString,
+        wrap_width: Pixels,
+        max_lines: usize,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        // The combined width of the rows and the number of hard lines bound what can
+        // be kept. Word wrapping can leave less room than that.
+        let flat_cut = self
+            .truncation_range(
+                &text,
+                wrap_width * max_lines,
+                truncation_affix,
+                TruncateFrom::Start,
+            )
+            .map_or(0, |removed| removed.end);
+        let hard_cut = text
+            .rmatch_indices('\n')
+            .nth(max_lines - 1)
+            .map_or(0, |(ix, _)| ix + 1);
+        let min_cut = flat_cut.max(hard_cut);
+        if min_cut == 0 && self.wraps_within(&text, wrap_width, max_lines) {
+            return (text, Cow::Borrowed(runs));
+        }
+
+        let cut = text
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| ix + grapheme.len())
+            .find(|&end| {
+                end >= min_cut
+                    && self.wraps_within(
+                        &format!("{truncation_affix}{}", &text[end..]),
+                        wrap_width,
+                        max_lines,
+                    )
+            })
+            .unwrap_or(text.len());
+        let result = SharedString::from(format!("{truncation_affix}{}", &text[cut..]));
+        let runs = truncate_runs(runs, 0..cut, truncation_affix, TruncateFrom::Start);
+        (result, Cow::Owned(runs))
+    }
+
+    fn wraps_within(&mut self, text: &str, wrap_width: Pixels, max_lines: usize) -> bool {
+        let mut rows = 0;
+        text.split('\n').all(|line| {
+            let soft_breaks = self
+                .wrap_line(
+                    &[LineFragment::text(line)],
+                    wrap_width,
+                    IndentAdjustment::NoIndent,
+                )
+                .take(max_lines)
+                .count();
+            rows += 1 + soft_breaks;
+            rows <= max_lines
+        })
     }
 
     /// Replace the hidden suffix at a hard break with an affix. Only the last

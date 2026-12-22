@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     hash::{Hash, Hasher},
     iter, mem,
     ops::Range,
@@ -11,7 +12,7 @@ use crate::{
     PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
-use gpui_util::{canonical_float_bits, collections::FxHashSet};
+use gpui_util::canonical_float_bits;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -886,7 +887,7 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = FxHashSet::default();
+    let mut active_styles = BTreeSet::new();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
@@ -1386,6 +1387,24 @@ mod tests {
                         ..Default::default()
                     }
                 )
+            ]
+        );
+    }
+
+    #[test]
+    fn test_combine_highlights_applies_overlaps_in_argument_order() {
+        let highlights = combine_highlights(
+            [(0..1, red().into()), (2..8, red().into())],
+            [(10..11, red().into()), (2..8, blue().into())],
+        )
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            highlights,
+            [
+                (0..1, red().into()),
+                (2..8, blue().into()),
+                (10..11, red().into()),
             ]
         );
     }

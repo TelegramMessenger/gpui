@@ -810,7 +810,10 @@ impl AppleTextSystemState {
 
         let text_is_ascii = text.is_ascii();
         {
-            string.replace_str(&utf16_cf_string_with_ascii(text, text_is_ascii), CFRange::init(0, 0));
+            string.replace_str(
+                &utf16_cf_string_with_ascii(text, text_is_ascii),
+                CFRange::init(0, 0),
+            );
             let mut text = text;
             let mut utf16_start = 0;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
@@ -969,11 +972,7 @@ impl AppleTextSystemState {
                 let utf8_ix = if text_is_ascii {
                     glyph_utf16_ix
                 } else {
-                    if ix_converter.utf16_ix > glyph_utf16_ix {
-                        // We cannot reuse current index converter, as it can only seek forward. Restart the search.
-                        ix_converter = StringIndexConverter::new(text);
-                    }
-                    ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                    ix_converter.seek_utf16_ix(glyph_utf16_ix);
                     ix_converter.utf8_ix
                 };
                 if is_last_resort || glyph_id == 0 {
@@ -1067,15 +1066,26 @@ impl<'a> StringIndexConverter<'a> {
         }
     }
 
-    fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
-        for (ix, c) in self.text[self.utf8_ix..].char_indices() {
-            if self.utf16_ix >= utf16_target {
-                self.utf8_ix += ix;
-                return;
+    fn seek_utf16_ix(&mut self, utf16_target: usize) {
+        if self.utf16_ix < utf16_target {
+            for c in self.text[self.utf8_ix..].chars() {
+                self.utf8_ix += c.len_utf8();
+                self.utf16_ix += c.len_utf16();
+                if self.utf16_ix >= utf16_target {
+                    break;
+                }
             }
-            self.utf16_ix += c.len_utf16();
+        } else if self.utf16_ix > utf16_target {
+            // Right-to-left runs visit clusters in descending text order.
+            for (ix, c) in self.text[..self.utf8_ix].char_indices().rev() {
+                let previous = self.utf16_ix - c.len_utf16();
+                if previous < utf16_target {
+                    break;
+                }
+                self.utf8_ix = ix;
+                self.utf16_ix = previous;
+            }
         }
-        self.utf8_ix = self.text.len();
     }
 }
 

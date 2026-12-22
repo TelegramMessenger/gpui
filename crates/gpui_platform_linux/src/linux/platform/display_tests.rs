@@ -14,6 +14,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 mod compose;
+#[cfg(feature = "x11")]
+mod file_drop;
 
 #[test]
 #[ignore = "requires a private display and input devices"]
@@ -72,11 +74,21 @@ async fn exercise_display(cx: &mut AsyncApp) {
         }
     }
     if compositor == "X11" {
+        // TARGETS lists both names whenever it lists UTF8_STRING.
+        for target in ["text/plain;charset=utf-8", "text/plain;charset=UTF-8"] {
+            assert_eq!(paste(compositor, target).await, TEXT.as_bytes());
+        }
+        #[cfg(feature = "x11")]
+        check_oversized_paste(cx).await;
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_held_key(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
+        #[cfg(feature = "x11")]
+        file_drop::check(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())
@@ -123,6 +135,43 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
         .unwrap();
 }
 
+#[cfg(feature = "x11")]
+async fn check_held_key(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+
+    let id = x11_window(handle, cx);
+    let xdotool = async |args: &[&str]| {
+        let status = Command::new("xdotool").args(args).status().await.unwrap();
+        assert!(status.success());
+    };
+    xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    // The server repeats a key that stays down.
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), true)));
+
+    // Release it while nothing has the focus, so the window misses the release.
+    let (connection, _) = x11rb::connect(None).unwrap();
+    connection
+        .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    xdotool(&["keyup", "F8"]).await;
+
+    press_keys(handle, &["F8"], cx).await;
+    let mut event = events.next().await;
+    // Skip the repeats sent before the focus moved.
+    while event == Some(Event::Down("f8".into(), true)) {
+        event = events.next().await;
+    }
+    assert_eq!(event, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+}
+
 const TEXT: &str = "GPUI\n世界 🦀";
 const PNG: &[u8] = include_bytes!("../../../../gpui/examples/image/app-icon.png");
 
@@ -146,6 +195,26 @@ async fn paste(compositor: &str, target: &str) -> Vec<u8> {
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
+}
+
+#[cfg(feature = "x11")]
+async fn check_oversized_paste(cx: &mut AsyncApp) {
+    use x11rb::connection::RequestConnection as _;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    // Too long to be sent to another client in one request.
+    let oversized = "a".repeat(connection.maximum_request_bytes());
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(oversized)));
+    let output = Command::new("xclip")
+        .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
+    assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
 }
 
 #[derive(Debug, PartialEq)]
@@ -302,6 +371,8 @@ async fn check_pointer(
         ])
         .args(["mouseup", "1"])
         .args(["click", "4", "click", "5", "click", "6", "click", "7"])
+        .args(["keydown", "shift", "click", "4", "click", "6", "click", "7"])
+        .args(["keyup", "shift"])
         .status()
         .await
         .unwrap();
@@ -318,6 +389,10 @@ async fn check_pointer(
     for delta in [
         point(0., lines),
         point(0., -lines),
+        point(lines, 0.),
+        point(-lines, 0.),
+        // With Shift held.
+        point(lines, 0.),
         point(lines, 0.),
         point(-lines, 0.),
     ] {

@@ -201,6 +201,16 @@ fn test_dedicated_executor_spawn() {
 }
 
 #[test]
+fn test_dropping_dedicated_executor_cancels_queued_tasks() {
+    TestScheduler::once(async |scheduler| {
+        let dedicated = DedicatedExecutor::new(&scheduler.background());
+        let task = dedicated.spawn(async move { 42 });
+        drop(dedicated);
+        assert_eq!(task.fallible().await, None);
+    });
+}
+
+#[test]
 fn test_scheduler_drops_with_stalled_detached_foreground_task() {
     let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
     let weak_scheduler = Arc::downgrade(&scheduler);

@@ -653,7 +653,7 @@ pub trait Styled: Sized {
     ///
     /// This value cascades to its child elements.
     fn text_decoration_none(mut self) -> Self {
-        self.text_style().underline = None;
+        self.text_style().underline = Some(UnderlineStyle::default());
         self
     }
 
@@ -927,5 +927,54 @@ pub trait Styled: Sized {
     fn debug_below(mut self) -> Self {
         self.style().debug_below = Some(true);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div,
+        point, prelude::*, px, size,
+    };
+
+    struct Link;
+
+    impl Render for Link {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("link")
+                .size(px(100.))
+                .underline()
+                .hover(|style| style.text_decoration_none())
+                .child("link")
+        }
+    }
+
+    fn underline_count(cx: &mut VisualTestContext) -> usize {
+        cx.update(|window, _| window.rendered_frame.scene.underlines.len())
+    }
+
+    #[gpui::test]
+    fn text_decoration_none_removes_the_underline_on_hover(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Link);
+        assert_eq!(underline_count(cx), 1);
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+
+        assert_eq!(underline_count(cx), 0);
+    }
+
+    #[gpui::test]
+    fn text_decoration_none_removes_an_inherited_underline(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .underline()
+                .child(div().child("underlined"))
+                .child(div().text_decoration_none().child("plain"))
+        });
+
+        assert_eq!(underline_count(cx), 1);
     }
 }

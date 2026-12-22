@@ -4,9 +4,9 @@ use crate::elements::interactivity::tooltip::{
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
     Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine,
-    WrappedLineLayout, taffy::LeafMeasurement,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
+    WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -481,24 +481,37 @@ impl StyledText {
     }
 
     fn apply_font_family_overrides(
-        runs: &mut [TextRun],
+        runs: &mut Vec<TextRun>,
         overrides: &[(Range<usize>, SharedString)],
     ) {
-        let mut byte_offset = 0;
-        let mut override_idx = 0;
-        for run in runs.iter_mut() {
-            let run_end = byte_offset + run.len;
-            while override_idx < overrides.len() && overrides[override_idx].0.end <= byte_offset {
-                override_idx += 1;
-            }
-            if override_idx < overrides.len() {
-                let (ref range, ref family) = overrides[override_idx];
-                if byte_offset >= range.start && run_end <= range.end {
-                    run.font.family = family.clone();
+        let mut overrides = overrides.iter().peekable();
+        let mut split_runs = Vec::with_capacity(runs.len());
+        let mut offset = 0;
+        for run in runs.drain(..) {
+            let run_end = offset + run.len;
+            loop {
+                let (piece_end, family) = match overrides.peek() {
+                    Some((range, _)) if range.end <= offset => {
+                        overrides.next();
+                        continue;
+                    }
+                    Some((range, family)) if range.start <= offset => (range.end, Some(family)),
+                    Some((range, _)) => (range.start, None),
+                    None => (run_end, None),
+                };
+                let mut piece = run.clone();
+                piece.len = piece_end.min(run_end) - offset;
+                if let Some(family) = family {
+                    piece.font.family = family.clone();
+                }
+                offset += piece.len;
+                split_runs.push(piece);
+                if offset == run_end {
+                    break;
                 }
             }
-            byte_offset = run_end;
         }
+        *runs = split_runs;
     }
 
     /// Set the text runs for this piece of text.
@@ -743,6 +756,29 @@ impl TextMeasure {
                 runs,
             );
             (text, Cow::Owned(runs))
+        } else if truncate_width.is_some()
+            && let Some(max_lines) = text_style.line_clamp
+            && let Some(wrap_width) = wrap_width
+            && let Some(lines) = window
+                .text_system()
+                .shape_text(
+                    text.clone(),
+                    font_size,
+                    &runs,
+                    Some(wrap_width),
+                    Some(match truncate_from {
+                        TruncateFrom::Start | TruncateFrom::End => max_lines,
+                        // Middle truncation leaves a single row.
+                        TruncateFrom::Middle => 1,
+                    }),
+                )
+                .log_err()
+            && lines.len() == text.split('\n').count()
+            && lines.iter().all(|line| line.content_width() <= wrap_width)
+        {
+            // The truncation below sums per-character advances, which can cut
+            // text that fits once shaped.
+            (text.clone(), Cow::Borrowed(runs.as_slice()))
         } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -754,6 +790,21 @@ impl TextMeasure {
                     text.clone(),
                     wrap_width,
                     max_lines,
+                    &truncation_affix,
+                    &runs,
+                    truncate_from,
+                )
+            } else if text_style.line_clamp.is_none()
+                && text.contains('\n')
+                && let Some(lines) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .log_err()
+            {
+                line_wrapper.truncate_hard_lines(
+                    text,
+                    &lines,
+                    truncate_width,
                     &truncation_affix,
                     &runs,
                     truncate_from,
@@ -1333,11 +1384,26 @@ impl Element for InteractiveText {
                     });
                 }
 
-                window.on_mouse_event({
+                let update_hover = Rc::new({
                     let hover_listener = self.hover_listener.take();
+                    let hovered_index = interactive_state.hovered_index.clone();
+                    move |updated: Option<usize>,
+                          event: MouseMoveEvent,
+                          window: &mut Window,
+                          cx: &mut App| {
+                        if hovered_index.replace(updated) != updated {
+                            if let Some(hover_listener) = hover_listener.as_ref() {
+                                hover_listener(updated, event, window, cx);
+                            }
+                            cx.notify(current_view);
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
+                    let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
                     let text_layout = text_layout.clone();
-                    let hovered_index = interactive_state.hovered_index.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble {
                             return;
@@ -1347,12 +1413,24 @@ impl Element for InteractiveText {
                         } else {
                             None
                         };
-                        if hovered_index.replace(updated) != updated {
-                            if let Some(hover_listener) = hover_listener.as_ref() {
-                                hover_listener(updated, event.clone(), window, cx);
-                            }
-                            cx.notify(current_view);
-                        }
+                        update_hover(updated, event.clone(), window, cx);
+                    }
+                });
+
+                // The pointer can leave the window without a final MouseMove.
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let MouseExitEvent {
+                            position,
+                            pressed_button,
+                            modifiers,
+                        } = event.clone();
+                        let event = MouseMoveEvent {
+                            position,
+                            pressed_button,
+                            modifiers,
+                        };
+                        update_hover(None, event, window, cx);
                     }
                 });
 
@@ -1420,7 +1498,9 @@ impl Element for InteractiveText {
 mod tests {
     use super::*;
     use crate::{
-        InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent, LineLayout,
+        NoopTextSystem, ParentElement as _, PlatformTextSystem, Render, RenderGlyphParams,
+        Styled as _, TestAppContext, TextRenderingMode, div, point, px, size,
     };
 
     #[crate::test]
@@ -1494,6 +1574,28 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_keeps_the_end_of_clamped_text_with_start_ellipsis(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        // At 20px a character is 12px wide. Word wrapping and hard breaks leave parts
+        // of rows empty, so two rows hold less than twice their width of text.
+        let texts =
+            [("zzzz aaaa bbbb cccc", 72.), ("abc\ndefgh\nij", 240.)].map(|(source, width)| {
+                let text = StyledText::new(source);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .line_clamp(2)
+                        .text_ellipsis_start()
+                        .child(text)
+                });
+                layout.text()
+            });
+        assert_eq!(texts, ["…bbbb cccc", "…defgh\nij"]);
+    }
+
+    #[crate::test]
     fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
         let window = cx.add_empty_window();
         for (text, max_lines, width, expected) in [
@@ -1529,6 +1631,56 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_truncates_each_hard_line_on_its_own(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (text, expected) in [
+            ("abc\ndefghijkl", "abc\ndefgh…"),
+            ("abcdefghijkl\nxy", "abcde…\nxy"),
+            ("abcdefghij\nk\nlmnopqrstu", "abcde…\nk\nlmnop…"),
+        ] {
+            let text = StyledText::new(text);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                div().w_full().text_size(px(20.)).truncate().child(text)
+            });
+            assert_eq!(layout.text(), expected);
+            assert_eq!(layout.len(), expected.len());
+        }
+
+        let (red, blue) = (crate::red(), crate::blue());
+        for (overflow, expected) in [
+            (TextOverflow::Truncate("…".into()), "abcde…\nmnopq…"),
+            (TextOverflow::TruncateStart("…".into()), "…hijkl\n…tuvwx"),
+            (TextOverflow::TruncateMiddle("…".into()), "abc…l\nmno…x"),
+        ] {
+            let mut first = TextStyle::default().to_run("abcdefghijkl\n".len());
+            first.color = red;
+            let mut second = TextStyle::default().to_run("mnopqrstuvwx".len());
+            second.color = blue;
+            let text = StyledText::new("abcdefghijkl\nmnopqrstuvwx").with_runs(vec![first, second]);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_overflow(overflow)
+                    .child(text)
+            });
+
+            assert_eq!(layout.text(), expected);
+            let inner = layout.0.borrow();
+            let lines = &inner.as_ref().unwrap().lines;
+            for (line, color) in lines.iter().zip([red, blue]) {
+                assert!(line.decoration_runs.iter().all(|run| run.color == color));
+                let styled: u32 = line.decoration_runs.iter().map(|run| run.len).sum();
+                assert_eq!(styled as usize, line.text.len());
+            }
+        }
+    }
+
+    #[crate::test]
     fn text_layout_preserves_run_styles_when_clamping_nowrap_text(cx: &mut crate::TestAppContext) {
         let window = cx.add_empty_window();
         let red = crate::red();
@@ -1552,6 +1704,168 @@ mod tests {
         assert_eq!(lines[1].decoration_runs[0].color, red);
         assert_eq!(lines[1].decoration_runs[1].len as usize, "…".len());
         assert_eq!(lines[1].decoration_runs[1].color, blue);
+    }
+
+    /// Gives the "Override" family its own font, records the runs sent to shaping and
+    /// moves each glyph closer to the one before it by `kerning`.
+    #[derive(Default)]
+    struct TestTextSystem {
+        shaped_runs: parking_lot::Mutex<Vec<(usize, FontId)>>,
+        kerning: Pixels,
+    }
+
+    impl PlatformTextSystem for TestTextSystem {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn font_id(&self, font: &Font) -> anyhow::Result<FontId> {
+            Ok(FontId(if font.family == "Override" { 2 } else { 1 }))
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            NoopTextSystem.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.shaped_runs
+                .lock()
+                .extend(runs.iter().map(|run| (run.len, run.font_id)));
+            let mut layout = NoopTextSystem.layout_line(text, font_size, runs);
+            for run in &mut layout.runs {
+                layout.width -= self.kerning * run.glyphs.len().saturating_sub(1);
+                run.glyphs = mem::take(&mut run.glyphs)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, mut glyph)| {
+                        glyph.position.x -= self.kerning * ix;
+                        glyph
+                    })
+                    .collect();
+            }
+            layout
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[crate::test]
+    fn font_family_overrides_apply_to_parts_of_runs(cx: &mut TestAppContext) {
+        let text_system = Arc::new(TestTextSystem::default());
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let window = cx.add_empty_window();
+        let mut shaped_runs = |text: StyledText| {
+            window.draw(point(px(0.), px(0.)), size(px(800.), px(100.)), |_, _| text);
+            mem::take(&mut *text_system.shaped_runs.lock())
+        };
+        let family = SharedString::from("Override");
+        let (base, overridden) = (FontId(1), FontId(2));
+
+        let inside_one_run =
+            StyledText::new("abcdefghijklm").with_font_family_overrides([(4..9, family.clone())]);
+        assert_eq!(
+            shaped_runs(inside_one_run),
+            [(4, base), (5, overridden), (4, base)]
+        );
+
+        let twice_in_one_run = StyledText::new("abcdefghijklm")
+            .with_font_family_overrides([(0..2, family.clone()), (4..9, family.clone())]);
+        assert_eq!(
+            shaped_runs(twice_in_one_run),
+            [(2, overridden), (2, base), (5, overridden), (4, base)]
+        );
+
+        let across_highlights = StyledText::new("abcdefghijklm")
+            .with_highlights([(0..6, HighlightStyle::color(crate::red()))])
+            .with_font_family_overrides([(4..9, family)]);
+        assert_eq!(
+            shaped_runs(across_highlights),
+            [(4, base), (2, overridden), (3, overridden), (4, base)]
+        );
+
+        cx.quit();
+    }
+
+    #[crate::test]
+    fn text_layout_keeps_clamped_text_that_fits_once_shaped(cx: &mut TestAppContext) {
+        // At 20px a character measured alone is 12px wide, and each one that follows
+        // another in shaped text adds 10px.
+        let text_system = Arc::new(TestTextSystem {
+            kerning: px(2.),
+            ..Default::default()
+        });
+        let mut cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, text_system);
+        let window = cx.add_empty_window();
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let middle = TextOverflow::TruncateMiddle("…".into());
+        for (overflow, source, width, expected) in [
+            (end.clone(), "abcd efgh", 52., "abcd efgh"),
+            (end.clone(), "abcde\nfghij", 52., "abcde\nfghij"),
+            (start, "abcd efgh", 52., "abcd efgh"),
+            (middle.clone(), "abcd", 44., "abcd"),
+            (end, "abcd efgh ijkl", 52., "abcd ef…"),
+            (middle, "abcd efgh", 52., "ab…h"),
+        ] {
+            let text = StyledText::new(source);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .line_clamp(2)
+                    .text_overflow(overflow)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), expected, "{source:?} in {width}px");
+        }
+        cx.quit();
     }
 
     #[crate::test]
@@ -1771,6 +2085,25 @@ mod tests {
             window.dispatch_mouse_move(outside, cx);
             window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
+        });
+    }
+
+    #[crate::test]
+    fn interactive_text_reports_hover_exit_when_pointer_leaves_window(cx: &mut TestAppContext) {
+        with_links(cx, |links, window, cx| {
+            let inside = links.at(3);
+            let exit = MouseExitEvent {
+                position: point(px(-1.), inside.y),
+                ..Default::default()
+            };
+            window.dispatch_mouse_move(inside, cx);
+            window.dispatch_event(exit.clone().to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(exit.to_platform_input(), cx);
+            assert_eq!(*links.hovers.borrow(), [Some(3), None]);
+
+            window.dispatch_mouse_move(inside, cx);
+            assert_eq!(*links.hovers.borrow(), [Some(3), None, Some(3)]);
         });
     }
 

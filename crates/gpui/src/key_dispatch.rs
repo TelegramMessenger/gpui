@@ -1230,6 +1230,27 @@ mod tests {
         assert!(highest.is_some_and(|binding| binding.action.partial_eq(&TestAction)));
     }
 
+    #[crate::test]
+    fn test_unbind_removes_only_its_action_from_pending_chords(cx: &mut TestAppContext) {
+        let unbind = || Unbind("dispatch_test::SecondaryTestAction".into());
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b h", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", unbind(), Some("Terminal")),
+                KeyBinding::new("ctrl-x h", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-x h", unbind(), Some("Terminal")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-x");
+        cx.update(|window, _| assert!(window.pending_input().is_none()));
+
+        cx.simulate_keystrokes("ctrl-b h");
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_action_count.get(), 0);
+    }
+
     /// Models the picker preview footer scenario: a picker action is bound in
     /// `Picker > Editor`, but a base keymap binds the same chord to an editor
     /// action in `Editor`. `Picker > Editor` and `Editor` resolve at the same
@@ -2136,6 +2157,43 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_intercepted_keystroke_does_not_reach_capture_listeners(cx: &mut TestAppContext) {
+        struct CaptureKeyDownView {
+            focus_handle: FocusHandle,
+            captured: Rc<Cell<usize>>,
+        }
+
+        impl Render for CaptureKeyDownView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let captured = self.captured.clone();
+                crate::div()
+                    .track_focus(&self.focus_handle)
+                    .capture_key_down(move |_, _, _| captured.set(captured.get() + 1))
+            }
+        }
+
+        let captured = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            CaptureKeyDownView {
+                focus_handle,
+                captured: captured.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("a");
+        assert_eq!(captured.get(), 1);
+
+        let _interceptor =
+            cx.update(|_, cx| cx.intercept_keystrokes(|_, _, cx| cx.stop_propagation()));
+        cx.simulate_keystrokes("a");
+        assert_eq!(captured.get(), 1);
+    }
+
+    #[crate::test]
     fn test_consumed_modifier_preserves_pending_input(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
@@ -2357,6 +2415,26 @@ mod tests {
         cx.run_until_parked();
 
         cx.update(|window, _| assert!(window.pending_input_is_none()));
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_action_count.get(), 1);
+    }
+
+    #[crate::test]
+    fn test_chord_that_breaks_another_does_not_inherit_its_timeout(cx: &mut TestAppContext) {
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-x ctrl-s", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-b ctrl-x");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-s");
+
         assert_eq!(action_count.get(), 1);
         assert_eq!(secondary_action_count.get(), 1);
     }

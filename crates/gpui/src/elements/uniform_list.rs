@@ -46,6 +46,7 @@ where
         decorations: Vec::new(),
         interactivity,
         scroll_handle: None,
+        y_flipped: None,
         sizing_behavior: ListSizingBehavior::default(),
         horizontal_sizing_behavior: ListHorizontalSizingBehavior::default(),
     }
@@ -61,6 +62,7 @@ pub struct UniformList {
     decorations: Vec<Box<dyn UniformListDecoration>>,
     interactivity: ElementBox<Interactivity>,
     scroll_handle: Option<UniformListScrollHandle>,
+    y_flipped: Option<bool>,
     sizing_behavior: ListSizingBehavior,
     horizontal_sizing_behavior: ListHorizontalSizingBehavior,
 }
@@ -335,10 +337,7 @@ impl Element for UniformList {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
-        let style = self
-            .interactivity
-            .compute_style(global_id, None, window, cx);
-        let border = style.border_widths.to_pixels(window.rem_size());
+        let border = window.element_border();
         let padding = window.element_padding();
 
         let padded_bounds = Bounds::from_corners(
@@ -663,24 +662,31 @@ impl UniformList {
     pub fn track_scroll(mut self, handle: &UniformListScrollHandle) -> Self {
         self.interactivity.tracked_scroll_handle = Some(handle.0.borrow().base_handle.clone());
         self.scroll_handle = Some(handle.clone());
+        self.apply_y_flipped();
         self
     }
 
     /// Sets whether the list is flipped vertically, such that item 0 appears at the bottom.
-    pub fn y_flipped(self, y_flipped: bool) -> Self {
-        if let Some(ref scroll_handle) = self.scroll_handle {
-            let mut scroll_state = scroll_handle.0.borrow_mut();
-            if scroll_state.y_flipped != y_flipped {
-                if scroll_state.last_item_size.is_some() {
-                    scroll_state.base_handle.flip_vertical_offset();
-                } else if y_flipped {
-                    let base = &scroll_state.base_handle;
-                    base.set_offset(point(base.offset().x, Pixels::MIN));
-                }
-                scroll_state.y_flipped = y_flipped;
-            }
-        }
+    pub fn y_flipped(mut self, y_flipped: bool) -> Self {
+        self.y_flipped = Some(y_flipped);
+        self.apply_y_flipped();
         self
+    }
+
+    fn apply_y_flipped(&self) {
+        let (Some(y_flipped), Some(scroll_handle)) = (self.y_flipped, &self.scroll_handle) else {
+            return;
+        };
+        let mut scroll_state = scroll_handle.0.borrow_mut();
+        if scroll_state.y_flipped != y_flipped {
+            if scroll_state.last_item_size.is_some() {
+                scroll_state.base_handle.flip_vertical_offset();
+            } else if y_flipped {
+                let base = &scroll_state.base_handle;
+                base.set_offset(point(base.offset().x, Pixels::MIN));
+            }
+            scroll_state.y_flipped = y_flipped;
+        }
     }
 }
 
@@ -963,6 +969,50 @@ mod test {
         handle.scroll_to_bottom();
         assert_eq!(draw(cx)[4], (0, px(80.)));
         assert_eq!(handle.is_scrolled_to_end(), Some(true));
+    }
+
+    #[gpui::test]
+    fn y_flipped_applies_before_track_scroll(cx: &mut TestAppContext) {
+        struct FlippedThenTracked {
+            handle: UniformListScrollHandle,
+            rows: Rc<RefCell<Vec<(usize, Pixels)>>>,
+        }
+
+        impl Render for FlippedThenTracked {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                uniform_list("entries", 100, move |range, _, _| {
+                    range
+                        .map(|index| {
+                            let rows = rows.clone();
+                            canvas(
+                                move |bounds, _, _| {
+                                    rows.borrow_mut().push((index, bounds.origin.y))
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .h(px(10.))
+                            .w_full()
+                        })
+                        .collect()
+                })
+                .y_flipped(true)
+                .track_scroll(&self.handle)
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(30.)), |_, cx| {
+            cx.new(|_| FlippedThenTracked {
+                handle: handle.clone(),
+                rows: rows.clone(),
+            })
+            .into_any_element()
+        });
+        assert_eq!(rows.take(), [(2, px(0.)), (1, px(10.)), (0, px(20.))]);
     }
 
     #[gpui::test]

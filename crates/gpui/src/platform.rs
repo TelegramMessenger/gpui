@@ -1353,6 +1353,8 @@ pub enum DrawOutcome {
     /// was ready). GPUI keeps the built scene pending and retries on a later
     /// frame request.
     Deferred,
+    /// The screen already shows the scene, so nothing was submitted.
+    Unchanged,
 }
 
 #[expect(missing_docs)]
@@ -1464,6 +1466,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
+    /// Draws a rebuilt scene that doesn't have to be presented for its own sake. A platform
+    /// that knows the screen already shows it can return [`DrawOutcome::Unchanged`].
+    fn draw_if_changed(&self, scene: &Scene) -> DrawOutcome {
+        self.draw(scene)
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
@@ -2716,7 +2723,8 @@ impl PlatformInputHandler {
         }
         let head = &head[skip..];
         let (start, end) = (head.len(), head.len() + selected.len());
-        let text = [head, &selected, &tail[..keep]].concat();
+        // Input methods take a C string. A space keeps the byte offsets valid.
+        let text = [head, &selected, &tail[..keep]].concat().replace('\0', " ");
         Some(if selection.reversed && !composing {
             (text, start, end)
         } else {

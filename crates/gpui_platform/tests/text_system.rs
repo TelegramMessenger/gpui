@@ -8,8 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, SvgRenderer, SvgTextFont, TextRun, TextSystem,
-    WindowTextSystem, font, px,
+    RenderGlyphParams, SUBPIXEL_VARIANTS_X, SharedString, SvgRenderer, SvgTextFont, TextRun,
+    TextSystem, WindowTextSystem, font, point, px,
 };
 use std::{
     borrow::Cow,
@@ -207,6 +207,55 @@ fn raster_bounds_place_ink_at_the_scaled_outline() -> Result<()> {
             let (later_size, later_pixels) = system.rasterize_glyph(&params, bounds)?;
             assert_eq!(later_size, size, "{label}");
             assert!(later_pixels == pixels, "{label}: deferred raster differs");
+        }
+    }
+    Ok(())
+}
+
+/// `Window::paint_glyph` picks a subpixel variant from the glyph's position in device pixels,
+/// so each variant moves the ink a quarter of a device pixel at every scale factor.
+#[test]
+fn subpixel_variants_move_ink_by_fractions_of_a_device_pixel() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let font_id = system.font_id(&font("Lilex"))?;
+    let glyph_id = system
+        .glyph_for_char(font_id, 'l')
+        .context("no glyph for 'l'")?;
+    for scale_factor in [1., 1.5, 2., 3.] {
+        // The coverage-weighted horizontal center of the ink, in device pixels.
+        let ink_center = |variant| -> Result<f32> {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(16.),
+                subpixel_variant: point(variant, 0),
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params)?;
+            let (size, pixels) = system.rasterize_glyph(&params, bounds)?;
+            let width = size.width.0 as usize;
+            let (moment, coverage) =
+                pixels
+                    .iter()
+                    .enumerate()
+                    .fold((0., 0.), |(moment, coverage), (index, &alpha)| {
+                        let x = (bounds.origin.x.0 + (index % width) as i32) as f32;
+                        (moment + x * f32::from(alpha), coverage + f32::from(alpha))
+                    });
+            Ok(moment / coverage)
+        };
+        let unshifted = ink_center(0)?;
+        for variant in 1..SUBPIXEL_VARIANTS_X {
+            let shift = ink_center(variant)? - unshifted;
+            let expected = f32::from(variant) / f32::from(SUBPIXEL_VARIANTS_X);
+            assert!(
+                (shift - expected).abs() < 0.1,
+                "variant {variant} at {scale_factor}x moved the ink {shift}px, expected {expected}px"
+            );
         }
     }
     Ok(())
@@ -703,6 +752,31 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
         indices.dedup();
         assert_eq!(indices, expected, "{text:?}");
     }
+    Ok(())
+}
+
+/// The first letter of a right-to-left line ends at its right edge, and kerning moves the next
+/// letter towards it.
+#[test]
+fn kerning_moves_right_to_left_letters_towards_each_other() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let layout =
+        |text: &str| layout_with_script_fallbacks(&*text_system, text, &["Noto Sans Hebrew"]);
+    let (yod, bet, pair) = (layout("י")?.width, layout("ב")?.width, layout("יב")?);
+    assert!(pair.width < yod + bet, "the letters aren't kerned");
+    let first = pair
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .find(|glyph| glyph.index == 0)
+        .unwrap();
+    assert!(
+        (first.position.x + yod - pair.width).abs() < px(0.01),
+        "the first letter is {yod:?} wide at {:?} in a line {:?} wide",
+        first.position.x,
+        pair.width
+    );
     Ok(())
 }
 
@@ -1943,6 +2017,31 @@ fn fallback_fonts_without_an_m_shape_characters_the_font_lacks() -> Result<()> {
         (glyph_id, units_per_em),
         (GlyphId(2), 1024),
         "the first fallback font covers the character"
+    );
+    Ok(())
+}
+
+/// A font with an axis besides weight, stretch and style has that axis in the family name
+/// DirectWrite matches ("GpuiTestVariable Mono"), so a fallback named by its typographic family
+/// name has to be resolved.
+#[test]
+fn fallback_fonts_are_found_by_their_typographic_family_name() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(VARIABLE_FONT),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestVariable".into()])),
+        ..font("GpuiTestColor")
+    })?;
+    let variable_id = text_system.font_id(&font("GpuiTestVariable"))?;
+
+    let layout = text_system.layout_line("Ab", px(16.), &[FontRun { font_id, len: 2 }]);
+
+    assert_eq!(
+        shaped_glyph_at(&*text_system, &layout, 1),
+        expected_glyph(&*text_system, variable_id, 'b')
     );
     Ok(())
 }

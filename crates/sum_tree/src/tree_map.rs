@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt::Debug};
+use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug};
 
 use crate::{Bias, ContextLessSummary, Dimension, Edit, Item, KeyedItem, SeekTarget, SumTree};
 
@@ -83,7 +83,9 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn extend(&mut self, iter: impl IntoIterator<Item = (K, V)>) {
-        let edits: Vec<_> = iter
+        // `SumTree::edit` keeps every item it is given, so drop repeated keys first.
+        let entries: BTreeMap<K, V> = iter.into_iter().collect();
+        let edits: Vec<_> = entries
             .into_iter()
             .map(|(key, value)| Edit::Insert(MapEntry { key, value }))
             .collect();
@@ -468,6 +470,20 @@ mod tests {
         assert_eq!(map.get(&"b"), Some(&2));
         assert_eq!(map.get(&"c"), Some(&3));
         assert_eq!(map.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn test_extend_keeps_the_last_of_repeated_keys() {
+        let mut map = TreeMap::default();
+        map.extend([("a", 1), ("b", 2), ("a", 3)]);
+        assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&"a", &3), (&"b", &2)]);
+
+        map.extend([("b", 4), ("b", 5)]);
+        assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&"a", &3), (&"b", &5)]);
+
+        let mut set = TreeSet::default();
+        set.extend([1, 1]);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![&1]);
     }
 
     #[test]

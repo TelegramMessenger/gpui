@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{ffi::OsString, path::PathBuf, sync::Arc};
 
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -21,6 +21,8 @@ use windows::{
 
 use gpui::{Action, BackgroundExecutor, MenuItem, SharedString, Task};
 use gpui_util::ResultExt;
+
+use crate::platform::encode_arguments;
 
 #[derive(Default)]
 pub(crate) struct JumpList {
@@ -120,6 +122,10 @@ fn create_destination_list() -> anyhow::Result<(ICustomDestinationList, Vec<Smal
 }
 
 fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> anyhow::Result<()> {
+    // `AddUserTasks` rejects an empty collection.
+    if dock_menus.is_empty() {
+        return Ok(());
+    }
     unsafe {
         let tasks: IObjectCollection =
             CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
@@ -148,12 +154,7 @@ fn add_recent_folders(
             CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
 
         for folder_path in entries.iter().filter(|path| !removed.contains(path)) {
-            let argument = HSTRING::from(
-                folder_path
-                    .iter()
-                    .map(|path| format!("\"{}\"", path.display()))
-                    .join(" "),
-            );
+            let argument = recent_folder_arguments(folder_path);
 
             let description = HSTRING::from(
                 folder_path
@@ -190,6 +191,14 @@ fn add_recent_folders(
     }
 }
 
+fn recent_folder_arguments(folder_path: &[PathBuf]) -> HSTRING {
+    let arguments: Vec<OsString> = folder_path
+        .iter()
+        .map(|path| path.as_os_str().to_owned())
+        .collect();
+    HSTRING::from(encode_arguments(&arguments).as_os_str())
+}
+
 fn create_shell_link(
     argument: HSTRING,
     description: HSTRING,
@@ -211,5 +220,30 @@ fn create_shell_link(
         store.Commit()?;
 
         Ok(link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use windows::core::HSTRING;
+
+    use super::{recent_folder_arguments, update_jump_list};
+    use crate::util::ComApartment;
+
+    #[test]
+    fn jump_list_without_dock_menu_is_committed() -> anyhow::Result<()> {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        update_jump_list(&[], &[])?;
+        Ok(())
+    }
+
+    #[test]
+    fn recent_folder_arguments_keep_a_drive_root_intact() {
+        let arguments =
+            recent_folder_arguments(&[PathBuf::from(r"D:\"), PathBuf::from(r"C:\App Data")]);
+        assert_eq!(arguments, HSTRING::from(r#""D:\\" "C:\App Data""#));
     }
 }

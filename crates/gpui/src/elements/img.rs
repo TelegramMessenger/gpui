@@ -209,9 +209,10 @@ impl Element for Img {
                                 state.frame_index = state.frame_index.min(max_frame_index);
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
-                                        let current_time = Instant::now();
+                                        let current_time = cx.background_executor().now();
                                         if let Some(last_frame_time) = state.last_frame_time {
-                                            let elapsed = current_time - last_frame_time;
+                                            let elapsed = current_time
+                                                .saturating_duration_since(last_frame_time);
                                             let frame_duration =
                                                 data.frame_duration(state.frame_index);
 
@@ -296,7 +297,11 @@ impl Element for Img {
                         None => {
                             if let Some(state) = &mut state {
                                 if let Some((started_loading, _)) = state.started_loading {
-                                    if started_loading.elapsed() > LOADING_DELAY
+                                    if cx
+                                        .background_executor()
+                                        .now()
+                                        .saturating_duration_since(started_loading)
+                                        >= LOADING_DELAY
                                         && let Some(loading) = self.style.loading.as_ref()
                                     {
                                         let mut element = loading();
@@ -305,6 +310,7 @@ impl Element for Img {
                                     }
                                 } else {
                                     let current_view = window.current_view();
+                                    let started_at = cx.background_executor().now();
                                     let task = window.spawn(cx, async move |cx| {
                                         cx.background_executor().timer(LOADING_DELAY).await;
                                         cx.update(move |_, cx| {
@@ -312,7 +318,7 @@ impl Element for Img {
                                         })
                                         .ok();
                                     });
-                                    state.started_loading = Some((Instant::now(), task));
+                                    state.started_loading = Some((started_at, task));
                                 }
                             }
                         }
@@ -988,5 +994,132 @@ mod tests {
                 .id(TEST_IMG_ID)
                 .into_any_element()
         });
+    }
+
+    fn record_frame_index(observed: Arc<std::sync::atomic::AtomicUsize>) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.with_global_id(TEST_IMG_ID.into(), |id, window| {
+                    window.with_element_state::<ImgState, _>(id, |state, _| {
+                        let state = state.expect("img state should be initialized");
+                        observed.store(state.frame_index, std::sync::atomic::Ordering::SeqCst);
+                        ((), state)
+                    });
+                });
+            },
+        )
+    }
+
+    #[gpui::test]
+    fn img_loading_placeholder_appears_after_loading_delay(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct LoadingImageView {
+            resolved: Arc<AtomicBool>,
+            loading_rendered: Arc<AtomicBool>,
+            image: Arc<RenderImage>,
+        }
+
+        impl Render for LoadingImageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let resolved = self.resolved.clone();
+                let image = self.image.clone();
+                let loading_rendered = self.loading_rendered.clone();
+                img(ImageSource::Custom(Arc::new(move |_, _| {
+                    resolved.load(Ordering::SeqCst).then(|| Ok(image.clone()))
+                })))
+                .id(TEST_IMG_ID)
+                .size(px(16.))
+                .with_loading(move || {
+                    loading_rendered.store(true, Ordering::SeqCst);
+                    div().size(px(16.)).into_any_element()
+                })
+            }
+        }
+
+        let resolved = Arc::new(AtomicBool::new(false));
+        let loading_rendered = Arc::new(AtomicBool::new(false));
+        let (_, window) = cx.add_window_view(|_, _| LoadingImageView {
+            resolved: resolved.clone(),
+            loading_rendered: loading_rendered.clone(),
+            image: test_image_with_size(16, 16),
+        });
+
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!loading_rendered.load(Ordering::SeqCst));
+
+        window
+            .background_executor
+            .advance_clock(LOADING_DELAY - Duration::from_millis(1));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!loading_rendered.load(Ordering::SeqCst));
+
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(1));
+        window.run_until_parked();
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(loading_rendered.load(Ordering::SeqCst));
+
+        loading_rendered.store(false, Ordering::SeqCst);
+        resolved.store(true, Ordering::SeqCst);
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+        });
+        assert!(!loading_rendered.load(Ordering::SeqCst));
+    }
+
+    #[gpui::test]
+    fn animated_img_advances_frames_with_executor_clock(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let delay = Duration::from_millis(100);
+        let frame_0 =
+            crate::ImageFrame::from_bgra(1, 1, vec![0, 0, 255, 255], delay).expect("frame 0");
+        let frame_1 =
+            crate::ImageFrame::from_bgra(1, 1, vec![255, 0, 0, 255], delay).expect("frame 1");
+        let image = Arc::new(RenderImage::from_frames([frame_0, frame_1]));
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+
+        struct AnimatedImageView {
+            image: Arc<RenderImage>,
+            observed: Arc<AtomicUsize>,
+        }
+
+        impl Render for AnimatedImageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID))
+                    .child(record_frame_index(self.observed.clone()))
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| AnimatedImageView {
+            image,
+            observed: observed.clone(),
+        });
+        window.update(|window, _| window.activate_window());
+
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(50));
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+
+        window
+            .background_executor
+            .advance_clock(Duration::from_millis(50));
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+
+        window.background_executor.advance_clock(delay);
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
     }
 }

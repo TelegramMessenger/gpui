@@ -170,6 +170,8 @@ pub enum FrameSkipReason {
     LowPowerFrameRateLimit,
     /// A scene animation's frame rate cap deferred presenting.
     AnimationFrameRateLimit,
+    /// The rebuilt scene looked like the one on screen, so it wasn't presented.
+    Unchanged,
 }
 
 /// A completed frame request that returned without drawing a new frame.

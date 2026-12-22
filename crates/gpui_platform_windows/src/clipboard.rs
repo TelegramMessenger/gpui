@@ -165,9 +165,14 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     let mut formats = Vec::new();
     let mut paths = DropFiles::default();
     let mut file_index = None;
+    let mut text = joined_string(item);
     for entry in item.entries() {
         match entry {
-            ClipboardEntry::String(string) => prepare_string(string, &mut formats)?,
+            ClipboardEntry::String(_) => {
+                if let Some(text) = text.take() {
+                    prepare_string(&text, &mut formats)?;
+                }
+            }
             ClipboardEntry::Image(image) => {
                 formats.push((
                     image_format_id(&image.format)?,
@@ -194,6 +199,21 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
         formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
     }
     Ok(formats)
+}
+
+/// The clipboard holds one `CF_UNICODETEXT`, so join the strings as macOS does.
+fn joined_string(item: &ClipboardItem) -> Option<ClipboardString> {
+    item.entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::String(string) => Some(string.clone()),
+            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_) => None,
+        })
+        .reduce(|mut joined, string| {
+            joined.text.push_str(&string.text);
+            joined.metadata = joined.metadata.or(string.metadata);
+            joined
+        })
 }
 
 pub(crate) fn read_from_clipboard(
@@ -431,7 +451,14 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
             colors_used
         }) * 4
     } else if compression == 3 {
-        12 // BI_BITFIELDS
+        // BI_BITFIELDS. A 40-byte header is followed by the three masks. Larger headers hold
+        // them at the same offset, and only some producers repeat them after the header.
+        let masks = dib.get(40..52)?;
+        if dib.get(header_size as usize..)?.starts_with(masks) {
+            12
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -552,6 +579,42 @@ mod tests {
         let mut names = Vec::new();
         with_file_names(HDROP(formats[3].1.0), |name| names.push(name));
         assert_eq!(names, [r"C:\Temp\雪.txt", r"C:\Temp\🦀 folder"]);
+    }
+
+    #[test]
+    fn clipboard_joins_string_entries_into_one_text() {
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardString::new("first\n".into()).into(),
+                files(&[r"C:\Temp\file.txt"]),
+                ClipboardString::new("second".into())
+                    .with_json_metadata(vec![5])
+                    .into(),
+            ],
+        };
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(
+            formats.iter().map(|(id, _)| *id).collect_vec(),
+            [
+                CF_UNICODETEXT.0 as u32,
+                *CLIPBOARD_HASH_FORMAT,
+                *CLIPBOARD_METADATA_FORMAT,
+                CF_HDROP.0 as u32,
+            ]
+        );
+
+        let text = LockedGlobal::lock(*formats[0].1).unwrap();
+        let expected = "first\r\nsecond\0"
+            .encode_utf16()
+            .flat_map(u16::to_ne_bytes)
+            .collect_vec();
+        assert!(text.as_bytes().starts_with(&expected));
+        // The metadata is only read back if its hash matches the whole text.
+        let hash = LockedGlobal::lock(*formats[1].1).unwrap();
+        assert!(
+            hash.as_bytes()
+                .starts_with(&ClipboardString::text_hash("first\nsecond").to_ne_bytes())
+        );
     }
 
     #[test]
@@ -745,6 +808,43 @@ mod tests {
             .into_rgba8();
         assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
         assert_eq!(item.entries[0], ClipboardEntry::Image(bad));
+    }
+
+    #[test]
+    fn clipboard_dib_pixels_start_after_the_masks_that_are_there() {
+        // A 2x1, 32-bit `BI_BITFIELDS` DIB. A 40-byte header is followed by the masks,
+        // larger headers hold them, and some producers repeat them after those too.
+        let dib = |header_size: usize, masks_after_header: bool| {
+            let masks = [0x00ff0000u32, 0x0000ff00, 0x000000ff].map(u32::to_le_bytes);
+            let mut dib = vec![0u8; header_size];
+            dib[0..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+            dib[4..8].copy_from_slice(&2u32.to_le_bytes());
+            dib[8..12].copy_from_slice(&1u32.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&3u32.to_le_bytes());
+            if header_size > 40 {
+                dib[40..52].copy_from_slice(masks.as_flattened());
+            }
+            if masks_after_header {
+                dib.extend_from_slice(masks.as_flattened());
+            }
+            dib.extend_from_slice(&[30, 20, 10, 0, 60, 50, 40, 0]);
+            dib
+        };
+        for (header_size, masks_after_header) in
+            [(40, true), (108, false), (124, false), (124, true)]
+        {
+            let bmp = convert_dib_to_bmp(&dib(header_size, masks_after_header)).unwrap();
+            let pixels = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .map(|image| image.into_rgb8().into_raw())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                pixels,
+                Ok(vec![10, 20, 30, 40, 50, 60]),
+                "{header_size}-byte header, masks after header: {masks_after_header}"
+            );
+        }
     }
 
     #[test]

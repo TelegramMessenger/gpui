@@ -597,6 +597,28 @@ mod tests {
         assert_eq!(view.read_with(cx, |view, _| view.text.clone()), "日");
     }
 
+    #[gpui::test]
+    fn surrounding_text_replaces_nul_bytes(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| TextTestView {
+            focus_handle: cx.focus_handle(),
+            text: "\0a\0b\0".into(),
+            selection: 2..3,
+            marked: None,
+        });
+        let view = window.root(cx).unwrap();
+        let mut test_window = cx.platform().expect_window(window.into());
+        cx.update_window(window.into(), |_, window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        use crate::PlatformWindow as _;
+        let mut handler = test_window.take_input_handler().unwrap();
+        assert_eq!(handler.surrounding_text(4000), Some((" a b ".into(), 3, 2)));
+    }
+
     struct TextTestView {
         focus_handle: FocusHandle,
         text: String,

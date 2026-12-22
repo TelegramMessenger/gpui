@@ -34,7 +34,11 @@ use windows::{
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::*,
+            Shell::{Common::ITEMIDLIST, *},
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -468,9 +472,9 @@ impl WindowsPlatform {
     }
 }
 
-fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
-    // `Start-Process` accepts a single native command line, so quote each argument according to
-    // the Windows argv parsing rules before passing the complete string through the environment.
+pub(crate) fn encode_arguments(arguments: &[OsString]) -> OsString {
+    // `Start-Process` and shell links take a single native command line, so quote each argument
+    // according to the Windows argv parsing rules.
     let mut encoded = Vec::new();
 
     for (index, argument) in arguments.iter().enumerate() {
@@ -668,7 +672,7 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .spawn(async move {
                 let mut command = new_std_command(powershell);
-                let arguments = encode_restart_arguments(&arguments);
+                let arguments = encode_arguments(&arguments);
                 command
                     .arg("-command")
                     .arg(script)
@@ -1653,6 +1657,36 @@ fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
 }
 
 fn open_target_in_explorer(target: &Path) -> Result<()> {
+    let (dir, dir_item, file_item) = parse_reveal_target(target)?;
+    let highlight = [file_item as *const _];
+    unsafe { SHOpenFolderAndSelectItems(dir_item as _, Some(&highlight), 0) }.or_else(|err| {
+        if err.code().0 == ERROR_FILE_NOT_FOUND.0 as i32 {
+            // On some systems, the above call mysteriously fails with "file not
+            // found" even though the file is there.  In these cases, ShellExecute()
+            // seems to work as a fallback (although it won't select the file).
+            open_target(&dir).context("Opening target parent folder")
+        } else {
+            Err(anyhow::anyhow!("Can not open target path: {}", err))
+        }
+    })
+}
+
+/// The shell only parses absolute paths with backslashes and without the `\\?\` prefix.
+fn shell_path(path: &Path) -> Result<PathBuf> {
+    // `dunce` leaves verbatim shares alone.
+    let share = path
+        .to_str()
+        .and_then(|path| path.strip_prefix(r"\\?\UNC\"));
+    let path = match share {
+        Some(share) => PathBuf::from(format!(r"\\{share}")),
+        None => dunce::simplified(path).to_path_buf(),
+    };
+    Ok(std::path::absolute(path)?)
+}
+
+/// Returns the folder of `target` and the shell items that reveal it, without opening a window.
+fn parse_reveal_target(target: &Path) -> Result<(PathBuf, *mut ITEMIDLIST, *mut ITEMIDLIST)> {
+    let target = shell_path(target)?;
     let dir = target.parent().context("No parent folder found")?;
     let desktop = unsafe { SHGetDesktopFolder()? };
 
@@ -1673,24 +1707,14 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
         desktop.ParseDisplayName(
             HWND::default(),
             None,
-            &HSTRING::from(target),
+            &HSTRING::from(target.as_path()),
             None,
             &mut file_item,
             std::ptr::null_mut(),
         )?;
     }
 
-    let highlight = [file_item as *const _];
-    unsafe { SHOpenFolderAndSelectItems(dir_item as _, Some(&highlight), 0) }.or_else(|err| {
-        if err.code().0 == ERROR_FILE_NOT_FOUND.0 as i32 {
-            // On some systems, the above call mysteriously fails with "file not
-            // found" even though the file is there.  In these cases, ShellExecute()
-            // seems to work as a fallback (although it won't select the file).
-            open_target(dir).context("Opening target parent folder")
-        } else {
-            Err(anyhow::anyhow!("Can not open target path: {}", err))
-        }
-    })
+    Ok((dir.to_path_buf(), dir_item, file_item))
 }
 
 fn load_icon() -> Result<HICON> {
@@ -1892,7 +1916,7 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{credential_target_name, encode_restart_arguments, username_and_password};
+    use super::{credential_target_name, encode_arguments, username_and_password};
 
     #[test]
     fn debug_state_without_window_resources() -> anyhow::Result<()> {
@@ -2404,17 +2428,17 @@ mod tests {
     }
 
     #[test]
-    fn test_encode_restart_arguments() {
-        assert_eq!(encode_restart_arguments(&[]), OsStr::new(""));
+    fn test_encode_arguments() {
+        assert_eq!(encode_arguments(&[]), OsStr::new(""));
         assert_eq!(
-            encode_restart_arguments(&[
+            encode_arguments(&[
                 OsString::from("--user-data-dir"),
                 OsString::from(r"C:\App Data"),
             ]),
             OsStr::new(r#""--user-data-dir" "C:\App Data""#)
         );
         assert_eq!(
-            encode_restart_arguments(&[OsString::from(r"C:\")]),
+            encode_arguments(&[OsString::from(r"C:\")]),
             OsStr::new(r#""C:\\""#)
         );
     }
@@ -2461,5 +2485,44 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr),
         );
+    }
+
+    #[test]
+    fn reveal_path_parses_every_path_form() -> anyhow::Result<()> {
+        use std::path::{Path, PathBuf};
+        use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+        let _com = crate::util::ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        // Tests run in the package directory, so `Cargo.toml` is a relative path to a file.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = manifest_dir.join("Cargo.toml");
+        let paths = [
+            file.clone(),
+            PathBuf::from(file.display().to_string().replace('\\', "/")),
+            PathBuf::from("Cargo.toml"),
+            manifest_dir.join(r"src\..\Cargo.toml"),
+            file.canonicalize()?,
+        ];
+        let failed: Vec<_> = paths
+            .iter()
+            .filter_map(|path| {
+                super::parse_reveal_target(path)
+                    .err()
+                    .map(|error| format!("{}: {error}", path.display()))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn reveal_path_maps_verbatim_shares() -> anyhow::Result<()> {
+        use std::path::Path;
+
+        assert_eq!(
+            super::shell_path(Path::new(r"\\?\UNC\server\share\folder\file.txt"))?,
+            Path::new(r"\\server\share\folder\file.txt")
+        );
+        Ok(())
     }
 }

@@ -154,7 +154,8 @@ impl Render for FallbackPromptRenderer {
                     .bg(opaque_grey(0.5, 0.6))
                     .absolute()
                     .top_0()
-                    .left_0(),
+                    .left_0()
+                    .occlude(),
             )
             .child(
                 div()
@@ -228,5 +229,44 @@ impl Deref for PromptBuilder {
             Self::Default => &fallback_prompt_renderer,
             Self::Custom(f) => f.as_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, InteractiveElement as _, IntoElement, Modifiers, PromptLevel, Render,
+        StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div,
+        fallback_prompt_renderer, point, px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn fallback_prompt_keeps_clicks_from_the_window_beneath(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<usize>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("beneath")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| View(clicks.clone()));
+        let corner = point(px(5.), px(5.));
+        cx.simulate_click(corner, Modifiers::default());
+        assert_eq!(clicks.get(), 1);
+
+        cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            drop(window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_click(corner, Modifiers::default());
+        assert_eq!(clicks.get(), 1);
     }
 }

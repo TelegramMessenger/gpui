@@ -3,11 +3,13 @@
 
 mod bounds_tree;
 mod composite;
+mod painted_frame;
 
 use composite::CompositeState;
 pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 #[cfg(any(test, feature = "test-support"))]
 pub use composite::{CompositeImage, max_channel_delta};
+pub use painted_frame::PaintedFrame;
 
 use bounds_tree::BoundsTree;
 use gpui_util::canonical_float_bits;
@@ -24,10 +26,8 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     hash::{Hash, Hasher},
-    iter::Peekable,
     ops::Range,
     rc::Rc,
-    slice,
     time::Duration,
 };
 
@@ -114,9 +114,16 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     culled_primitives: usize,
     culled_layers: usize,
-    /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
-    sort_keys: Vec<(u64, u32)>,
+    /// Reusable scratch buffers for index-keyed sorting in [`Self::finish`].
+    sort_scratch: SortScratch,
     composite: CompositeState,
+}
+
+#[derive(Default)]
+struct SortScratch {
+    keys: Vec<(u64, u32)>,
+    counts: Vec<u32>,
+    perm: Vec<u32>,
 }
 
 #[expect(missing_docs)]
@@ -504,18 +511,20 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
-        let keys = &mut self.sort_keys;
-        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
+        let scratch = &mut self.sort_scratch;
+        sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
+        sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
         self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
+        sort_in_place(&mut self.underlines, scratch, |underline| {
+            (underline.order, 0)
+        });
+        sort_in_place(&mut self.monochrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
+        sort_in_place(&mut self.subpixel_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
+        sort_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.customs.sort_by_key(|custom| custom.order);
@@ -545,6 +554,7 @@ impl Scene {
         if !self.native_views.is_empty() || self.quads.is_empty() {
             return;
         }
+        let has_reading_custom = self.customs.iter().any(|custom| custom.reads_target);
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
@@ -553,14 +563,16 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
-                if self.customs.iter().any(|custom| {
-                    custom.reads_target
-                        && custom.order < quad.order
-                        && custom
-                            .bounds
-                            .intersect(&custom.content_mask.bounds)
-                            .intersects(&quad.bounds)
-                }) {
+                if has_reading_custom
+                    && self.customs.iter().any(|custom| {
+                        custom.reads_target
+                            && custom.order < quad.order
+                            && custom
+                                .bounds
+                                .intersect(&custom.content_mask.bounds)
+                                .intersects(&quad.bounds)
+                    })
+                {
                     continue;
                 }
                 if occluders
@@ -592,131 +604,152 @@ impl Scene {
         if occluders.is_empty() {
             return;
         }
+
+        // `occluders` stays sorted by strictly descending `quad_index` and non-increasing `order`,
+        // so `prefix_unions[k]` is the tight union of `occluders[..=k]`.
+        let mut prefix_unions = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); MAX_OCCLUDERS];
         let mut union_left = f32::INFINITY;
         let mut union_top = f32::INFINITY;
         let mut union_right = f32::NEG_INFINITY;
         let mut union_bottom = f32::NEG_INFINITY;
-        for occluder in &occluders {
+        for (index, occluder) in occluders.iter().enumerate() {
             union_left = union_left.min(occluder.left);
             union_top = union_top.min(occluder.top);
             union_right = union_right.max(occluder.right);
             union_bottom = union_bottom.max(occluder.bottom);
+            prefix_unions[index] = (union_left, union_top, union_right, union_bottom);
         }
+
         let max_order = occluders[0].order;
-        let union = (union_left, union_top, union_right, union_bottom);
-        let mut culled = 0usize;
-        self.shadows.retain(|shadow| {
-            if shadow.order > max_order {
-                return true;
-            }
-            let hide = is_occluded(
-                &occluders,
-                union,
-                shadow.order,
-                true,
-                shadow.bounds,
-                &shadow.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
-        let mut quad_index = 0usize;
         let max_quad_index = occluders[0].quad_index;
-        self.quads.retain(|quad| {
-            let idx = quad_index;
-            quad_index += 1;
-            if idx >= max_quad_index {
-                return true;
-            }
-            let hide = is_quad_occluded(&occluders, union, idx, quad.bounds, &quad.content_mask);
-            culled += usize::from(hide);
-            !hide
-        });
-        self.paths.retain(|path| {
-            if path.order >= max_order {
-                return true;
-            }
-            let hide = is_occluded(
-                &occluders,
-                union,
-                path.order,
-                false,
-                path.bounds,
-                &path.paint.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
-        self.underlines.retain(|underline| {
-            if underline.order >= max_order {
-                return true;
-            }
-            let hide = is_occluded(
-                &occluders,
-                union,
-                underline.order,
-                false,
-                underline.bounds,
-                &underline.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
-        self.monochrome_sprites.retain(|sprite| {
-            if sprite.animation != SpriteAnimationId::NONE || sprite.order >= max_order {
-                return true;
-            }
-            let bounds = if sprite.transformation.is_unit() {
-                sprite.bounds
+        let mut culled = 0usize;
+
+        // Every primitive vector below is sorted ascending by `order`, so only a prefix can
+        // sit behind any occluder, and the active occluder prefix shrinks monotonically as
+        // `order` (or `quad_index`) advances.
+        culled += cull_copy_by_order(
+            &mut self.shadows,
+            &occluders,
+            &prefix_unions,
+            true,
+            |s| s.order,
+            |s| Some(s.bounds),
+            |s| &s.content_mask,
+        );
+
+        if max_quad_index > 0 {
+            if occluders.len() == 1 {
+                let occ = occluders[0];
+                culled += cull_copy_prefix(&mut self.quads, max_quad_index, |_, quad| {
+                    is_occluded_by_single(&occ, quad.bounds, &quad.content_mask)
+                });
             } else {
-                sprite.transformation.transform_bounds(sprite.bounds)
-            };
-            let hide = is_occluded(
-                &occluders,
-                union,
-                sprite.order,
-                false,
-                bounds,
-                &sprite.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
-        self.subpixel_sprites.retain(|sprite| {
-            if sprite.order >= max_order {
-                return true;
+                let mut active_len = occluders.len();
+                let mut active_union = prefix_unions[active_len - 1];
+                let mut last_quad_index = occluders[active_len - 1].quad_index;
+                culled += cull_copy_prefix(&mut self.quads, max_quad_index, |idx, quad| {
+                    if idx >= last_quad_index && active_len > 1 {
+                        while active_len > 1 && occluders[active_len - 1].quad_index <= idx {
+                            active_len -= 1;
+                        }
+                        active_union = prefix_unions[active_len - 1];
+                        last_quad_index = occluders[active_len - 1].quad_index;
+                    }
+                    is_occluded_by_active(
+                        &occluders[..active_len],
+                        active_union,
+                        quad.bounds,
+                        &quad.content_mask,
+                    )
+                });
             }
-            let bounds = if sprite.transformation.is_unit() {
-                sprite.bounds
+        }
+
+        let path_limit = prefix_len_lt(&self.paths, max_order, |path| path.order);
+        if path_limit > 0 {
+            if occluders.len() == 1 {
+                let occ = occluders[0];
+                culled += cull_prefix_drop(&mut self.paths, path_limit, |path| {
+                    is_occluded_by_single(&occ, path.bounds, &path.paint.content_mask)
+                });
             } else {
-                sprite.transformation.transform_bounds(sprite.bounds)
-            };
-            let hide = is_occluded(
-                &occluders,
-                union,
-                sprite.order,
-                false,
-                bounds,
-                &sprite.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
-        self.polychrome_sprites.retain(|sprite| {
-            if sprite.order >= max_order {
-                return true;
+                let mut active_len = occluders.len();
+                let mut active_union = prefix_unions[active_len - 1];
+                let mut last_order = occluders[active_len - 1].order;
+                culled += cull_prefix_drop(&mut self.paths, path_limit, |path| {
+                    if path.order >= last_order && active_len > 1 {
+                        while active_len > 1 && occluders[active_len - 1].order <= path.order {
+                            active_len -= 1;
+                        }
+                        active_union = prefix_unions[active_len - 1];
+                        last_order = occluders[active_len - 1].order;
+                    }
+                    is_occluded_by_active(
+                        &occluders[..active_len],
+                        active_union,
+                        path.bounds,
+                        &path.paint.content_mask,
+                    )
+                });
             }
-            let hide = is_occluded(
-                &occluders,
-                union,
-                sprite.order,
-                false,
-                sprite.bounds,
-                &sprite.content_mask,
-            );
-            culled += usize::from(hide);
-            !hide
-        });
+        }
+
+        culled += cull_copy_by_order(
+            &mut self.underlines,
+            &occluders,
+            &prefix_unions,
+            false,
+            |u| u.order,
+            |u| Some(u.bounds),
+            |u| &u.content_mask,
+        );
+
+        let has_animations = !self.animations.is_empty();
+        culled += cull_copy_by_order(
+            &mut self.monochrome_sprites,
+            &occluders,
+            &prefix_unions,
+            false,
+            |s| s.order,
+            |s| {
+                if has_animations && s.animation != SpriteAnimationId::NONE {
+                    return None;
+                }
+                Some(if s.transformation.is_unit() {
+                    s.bounds
+                } else {
+                    s.transformation.transform_bounds(s.bounds)
+                })
+            },
+            |s| &s.content_mask,
+        );
+
+        culled += cull_copy_by_order(
+            &mut self.subpixel_sprites,
+            &occluders,
+            &prefix_unions,
+            false,
+            |s| s.order,
+            |s| {
+                Some(if s.transformation.is_unit() {
+                    s.bounds
+                } else {
+                    s.transformation.transform_bounds(s.bounds)
+                })
+            },
+            |s| &s.content_mask,
+        );
+
+        culled += cull_copy_by_order(
+            &mut self.polychrome_sprites,
+            &occluders,
+            &prefix_unions,
+            false,
+            |s| s.order,
+            |s| Some(s.bounds),
+            |s| &s.content_mask,
+        );
+
         self.culled_primitives = self.culled_primitives.saturating_add(culled);
     }
 
@@ -750,42 +783,117 @@ impl Scene {
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
         BatchIterator {
+            shadows: &self.shadows,
             shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
+            quads: &self.quads,
             quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
+            paths: &self.paths,
             paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
+            underlines: &self.underlines,
             underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
+            monochrome_sprites: &self.monochrome_sprites,
             monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
+            subpixel_sprites: &self.subpixel_sprites,
             subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
+            polychrome_sprites: &self.polychrome_sprites,
             polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
+            customs: &self.customs,
             customs_start: 0,
-            customs_iter: self.customs.iter().peekable(),
+            surfaces: &self.surfaces,
             surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
+            native_views: &self.native_views,
             native_views_start: 0,
-            native_views_iter: self.native_views.iter().peekable(),
         }
     }
 }
 
-/// Sorts small `(key, index)` pairs instead of the primitives themselves, then moves each
+/// Sorts small index permutations instead of the primitives themselves, then moves each
 /// primitive into place once. Primitives are large, so a comparison sort that shuffles them
 /// directly spends most of its time copying. Ties keep insertion order, as `sort_by_key`
-/// does, because the index is part of what is sorted.
+/// does.
 fn sort_in_place<T: Copy>(
     primitives: &mut [T],
-    keys: &mut Vec<(u64, u32)>,
+    scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
     if primitives.is_sorted_by_key(&key) {
         return;
     }
+
+    let len = primitives.len();
+    let (mut min_major, mut min_minor) = key(&primitives[0]);
+    let (mut max_major, mut max_minor) = (min_major, min_minor);
+    for primitive in &primitives[1..] {
+        let (major, minor) = key(primitive);
+        min_major = min_major.min(major);
+        max_major = max_major.max(major);
+        min_minor = min_minor.min(minor);
+        max_minor = max_minor.max(minor);
+    }
+
+    let max_buckets = len.saturating_mul(2).clamp(64, 8192);
+    let major_span = ((max_major - min_major) as usize).checked_add(1);
+    let minor_span = ((max_minor - min_minor) as usize).checked_add(1);
+    let bucket_count = major_span
+        .zip(minor_span)
+        .and_then(|(maj, min)| maj.checked_mul(min));
+
+    if len >= 16
+        && let Some(bucket_count) = bucket_count
+        && bucket_count <= max_buckets
+    {
+        let minor_span = minor_span.unwrap();
+        scratch.counts.clear();
+        scratch.counts.resize(bucket_count, 0);
+        if minor_span == 1 {
+            for primitive in primitives.iter() {
+                let (major, _) = key(primitive);
+                scratch.counts[(major - min_major) as usize] += 1;
+            }
+        } else {
+            for primitive in primitives.iter() {
+                let (major, minor) = key(primitive);
+                let bucket =
+                    (major - min_major) as usize * minor_span + (minor - min_minor) as usize;
+                scratch.counts[bucket] += 1;
+            }
+        }
+
+        let mut offset = 0u32;
+        for count in &mut scratch.counts {
+            let bucket_len = *count;
+            *count = offset;
+            offset += bucket_len;
+        }
+
+        if scratch.perm.len() < len {
+            scratch.perm.resize(len, 0);
+        }
+        let perm = &mut scratch.perm[..len];
+        if minor_span == 1 {
+            for (index, primitive) in primitives.iter().enumerate() {
+                let (major, _) = key(primitive);
+                let bucket = (major - min_major) as usize;
+                let target = scratch.counts[bucket] as usize;
+                scratch.counts[bucket] = target as u32 + 1;
+                perm[target] = index as u32;
+            }
+        } else {
+            for (index, primitive) in primitives.iter().enumerate() {
+                let (major, minor) = key(primitive);
+                let bucket =
+                    (major - min_major) as usize * minor_span + (minor - min_minor) as usize;
+                let target = scratch.counts[bucket] as usize;
+                scratch.counts[bucket] = target as u32 + 1;
+                perm[target] = index as u32;
+            }
+        }
+
+        apply_permutation(primitives, perm);
+        return;
+    }
+
+    let keys = &mut scratch.keys;
     keys.clear();
     keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
         let (major, minor) = key(primitive);
@@ -795,7 +903,7 @@ fn sort_in_place<T: Copy>(
 
     // `keys[target].1` is the source index for `target`. Follow each cycle of that
     // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..primitives.len() {
+    for start in 0..len {
         if keys[start].1 as usize == start {
             continue;
         }
@@ -804,6 +912,28 @@ fn sort_in_place<T: Copy>(
         loop {
             let source = keys[target].1 as usize;
             keys[target].1 = target as u32;
+            if source == start {
+                primitives[target] = displaced;
+                break;
+            }
+            primitives[target] = primitives[source];
+            target = source;
+        }
+    }
+}
+
+fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
+    // `perm[target]` is the source index for `target`. Follow each cycle of that
+    // permutation, marking visited slots by pointing them at themselves.
+    for start in 0..primitives.len() {
+        if perm[start] as usize == start {
+            continue;
+        }
+        let displaced = primitives[start];
+        let mut target = start;
+        loop {
+            let source = perm[target] as usize;
+            perm[target] = target as u32;
             if source == start {
                 primitives[target] = displaced;
                 break;
@@ -1024,10 +1154,18 @@ impl Primitive {
         }
     }
 
+    #[inline]
     pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-        self.transformation()
-            .transform_bounds(*self.bounds())
-            .intersect(&self.content_mask().bounds)
+        let bounds = match self {
+            Primitive::MonochromeSprite(sprite) if !sprite.transformation.is_unit() => {
+                sprite.transformation.transform_bounds(sprite.bounds)
+            }
+            Primitive::SubpixelSprite(sprite) if !sprite.transformation.is_unit() => {
+                sprite.transformation.transform_bounds(sprite.bounds)
+            }
+            _ => *self.bounds(),
+        };
+        bounds.intersect(&self.content_mask().bounds)
     }
 
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
@@ -1069,246 +1207,239 @@ impl Primitive {
     allow(dead_code)
 )]
 struct BatchIterator<'a> {
+    shadows: &'a [Shadow],
     shadows_start: usize,
-    shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
+    quads: &'a [Quad],
     quads_start: usize,
-    quads_iter: Peekable<slice::Iter<'a, Quad>>,
+    paths: &'a [PaintedPath],
     paths_start: usize,
-    paths_iter: Peekable<slice::Iter<'a, PaintedPath>>,
+    underlines: &'a [Underline],
     underlines_start: usize,
-    underlines_iter: Peekable<slice::Iter<'a, Underline>>,
+    monochrome_sprites: &'a [MonochromeSprite],
     monochrome_sprites_start: usize,
-    monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
+    subpixel_sprites: &'a [SubpixelSprite],
     subpixel_sprites_start: usize,
-    subpixel_sprites_iter: Peekable<slice::Iter<'a, SubpixelSprite>>,
+    polychrome_sprites: &'a [PolychromeSprite],
     polychrome_sprites_start: usize,
-    polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
+    customs: &'a [PaintCustom],
     customs_start: usize,
-    customs_iter: Peekable<slice::Iter<'a, PaintCustom>>,
+    surfaces: &'a [PaintSurface],
     surfaces_start: usize,
-    surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    native_views: &'a [PaintNativeView],
     native_views_start: usize,
-    native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+}
+
+#[cfg_attr(
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(any(feature = "x11", feature = "wayland"))
+    ),
+    allow(dead_code)
+)]
+#[inline]
+fn advance_batch_end<T>(
+    slice: &[T],
+    start: usize,
+    max_order: DrawOrder,
+    order: impl Fn(&T) -> DrawOrder,
+) -> usize {
+    let next = start + 1;
+    if next >= slice.len() || order(&slice[next]) > max_order {
+        return next;
+    }
+    if order(&slice[slice.len() - 1]) <= max_order {
+        return slice.len();
+    }
+    next + slice[next..].partition_point(|item| order(item) <= max_order)
+}
+
+#[cfg_attr(
+    all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(any(feature = "x11", feature = "wayland"))
+    ),
+    allow(dead_code)
+)]
+#[inline]
+fn advance_sprite_batch_end<T>(
+    slice: &[T],
+    start: usize,
+    max_order: DrawOrder,
+    texture_id: AtlasTextureId,
+    order_and_texture: impl Fn(&T) -> (DrawOrder, AtlasTextureId),
+) -> usize {
+    let mut end = start + 1;
+    while end < slice.len() {
+        let (order, tex) = order_and_texture(&slice[end]);
+        if order > max_order || tex != texture_id {
+            break;
+        }
+        end += 1;
+    }
+    end
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut orders_and_kinds = [
-            (
-                self.shadows_iter.peek().map(|s| s.order),
-                PrimitiveKind::Shadow,
-            ),
-            (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
-            (
-                self.paths_iter.peek().map(|path| path.order),
-                PrimitiveKind::Path,
-            ),
-            (
-                self.underlines_iter.peek().map(|u| u.order),
-                PrimitiveKind::Underline,
-            ),
-            (
-                self.monochrome_sprites_iter.peek().map(|s| s.order),
-                PrimitiveKind::MonochromeSprite,
-            ),
-            (
-                self.subpixel_sprites_iter.peek().map(|s| s.order),
-                PrimitiveKind::SubpixelSprite,
-            ),
-            (
-                self.polychrome_sprites_iter.peek().map(|s| s.order),
-                PrimitiveKind::PolychromeSprite,
-            ),
-            (
-                self.customs_iter.peek().map(|s| s.order),
-                PrimitiveKind::Custom,
-            ),
-            (
-                self.surfaces_iter.peek().map(|s| s.order),
-                PrimitiveKind::Surface,
-            ),
-            (
-                self.native_views_iter
-                    .peek()
-                    .map(|native_view| native_view.order),
-                PrimitiveKind::NativeView,
-            ),
-        ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
+        let mut min1_key = u64::MAX;
+        let mut min1_kind = PrimitiveKind::Shadow;
+        let mut min2_key = u64::MAX;
 
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
-        } else {
+        macro_rules! check_kind {
+            ($slice:expr, $start:expr, $kind:expr) => {
+                if let Some(item) = $slice.get($start) {
+                    let key = ((item.order as u64) << 4) | ($kind as u64);
+                    if key < min1_key {
+                        min2_key = min1_key;
+                        min1_key = key;
+                        min1_kind = $kind;
+                    } else if key < min2_key {
+                        min2_key = key;
+                    }
+                }
+            };
+        }
+
+        check_kind!(self.shadows, self.shadows_start, PrimitiveKind::Shadow);
+        check_kind!(self.quads, self.quads_start, PrimitiveKind::Quad);
+        check_kind!(self.paths, self.paths_start, PrimitiveKind::Path);
+        check_kind!(
+            self.underlines,
+            self.underlines_start,
+            PrimitiveKind::Underline
+        );
+        check_kind!(
+            self.monochrome_sprites,
+            self.monochrome_sprites_start,
+            PrimitiveKind::MonochromeSprite
+        );
+        check_kind!(
+            self.subpixel_sprites,
+            self.subpixel_sprites_start,
+            PrimitiveKind::SubpixelSprite
+        );
+        check_kind!(
+            self.polychrome_sprites,
+            self.polychrome_sprites_start,
+            PrimitiveKind::PolychromeSprite
+        );
+        check_kind!(self.customs, self.customs_start, PrimitiveKind::Custom);
+        check_kind!(self.surfaces, self.surfaces_start, PrimitiveKind::Surface);
+        check_kind!(
+            self.native_views,
+            self.native_views_start,
+            PrimitiveKind::NativeView
+        );
+
+        if min1_key == u64::MAX {
             return None;
+        }
+
+        let batch_kind = min1_kind;
+        let max_order = if min2_key == u64::MAX {
+            u32::MAX
+        } else {
+            let second_order = (min2_key >> 4) as u32;
+            let second_kind = min2_key & 0xF;
+            if (batch_kind as u64) < second_kind {
+                second_order
+            } else {
+                second_order - 1
+            }
         };
 
         match batch_kind {
             PrimitiveKind::Shadow => {
-                let shadows_start = self.shadows_start;
-                let mut shadows_end = shadows_start + 1;
-                self.shadows_iter.next();
-                while self
-                    .shadows_iter
-                    .next_if(|shadow| (shadow.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    shadows_end += 1;
-                }
-                self.shadows_start = shadows_end;
-                Some(PrimitiveBatch::Shadows(shadows_start..shadows_end))
+                let start = self.shadows_start;
+                let end = advance_batch_end(self.shadows, start, max_order, |s| s.order);
+                self.shadows_start = end;
+                Some(PrimitiveBatch::Shadows(start..end))
             }
             PrimitiveKind::Quad => {
-                let quads_start = self.quads_start;
-                let mut quads_end = quads_start + 1;
-                self.quads_iter.next();
-                while self
-                    .quads_iter
-                    .next_if(|quad| (quad.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    quads_end += 1;
-                }
-                self.quads_start = quads_end;
-                Some(PrimitiveBatch::Quads(quads_start..quads_end))
+                let start = self.quads_start;
+                let end = advance_batch_end(self.quads, start, max_order, |q| q.order);
+                self.quads_start = end;
+                Some(PrimitiveBatch::Quads(start..end))
             }
             PrimitiveKind::Path => {
-                let paths_start = self.paths_start;
-                let mut paths_end = paths_start + 1;
-                self.paths_iter.next();
-                while self
-                    .paths_iter
-                    .next_if(|path| (path.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    paths_end += 1;
-                }
-                self.paths_start = paths_end;
-                Some(PrimitiveBatch::Paths(paths_start..paths_end))
+                let start = self.paths_start;
+                let end = advance_batch_end(self.paths, start, max_order, |p| p.order);
+                self.paths_start = end;
+                Some(PrimitiveBatch::Paths(start..end))
             }
             PrimitiveKind::Underline => {
-                let underlines_start = self.underlines_start;
-                let mut underlines_end = underlines_start + 1;
-                self.underlines_iter.next();
-                while self
-                    .underlines_iter
-                    .next_if(|underline| (underline.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    underlines_end += 1;
-                }
-                self.underlines_start = underlines_end;
-                Some(PrimitiveBatch::Underlines(underlines_start..underlines_end))
+                let start = self.underlines_start;
+                let end = advance_batch_end(self.underlines, start, max_order, |u| u.order);
+                self.underlines_start = end;
+                Some(PrimitiveBatch::Underlines(start..end))
             }
             PrimitiveKind::MonochromeSprite => {
-                let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.monochrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.monochrome_sprites_iter.next();
-                while self
-                    .monochrome_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.monochrome_sprites_start = sprites_end;
+                let start = self.monochrome_sprites_start;
+                let texture_id = self.monochrome_sprites[start].tile.texture_id;
+                let end = advance_sprite_batch_end(
+                    self.monochrome_sprites,
+                    start,
+                    max_order,
+                    texture_id,
+                    |s| (s.order, s.tile.texture_id),
+                );
+                self.monochrome_sprites_start = end;
                 Some(PrimitiveBatch::MonochromeSprites {
                     texture_id,
-                    range: sprites_start..sprites_end,
+                    range: start..end,
                 })
             }
             PrimitiveKind::SubpixelSprite => {
-                let texture_id = self.subpixel_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.subpixel_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.subpixel_sprites_iter.next();
-                while self
-                    .subpixel_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.subpixel_sprites_start = sprites_end;
+                let start = self.subpixel_sprites_start;
+                let texture_id = self.subpixel_sprites[start].tile.texture_id;
+                let end = advance_sprite_batch_end(
+                    self.subpixel_sprites,
+                    start,
+                    max_order,
+                    texture_id,
+                    |s| (s.order, s.tile.texture_id),
+                );
+                self.subpixel_sprites_start = end;
                 Some(PrimitiveBatch::SubpixelSprites {
                     texture_id,
-                    range: sprites_start..sprites_end,
+                    range: start..end,
                 })
             }
             PrimitiveKind::PolychromeSprite => {
-                let texture_id = self.polychrome_sprites_iter.peek().unwrap().tile.texture_id;
-                let sprites_start = self.polychrome_sprites_start;
-                let mut sprites_end = sprites_start + 1;
-                self.polychrome_sprites_iter.next();
-                while self
-                    .polychrome_sprites_iter
-                    .next_if(|sprite| {
-                        (sprite.order, batch_kind) < max_order_and_kind
-                            && sprite.tile.texture_id == texture_id
-                    })
-                    .is_some()
-                {
-                    sprites_end += 1;
-                }
-                self.polychrome_sprites_start = sprites_end;
+                let start = self.polychrome_sprites_start;
+                let texture_id = self.polychrome_sprites[start].tile.texture_id;
+                let end = advance_sprite_batch_end(
+                    self.polychrome_sprites,
+                    start,
+                    max_order,
+                    texture_id,
+                    |s| (s.order, s.tile.texture_id),
+                );
+                self.polychrome_sprites_start = end;
                 Some(PrimitiveBatch::PolychromeSprites {
                     texture_id,
-                    range: sprites_start..sprites_end,
+                    range: start..end,
                 })
             }
             PrimitiveKind::Custom => {
-                let customs_start = self.customs_start;
-                let mut customs_end = customs_start + 1;
-                self.customs_iter.next();
-                while self
-                    .customs_iter
-                    .next_if(|custom| (custom.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    customs_end += 1;
-                }
-                self.customs_start = customs_end;
-                Some(PrimitiveBatch::Customs(customs_start..customs_end))
+                let start = self.customs_start;
+                let end = advance_batch_end(self.customs, start, max_order, |c| c.order);
+                self.customs_start = end;
+                Some(PrimitiveBatch::Customs(start..end))
             }
             PrimitiveKind::Surface => {
-                let surfaces_start = self.surfaces_start;
-                let mut surfaces_end = surfaces_start + 1;
-                self.surfaces_iter.next();
-                while self
-                    .surfaces_iter
-                    .next_if(|surface| (surface.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    surfaces_end += 1;
-                }
-                self.surfaces_start = surfaces_end;
-                Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
+                let start = self.surfaces_start;
+                let end = advance_batch_end(self.surfaces, start, max_order, |s| s.order);
+                self.surfaces_start = end;
+                Some(PrimitiveBatch::Surfaces(start..end))
             }
             PrimitiveKind::NativeView => {
-                let native_views_start = self.native_views_start;
-                let mut native_views_end = native_views_start + 1;
-                self.native_views_iter.next();
-                while self
-                    .native_views_iter
-                    .next_if(|native_view| (native_view.order, batch_kind) < max_order_and_kind)
-                    .is_some()
-                {
-                    native_views_end += 1;
-                }
-                self.native_views_start = native_views_end;
-                Some(PrimitiveBatch::NativeViews(
-                    native_views_start..native_views_end,
-                ))
+                let start = self.native_views_start;
+                let end = advance_batch_end(self.native_views, start, max_order, |n| n.order);
+                self.native_views_start = end;
+                Some(PrimitiveBatch::NativeViews(start..end))
             }
         }
     }
@@ -1382,13 +1513,13 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
     pub order: DrawOrder,
     pub border_style: BorderStyle,
+    pub corner_curve: CornerCurve,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub background: Background,
@@ -1403,8 +1534,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -1426,8 +1556,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1440,7 +1569,8 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    pub corner_curve: CornerCurve,
+    pub pad: u16, // align to 8 bytes
 }
 
 impl From<Shadow> for Primitive {
@@ -1451,7 +1581,7 @@ impl From<Shadow> for Primitive {
 
 /// The style of a border.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[repr(C)]
+#[repr(u16)]
 pub enum BorderStyle {
     /// A solid border.
     #[default]
@@ -1460,7 +1590,19 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-#[derive(Copy, Clone, Debug, Hash)]
+/// The curve that rounded corners follow.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum CornerCurve {
+    /// A quarter of a circle.
+    #[default]
+    Circular = 0,
+    /// The curve that Core Animation draws for `kCACornerCurveContinuous`. It leaves the edges
+    /// up to about 1.53 radii before the corner, or halfway along a side shorter than that.
+    Continuous = 1,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1525,7 +1667,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1544,12 +1686,13 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub corner_curve: CornerCurve,
+    pub pad: u16,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
@@ -1562,6 +1705,7 @@ impl Hash for PolychromeSprite {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let Self {
             order,
+            corner_curve,
             pad,
             tile,
             grayscale,
@@ -1571,6 +1715,7 @@ impl Hash for PolychromeSprite {
             corner_radii,
         } = self;
         order.hash(state);
+        corner_curve.hash(state);
         pad.hash(state);
         tile.hash(state);
         grayscale.hash(state);
@@ -1708,8 +1853,7 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1721,8 +1865,7 @@ pub struct PathPaint {
     pub pad: u32, // align to 8 bytes
 }
 
-#[derive(Clone, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Debug, PartialEq)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,
@@ -1814,7 +1957,13 @@ impl Occluder {
             && other.bottom <= self.bottom
     }
 
+    #[inline]
     fn from_quad(quad_index: usize, quad: &Quad) -> Option<Self> {
+        // Reject quads too small to reach 64 px after clipping and the 1 px AA inset
+        // before touching style fields or computing the clipped rectangle.
+        if !(quad.bounds.size.width.0 >= 65.5 && quad.bounds.size.height.0 >= 65.5) {
+            return None;
+        }
         if quad.background.tag != crate::color::BackgroundTag::Solid
             || quad.background.solid.a < 1.0
             || quad.corner_radii.top_left.0 > 0.0
@@ -1828,16 +1977,21 @@ impl Occluder {
         {
             return None;
         }
-        let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
-        // Inset by 1 px so subpixel / AA edge pixels are never culled.
-        let left = clipped.origin.x.0 + 1.0;
-        let top = clipped.origin.y.0 + 1.0;
-        let right = clipped.origin.x.0 + clipped.size.width.0 - 1.0;
-        let bottom = clipped.origin.y.0 + clipped.size.height.0 - 1.0;
+        // Intersect with content_mask and inset by 1 px so subpixel / AA edge pixels are never culled.
+        let bounds = quad.bounds;
+        let mask = quad.content_mask.bounds;
+        let left = bounds.origin.x.0.max(mask.origin.x.0) + 1.0;
+        let top = bounds.origin.y.0.max(mask.origin.y.0) + 1.0;
+        let right = (bounds.origin.x.0 + bounds.size.width.0)
+            .min(mask.origin.x.0 + mask.size.width.0)
+            - 1.0;
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+            .min(mask.origin.y.0 + mask.size.height.0)
+            - 1.0;
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
-        if width < 64.0 || height < 64.0 {
+        if !(width >= 64.0 && height >= 64.0) {
             return None;
         }
         Some(Self {
@@ -1853,6 +2007,135 @@ impl Occluder {
 }
 
 #[inline]
+fn cull_copy_by_order<T: Copy>(
+    items: &mut Vec<T>,
+    occluders: &[Occluder],
+    prefix_unions: &[(f32, f32, f32, f32)],
+    allow_equal_order: bool,
+    order_of: impl Fn(&T) -> DrawOrder,
+    bounds_of: impl Fn(&T) -> Option<Bounds<ScaledPixels>>,
+    mask_of: impl Fn(&T) -> &ContentMask<ScaledPixels>,
+) -> usize {
+    let max_order = occluders[0].order;
+    let limit = if allow_equal_order {
+        prefix_len_le(items, max_order, &order_of)
+    } else {
+        prefix_len_lt(items, max_order, &order_of)
+    };
+    if limit == 0 {
+        return 0;
+    }
+    if occluders.len() == 1 {
+        let occ = occluders[0];
+        return cull_copy_prefix(items, limit, |_, item| {
+            let Some(bounds) = bounds_of(item) else {
+                return false;
+            };
+            is_occluded_by_single(&occ, bounds, mask_of(item))
+        });
+    }
+    let mut active_len = occluders.len();
+    let mut active_union = prefix_unions[active_len - 1];
+    let mut last_order = occluders[active_len - 1].order;
+    cull_copy_prefix(items, limit, |_, item| {
+        let Some(bounds) = bounds_of(item) else {
+            return false;
+        };
+        let order = order_of(item);
+        let past_last = if allow_equal_order {
+            order > last_order
+        } else {
+            order >= last_order
+        };
+        if past_last && active_len > 1 {
+            while active_len > 1
+                && (occluders[active_len - 1].order < order
+                    || (!allow_equal_order && occluders[active_len - 1].order == order))
+            {
+                active_len -= 1;
+            }
+            active_union = prefix_unions[active_len - 1];
+            last_order = occluders[active_len - 1].order;
+        }
+        is_occluded_by_active(
+            &occluders[..active_len],
+            active_union,
+            bounds,
+            mask_of(item),
+        )
+    })
+}
+
+#[inline]
+fn prefix_len_lt<T>(items: &[T], max_order: DrawOrder, order: impl Fn(&T) -> DrawOrder) -> usize {
+    if items.first().is_none_or(|item| order(item) >= max_order) {
+        0
+    } else if order(items.last().unwrap()) < max_order {
+        items.len()
+    } else {
+        items.partition_point(|item| order(item) < max_order)
+    }
+}
+
+#[inline]
+fn prefix_len_le<T>(items: &[T], max_order: DrawOrder, order: impl Fn(&T) -> DrawOrder) -> usize {
+    if items.first().is_none_or(|item| order(item) > max_order) {
+        0
+    } else if order(items.last().unwrap()) <= max_order {
+        items.len()
+    } else {
+        items.partition_point(|item| order(item) <= max_order)
+    }
+}
+
+#[inline]
+fn cull_copy_prefix<T: Copy>(
+    items: &mut Vec<T>,
+    limit: usize,
+    mut should_cull: impl FnMut(usize, &T) -> bool,
+) -> usize {
+    let prefix = &mut items[..limit];
+    let mut write = 0usize;
+    for read in 0..prefix.len() {
+        if !should_cull(read, &prefix[read]) {
+            if write != read {
+                prefix[write] = prefix[read];
+            }
+            write += 1;
+        }
+    }
+    let removed = limit - write;
+    if removed > 0 {
+        let len = items.len();
+        items.copy_within(limit..len, write);
+        items.truncate(len - removed);
+    }
+    removed
+}
+
+fn cull_prefix_drop<T>(
+    items: &mut Vec<T>,
+    limit: usize,
+    mut should_cull: impl FnMut(&T) -> bool,
+) -> usize {
+    let prefix = &mut items[..limit];
+    let mut write = 0usize;
+    for read in 0..prefix.len() {
+        if !should_cull(&prefix[read]) {
+            if write != read {
+                prefix.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    let removed = limit - write;
+    if removed > 0 {
+        items.drain(write..limit);
+    }
+    removed
+}
+
+#[inline(always)]
 fn clipped_rect(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
@@ -1866,37 +2149,22 @@ fn clipped_rect(
     (right > left && bottom > top).then_some((left, top, right, bottom))
 }
 
-#[inline]
-fn is_occluded(
-    occluders: &[Occluder],
-    union: (f32, f32, f32, f32),
-    order: DrawOrder,
-    allow_equal_order: bool,
+#[inline(always)]
+fn is_occluded_by_single(
+    occ: &Occluder,
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
 ) -> bool {
     let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
         return true;
     };
-    if left < union.0 || top < union.1 || right > union.2 || bottom > union.3 {
-        return false;
-    }
-    for occ in occluders {
-        if occ.order < order || (!allow_equal_order && occ.order == order) {
-            break;
-        }
-        if left >= occ.left && top >= occ.top && right <= occ.right && bottom <= occ.bottom {
-            return true;
-        }
-    }
-    false
+    left >= occ.left && top >= occ.top && right <= occ.right && bottom <= occ.bottom
 }
 
-#[inline]
-fn is_quad_occluded(
-    occluders: &[Occluder],
+#[inline(always)]
+fn is_occluded_by_active(
+    active: &[Occluder],
     union: (f32, f32, f32, f32),
-    quad_index: usize,
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
 ) -> bool {
@@ -1906,10 +2174,10 @@ fn is_quad_occluded(
     if left < union.0 || top < union.1 || right > union.2 || bottom > union.3 {
         return false;
     }
-    for occ in occluders {
-        if occ.quad_index <= quad_index {
-            break;
-        }
+    if active.len() == 1 {
+        return true;
+    }
+    for occ in active {
         if left >= occ.left && top >= occ.top && right <= occ.right && bottom <= occ.bottom {
             return true;
         }
@@ -2286,6 +2554,7 @@ mod tests {
             scene.insert_primitive(Quad {
                 order: 0,
                 border_style: BorderStyle::Solid,
+                corner_curve: Default::default(),
                 bounds: bounds.scale(1.),
                 content_mask: content_mask.scale(1.),
                 background: Hsla::default().into(),
@@ -2300,6 +2569,7 @@ mod tests {
                 reference.insert_primitive(Quad {
                     order: 0,
                     border_style: BorderStyle::Solid,
+                    corner_curve: Default::default(),
                     bounds: bounds.scale(1.),
                     content_mask: content_mask.scale(1.),
                     background: Hsla::default().into(),
@@ -2407,6 +2677,36 @@ mod tests {
 
         assert_eq!(scene.culled_primitives(), 0);
         assert_eq!(scene.quads.len(), 4);
+    }
+
+    #[test]
+    fn quads_with_a_continuous_corner_do_not_occlude() {
+        let culled = |radii: [f32; 4]| {
+            let mut scene = Scene::default();
+            for (x, y) in [(22., 22.), (128., 22.), (128., 128.), (22., 128.)] {
+                scene.insert_primitive(test_quad(x, y, 10., 10., 1.0));
+            }
+            let [top_left, top_right, bottom_right, bottom_left] = radii.map(ScaledPixels);
+            scene.insert_primitive(Quad {
+                corner_radii: Corners {
+                    top_left,
+                    top_right,
+                    bottom_right,
+                    bottom_left,
+                },
+                corner_curve: CornerCurve::Continuous,
+                ..test_quad(20., 20., 120., 120., 1.0)
+            });
+            scene.finish();
+            scene.culled_primitives()
+        };
+        assert_eq!(culled([0.; 4]), 4);
+        assert_eq!(culled([40.; 4]), 0);
+        for corner in 0..4 {
+            let mut radii = [0.; 4];
+            radii[corner] = 40.;
+            assert_eq!(culled(radii), 0);
+        }
     }
 
     #[test]
@@ -2549,5 +2849,313 @@ mod tests {
         assert_eq!(scene.culled_primitives(), 200);
         assert_eq!(scene.quads.len(), 13);
         assert!(scene.underlines.is_empty());
+    }
+
+    #[test]
+    fn sort_in_place_matches_stable_sort_across_dense_sparse_and_small_inputs() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Item {
+            major: u32,
+            minor: u32,
+            seq: usize,
+        }
+
+        let cases: [Vec<(u32, u32)>; 5] = [
+            // Small (< 16): comparison-sort fallback.
+            vec![(3, 1), (1, 0), (3, 0), (2, 2), (1, 0), (2, 0)],
+            // Dense single-key (minor_span == 1): counting-sort path with ties.
+            (0..96).map(|i| (((i * 37) % 11) as u32 + 1, 0)).collect(),
+            // Dense two-key (order, texture_id): counting-sort path with ties.
+            (0..200)
+                .map(|i| (((i * 29) % 13) as u32 + 1, (i % 4) as u32))
+                .collect(),
+            // Sparse extreme keys (overflow-safe fallback).
+            (0..32)
+                .map(|i| {
+                    let major = match i % 4 {
+                        0 => u32::MAX,
+                        1 => 0,
+                        2 => u32::MAX - 1,
+                        _ => 100_000,
+                    };
+                    (major, (i % 3) as u32)
+                })
+                .collect(),
+            // Already sorted.
+            (0..40).map(|i| (i / 4, i % 4)).collect(),
+        ];
+
+        let mut scratch = SortScratch::default();
+        for case in cases {
+            let mut actual: Vec<Item> = case
+                .iter()
+                .enumerate()
+                .map(|(seq, &(major, minor))| Item { major, minor, seq })
+                .collect();
+            let mut expected = actual.clone();
+            expected.sort_by_key(|item| (item.major, item.minor));
+            sort_in_place(&mut actual, &mut scratch, |item| (item.major, item.minor));
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn cull_occluded_prefix_and_active_occluders_preserve_tail_and_order_rules() {
+        let viewport = ContentMask {
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+            },
+        };
+        let make_rect = |x: f32, y: f32, w: f32, h: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(w), ScaledPixels(h)),
+        };
+        let make_tile = |index: u32, kind: crate::AtlasTextureKind| AtlasTile {
+            texture_id: AtlasTextureId { index, kind },
+            tile_id: crate::TileId(index),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+
+        // Case 1: Single full-viewport background occluder at quad_index 0, order 1.
+        // Nothing sits behind it, so every later primitive must survive untouched.
+        let mut bg_only = Scene::default();
+        bg_only.insert_primitive(test_quad(0., 0., 800., 600., 1.0));
+        bg_only.insert_primitive(test_quad(40., 40., 50., 50., 0.5));
+        bg_only.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(1.),
+            bounds: make_rect(40., 40., 50., 2.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            thickness: ScaledPixels(1.),
+            wavy: PaddedBool32(0),
+        });
+        bg_only.finish();
+        assert_eq!(bg_only.culled_primitives(), 0);
+        assert_eq!(bg_only.quads.len(), 2);
+        assert_eq!(bg_only.underlines.len(), 1);
+
+        // Case 2: Multiple occluders at distinct orders with culled prefixes and kept tails
+        // across shadows, quads, paths (non-Copy), underlines, and all sprite kinds.
+        let mut scene = Scene::default();
+        let make_path = |x: f32, y: f32, w: f32, h: f32| {
+            let mut builder = crate::PathBuilder::fill();
+            builder.move_to(point(crate::px(x), crate::px(y)));
+            builder.line_to(point(crate::px(x + w), crate::px(y)));
+            builder.line_to(point(crate::px(x + w), crate::px(y + h)));
+            builder.close();
+            PaintedPath::new(
+                builder.build().unwrap(),
+                1.0,
+                ContentMask {
+                    bounds: Bounds {
+                        origin: point(crate::px(0.), crate::px(0.)),
+                        size: size(crate::px(1920.), crate::px(1080.)),
+                    },
+                },
+                Hsla::default().into(),
+            )
+        };
+
+        // Early primitives inside occluder A [100..300, 100..300] (inset [101..299]).
+        scene.insert_primitive(test_quad(120., 120., 40., 40., 0.5)); // culled by A
+        scene.insert_primitive(make_path(120., 120., 40., 40.)); // culled by A
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(1.),
+            bounds: make_rect(120., 120., 40., 2.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            thickness: ScaledPixels(1.),
+            wavy: PaddedBool32(0),
+        }); // culled by A
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: make_tile(0, crate::AtlasTextureKind::Monochrome),
+            bounds: make_rect(120., 120., 20., 20.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        }); // culled by A
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: make_tile(1, crate::AtlasTextureKind::Monochrome),
+            bounds: make_rect(120., 120., 20., 20.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit()
+                .translate(point(ScaledPixels(700.), ScaledPixels(0.))),
+        }); // shifted outside A and B -> kept
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: make_tile(0, crate::AtlasTextureKind::Subpixel),
+            bounds: make_rect(120., 120., 20., 20.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        }); // culled by A
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            corner_curve: CornerCurve::Circular,
+            pad: 0,
+            tile: make_tile(0, crate::AtlasTextureKind::Polychrome),
+            bounds: make_rect(120., 120., 20., 20.),
+            content_mask: viewport,
+            corner_radii: Corners::default(),
+            grayscale: PaddedBool32(0),
+            opacity: 1.0,
+        }); // culled by A
+
+        // Occluder A covers [100..300, 100..300].
+        scene.insert_primitive(test_quad(100., 100., 200., 200., 1.0));
+
+        // Shadow at same order as occluder B (placed in a layer with B): shadows draw
+        // before quads of the same order, so this shadow MUST be culled by B.
+        scene.push_layer();
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(2.),
+            bounds: make_rect(420., 120., 40., 40.),
+            corner_radii: Corners::default(),
+            content_mask: viewport,
+            color: Hsla::default(),
+            shape_bounds: make_rect(420., 120., 40., 40.),
+            shape_corner_radii: Corners::default(),
+            inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
+            pad: 0,
+        });
+        // Occluder B covers [280..580, 100..300], overlapping A so this layer gets a strictly higher order.
+        scene.insert_primitive(test_quad(280., 100., 300., 200., 1.0));
+        // Underline at the same order as B draws AFTER quads of that order -> kept!
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(1.),
+            bounds: make_rect(420., 120., 40., 2.),
+            content_mask: viewport,
+            color: Hsla::default(),
+            thickness: ScaledPixels(1.),
+            wavy: PaddedBool32(0),
+        });
+        scene.pop_layer();
+
+        // Tail primitives painted AFTER occluder B (higher order than max_order) -> all kept!
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(2.),
+            bounds: make_rect(430., 130., 30., 30.),
+            corner_radii: Corners::default(),
+            content_mask: viewport,
+            color: Hsla::default(),
+            shape_bounds: make_rect(430., 130., 30., 30.),
+            shape_corner_radii: Corners::default(),
+            inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
+            pad: 0,
+        });
+        scene.insert_primitive(make_path(430., 130., 30., 30.));
+        scene.insert_primitive(test_quad(430., 130., 30., 30., 0.5));
+
+        scene.finish();
+
+        // Culled: 1 quad + 1 path + 1 underline + 1 mono + 1 subpixel + 1 poly (by A) + 1 shadow (by B) = 7.
+        assert_eq!(scene.culled_primitives(), 7);
+        assert_eq!(scene.shadows.len(), 1);
+        assert_eq!(scene.quads.len(), 3); // A, B, tail quad
+        assert_eq!(scene.paths.len(), 1); // tail path
+        assert_eq!(scene.underlines.len(), 1); // equal-order underline on B
+        assert_eq!(scene.monochrome_sprites.len(), 1); // translated sprite
+        assert!(scene.subpixel_sprites.is_empty());
+        assert!(scene.polychrome_sprites.is_empty());
+    }
+
+    #[test]
+    fn batches_groups_mixed_kinds_ties_and_textures_in_draw_order() {
+        let viewport = ContentMask {
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+            },
+        };
+        let make_mono = |x: f32, tex: u32| MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: tex,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(tex),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: square(x),
+            content_mask: viewport,
+            color: Hsla::default(),
+            transformation: TransformationMatrix::unit(),
+        };
+
+        let mut scene = Scene::default();
+        // Order 1: shadow + 2 quads + 2 underlines + monochrome sprites across 2 textures.
+        scene.push_layer();
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(1.),
+            bounds: square(0.),
+            corner_radii: Corners::default(),
+            content_mask: viewport,
+            color: Hsla::default(),
+            shape_bounds: square(0.),
+            shape_corner_radii: Corners::default(),
+            inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
+            pad: 0,
+        });
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(quad(20.));
+        scene.insert_primitive(underline(0.));
+        scene.insert_primitive(underline(20.));
+        scene.insert_primitive(make_mono(0., 1));
+        scene.insert_primitive(make_mono(20., 0));
+        scene.insert_primitive(make_mono(40., 1));
+        scene.pop_layer();
+        // Order 2: non-overlapping quads that each overlap the order-1 layer -> one tail batch of 3.
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(quad(20.));
+        scene.insert_primitive(quad(40.));
+        scene.finish();
+
+        let batches: Vec<PrimitiveBatch> = scene.batches().collect();
+        assert_eq!(
+            batches.iter().map(|b| b.label()).collect::<Vec<_>>(),
+            [
+                "shadows (1)",
+                "quads (2)",
+                "underlines (2)",
+                "monochrome sprites (1) on atlas 0",
+                "monochrome sprites (2) on atlas 1",
+                "quads (3)",
+            ]
+        );
+        // Verify exact texture grouping on monochrome sprites: tex 0 first (1 sprite), then tex 1 (2 sprites).
+        match &batches[3] {
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                assert_eq!(texture_id.index, 0);
+                assert_eq!(*range, 0..1);
+            }
+            other => panic!("expected monochrome sprites batch, got {other:?}"),
+        }
+        match &batches[4] {
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                assert_eq!(texture_id.index, 1);
+                assert_eq!(*range, 1..3);
+            }
+            other => panic!("expected monochrome sprites batch, got {other:?}"),
+        }
     }
 }

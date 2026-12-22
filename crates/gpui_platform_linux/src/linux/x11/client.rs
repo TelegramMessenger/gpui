@@ -234,6 +234,8 @@ pub(crate) struct X11ClientState {
     pub(crate) pre_edit_text: Option<String>,
     pub(crate) composing: bool,
     pub(crate) pre_key_char_down: Option<Keystroke>,
+    /// The last pressed key, until its release. Another press of it is an auto-repeat.
+    held_key: Option<xproto::Keycode>,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -564,6 +566,7 @@ impl X11Connection {
                 compose_state,
                 pre_edit_text: None,
                 pre_key_char_down: None,
+                held_key: None,
                 composing: false,
 
                 cursor_handle,
@@ -1045,7 +1048,7 @@ impl X11Client {
                         state.atoms.XDND_DATA,
                         AtomEnum::ANY,
                         0,
-                        1024,
+                        u32::MAX / 4,
                     ),
                 )
                 .log_err();
@@ -1106,6 +1109,8 @@ impl X11Client {
                 window.set_active(true);
                 let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
+                // A release that happened while unfocused never arrives.
+                state.held_key = None;
                 if let Some(handler) = state.xim_handler.as_mut() {
                     handler.window = event.event;
                 }
@@ -1243,10 +1248,11 @@ impl X11Client {
                     }
                     keystroke
                 };
+                let is_held = state.held_key.replace(event.detail) == Some(event.detail);
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
-                    is_held: false,
+                    is_held,
                     prefer_character_input: false,
                 }));
             }
@@ -1269,6 +1275,7 @@ impl X11Client {
 
                     keystroke
                 };
+                state.held_key.take_if(|held| *held == event.detail);
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
@@ -2613,7 +2620,7 @@ fn make_scroll_wheel_event(
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
     let delta = if modifiers.shift {
         Point {
-            x: scroll_delta.y,
+            x: scroll_delta.x + scroll_delta.y,
             y: 0.0,
         }
     } else {

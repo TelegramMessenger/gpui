@@ -535,13 +535,17 @@ impl WaylandSurfaceState {
 
     /// An exclusive edge must be a single edge that the surface is anchored to,
     /// otherwise the compositor raises a fatal `invalid_exclusive_edge` protocol
-    /// error. An invalid edge is logged and ignored. Returns whether it applied.
+    /// error. An invalid edge is logged and ignored, as is any edge on a layer shell
+    /// too old to take one. Returns whether it applied.
     fn apply_exclusive_edge(
         layer_surface: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         anchor: Anchor,
         edge: Anchor,
     ) -> bool {
-        if edge.bits().count_ones() == 1 && anchor.contains(edge) {
+        if layer_surface.version() < zwlr_layer_surface_v1::REQ_SET_EXCLUSIVE_EDGE_SINCE {
+            log::warn!("ignoring exclusive edge {edge:?}: the compositor's layer shell is too old");
+            false
+        } else if edge.bits().count_ones() == 1 && anchor.contains(edge) {
             layer_surface.set_exclusive_edge(super::layer_shell::wayland_anchor(edge));
             true
         } else {
@@ -2086,6 +2090,30 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let mut state = self.borrow_mut();
+        let unchanged = !state.redraw_requested
+            && !state.presentation.requires_presentation()
+            && state
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.shows(scene));
+        if !unchanged {
+            drop(state);
+            return self.draw(scene);
+        }
+
+        // As after a presented frame, the compositor paces the next one. The retry timer
+        // would cap it at 60 Hz and keep a hidden window drawing.
+        if state.pending_frame_callback.is_none() {
+            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+            state.pending_frame_callback = Some(callback);
+        }
+        state.surface.commit();
+        self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+        gpui::DrawOutcome::Unchanged
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
@@ -2704,6 +2732,57 @@ mod layer_shell_size_tests {
             layer.configured_size(0, 0, drawable),
             size(px(800.), px(56.))
         );
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_exclusive_edge_tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::{
+        Connection, delegate_noop,
+        protocol::{wl_compositor, wl_registry},
+    };
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1;
+
+    struct State;
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+    delegate_noop!(State: ignore wl_compositor::WlCompositor);
+    delegate_noop!(State: ignore wl_surface::WlSurface);
+    delegate_noop!(State: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+    delegate_noop!(State: ignore zwlr_layer_surface_v1::ZwlrLayerSurfaceV1);
+
+    #[test]
+    fn exclusive_edge_needs_layer_shell_version_5() {
+        // A client gives its objects their versions, so no compositor has to answer.
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 1, &handle, ());
+
+        for (version, applied) in [(4, false), (5, true)] {
+            let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+                registry.bind(2, version, &handle, ());
+            let layer_surface = layer_shell.get_layer_surface(
+                &compositor.create_surface(&handle, ()),
+                None,
+                zwlr_layer_shell_v1::Layer::Top,
+                "panel".into(),
+                &handle,
+                (),
+            );
+            assert_eq!(
+                WaylandSurfaceState::apply_exclusive_edge(
+                    &layer_surface,
+                    Anchor::all(),
+                    Anchor::TOP
+                ),
+                applied,
+                "layer shell version {version}"
+            );
+        }
     }
 }
 
