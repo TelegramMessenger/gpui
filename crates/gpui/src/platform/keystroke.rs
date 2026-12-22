@@ -726,6 +726,13 @@ fn display_modifiers(
     os: OperatingSystem,
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
+    if modifiers.function {
+        f.write_str(if os == OperatingSystem::Mac {
+            "fn"
+        } else {
+            "fn-"
+        })?;
+    }
     if modifiers.control {
         f.write_str(if os == OperatingSystem::Mac {
             "^"
@@ -809,4 +816,20 @@ fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
     }
     result.push_str(&key);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Keystroke, OperatingSystem};
+
+    #[test]
+    fn display_keeps_the_function_modifier() {
+        let keystroke = Keystroke::parse("fn-ctrl-f").unwrap();
+        let label = |os| keystroke.display(os).to_string();
+
+        assert_eq!(
+            [OperatingSystem::Mac, OperatingSystem::Linux].map(label),
+            ["fn^F", "fn-ctrl-F"]
+        );
+    }
 }
