@@ -3045,4 +3045,105 @@ mod tests {
             full_us[60], full_us[114], partial_us[60], partial_us[114]
         );
     }
+
+    #[test]
+    #[ignore]
+    fn nested_translucent_100_groups_gpu_bench() {
+        let viewport = size(DevicePixels(1920), DevicePixels(1080));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let target = make_shared_test_target(&renderer, viewport);
+        let full_mask = gpui::ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                size: size(gpui::ScaledPixels(1920.), gpui::ScaledPixels(1080.)),
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds: full_mask.bounds,
+            content_mask: full_mask,
+            background: gpui::rgb(0x18222c).into(),
+            ..Default::default()
+        });
+        for i in 0..100 {
+            let x = 120. + ((i % 10) as f32) * 140.;
+            let y = 100. + ((i / 10) as f32) * 78.;
+            scene.push_layer();
+            scene.insert_primitive(gpui::Shadow {
+                blur_radius: gpui::ScaledPixels(12.),
+                bounds: Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(x - 12.), gpui::ScaledPixels(y - 12.)),
+                    size: size(gpui::ScaledPixels(224.), gpui::ScaledPixels(164.)),
+                },
+                shape_bounds: Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
+                    size: size(gpui::ScaledPixels(200.), gpui::ScaledPixels(140.)),
+                },
+                content_mask: full_mask,
+                color: gpui::hsla(0.0, 0.0, 0.0, 0.35),
+                corner_radii: Default::default(),
+                shape_corner_radii: Default::default(),
+                inset: Default::default(),
+                order: Default::default(),
+                pad: 0,
+            });
+            scene.insert_primitive(gpui::Quad {
+                bounds: Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
+                    size: size(gpui::ScaledPixels(200.), gpui::ScaledPixels(140.)),
+                },
+                content_mask: full_mask,
+                background: gpui::hsla((i as f32) * 0.01, 0.45, 0.45, 0.45).into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(gpui::Underline {
+                order: Default::default(),
+                wave_thickness: gpui::ScaledPixels(2.),
+                bounds: Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(x + 12.), gpui::ScaledPixels(y + 100.)),
+                    size: size(gpui::ScaledPixels(140.), gpui::ScaledPixels(2.)),
+                },
+                content_mask: full_mask,
+                color: gpui::hsla(0.55, 0.7, 0.65, 0.8),
+                thickness: gpui::ScaledPixels(2.),
+                wavy: Default::default(),
+            });
+            scene.pop_layer();
+        }
+        // Opaque modal/panel covering ~65% of the viewport (and the nested groups behind it).
+        scene.insert_primitive(gpui::Quad {
+            bounds: Bounds {
+                origin: gpui::point(gpui::ScaledPixels(80.), gpui::ScaledPixels(60.)),
+                size: size(gpui::ScaledPixels(1600.), gpui::ScaledPixels(960.)),
+            },
+            content_mask: full_mask,
+            background: gpui::rgb(0x22303e).into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let mut gpu_us = Vec::new();
+        for frame in 0..140 {
+            let cb = renderer
+                .render_frame_damaged(&scene, &target, viewport, None)
+                .unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if frame >= 20 {
+                gpu_us.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1_000_000.0);
+            }
+        }
+        gpu_us.sort_by(f64::total_cmp);
+        println!(
+            "1920x1080 100-group GPU us: p50={:.1} p95={:.1} | culled={} kept_quads={} kept_shadows={} kept_underlines={}",
+            gpu_us[60],
+            gpu_us[114],
+            scene.culled_primitives(),
+            scene.quads.len(),
+            scene.shadows.len(),
+            scene.underlines.len(),
+        );
+    }
 }

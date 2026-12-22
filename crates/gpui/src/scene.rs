@@ -435,8 +435,9 @@ impl Scene {
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
+        self.cull_occluded();
 
-        // Sorting moved the sprites, so animations learn where theirs ended up.
+        // Sorting and culling moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
@@ -444,6 +445,103 @@ impl Scene {
                 }
             }
         }
+    }
+
+    /// Removes primitives strictly behind and completely contained within a later
+    /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
+    fn cull_occluded(&mut self) {
+        const MAX_OCCLUDERS: usize = 64;
+        if !self.native_views.is_empty() || self.quads.is_empty() {
+            return;
+        }
+        let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
+        for (quad_index, quad) in self.quads.iter().enumerate().rev() {
+            if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
+                occluders.push(occluder);
+                if occluders.len() == MAX_OCCLUDERS {
+                    break;
+                }
+            }
+        }
+        if occluders.is_empty() {
+            return;
+        }
+        let mut culled = 0usize;
+        self.shadows.retain(|shadow| {
+            let hide = is_occluded(
+                &occluders,
+                shadow.order,
+                true,
+                shadow.bounds,
+                &shadow.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        let mut quad_index = 0usize;
+        self.quads.retain(|quad| {
+            let idx = quad_index;
+            quad_index += 1;
+            let hide = is_quad_occluded(&occluders, idx, quad.bounds, &quad.content_mask);
+            culled += usize::from(hide);
+            !hide
+        });
+        self.paths.retain(|path| {
+            let hide = is_occluded(
+                &occluders,
+                path.order,
+                false,
+                path.bounds,
+                &path.paint.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        self.underlines.retain(|underline| {
+            let hide = is_occluded(
+                &occluders,
+                underline.order,
+                false,
+                underline.bounds,
+                &underline.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        self.monochrome_sprites.retain(|sprite| {
+            let hide = is_occluded(
+                &occluders,
+                sprite.order,
+                false,
+                sprite.transformation.transform_bounds(sprite.bounds),
+                &sprite.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        self.subpixel_sprites.retain(|sprite| {
+            let hide = is_occluded(
+                &occluders,
+                sprite.order,
+                false,
+                sprite.transformation.transform_bounds(sprite.bounds),
+                &sprite.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        self.polychrome_sprites.retain(|sprite| {
+            let hide = is_occluded(
+                &occluders,
+                sprite.order,
+                false,
+                sprite.bounds,
+                &sprite.content_mask,
+            );
+            culled += usize::from(hide);
+            !hide
+        });
+        self.culled_primitives = self.culled_primitives.saturating_add(culled);
     }
 
     /// Drops every occurrence of a native view but the one painted first,
@@ -1481,6 +1579,104 @@ impl From<PaintedPath> for Primitive {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct Occluder {
+    quad_index: usize,
+    order: DrawOrder,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Occluder {
+    fn from_quad(quad_index: usize, quad: &Quad) -> Option<Self> {
+        if quad.background.tag != crate::color::BackgroundTag::Solid
+            || quad.background.solid.a < 1.0
+            || quad.corner_radii.top_left.0 > 0.0
+            || quad.corner_radii.top_right.0 > 0.0
+            || quad.corner_radii.bottom_right.0 > 0.0
+            || quad.corner_radii.bottom_left.0 > 0.0
+            || quad.border_widths.top.0 > 0.0
+            || quad.border_widths.right.0 > 0.0
+            || quad.border_widths.bottom.0 > 0.0
+            || quad.border_widths.left.0 > 0.0
+        {
+            return None;
+        }
+        let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
+        // Inset by 1 px so subpixel / AA edge pixels are never culled.
+        let left = clipped.origin.x.0 + 1.0;
+        let top = clipped.origin.y.0 + 1.0;
+        let right = clipped.origin.x.0 + clipped.size.width.0 - 1.0;
+        let bottom = clipped.origin.y.0 + clipped.size.height.0 - 1.0;
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Self {
+            quad_index,
+            order: quad.order,
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
+#[inline]
+fn clipped_rect(
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+) -> Option<(f32, f32, f32, f32)> {
+    let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
+    let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
+    let right = (bounds.origin.x.0 + bounds.size.width.0)
+        .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
+    let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+        .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
+    (right > left && bottom > top).then_some((left, top, right, bottom))
+}
+
+#[inline]
+fn is_occluded(
+    occluders: &[Occluder],
+    order: DrawOrder,
+    allow_equal_order: bool,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+) -> bool {
+    let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
+        return true;
+    };
+    occluders.iter().any(|occ| {
+        (occ.order > order || (allow_equal_order && occ.order == order))
+            && left >= occ.left
+            && top >= occ.top
+            && right <= occ.right
+            && bottom <= occ.bottom
+    })
+}
+
+#[inline]
+fn is_quad_occluded(
+    occluders: &[Occluder],
+    quad_index: usize,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: &ContentMask<ScaledPixels>,
+) -> bool {
+    let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
+        return true;
+    };
+    occluders.iter().any(|occ| {
+        occ.quad_index > quad_index
+            && left >= occ.left
+            && top >= occ.top
+            && right <= occ.right
+            && bottom <= occ.bottom
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1886,5 +2082,131 @@ mod tests {
         scene.clear();
         assert_eq!(scene.culled_primitives(), 0);
         assert_eq!(scene.culled_layers(), 0);
+    }
+
+    fn test_quad(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Quad {
+        Quad {
+            bounds: Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: size(ScaledPixels(w), ScaledPixels(h)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+                },
+            },
+            background: Hsla {
+                h: 0.55,
+                s: 0.4,
+                l: 0.5,
+                a: alpha,
+            }
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn occluded_nested_layers_are_culled_preserving_draw_order() {
+        let mut scene = Scene::default();
+        for i in 0..100 {
+            let x = 200. + (i % 10) as f32 * 40.;
+            let y = 200. + (i / 10) as f32 * 30.;
+            scene.push_layer();
+            scene.insert_primitive(test_quad(x, y, 60., 40., 0.5));
+            scene.insert_primitive(Underline {
+                order: 0,
+                wave_thickness: ScaledPixels(2.),
+                bounds: Bounds {
+                    origin: point(ScaledPixels(x + 4.), ScaledPixels(y + 10.)),
+                    size: size(ScaledPixels(40.), ScaledPixels(2.)),
+                },
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                        size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+                    },
+                },
+                color: Hsla {
+                    h: 0.1,
+                    s: 0.8,
+                    l: 0.5,
+                    a: 0.8,
+                },
+                thickness: ScaledPixels(2.),
+                wavy: PaddedBool32(0),
+            });
+            scene.pop_layer();
+        }
+        // Visible quad outside the opaque cover.
+        scene.insert_primitive(test_quad(10., 10., 50., 50., 0.7));
+        // Opaque panel covering all 100 nested groups.
+        scene.insert_primitive(test_quad(150., 150., 600., 400., 1.0));
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 200);
+        assert_eq!(scene.quads.len(), 2);
+        assert!(scene.underlines.is_empty());
+        assert!(scene.quads[0].order < scene.quads[1].order);
+    }
+
+    #[test]
+    fn rounded_bordered_and_translucent_quads_do_not_occlude() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(test_quad(50., 50., 40., 40., 0.5));
+        let mut rounded = test_quad(20., 20., 120., 120., 1.0);
+        rounded.corner_radii = Corners::all(ScaledPixels(4.));
+        scene.insert_primitive(rounded);
+        let mut bordered = test_quad(20., 20., 120., 120., 1.0);
+        bordered.border_widths = Edges::all(ScaledPixels(1.));
+        scene.insert_primitive(bordered);
+        scene.insert_primitive(test_quad(20., 20., 120., 120., 0.99));
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 0);
+        assert_eq!(scene.quads.len(), 4);
+    }
+
+    #[test]
+    fn partially_overlapping_and_edge_primitives_are_kept() {
+        let mut scene = Scene::default();
+        // Crosses the left edge of the 1 px inset occluder (x=101).
+        scene.insert_primitive(test_quad(100., 120., 20., 20., 0.5));
+        // Completely inside the 1 px inset occluder [101..199, 101..199].
+        scene.insert_primitive(test_quad(102., 120., 20., 20., 0.5));
+        // Opaque occluder [100..200, 100..200].
+        scene.insert_primitive(test_quad(100., 100., 100., 100., 1.0));
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 1);
+        assert_eq!(scene.quads.len(), 2);
+    }
+
+    #[test]
+    fn native_view_disables_occlusion_culling() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(test_quad(120., 120., 20., 20., 0.5));
+        scene.insert_primitive(PaintNativeView {
+            order: 0,
+            id: NativeViewId(1),
+            hitbox_id: HitboxId::FIRST,
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(10.), ScaledPixels(10.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+                },
+            },
+            background: Hsla::default(),
+        });
+        scene.insert_primitive(test_quad(100., 100., 100., 100., 1.0));
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 0);
+        assert_eq!(scene.quads.len(), 2);
     }
 }
