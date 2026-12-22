@@ -2397,7 +2397,10 @@ impl Interactivity {
                             window.with_content_mask(
                                 style.overflow_mask(bounds, window.rem_size()),
                                 |window| {
-                                    let focus_handle = self.tracked_focus_handle.clone();
+                                    let focus_handle = self
+                                        .tracked_focus_handle
+                                        .clone()
+                                        .filter(|_| style.display != Display::None);
                                     let paint = |window: &mut Window| {
                                         if let Some(hitbox) = hitbox {
                                             #[cfg(debug_assertions)]
@@ -6164,6 +6167,54 @@ mod tests {
             window.focus(&skipped, cx);
             window.focus_next(cx);
             assert_eq!(window.focused(cx).as_ref(), Some(&second));
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_element_is_left_out_of_the_tab_order(cx: &mut TestAppContext) {
+        struct HiddenTabStop {
+            handles: [FocusHandle; 3],
+            hidden: bool,
+        }
+
+        impl Render for HiddenTabStop {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [first, middle, last] = &self.handles;
+                let middle = div().id("middle").track_focus(middle);
+                div()
+                    .child(div().id("first").track_focus(first))
+                    .child(if self.hidden { middle.hidden() } else { middle })
+                    .child(div().id("last").track_focus(last))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| HiddenTabStop {
+            handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            hidden: true,
+        });
+        let [first, middle, last] = cx.update(|_, cx| view.read(cx).handles.clone());
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            for expected in [&first, &last, &first] {
+                window.focus_next(cx);
+                assert_eq!(window.focused(cx).as_ref(), Some(expected));
+            }
+
+            window.focus(&middle, cx);
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(&first));
+        });
+
+        view.update(cx, |view, cx| {
+            view.hidden = false;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus(&first, cx);
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(&middle));
         });
     }
 
