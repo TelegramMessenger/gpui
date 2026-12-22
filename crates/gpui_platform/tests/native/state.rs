@@ -109,6 +109,64 @@ async fn zoom_twice_restores_the_windowed_frame(cx: &mut AsyncApp) -> Completion
     Completion::Completed
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod initial_state {
+    use super::{AsyncApp, Bounds, Completion, EmptyView, Pixels, WindowBounds, test};
+    use crate::desktop::window_options;
+    use futures::channel::oneshot;
+    use gpui::{AppContext as _, Window, WindowOptions};
+
+    async fn open_larger_than_requested(
+        state: fn(Bounds<Pixels>) -> WindowBounds,
+        applied: fn(&Window) -> bool,
+        cx: &mut AsyncApp,
+    ) {
+        let options = window_options();
+        let requested = options.window_bounds.unwrap().get_bounds();
+        let options = WindowOptions {
+            window_bounds: Some(state(requested)),
+            ..options
+        };
+        let (send, grown) = oneshot::channel();
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut send = Some(send);
+                cx.observe_window_bounds(window, move |_, window, _| {
+                    let size = window.bounds().size;
+                    if applied(window)
+                        && size.width > requested.size.width
+                        && size.height > requested.size.height
+                        && let Some(send) = send.take()
+                    {
+                        let _ = send.send(());
+                    }
+                })
+                .detach();
+                EmptyView
+            })
+        })
+        .await
+        .unwrap();
+        grown
+            .await
+            .expect("window closed before reaching its initial state");
+    }
+
+    #[test(window_manager)]
+    async fn window_opens_fullscreen(cx: &mut AsyncApp) {
+        open_larger_than_requested(WindowBounds::Fullscreen, Window::is_fullscreen, cx).await;
+    }
+
+    #[test(window_manager)]
+    async fn window_opens_maximized(cx: &mut AsyncApp) -> Completion {
+        if cx.update(|cx| cx.compositor_name() == "Wayland") {
+            return Completion::ignored_with("Sway does not implement xdg_toplevel maximization");
+        }
+        open_larger_than_requested(WindowBounds::Maximized, Window::is_maximized, cx).await;
+        Completion::Completed
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 mod minimization {
     use super::{

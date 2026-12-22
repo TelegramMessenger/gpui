@@ -219,6 +219,8 @@ struct ItemLayout {
     index: usize,
     element: AnyElement,
     size: Size<Pixels>,
+    /// Rendered outside the viewport to keep its focused element working.
+    offscreen_focused: bool,
 }
 
 /// Frame state used by the [List] element after layout.
@@ -548,8 +550,13 @@ impl ListState {
             return;
         }
 
-        let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        // A bottom-aligned list resting at its end has a logical scroll top past the last
+        // item, but shows the content one viewport above it.
+        let current_offset = match (state.scroll_anchor, state.alignment) {
+            (None, ListAlignment::Bottom) => state.list_offset_at_y(state.max_scroll_offset()),
+            (None, ListAlignment::Top) | (Some(_), _) => state.logical_scroll_top(),
+        };
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -689,7 +696,8 @@ impl ListState {
             let mut cursor = state.items.cursor::<ListItemSummary>(());
             cursor.seek(&Count(ix), Bias::Right);
             let item_top = cursor.start().height;
-            let item_size = cursor.item().and_then(ListItem::size_hint);
+            // A size hint may be out of date, so an unmeasured item is revealed during layout.
+            let item_size = cursor.item().and_then(ListItem::size);
             let item_height = item_size.map_or(px(0.), |size| size.height);
             let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
 
@@ -734,7 +742,7 @@ impl ListState {
 
         let bounds = state.last_layout_bounds.unwrap_or_default();
         let padding = state.last_padding.unwrap_or_default();
-        let scroll_top = state.logical_scroll_top();
+        let scroll_top = state.viewport_scroll_top();
         if ix < scroll_top.item_ix {
             return None;
         }
@@ -824,9 +832,9 @@ impl ListState {
     pub fn item_is_above_viewport(&self, ix: usize) -> Option<bool> {
         let viewport_bounds = self.0.borrow().last_layout_bounds?;
 
-        let scroll_top = self.logical_scroll_top();
+        let scroll_top = self.0.borrow().viewport_scroll_top();
         if ix < scroll_top.item_ix {
-            // Rows before the logical scroll top have no item bounds, but
+            // Rows before the top of the viewport have no item bounds, but
             // their position relative to the viewport is known from scroll state.
             return Some(true);
         }
@@ -843,9 +851,9 @@ impl ListState {
     pub fn item_is_below_viewport(&self, ix: usize) -> Option<bool> {
         let viewport_bounds = self.0.borrow().last_layout_bounds?;
 
-        let scroll_top = self.logical_scroll_top();
+        let scroll_top = self.0.borrow().viewport_scroll_top();
         if ix < scroll_top.item_ix {
-            // Rows before the logical scroll top have no item bounds, but
+            // Rows before the top of the viewport have no item bounds, but
             // their position relative to the viewport is known from scroll state.
             return Some(false);
         }
@@ -942,6 +950,21 @@ impl StateInner {
                     offset_in_item: px(0.),
                 },
             })
+    }
+
+    /// The item at the top of the viewport. A bottom-aligned list resting at its end has no
+    /// scroll anchor, so its logical scroll top is past the last item.
+    fn viewport_scroll_top(&self) -> ListOffset {
+        match (self.scroll_anchor, self.alignment) {
+            (None, ListAlignment::Bottom) => {
+                let bounds = self.last_layout_bounds.unwrap_or_default();
+                let padding = self.last_padding.unwrap_or_default();
+                self.list_offset_at_y(
+                    self.items.summary().height + padding.top + padding.bottom - bounds.size.height,
+                )
+            }
+            (None, ListAlignment::Top) | (Some(_), _) => self.logical_scroll_top(),
+        }
     }
 
     fn scroll_top(&self, logical_scroll_top: &ListOffset) -> Pixels {
@@ -1143,6 +1166,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        offscreen_focused: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1191,6 +1215,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        offscreen_focused: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1278,6 +1303,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size,
+                        offscreen_focused: true,
                     });
                     break;
                 }
@@ -1340,6 +1366,10 @@ impl StateInner {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout.scroll_top.offset_in_item;
                 for item in &mut layout.item_layouts {
+                    if item.offscreen_focused {
+                        // The last visible row can end above the bottom padding.
+                        item_origin.y = item_origin.y.max(bounds.bottom());
+                    }
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
@@ -2163,6 +2193,22 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_scroll_by_up_from_end_of_bottom_aligned_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+        };
+
+        draw(cx);
+        state.scroll_by(px(-30.));
+        draw(cx);
+
+        // The end is at 100px of 200px, so 30px above it is 10px into row 3.
+        assert_eq!(state.logical_scroll_top(), list_offset(3, 10.));
+    }
+
+    #[gpui::test]
     fn test_scroll_handler_can_call_list_state(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
@@ -2465,6 +2511,28 @@ mod test {
         assert_eq!(state.logical_scroll_top().item_ix, state.item_count());
         assert_eq!(state.item_is_above_viewport(0), Some(true));
         assert_eq!(state.item_is_below_viewport(0), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_item_queries_for_bottom_aligned_list_at_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // Two rows leave room above them, ten rows overflow the viewport.
+        for count in [2, 10] {
+            let state = ListState::new(count, crate::ListAlignment::Bottom, px(0.));
+            let painted = draw_painted_list(&state, [0.; 2], |_| 30., cx);
+
+            assert_eq!(
+                painted.last().copied(),
+                Some((count - 1, px(70.), px(100.)))
+            );
+            for (ix, top, bottom) in painted {
+                let bounds = state.bounds_for_item(ix).expect("painted item");
+                assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+                assert_eq!(state.item_is_above_viewport(ix), Some(false));
+                assert_eq!(state.item_is_below_viewport(ix), Some(false));
+            }
+        }
     }
 
     #[gpui::test]
@@ -4078,6 +4146,59 @@ mod test {
     }
 
     #[gpui::test]
+    fn test_offscreen_focused_item_stays_out_of_bottom_padding(cx: &mut TestAppContext) {
+        struct FocusedRowList {
+            state: ListState,
+            focus_handle: FocusHandle,
+            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
+        }
+        impl Render for FocusedRowList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus_handle = self.focus_handle.clone();
+                let painted = self.painted.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    let row = div().child(painted_item(index, 20., &painted));
+                    if index == 0 {
+                        row.track_focus(&focus_handle).into_any()
+                    } else {
+                        row.into_any()
+                    }
+                })
+                .pb(px(10.))
+                .w(px(100.))
+                .h(px(100.))
+            }
+        }
+
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        state.splice_focusable(
+            0..0,
+            (0..10).map(|index| (index == 0).then(|| focus_handle.clone())),
+        );
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| FocusedRowList {
+            state: state.clone(),
+            focus_handle: focus_handle.clone(),
+            painted: painted.clone(),
+        });
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        });
+
+        state.scroll_to_end();
+        painted.borrow_mut().clear();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Row 0 is still rendered for keyboard input, but below the 100px viewport.
+        assert_eq!(
+            painted.borrow().iter().find(|(index, ..)| *index == 0),
+            Some(&(0, px(100.), px(120.))),
+        );
+    }
+
+    #[gpui::test]
     fn test_horizontal_padding_insets_items(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
 
@@ -4436,6 +4557,34 @@ mod test {
         state.scroll_to_reveal_item(3);
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(1, 5.));
+    }
+
+    #[gpui::test]
+    fn test_reveal_remeasured_item_uses_its_new_height(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |grown_height: f32, cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                100.,
+                move |ix| painted_item(ix, if ix == 3 { grown_height } else { 20. }, &painted),
+                cx,
+            );
+        };
+
+        draw(20., cx);
+        state.remeasure_items(3..4);
+        state.scroll_to_reveal_item(3);
+        draw(60., cx);
+
+        // Row 3 was at [60, 80) and grew to 60px, so it moves up to end at the bottom.
+        assert_eq!(
+            painted.borrow().iter().find(|(ix, ..)| *ix == 3),
+            Some(&(3, px(40.), px(100.))),
+        );
     }
 
     #[gpui::test]

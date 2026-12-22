@@ -428,6 +428,33 @@ fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
     }
 }
 
+#[gpui::bench(inputs = ["label", "paragraph", "wrapped"], input_name = "visual_caret", group = "LineLayout")]
+fn visual_caret(case: &&str, cx: &mut BenchAppContext) {
+    use gpui::{VisualCaretDirection, WrapAffinity};
+
+    let (len, width) = match *case {
+        "label" => (16, None),
+        "paragraph" => (4096, None),
+        "wrapped" => (4096, Some(px(480.))),
+        _ => unreachable!(),
+    };
+    let mut window = cx.add_empty_window();
+    let line = window.update(|window, _| shape(window, len, false, width));
+    let move_left = || {
+        line.visual_index_from(
+            black_box(len),
+            VisualCaretDirection::Left,
+            1,
+            WrapAffinity::Upstream,
+        )
+    };
+    assert_eq!(move_left(), Some(len - 1));
+    cx.bench_iter(|_| {
+        black_box(move_left());
+    });
+    window.update(|window, _| window.remove_window());
+}
+
 gpui::bench_group!(
     benches,
     cache_hits,
@@ -435,6 +462,7 @@ gpui::bench_group!(
     mixed_scripts,
     paint,
     query,
+    visual_caret,
     glyph_bounds
 );
 gpui::bench_main!(benches);

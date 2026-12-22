@@ -3,7 +3,7 @@ use proc_macro2::{Ident, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use std::mem;
 use syn::{
-    self, Expr, ExprLit, FnArg, ItemFn, Lit, Meta, MetaList, PathSegment, Token, Type,
+    self, Expr, ExprLit, FnArg, ItemFn, Lit, Meta, MetaList, PathSegment, ReturnType, Token, Type,
     parse::{Parse, ParseStream},
     parse_quote,
     punctuated::Punctuated,
@@ -252,7 +252,21 @@ fn generate_test_function(
         return Err(error_with_message("invalid function signature", arg));
     }
 
-    let body = harness.run(asyncness, quote!(#inner_fn_name(#inner_fn_args)), None);
+    let returns_value = match &inner_fn.sig.output {
+        ReturnType::Default => false,
+        ReturnType::Type(_, ty) => {
+            !matches!(ty.as_ref(), Type::Tuple(tuple) if tuple.elems.is_empty())
+        }
+    };
+    let result = returns_value.then(|| format_ident!("result"));
+    let mut body = harness.run(asyncness, quote!(#inner_fn_name(#inner_fn_args)), result);
+    if returns_value {
+        body = quote! {
+            if let ::std::result::Result::Err(error) = { #body } {
+                ::std::panic!("test returned an error: {error:?}");
+            }
+        };
+    }
     let mut outer_fn: ItemFn = parse_quote! {
         #[test]
         fn #outer_fn_name() {

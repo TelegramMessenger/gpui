@@ -451,7 +451,14 @@ fn convert_dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
             colors_used
         }) * 4
     } else if compression == 3 {
-        12 // BI_BITFIELDS
+        // BI_BITFIELDS. A 40-byte header is followed by the three masks. Larger headers hold
+        // them at the same offset, and only some producers repeat them after the header.
+        let masks = dib.get(40..52)?;
+        if dib.get(header_size as usize..)?.starts_with(masks) {
+            12
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -801,6 +808,43 @@ mod tests {
             .into_rgba8();
         assert_eq!(pixels.as_raw(), &[10, 20, 30, 255]);
         assert_eq!(item.entries[0], ClipboardEntry::Image(bad));
+    }
+
+    #[test]
+    fn clipboard_dib_pixels_start_after_the_masks_that_are_there() {
+        // A 2x1, 32-bit `BI_BITFIELDS` DIB. A 40-byte header is followed by the masks,
+        // larger headers hold them, and some producers repeat them after those too.
+        let dib = |header_size: usize, masks_after_header: bool| {
+            let masks = [0x00ff0000u32, 0x0000ff00, 0x000000ff].map(u32::to_le_bytes);
+            let mut dib = vec![0u8; header_size];
+            dib[0..4].copy_from_slice(&(header_size as u32).to_le_bytes());
+            dib[4..8].copy_from_slice(&2u32.to_le_bytes());
+            dib[8..12].copy_from_slice(&1u32.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&3u32.to_le_bytes());
+            if header_size > 40 {
+                dib[40..52].copy_from_slice(masks.as_flattened());
+            }
+            if masks_after_header {
+                dib.extend_from_slice(masks.as_flattened());
+            }
+            dib.extend_from_slice(&[30, 20, 10, 0, 60, 50, 40, 0]);
+            dib
+        };
+        for (header_size, masks_after_header) in
+            [(40, true), (108, false), (124, false), (124, true)]
+        {
+            let bmp = convert_dib_to_bmp(&dib(header_size, masks_after_header)).unwrap();
+            let pixels = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp)
+                .map(|image| image.into_rgb8().into_raw())
+                .map_err(|error| error.to_string());
+            assert_eq!(
+                pixels,
+                Ok(vec![10, 20, 30, 40, 50, 60]),
+                "{header_size}-byte header, masks after header: {masks_after_header}"
+            );
+        }
     }
 
     #[test]

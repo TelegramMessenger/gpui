@@ -157,7 +157,7 @@ impl HeadlessAppContext {
     /// Updates app state.
     pub fn update<R>(&mut self, f: impl FnOnce(&mut App) -> R) -> R {
         let mut app = self.app.borrow_mut();
-        f(&mut app)
+        app.update(f)
     }
 
     /// Updates a window and calls draw to render.
@@ -289,5 +289,31 @@ impl AppContext for HeadlessAppContext {
     {
         let app = self.app.borrow();
         app.read_global(callback)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoopTextSystem;
+    use std::cell::Cell;
+
+    struct Setting;
+
+    impl Global for Setting {}
+
+    #[test]
+    fn update_flushes_effects() {
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let notifications = Rc::new(Cell::new(0));
+
+        cx.update(|cx| {
+            let notifications = notifications.clone();
+            cx.observe_global::<Setting>(move |_| notifications.set(notifications.get() + 1))
+                .detach();
+        });
+        cx.update(|cx| cx.set_global(Setting));
+
+        assert_eq!(notifications.get(), 1);
     }
 }

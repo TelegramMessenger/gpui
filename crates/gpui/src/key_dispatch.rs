@@ -1230,6 +1230,27 @@ mod tests {
         assert!(highest.is_some_and(|binding| binding.action.partial_eq(&TestAction)));
     }
 
+    #[crate::test]
+    fn test_unbind_removes_only_its_action_from_pending_chords(cx: &mut TestAppContext) {
+        let unbind = || Unbind("dispatch_test::SecondaryTestAction".into());
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b h", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", unbind(), Some("Terminal")),
+                KeyBinding::new("ctrl-x h", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-x h", unbind(), Some("Terminal")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-x");
+        cx.update(|window, _| assert!(window.pending_input().is_none()));
+
+        cx.simulate_keystrokes("ctrl-b h");
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_action_count.get(), 0);
+    }
+
     /// Models the picker preview footer scenario: a picker action is bound in
     /// `Picker > Editor`, but a base keymap binds the same chord to an editor
     /// action in `Editor`. `Picker > Editor` and `Editor` resolve at the same
