@@ -151,8 +151,31 @@ impl BgraImage {
 
     /// Converts the premultiplied BGRA8 output of a transparent render target in place.
     pub fn from_premultiplied_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self> {
+        use std::sync::OnceLock;
+
         let mut image = Self::from_bgra(width, height, pixels)?;
-        for pixel in image.pixels.chunks_exact_mut(4) {
+        static CHANNELS: [OnceLock<[u8; 256]>; 256] = [const { OnceLock::new() }; 256];
+        let (blocks, tail) = image.pixels.as_chunks_mut::<4>().0.as_chunks_mut::<16>();
+        for block in blocks {
+            let alpha = block[0][3];
+            let uniform = block.iter().fold(true, |same, p| same & (p[3] == alpha));
+            if uniform && matches!(alpha, 0 | 255) {
+                continue;
+            }
+            for [channels @ .., alpha] in block {
+                let row = CHANNELS[*alpha as usize].get_or_init(|| {
+                    std::array::from_fn(|value| {
+                        let mut pixel = [value as u8, 0, 0, *alpha];
+                        crate::color::unpremultiply(&mut pixel);
+                        pixel[0]
+                    })
+                });
+                for channel in channels {
+                    *channel = row[*channel as usize];
+                }
+            }
+        }
+        for pixel in tail {
             crate::color::unpremultiply(pixel);
         }
         Ok(image)
@@ -299,6 +322,18 @@ impl fmt::Debug for RenderImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transparent_readback_matches_each_channel_at_every_alpha() {
+        let mut pixels: Vec<u8> = (0..=255u8)
+            .flat_map(|alpha| (0..=255u8).flat_map(move |c| [c, !c, c.rotate_left(3), alpha]))
+            .collect();
+        let image = BgraImage::from_premultiplied_bgra(256, 256, pixels.clone()).unwrap();
+        for pixel in pixels.chunks_exact_mut(4) {
+            crate::color::unpremultiply(pixel);
+        }
+        assert_eq!(image.as_bytes(), pixels);
+    }
 
     #[test]
     fn transparent_readback_preserves_bgra_order_and_reuses_the_buffer() {
