@@ -1424,9 +1424,9 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
         (57, _) => 'n',
         (58, _) => 'm',
         (59, false) => ',',
-        (59, true) => '>',
+        (59, true) => '<',
         (60, false) => '.',
-        (60, true) => '<',
+        (60, true) => '>',
         (61, false) => '/',
         (61, true) => '?',
 
@@ -1872,6 +1872,32 @@ mod tests {
                 PathBuf::from(expected),
                 "{reported}, exists: {exists}"
             );
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn shifted_comma_and_period_keep_their_shortcut_names_on_a_russian_layout() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            "ru",
+            "",
+            None,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("Russian keymap should compile");
+        let mut state = State::new(&keymap);
+        state.update_key(keymap.key_by_name("LFSH").unwrap(), xkb::KeyDirection::Down);
+
+        for (name, shortcut, text) in [("AB08", "<", "Б"), ("AB09", ">", "Ю")] {
+            let keycode = keymap.key_by_name(name).unwrap();
+            let stroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode);
+            assert_eq!(stroke.key, shortcut, "{name}");
+            assert!(!stroke.modifiers.shift);
+            assert_eq!(stroke.key_char.as_deref(), Some(text));
         }
     }
 
