@@ -5308,13 +5308,17 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
-        let element_corner_radii = corner_radii.scale(scale_factor);
+        // The shadow is clipped to the element, so it snaps like the element's background.
+        let element_bounds = self.snap_bounds(bounds);
+        let element_corner_radii =
+            self.snap_corner_radii(corner_radii, bounds.size, element_bounds.size);
+        // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
+        let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
         for shadow in shadows {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);
             let hole_corner_radii = Self::spread_corner_radii(corner_radii, -shadow.spread_radius);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
@@ -12543,6 +12547,42 @@ mod tests {
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_inset_shadow_stays_inside_its_background(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.6), px(20.6)), size(px(17.1), px(17.1)));
+            let corner_radii = Corners::all(px(8.55));
+            let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red())
+                .spread_radius(px(1.))
+                .inset();
+            window.clear_painted_scene();
+            window.paint_quad(crate::fill(bounds, crate::blue()).corner_radii(corner_radii));
+            window.paint_inset_shadows(bounds, corner_radii, &[shadow]);
+
+            let scale = window.scale_factor();
+            let scene = window.flatten_painted_scene();
+            let background = scene.quads.last().unwrap();
+            let shadow = &scene.shadows[0];
+            assert_eq!(shadow.bounds, background.bounds, "scale={scale}");
+            assert_eq!(
+                shadow.corner_radii, background.corner_radii,
+                "scale={scale}"
+            );
+
+            let ring_widths = [
+                shadow.shape_bounds.left() - shadow.bounds.left(),
+                shadow.shape_bounds.top() - shadow.bounds.top(),
+                shadow.bounds.right() - shadow.shape_bounds.right(),
+                shadow.bounds.bottom() - shadow.shape_bounds.bottom(),
+            ];
+            assert_eq!(
+                ring_widths,
+                [ScaledPixels(scale.floor()); 4],
+                "scale={scale}"
+            );
         });
     }
 
