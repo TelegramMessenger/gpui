@@ -2637,7 +2637,7 @@ impl Interactivity {
                 .as_ref()
                 .and_then(|state| state.hover_state.clone());
             let hitbox_id = hitbox.id;
-            // Without an element id there is no state, so compare with what this frame painted.
+            // Content can move under a still pointer, which changes what is painted but not the state.
             let painted_hovered = hitbox_id.is_hovered(window);
             let current_view = window.current_view();
 
@@ -2646,11 +2646,10 @@ impl Interactivity {
                     return;
                 }
                 let hovered = hitbox_id.is_hovered(window);
-                let was_hovered = match &hover_state {
-                    Some(state) => mem::replace(&mut state.borrow_mut().element, hovered),
-                    None => painted_hovered,
-                };
-                if hovered != was_hovered {
+                let state_changed = hover_state.as_ref().is_some_and(|state| {
+                    mem::replace(&mut state.borrow_mut().element, hovered) != hovered
+                });
+                if state_changed || hovered != painted_hovered {
                     cx.notify(current_view);
                 }
             });
@@ -4530,6 +4529,53 @@ mod tests {
 
         move_mouse(cx, point(px(5.), px(5.)));
         assert!(!painted_red.get(), "not redrawn when the pointer left");
+    }
+
+    #[gpui::test]
+    fn hover_style_moves_to_the_row_under_the_pointer_after_scrolling(cx: &mut TestAppContext) {
+        struct Rows([Rc<Cell<bool>>; 3]);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("rows").size(px(40.)).overflow_y_scroll().children(
+                    self.0.iter().enumerate().map(|(index, painted_red)| {
+                        let painted_red = painted_red.clone();
+                        div()
+                            .id(index)
+                            .h(px(20.))
+                            .hover(|style| style.text_color(crate::red()))
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    painted_red.set(window.text_style().color == crate::red())
+                                },
+                            ))
+                    }),
+                )
+            }
+        }
+
+        let painted_red = [(); 3].map(|_| Rc::new(Cell::new(false)));
+        let (_, cx) = cx.add_window_view({
+            let painted_red = painted_red.clone();
+            |_, _| Rows(painted_red)
+        });
+        let painted_red = || painted_red.each_ref().map(|painted_red| painted_red.get());
+
+        let pointer = point(px(10.), px(30.));
+        cx.simulate_mouse_move(pointer, None, Modifiers::none());
+        assert_eq!(painted_red(), [false, true, false]);
+
+        cx.simulate_event(ScrollEvent {
+            position: pointer,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        assert_eq!(painted_red(), [false, false, true]);
+
+        // The second row moved up with the content.
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(painted_red(), [false, true, false]);
     }
 
     struct HoverListenerLayoutTestView {
