@@ -670,6 +670,7 @@ impl MetalRenderer {
         }
     }
 
+    #[cfg(any(test, feature = "headless-renderer"))]
     fn render_frame(
         &mut self,
         scene: &Scene,
