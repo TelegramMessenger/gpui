@@ -55,11 +55,19 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
         }
     }
 
-    /// Takes the views waiting for this load, for a caller that is about to drop it.
-    pub(crate) fn take_waiting_views(&self) -> FxHashSet<EntityId> {
-        match &mut *self.state.borrow_mut() {
+    /// Notifies the views waiting for this load, for a caller that is about to drop it.
+    pub(crate) fn notify_waiting_views(&self, cx: &mut App) {
+        let views = match &mut *self.state.borrow_mut() {
             CachedLoadState::Loading(views) => mem::take(views),
-            CachedLoadState::Loaded(_) => FxHashSet::default(),
+            CachedLoadState::Loaded(_) => return,
+        };
+        if !views.is_empty() {
+            // Deferred, because a notification during a draw does not schedule a frame.
+            cx.defer(move |cx| {
+                for view in views {
+                    cx.notify(view);
+                }
+            });
         }
     }
 

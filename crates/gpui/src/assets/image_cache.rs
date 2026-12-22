@@ -85,6 +85,13 @@ impl ImageCacheItem {
     pub fn use_image(&self, window: &Window) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.0.use_by(window.current_view())
     }
+
+    fn discard(self, window: &mut Window, cx: &mut App) {
+        if let Some(Ok(image)) = self.get() {
+            cx.drop_image(image, Some(window));
+        }
+        self.0.notify_waiting_views(cx);
+    }
 }
 
 /// An object that can handle the caching and unloading of images.
@@ -160,19 +167,15 @@ impl RetainAllImageCache {
     /// Clear the image cache.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
         for (_, item) in std::mem::take(&mut self.0) {
-            if let Some(Ok(image)) = item.get() {
-                cx.drop_image(image, Some(window));
-            }
+            item.discard(window, cx);
         }
     }
 
     /// Remove the image from the cache by the given source.
     pub fn remove(&mut self, source: &Resource, window: &mut Window, cx: &mut App) {
         let hash = hash(source);
-        if let Some(item) = self.0.remove(&hash)
-            && let Some(Ok(image)) = item.get()
-        {
-            cx.drop_image(image, Some(window));
+        if let Some(item) = self.0.remove(&hash) {
+            item.discard(window, cx);
         }
     }
 
@@ -219,5 +222,57 @@ impl ImageCacheProvider for RetainAllImageCacheProvider {
                 })
             })
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, IntoElement, Render, TestAppContext, img};
+    use http_client::FakeHttpClient;
+    use std::{cell::Cell, rc::Rc};
+
+    const IMAGE_URI: &str = "https://example.com/image.png";
+
+    struct ImageView {
+        cache: Entity<RetainAllImageCache>,
+        renders: Rc<Cell<usize>>,
+    }
+
+    impl Render for ImageView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            img(IMAGE_URI).image_cache(&self.cache)
+        }
+    }
+
+    #[gpui::test]
+    fn dropping_a_pending_image_rerenders_the_views_waiting_for_it(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_http_client(FakeHttpClient::create(|_| std::future::pending()));
+        });
+        let cache = cx.update(RetainAllImageCache::new);
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let cache = cache.clone();
+            let renders = renders.clone();
+            move |_, _| ImageView { cache, renders }
+        });
+
+        for clear in [false, true] {
+            let renders_before = renders.get();
+            cache.update_in(cx, |cache, window, cx| {
+                if clear {
+                    cache.clear(window, cx);
+                } else {
+                    cache.remove(&Resource::Uri(IMAGE_URI.into()), window, cx);
+                }
+                assert!(cache.is_empty());
+            });
+            cx.run_until_parked();
+
+            assert_eq!(renders.get(), renders_before + 1, "clear: {clear}");
+            cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 1, "clear: {clear}"));
+        }
     }
 }

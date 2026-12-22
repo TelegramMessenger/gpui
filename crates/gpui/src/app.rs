@@ -3295,17 +3295,8 @@ impl App {
         let Some(entry) = self.loading_assets.remove(&asset_id) else {
             return;
         };
-        let views = entry
-            .downcast_ref::<CachedLoad<A::Output>>()
-            .map(CachedLoad::take_waiting_views)
-            .unwrap_or_default();
-        if !views.is_empty() {
-            // Deferred, because a notification during a draw does not schedule a frame.
-            self.defer(move |cx| {
-                for view in views {
-                    cx.notify(view);
-                }
-            });
+        if let Some(load) = entry.downcast_ref::<CachedLoad<A::Output>>() {
+            load.notify_waiting_views(self);
         }
     }
 
