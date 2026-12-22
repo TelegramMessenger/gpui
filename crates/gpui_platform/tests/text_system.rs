@@ -8,8 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, SvgRenderer, SvgTextFont, TextRun, TextSystem,
-    WindowTextSystem, font, px,
+    RenderGlyphParams, SUBPIXEL_VARIANTS_X, SharedString, SvgRenderer, SvgTextFont, TextRun,
+    TextSystem, WindowTextSystem, font, point, px,
 };
 use std::{
     borrow::Cow,
@@ -207,6 +207,55 @@ fn raster_bounds_place_ink_at_the_scaled_outline() -> Result<()> {
             let (later_size, later_pixels) = system.rasterize_glyph(&params, bounds)?;
             assert_eq!(later_size, size, "{label}");
             assert!(later_pixels == pixels, "{label}: deferred raster differs");
+        }
+    }
+    Ok(())
+}
+
+/// `Window::paint_glyph` picks a subpixel variant from the glyph's position in device pixels,
+/// so each variant moves the ink a quarter of a device pixel at every scale factor.
+#[test]
+fn subpixel_variants_move_ink_by_fractions_of_a_device_pixel() -> Result<()> {
+    let system = gpui_platform::current_text_system();
+    system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let font_id = system.font_id(&font("Lilex"))?;
+    let glyph_id = system
+        .glyph_for_char(font_id, 'l')
+        .context("no glyph for 'l'")?;
+    for scale_factor in [1., 1.5, 2., 3.] {
+        // The coverage-weighted horizontal center of the ink, in device pixels.
+        let ink_center = |variant| -> Result<f32> {
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id,
+                font_size: px(16.),
+                subpixel_variant: point(variant, 0),
+                scale_factor,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params)?;
+            let (size, pixels) = system.rasterize_glyph(&params, bounds)?;
+            let width = size.width.0 as usize;
+            let (moment, coverage) =
+                pixels
+                    .iter()
+                    .enumerate()
+                    .fold((0., 0.), |(moment, coverage), (index, &alpha)| {
+                        let x = (bounds.origin.x.0 + (index % width) as i32) as f32;
+                        (moment + x * f32::from(alpha), coverage + f32::from(alpha))
+                    });
+            Ok(moment / coverage)
+        };
+        let unshifted = ink_center(0)?;
+        for variant in 1..SUBPIXEL_VARIANTS_X {
+            let shift = ink_center(variant)? - unshifted;
+            let expected = f32::from(variant) / f32::from(SUBPIXEL_VARIANTS_X);
+            assert!(
+                (shift - expected).abs() < 0.1,
+                "variant {variant} at {scale_factor}x moved the ink {shift}px, expected {expected}px"
+            );
         }
     }
     Ok(())
