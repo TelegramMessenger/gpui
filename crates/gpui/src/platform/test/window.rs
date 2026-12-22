@@ -62,6 +62,7 @@ pub(super) struct TestWindowState {
     frame_scheduled: bool,
     frame_callback_pending: bool,
     next_draw_outcome: Option<DrawOutcome>,
+    keep_unchanged_frames: bool,
     draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
@@ -210,6 +211,7 @@ impl TestWindow {
             frame_scheduled: false,
             frame_callback_pending: false,
             next_draw_outcome: None,
+            keep_unchanged_frames: false,
             draw_count: 0,
             input_handler: None,
             text_input_configurations: Vec::new(),
@@ -460,6 +462,12 @@ impl TestWindow {
     #[cfg(all(test, feature = "profiler"))]
     pub(crate) fn set_next_draw_outcome(&self, outcome: DrawOutcome) {
         self.0.lock().next_draw_outcome = Some(outcome);
+    }
+
+    /// Makes every scene that isn't required to be presented count as already on screen.
+    #[cfg(all(test, feature = "profiler"))]
+    pub(crate) fn keep_unchanged_frames(&self, keep: bool) {
+        self.0.lock().keep_unchanged_frames = keep;
     }
 
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
@@ -956,6 +964,13 @@ impl PlatformWindow for TestWindow {
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().appearance_change_callback = Some(callback);
+    }
+
+    fn draw_if_changed(&self, scene: &Scene) -> DrawOutcome {
+        if self.0.lock().keep_unchanged_frames {
+            return DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
     }
 
     fn draw(&self, scene: &Scene) -> DrawOutcome {

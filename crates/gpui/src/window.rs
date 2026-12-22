@@ -2145,7 +2145,7 @@ impl Window {
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
-                                draw_outcome = Some(window.present());
+                                draw_outcome = Some(window.present(should_present || force_render));
                                 arena_clear_needed.clear(cx);
                             })
                             .with_context(|| {
@@ -2160,7 +2160,7 @@ impl Window {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             window.advance_scene_animations(cx);
-                            draw_outcome = Some(window.present());
+                            draw_outcome = Some(window.present(true));
                         })
                         .with_context(|| {
                             format!("presenting frame for window {:?}", handle.window_id())
@@ -4117,13 +4117,20 @@ impl Window {
         self.invalidator.replace_views(views);
     }
 
+    /// Presents the current scene. Unless `required`, the platform may leave the screen as
+    /// it is when it already shows the same picture.
     #[profiling::function]
-    fn present(&mut self) -> crate::DrawOutcome {
+    fn present(&mut self, required: bool) -> crate::DrawOutcome {
         #[cfg(feature = "profiler")]
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        let outcome = self.platform_window.draw(&self.rendered_frame.scene);
+        let scene = &self.rendered_frame.scene;
+        let outcome = if required {
+            self.platform_window.draw(scene)
+        } else {
+            self.platform_window.draw_if_changed(scene)
+        };
         match outcome {
             crate::DrawOutcome::Presented => {
                 #[cfg(feature = "profiler")]
@@ -4146,6 +4153,18 @@ impl Window {
                 );
                 self.needs_present.set(true);
             }
+            crate::DrawOutcome::Unchanged => {
+                #[cfg(feature = "profiler")]
+                {
+                    self.window_profiler.discard_unchanged_frame();
+                    profiler::journal::record_frame_skipped(
+                        self.handle.id,
+                        self.window_profiler.now(),
+                        profiler::journal::FrameSkipReason::Unchanged,
+                    );
+                }
+                self.needs_present.set(false);
+            }
         }
         outcome
     }
@@ -4154,7 +4173,7 @@ impl Window {
     #[cfg(all(test, feature = "profiler"))]
     pub fn present_if_needed(&mut self) {
         if self.needs_present.get() {
-            self.present();
+            self.present(true);
         }
     }
 
@@ -9289,6 +9308,59 @@ mod tests {
         // Tick 3 without invalidation stays idle.
         request_frame(false);
         assert_eq!(platform_window.draw_count(), draw_calls + 2);
+    }
+
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn test_unchanged_frame_is_not_presented_or_retried(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx
+            .app
+            .borrow_mut()
+            .open_window_sync(WindowOptions::default(), |_, cx| cx.new(|_| EmptyView))
+            .expect("open test window");
+        let platform_window = cx.platform().expect_window(window.into());
+        // An inactive window would throttle the frames instead.
+        platform_window.simulate_active_status_change(true);
+        let request_frame = |require_presentation| {
+            platform_window.simulate_frame_request(RequestFrameOptions {
+                require_presentation,
+                ..Default::default()
+            });
+        };
+        let drawn_and_presented = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, w, _| {
+                    let s = w.frame_duration_snapshot();
+                    (
+                        s.draw_duration_histogram.len(),
+                        s.dirty_to_present_histogram.len(),
+                    )
+                })
+                .expect("read frame duration snapshot")
+        };
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(true);
+        let (drawn, presented) = drawn_and_presented(cx);
+        let submitted = platform_window.draw_count();
+
+        // The rebuilt scene is already on screen, so it isn't submitted.
+        platform_window.keep_unchanged_frames(true);
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(false);
+        assert_eq!(drawn_and_presented(cx), (drawn + 1, presented));
+        assert_eq!(platform_window.draw_count(), submitted);
+
+        // Nothing is left to present on the next tick.
+        request_frame(false);
+        assert_eq!(drawn_and_presented(cx), (drawn + 1, presented));
+        assert_eq!(platform_window.draw_count(), submitted);
+
+        // A platform that asks for a presentation gets one.
+        window.update(cx, |_, w, _| w.refresh()).unwrap();
+        request_frame(true);
+        assert_eq!(drawn_and_presented(cx), (drawn + 2, presented + 1));
+        assert_eq!(platform_window.draw_count(), submitted + 1);
     }
 
     #[cfg(feature = "profiler")]

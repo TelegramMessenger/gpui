@@ -1871,6 +1871,18 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let state = self.0.state.borrow();
+        if !state.redraw_requested
+            && let Some(renderer) = &state.renderer
+            && renderer.shows(scene)
+        {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        drop(state);
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;

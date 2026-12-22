@@ -104,6 +104,8 @@ struct WgpuAtlasTextures {
     peak_bytes: usize,
     next_texture_generation: u64,
     dropped_textures: bool,
+    /// Whether tiles were written or cleared since the last frame.
+    tiles_changed: bool,
     dropped_texture_count: u64,
     #[cfg(not(target_family = "wasm"))]
     reclaim_poll: Arc<Mutex<ReclaimPollState>>,
@@ -139,6 +141,7 @@ impl WgpuAtlas {
             peak_bytes: 0,
             next_texture_generation: 0,
             dropped_textures: false,
+            tiles_changed: false,
             dropped_texture_count: 0,
             #[cfg(not(target_family = "wasm"))]
             reclaim_poll: Arc::new(Mutex::new(ReclaimPollState::default())),
@@ -163,6 +166,14 @@ impl WgpuAtlas {
         let textures = &mut self.state.borrow_mut().backend;
         textures.flush_image_strip();
         textures.reset_queued_bytes();
+        textures.tiles_changed = false;
+    }
+
+    /// Whether the next frame is needed even if its scene is the same: a tile was written, or
+    /// dropped textures wait to be released.
+    pub fn changed_since_frame(&self) -> bool {
+        let textures = &self.state.borrow().backend;
+        textures.tiles_changed || textures.dropped_textures
     }
 
     pub fn take_dropped_textures(&self) -> bool {
@@ -304,6 +315,7 @@ impl WgpuAtlas {
     pub fn clear(&self) {
         self.state.borrow_mut().clear(|textures| {
             textures.dropped_textures |= textures.storage.has_live_textures();
+            textures.tiles_changed = true;
             textures.storage = WgpuAtlasStorage::default();
             textures.reset_queued_bytes();
             textures.live_packed_bytes = 0;
@@ -328,6 +340,7 @@ impl WgpuAtlas {
             textures.live_image_bytes = 0;
             textures.live_textures = 0;
             textures.dropped_textures = false;
+            textures.tiles_changed = true;
             #[cfg(not(target_family = "wasm"))]
             {
                 textures.reclaim_poll.lock().stopped = true;
@@ -670,6 +683,7 @@ impl WgpuAtlasTextures {
             self.flush_image_strip();
             self.write_texture(id, bounds, bytes);
         }
+        self.tiles_changed = true;
         self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
         self.submit_past_limit();
     }
@@ -1230,9 +1244,11 @@ mod tests {
         assert_eq!(stats.pending_upload_bytes, small_bytes + large_bytes);
         assert_eq!(stats.live_textures, 2);
         assert_eq!(stats.peak_bytes, stats.total_bytes());
+        assert!(atlas.changed_since_frame());
 
         atlas.before_frame();
         assert_eq!(atlas.memory_stats().pending_upload_bytes, 0);
+        assert!(!atlas.changed_since_frame());
 
         atlas.remove(&small_key);
         atlas.remove(&large_key);

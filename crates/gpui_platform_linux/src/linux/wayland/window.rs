@@ -2086,6 +2086,30 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let mut state = self.borrow_mut();
+        let unchanged = !state.redraw_requested
+            && !state.presentation.requires_presentation()
+            && state
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.shows(scene));
+        if !unchanged {
+            drop(state);
+            return self.draw(scene);
+        }
+
+        // As after a presented frame, the compositor paces the next one. The retry timer
+        // would cap it at 60 Hz and keep a hidden window drawing.
+        if state.pending_frame_callback.is_none() {
+            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+            state.pending_frame_callback = Some(callback);
+        }
+        state.surface.commit();
+        self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+        gpui::DrawOutcome::Unchanged
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;

@@ -3,11 +3,13 @@
 
 mod bounds_tree;
 mod composite;
+mod painted_frame;
 
 use composite::CompositeState;
 pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 #[cfg(any(test, feature = "test-support"))]
 pub use composite::{CompositeImage, max_channel_delta};
+pub use painted_frame::PaintedFrame;
 
 use bounds_tree::BoundsTree;
 use gpui_util::canonical_float_bits;
@@ -1382,8 +1384,7 @@ impl PrimitiveBatch {
     }
 }
 
-#[derive(Default, Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Default, Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Quad {
@@ -1403,8 +1404,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Underline {
@@ -1426,8 +1426,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Copy, Clone, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Copy, Clone, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct Shadow {
@@ -1460,7 +1459,7 @@ pub enum BorderStyle {
     Dashed = 1,
 }
 
-#[derive(Copy, Clone, Debug, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
@@ -1525,7 +1524,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct SubpixelSprite {
@@ -1544,7 +1543,7 @@ impl From<SubpixelSprite> for Primitive {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
@@ -1708,8 +1707,7 @@ impl From<PaintNativeView> for Primitive {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 #[repr(C)]
 #[expect(missing_docs)]
 pub struct PathPaint {
@@ -1721,8 +1719,7 @@ pub struct PathPaint {
     pub pad: u32, // align to 8 bytes
 }
 
-#[derive(Clone, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
+#[derive(Clone, Debug, PartialEq)]
 #[expect(missing_docs)]
 pub struct PaintedPath {
     order: DrawOrder,

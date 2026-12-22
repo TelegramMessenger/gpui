@@ -1559,6 +1559,16 @@ impl WindowProfiler {
         );
     }
 
+    /// Drops the drawn frame, which wasn't presented because it changed nothing on screen,
+    /// so that the next present doesn't count the time since.
+    pub fn discard_unchanged_frame(&mut self) {
+        self.pending_frame = None;
+        self.first_input_at = None;
+        self.pending_input_count = 0;
+        self.throttled_since_present = false;
+        self.animating_at_last_present = false;
+    }
+
     /// Returns a snapshot of the current input-latency histograms.
     pub fn input_latency_snapshot(&self) -> InputLatencySnapshot {
         InputLatencySnapshot {

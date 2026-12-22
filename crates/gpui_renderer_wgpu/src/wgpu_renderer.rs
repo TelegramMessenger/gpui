@@ -2,8 +2,8 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PathCurve, PathPaint, PathTile,
-    PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedFrame, PaintedPath, PathCurve, PathPaint,
+    PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
@@ -384,6 +384,8 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    /// What the surface shows, unless it has to be drawn again.
+    shown: Option<PaintedFrame>,
 }
 
 /// The format of a surface's textures, and the format GPUI draws into them with.
@@ -690,6 +692,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            shown: None,
         })
     }
 }
@@ -1266,6 +1269,7 @@ impl WgpuRenderer {
                 width, height, self.max_texture_size, clamped_width, clamped_height
             );
         }
+        self.shown = None;
         self.surface_config.width = clamped_width.max(1);
         self.surface_config.height = clamped_height.max(1);
 
@@ -1275,6 +1279,7 @@ impl WgpuRenderer {
     }
 
     pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
+        self.shown = None;
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
@@ -1290,6 +1295,7 @@ impl WgpuRenderer {
         if new_alpha_mode == self.surface_config.alpha_mode {
             return;
         }
+        self.shown = None;
         self.surface_config.alpha_mode = new_alpha_mode;
         let format = SurfaceFormats::of(&self.surface_config).view;
 
@@ -1335,7 +1341,22 @@ impl WgpuRenderer {
         self.max_texture_size
     }
 
+    /// Whether the surface already shows `scene`, so that drawing it would change nothing.
+    pub fn shows(&self, scene: &Scene) -> bool {
+        matches!(self.state, RendererState::Ready { .. })
+            && !self.needs_redraw
+            && self.last_surface_error.is_none()
+            && self.device_errors.current_generation() == self.observed_error_generation
+            && !self.device_lost()
+            && !self.atlas.changed_since_frame()
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.matches(scene))
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1420,6 +1441,9 @@ impl WgpuRenderer {
         #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
             core.atlas.schedule_reclaim_poll();
+        }
+        if shown.record(scene) {
+            self.shown = Some(shown);
         }
         true
     }
@@ -2644,6 +2668,7 @@ impl WgpuRenderer {
     /// (e.g. Android `TerminateWindow`) but you intend to re-create the
     /// surface later without losing cached atlas textures.
     pub fn unconfigure_surface(&mut self) {
+        self.shown = None;
         self.state = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready { mut core, surface } => {
                 drop(surface);
@@ -2685,6 +2710,7 @@ impl WgpuRenderer {
         };
         let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
 
+        self.shown = None;
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
