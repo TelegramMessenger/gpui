@@ -9,7 +9,9 @@ use gpui::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::{is_modifier_only_key, keystroke_modifiers, wheel_delta};
+use crate::event_translation::{
+    input_method_handles_key, is_modifier_only_key, keystroke_modifiers, wheel_delta,
+};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -672,6 +674,12 @@ impl WebWindowInner {
                     modifiers,
                     capslock,
                 }));
+            }
+
+            // The composition or `input` events deliver what this key does.
+            if input_method_handles_key(event.key_code()) {
+                this.schedule_ime_mirror_sync();
+                return;
             }
 
             let key = dom_key_to_gpui_key(&event);
