@@ -700,7 +700,9 @@ impl WindowsWindowInner {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
                         this.state.place_maximized(display.handle).log_err();
                     } else {
-                        this.state.place_frame(frame.bounds, SWP_FRAMECHANGED);
+                        let bounds = frame.bounds_on_screen(this.hwnd).log_err();
+                        this.state
+                            .place_frame(bounds.unwrap_or(frame.bounds), SWP_FRAMECHANGED);
                     }
                 } else {
                     let frame = this.state.restore_frame();
@@ -2071,6 +2073,25 @@ impl RestoreFrame {
 
     fn logical(self) -> Bounds<Pixels> {
         self.bounds.to_pixels(self.scale_factor())
+    }
+
+    /// Where to put `hwnd` back. If no monitor shows the saved frame any more, it moves to
+    /// the middle of the window's monitor and keeps its logical size as far as that fits.
+    fn bounds_on_screen(self, hwnd: HWND) -> anyhow::Result<Bounds<DevicePixels>> {
+        // SAFETY: The rectangle is valid for this call.
+        let shown_on = unsafe { MonitorFromRect(&screen_rect(self.bounds), MONITOR_DEFAULTTONULL) };
+        if !shown_on.is_invalid() {
+            return Ok(self.bounds);
+        }
+        // SAFETY: The caller passes its live window.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let work = rect_bounds(get_monitor_info(monitor)?.monitorInfo.rcWork);
+        let size = self
+            .logical()
+            .size
+            .to_device_pixels(get_scale_factor_for_monitor(monitor)?)
+            .min(&work.size);
+        Ok(Bounds::centered_at(work.center(), size))
     }
 }
 
@@ -4455,6 +4476,34 @@ pub(crate) mod tests {
         assert_eq!(frame, requested.to_device_pixels(scale));
         assert_eq!(saved, WindowBounds::Fullscreen(frame.to_pixels(scale)));
         assert_eq!(restored.to_device_pixels(scale), frame);
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_moves_an_unreachable_restore_frame_on_screen() -> anyhow::Result<()> {
+        let _desktop = private_desktop()?;
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (work, before, restored) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, initial| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let monitor = inner.state.display.get().handle;
+                let work = super::get_monitor_info(monitor).unwrap().monitorInfo.rcWork;
+                let frame = |window: &mut gpui::Window, _: &mut gpui::App| {
+                    window.bounds().to_device_pixels(window.scale_factor())
+                };
+                // No monitor shows this frame, as after unplugging the monitor it was on.
+                let unreachable = Bounds::new(point(px(-20000.), px(-20000.)), initial.size);
+                update_and_wait(cx, |window| window.set_bounds(unreachable, None)).await;
+                let before = cx.update(frame).unwrap();
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                (super::rect_bounds(work), before, cx.update(frame).unwrap())
+            },
+        )?;
+        assert_eq!(restored, Bounds::centered_at(work.center(), before.size));
         Ok(())
     }
 
