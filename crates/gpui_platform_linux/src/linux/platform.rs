@@ -1430,6 +1430,13 @@ pub(super) fn keystroke_from_xkb(
         Keysym::ISO_Left_Tab => "tab".to_owned(),
         Keysym::KP_Prior => "pageup".to_owned(),
         Keysym::KP_Next => "pagedown".to_owned(),
+        Keysym::KP_Add => "+".to_owned(),
+        Keysym::KP_Subtract => "-".to_owned(),
+        Keysym::KP_Multiply => "*".to_owned(),
+        Keysym::KP_Divide => "/".to_owned(),
+        Keysym::KP_Decimal => ".".to_owned(),
+        Keysym::KP_Separator => ",".to_owned(),
+        Keysym::KP_Equal => "=".to_owned(),
         Keysym::XF86_Back => "back".to_owned(),
         Keysym::XF86_Forward => "forward".to_owned(),
         Keysym::XF86_Cut => "cut".to_owned(),
@@ -1785,6 +1792,51 @@ mod tests {
             zero,
             Point::new(px(5.0), px(5.1))
         ),);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn keypad_operator_keys_are_named_after_their_symbol() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let cases: [(&str, &[(&str, &str)]); 2] = [
+            (
+                "us",
+                &[
+                    ("KPAD", "+"),
+                    ("KPSU", "-"),
+                    ("KPMU", "*"),
+                    ("KPDV", "/"),
+                    ("KPDL", "."),
+                    ("KPEQ", "="),
+                ],
+            ),
+            // The German keypad types a decimal comma.
+            ("de", &[("KPDL", ",")]),
+        ];
+        for (layout, keys) in cases {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layout,
+                "",
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let mut state = State::new(&keymap);
+            let num_lock = 1 << keymap.mod_get_index(xkb::MOD_NAME_NUM);
+            state.update_mask(0, 0, num_lock, 0, 0, 0);
+
+            for (key_name, expected) in keys {
+                let keycode = keymap
+                    .key_by_name(key_name)
+                    .expect("keypad key should exist");
+                let keystroke = keystroke_from_xkb(&state, gpui::Modifiers::default(), keycode);
+                assert_eq!(keystroke.key, *expected, "{layout} {key_name}");
+                assert_eq!(keystroke.key_char.as_deref(), Some(*expected));
+            }
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
