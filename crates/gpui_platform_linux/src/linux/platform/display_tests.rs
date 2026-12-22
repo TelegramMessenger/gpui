@@ -75,6 +75,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_held_key(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
     }
@@ -121,6 +123,43 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+#[cfg(feature = "x11")]
+async fn check_held_key(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+
+    let id = x11_window(handle, cx);
+    let xdotool = async |args: &[&str]| {
+        let status = Command::new("xdotool").args(args).status().await.unwrap();
+        assert!(status.success());
+    };
+    xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    // The server repeats a key that stays down.
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), true)));
+
+    // Release it while nothing has the focus, so the window misses the release.
+    let (connection, _) = x11rb::connect(None).unwrap();
+    connection
+        .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    xdotool(&["keyup", "F8"]).await;
+
+    press_keys(handle, &["F8"], cx).await;
+    let mut event = events.next().await;
+    // Skip the repeats sent before the focus moved.
+    while event == Some(Event::Down("f8".into(), true)) {
+        event = events.next().await;
+    }
+    assert_eq!(event, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";
