@@ -62,7 +62,14 @@ impl VSyncProvider {
         }
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn refresh_interval(&mut self) {
+        let interval = get_dwm_interval()
+            .context("Failed to refresh DWM interval")
+            .log_err()
+            .unwrap_or(DEFAULT_VSYNC_INTERVAL);
+        self.set_interval(interval);
+    }
+
     pub(crate) fn set_interval(&mut self, interval: Duration) {
         self.cadence.set_interval(interval);
     }
@@ -171,6 +178,18 @@ mod tests {
             }),
         };
 
+        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+    }
+
+    #[test]
+    fn set_interval_updates_cadence_for_subsequent_fallback() {
+        let hz120 = Duration::from_nanos(8_333_333);
+        let mut provider = VSyncProvider {
+            epoch: Instant::now(),
+            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
+            f: Box::new(|| false),
+        };
+        provider.set_interval(hz120);
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
     }
 }

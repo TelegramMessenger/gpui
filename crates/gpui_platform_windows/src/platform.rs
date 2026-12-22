@@ -6,7 +6,10 @@ use std::{
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -97,6 +100,7 @@ pub(crate) struct WindowsPlatformInner {
     clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     shutting_down: Cell<bool>,
     closing_windows: RefCell<Vec<Task<()>>>,
+    vsync_refresh_dirty: Arc<AtomicBool>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     foreground: ForegroundQueue,
@@ -418,6 +422,8 @@ impl WindowsPlatform {
     fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
         let worker = Arc::new(VsyncWorker::default());
         self.inner.replace_vsync(Some(worker.clone()));
+        let refresh_dirty = self.inner.vsync_refresh_dirty.clone();
+        refresh_dirty.store(false, Ordering::Release);
         let all_windows = self.inner.windows.vsync_windows();
 
         self.foreground_executor
@@ -427,7 +433,12 @@ impl WindowsPlatform {
             .spawn(move |_| async move {
                 let mut vsync_provider = VSyncProvider::new();
                 worker.run(
-                    || vsync_provider.wait_for_vsync(),
+                    || {
+                        if refresh_dirty.swap(false, Ordering::AcqRel) {
+                            vsync_provider.refresh_interval();
+                        }
+                        vsync_provider.wait_for_vsync()
+                    },
                     device_monitor,
                     |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
                 );
@@ -1157,6 +1168,7 @@ impl WindowsPlatformInner {
             appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
+            vsync_refresh_dirty: Arc::new(AtomicBool::new(false)),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
             validation_number: context.validation_number,
         }))
@@ -1277,6 +1289,7 @@ impl WindowsPlatformInner {
     }
 
     fn handle_display_change(self: &Rc<Self>) -> Option<isize> {
+        self.vsync_refresh_dirty.store(true, Ordering::Release);
         self.wake_vsync();
         // Broadcasts can be delivered while the app is mid-update, e.g. inside a
         // COM call, so run the callback from a foreground task instead.
@@ -2325,6 +2338,12 @@ mod tests {
         );
 
         assert_eq!(send(WM_DISPLAYCHANGE, 32, 0), 0);
+        assert!(
+            platform
+                .inner
+                .vsync_refresh_dirty
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
 
         assert!(events.borrow().is_empty());
         assert_eq!(platform.power_mode(), PowerMode::Unknown);
