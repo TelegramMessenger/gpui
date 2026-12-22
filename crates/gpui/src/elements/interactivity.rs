@@ -3,7 +3,7 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    Display, Edges, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
     FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
     KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
@@ -2034,13 +2034,18 @@ impl Interactivity {
         window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
             |mut element_state, window| {
-                if let Some(element_state) = element_state.as_ref()
-                    && cx.has_active_drag()
-                {
+                if let Some(element_state) = element_state.as_ref() {
+                    let has_active_drag = cx.has_active_drag();
+                    // The listeners that end a press aren't painted while the element is hidden or
+                    // disabled, so they can miss the release.
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
-                        *pending_mouse_down.borrow_mut() = None;
+                        pending_mouse_down.borrow_mut().take_if(|mouse_down| {
+                            has_active_drag || !window.pressed_buttons.contains(&mouse_down.button)
+                        });
                     }
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref() {
+                    if let Some(clicked_state) = element_state.clicked_state.as_ref()
+                        && (has_active_drag || window.pressed_buttons.is_empty())
+                    {
                         *clicked_state.borrow_mut() = ElementClickedState::default();
                     }
                 }
@@ -2292,6 +2297,18 @@ impl Interactivity {
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
 
+        if style.display == Display::None {
+            // A hidden element has no layout to clamp to. Keep the offset and any
+            // pending scroll request for when it is shown again.
+            if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
+                let mut scroll_handle_state = scroll_handle.0.borrow_mut();
+                scroll_handle_state.max_offset = Point::default();
+                scroll_handle_state.bounds = bounds;
+            }
+            self.scroll_max = Point::default();
+            return Point::default();
+        }
+
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
@@ -2302,6 +2319,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.border = window.element_border();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2637,7 +2655,7 @@ impl Interactivity {
                 .as_ref()
                 .and_then(|state| state.hover_state.clone());
             let hitbox_id = hitbox.id;
-            // Without an element id there is no state, so compare with what this frame painted.
+            // Content can move under a still pointer, which changes what is painted but not the state.
             let painted_hovered = hitbox_id.is_hovered(window);
             let current_view = window.current_view();
 
@@ -2646,11 +2664,10 @@ impl Interactivity {
                     return;
                 }
                 let hovered = hitbox_id.is_hovered(window);
-                let was_hovered = match &hover_state {
-                    Some(state) => mem::replace(&mut state.borrow_mut().element, hovered),
-                    None => painted_hovered,
-                };
-                if hovered != was_hovered {
+                let state_changed = hover_state.as_ref().is_some_and(|state| {
+                    mem::replace(&mut state.borrow_mut().element, hovered) != hovered
+                });
+                if state_changed || hovered != painted_hovered {
                     cx.notify(current_view);
                 }
             });
@@ -2723,10 +2740,11 @@ impl Interactivity {
                         for (_, listener) in listeners {
                             listener(value, window, cx);
                         }
-                        window.refresh();
                         cx.stop_propagation();
                     })
                     .expect("checked for an active drag of this type above");
+                    // Even a rejected drop consumes the drag and must clear its preview.
+                    window.refresh();
                 }
             });
         }
@@ -2793,13 +2811,16 @@ impl Interactivity {
                                         as ExternalDragPayloadSource
                                 });
                             window.track_preheld_drag_buttons(mouse_down.button);
-                            cx.start_local_drag(AnyDrag {
-                                view: drag,
-                                value: listener.value,
-                                cursor_offset,
-                                cursor_style: drag_cursor_style,
-                                external_payload_source,
-                            });
+                            cx.start_local_drag(
+                                window.window_handle().window_id(),
+                                AnyDrag {
+                                    view: drag,
+                                    value: listener.value,
+                                    cursor_offset,
+                                    cursor_style: drag_cursor_style,
+                                    external_payload_source,
+                                },
+                            );
                             pending_mouse_down.take();
                             window.refresh();
                             cx.stop_propagation();
@@ -2830,6 +2851,10 @@ impl Interactivity {
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
+                                // A repeat belongs to the original press, even if focus moved.
+                                if is_activation_key && event.is_held {
+                                    return;
+                                }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
                             }
@@ -3264,6 +3289,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.pointer_left
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3283,6 +3309,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.pointer_left
                         && element_state
                             .hover_state
                             .as_ref()
@@ -3717,6 +3744,7 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    border: Edges<Pixels>,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -3824,13 +3852,22 @@ impl ChildBounds {
 }
 
 impl ScrollHandleState {
+    /// The bounds without the border, which covers the children under it.
+    fn inner_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            self.bounds.origin + point(self.border.left, self.border.top),
+            self.bounds.bottom_right() - point(self.border.right, self.border.bottom),
+        )
+    }
+
     fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
         let viewport = edge.position(&self.bounds);
         let offset = self.offset.borrow().y;
         match &self.child_bounds {
             ChildBounds::Explicit(children) => {
-                let top = ViewportEdge::Top.position(&self.bounds) - offset;
-                let bottom = ViewportEdge::Bottom.position(&self.bounds) - offset;
+                let inner = self.inner_bounds();
+                let top = ViewportEdge::Top.position(&inner) - offset;
+                let bottom = ViewportEdge::Bottom.position(&inner) - offset;
                 let start =
                     children.partition_point(|child| ViewportEdge::Bottom.position(child) <= top);
                 let end =
@@ -3981,7 +4018,7 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
-                let viewport = state.bounds.map(PrecisePixels::from);
+                let viewport = state.inner_bounds().map(PrecisePixels::from);
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
@@ -4275,6 +4312,98 @@ mod tests {
         assert_eq!(clicks.get(), 1);
     }
 
+    #[gpui::test]
+    fn a_release_missed_by_the_element_ends_the_press(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum While {
+            Hidden,
+            Disabled,
+        }
+
+        #[derive(Clone)]
+        struct Row {
+            release: While,
+            enabled: Rc<Cell<bool>>,
+            painted_active: Rc<Cell<bool>>,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_active = self.painted_active.clone();
+                let clicks = self.clicks.clone();
+                div().group("row").size(px(50.)).child(
+                    div()
+                        .id("button")
+                        .size_full()
+                        .map(|button| match self.release {
+                            While::Hidden => button
+                                .invisible()
+                                .group_hover("row", |style| style.visible()),
+                            While::Disabled => button.when(self.enabled.get(), |button| {
+                                button.on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+                            }),
+                        })
+                        .when(self.enabled.get(), |button| {
+                            button
+                                .active(|style| style.text_color(crate::red()))
+                                .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        })
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                painted_active.set(window.text_style().color == crate::red())
+                            },
+                        )),
+                )
+            }
+        }
+
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+        for release in [While::Hidden, While::Disabled] {
+            let row = Row {
+                release,
+                enabled: Rc::new(Cell::new(true)),
+                painted_active: Rc::default(),
+                clicks: Rc::default(),
+            };
+            let (view, cx) = cx.add_window_view({
+                let row = row.clone();
+                |_, _| row
+            });
+            let set_enabled = |enabled, cx: &mut VisualTestContext| {
+                row.enabled.set(enabled);
+                view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            };
+            let left = MouseButton::Left;
+
+            cx.simulate_mouse_move(inside, None, Modifiers::none());
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            assert!(row.painted_active.get(), "{release:?}");
+            match release {
+                While::Hidden => {
+                    cx.simulate_mouse_move(outside, Some(left), Modifiers::none());
+                }
+                While::Disabled => set_enabled(false, cx),
+            }
+            cx.simulate_mouse_up(outside, left, Modifiers::none());
+            set_enabled(true, cx);
+
+            // The button is neither pressed nor dragged by a pointer without a press, and a press
+            // that began elsewhere doesn't click it.
+            cx.simulate_mouse_move(inside, None, Modifiers::none());
+            assert!(!row.painted_active.get(), "{release:?}");
+            cx.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::none());
+            assert!(!cx.update(|_, cx| cx.has_active_drag()), "{release:?}");
+            cx.simulate_mouse_down(outside, left, Modifiers::none());
+            cx.simulate_mouse_move(inside, Some(left), Modifiers::none());
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(row.clicks.get(), 0, "{release:?}");
+        }
+    }
+
     // macOS reports a release as the right button when Control is down, whatever was pressed.
     #[gpui::test]
     fn release_reported_as_an_unpressed_button_completes_the_click(cx: &mut TestAppContext) {
@@ -4348,6 +4477,59 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn drag_preview_disappears_after_accepted_and_rejected_drops(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(20.))
+                    .bg(crate::rgb(0xff0000))
+                    .debug_selector(|| "preview".into())
+            }
+        }
+
+        struct Slot {
+            accepts: bool,
+            dropped: Rc<Cell<Option<u32>>>,
+        }
+
+        impl Render for Slot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let accepts = self.accepts;
+                let dropped = self.dropped.clone();
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| Preview))
+                    .can_drop(move |_, _, _| accepts)
+                    .on_drop(move |value: &u32, _, _| dropped.set(Some(*value)))
+            }
+        }
+
+        for accepts in [true, false] {
+            let dropped = Rc::new(Cell::new(None));
+            let (_, cx) = cx.add_window_view(|_, _| Slot {
+                accepts,
+                dropped: dropped.clone(),
+            });
+            let target = point(px(30.), px(30.));
+            cx.simulate_mouse_down(
+                point(px(10.), px(10.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+            assert!(cx.debug_bounds("preview").is_some());
+
+            cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(dropped.get(), accepts.then_some(7));
+            assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
+        }
     }
 
     #[gpui::test]
@@ -4532,6 +4714,53 @@ mod tests {
         assert!(!painted_red.get(), "not redrawn when the pointer left");
     }
 
+    #[gpui::test]
+    fn hover_style_moves_to_the_row_under_the_pointer_after_scrolling(cx: &mut TestAppContext) {
+        struct Rows([Rc<Cell<bool>>; 3]);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().id("rows").size(px(40.)).overflow_y_scroll().children(
+                    self.0.iter().enumerate().map(|(index, painted_red)| {
+                        let painted_red = painted_red.clone();
+                        div()
+                            .id(index)
+                            .h(px(20.))
+                            .hover(|style| style.text_color(crate::red()))
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    painted_red.set(window.text_style().color == crate::red())
+                                },
+                            ))
+                    }),
+                )
+            }
+        }
+
+        let painted_red = [(); 3].map(|_| Rc::new(Cell::new(false)));
+        let (_, cx) = cx.add_window_view({
+            let painted_red = painted_red.clone();
+            |_, _| Rows(painted_red)
+        });
+        let painted_red = || painted_red.each_ref().map(|painted_red| painted_red.get());
+
+        let pointer = point(px(10.), px(30.));
+        cx.simulate_mouse_move(pointer, None, Modifiers::none());
+        assert_eq!(painted_red(), [false, true, false]);
+
+        cx.simulate_event(ScrollEvent {
+            position: pointer,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            ..Default::default()
+        });
+        assert_eq!(painted_red(), [false, false, true]);
+
+        // The second row moved up with the content.
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(painted_red(), [false, true, false]);
+    }
+
     struct HoverListenerLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,
@@ -4595,6 +4824,66 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_ends_when_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
+        struct View {
+            painted_red: Rc<Cell<bool>>,
+            width: Rc<Cell<Pixels>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.painted_red.clone();
+                let width = self.width.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .hover(|style| style.w(px(30.)).text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| width.set(bounds.size.width),
+                            move |_, _, window, _| {
+                                painted_red.set(window.text_style().color == crate::red())
+                            },
+                        )
+                        .size_full(),
+                    )
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let width = Rc::new(Cell::new(px(0.)));
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            painted_red: painted_red.clone(),
+            width: width.clone(),
+            hover_transitions: hover_transitions.clone(),
+        });
+        let position = point(px(10.), px(10.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert!(painted_red.get());
+        assert_eq!(width.get(), px(30.));
+
+        cx.simulate_event(MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+        assert!(!painted_red.get());
+        assert_eq!(width.get(), px(20.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false, true]);
+        assert!(painted_red.get());
+        assert_eq!(width.get(), px(30.));
     }
 
     #[gpui::test]
@@ -4940,8 +5229,8 @@ mod tests {
             }
             let visible = |row: &Bounds<Pixels>| {
                 row.size.height > px(0.)
-                    && row.bottom() > self.origin.y
-                    && row.top() < self.origin.y + self.height
+                    && row.bottom() > self.origin.y + self.border
+                    && row.top() < self.origin.y + self.height - self.border
             };
             if let Some(first) = rows.iter().position(visible) {
                 let last = rows.iter().rposition(visible).unwrap();
@@ -5092,6 +5381,50 @@ mod tests {
         assert_eq!(column.handle.logical_scroll_bottom(), (1, px(-6.)));
         column.handle.scroll_to_bottom();
         column.draw(cx, &rows);
+    }
+
+    #[gpui::test]
+    fn scrolling_to_an_item_keeps_it_inside_the_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        let handle = &column.handle;
+        let rows = [px(40.); 5];
+        column.draw(cx, &rows);
+
+        handle.scroll_to_item(4);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-120.));
+
+        handle.scroll_to_item(1);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-40.));
+        assert_eq!((handle.top_item(), handle.bottom_item()), (1, 2));
+
+        handle.scroll_to_top_of_item(2);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-80.));
+        assert_eq!(handle.top_item(), 2);
+
+        let strip = ScrollHandle::new();
+        for (item, offset) in [(4, px(-120.)), (1, px(-40.))] {
+            strip.scroll_to_item(item);
+            cx.draw(Point::default(), size(px(100.), px(40.)), |_, cx| {
+                let items = div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .border(px(10.))
+                    .overflow_x_scroll()
+                    .track_scroll(&strip)
+                    .children((0..5).map(|_| div().flex_none().w(px(40.))));
+                ScrollView::wrap(items, cx)
+            });
+            assert_eq!(strip.offset().x, offset);
+        }
     }
 
     #[gpui::test]
@@ -6115,6 +6448,47 @@ mod tests {
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
+    #[test]
+    fn keyboard_activation_repeats_do_not_start_a_new_click() {
+        for key in ["enter", "space"] {
+            let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+            let repeat = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_event(
+                        KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(),
+                            is_held: true,
+                            prefer_character_input: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+
+            focus_and_draw(&mut cx, window, &focus_a);
+            key_down(&mut cx, window, key);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert_eq!(*clicks.borrow(), ["a"], "holding {key} on a");
+            clicks.borrow_mut().clear();
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} moved from a to b");
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_a);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} returned to b");
+        }
+    }
+
     /// A keydown whose flag is left pending because focus moved away before
     /// the keyup must not fire a click when focus later *returns* to the same
     /// element (the menu trigger reopening case). The stamped focus generation
@@ -6575,6 +6949,46 @@ mod tests {
         assert_eq!(
             list.0.borrow().base_handle.max_offset(),
             point(px(120.), px(120.))
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_to_the_end_reveals_content_pushed_by_the_first_child_margin(
+        cx: &mut TestAppContext,
+    ) {
+        struct Viewport;
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("viewport")
+                    .size(px(100.))
+                    .border(px(5.))
+                    .p(px(5.))
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .mt(px(20.))
+                            .ml(px(30.))
+                            .size(px(200.))
+                            .debug_selector(|| "content".into()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Viewport);
+        for delta in [point(px(-500.), px(0.)), point(px(0.), px(-500.))] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+        }
+
+        // The border and padding leave the content ending 10px inside the box.
+        assert_eq!(
+            cx.debug_bounds("content").unwrap().bottom_right(),
+            point(px(90.), px(90.))
         );
     }
 
@@ -7132,5 +7546,65 @@ mod tests {
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
         assert!(paints.get() > 0);
+    }
+
+    #[gpui::test]
+    fn hidden_scroll_container_keeps_its_position(cx: &mut TestAppContext) {
+        struct Panel {
+            handle: ScrollHandle,
+            tracked: bool,
+            hidden: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("panel")
+                        .size(px(100.))
+                        .overflow_scroll()
+                        .when(self.tracked, |panel| panel.track_scroll(&self.handle))
+                        .when(self.hidden, |panel| panel.hidden())
+                        .child(div().size(px(400.)).debug_selector(|| "content".into())),
+                )
+            }
+        }
+
+        for tracked in [false, true] {
+            let handle = ScrollHandle::new();
+            let (panel, cx) = cx.add_window_view(|_, _| Panel {
+                handle: handle.clone(),
+                tracked,
+                hidden: false,
+            });
+            scroll_content(
+                cx,
+                ScrollDelta::Pixels(point(px(-30.), px(0.))),
+                TouchPhase::Moved,
+            );
+            let scrolled = scroll_content(
+                cx,
+                ScrollDelta::Pixels(point(px(0.), px(-60.))),
+                TouchPhase::Moved,
+            );
+            assert_eq!(scrolled, point(px(-30.), px(-60.)));
+            let mut set_hidden = |hidden| {
+                panel.update(cx, |panel, cx| {
+                    panel.hidden = hidden;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                cx.debug_bounds("content").map(|bounds| bounds.origin)
+            };
+            set_hidden(true);
+            assert_eq!(set_hidden(false), Some(scrolled), "tracked: {tracked}");
+            if tracked {
+                set_hidden(true);
+                assert_eq!(handle.max_offset(), Point::default());
+                handle.scroll_to_bottom();
+                set_hidden(true);
+                assert_eq!(set_hidden(false), Some(point(px(-30.), px(-300.))));
+            }
+        }
     }
 }

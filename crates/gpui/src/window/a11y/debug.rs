@@ -76,7 +76,23 @@ impl A11yDebug {
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
-        self.last_tree_update = Some(update.clone());
+        let mut nodes = self
+            .last_tree_update
+            .take()
+            .map(|last| last.nodes)
+            .unwrap_or_default();
+        nodes.truncate(update.nodes.len());
+        for ((id, node), (new_id, new_node)) in nodes.iter_mut().zip(&update.nodes) {
+            *id = *new_id;
+            node.clone_from(new_node);
+        }
+        nodes.extend_from_slice(&update.nodes[nodes.len()..]);
+        self.last_tree_update = Some(TreeUpdate {
+            nodes,
+            tree: update.tree.clone(),
+            tree_id: update.tree_id,
+            focus: update.focus,
+        });
         self.last_gpui_focus = gpui_focus;
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;

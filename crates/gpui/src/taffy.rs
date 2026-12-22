@@ -417,8 +417,8 @@ impl TaffyLayoutEngine {
     ///
     /// This is applied to window roots before layout so they behave like the
     /// root element on the web, which stretches to fill the initial containing
-    /// block (the viewport) unless given an explicit size. Explicitly styled
-    /// dimensions are preserved.
+    /// block (the viewport) unless given an explicit size. The node's margins are
+    /// kept inside `size`. Explicitly styled dimensions are preserved.
     pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
@@ -437,13 +437,15 @@ impl TaffyLayoutEngine {
             node.stretched = true;
         }
         let mut style = style.clone();
+        let size = size.map(|length| round_to_device_pixel(length.0, scale_factor));
+        let margin = style.margin.resolve_or_zero(Some(size.width), |_, _| 0.0);
         if stretch_width {
-            style.size.width =
-                taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
+            let width = size.width - margin.left - margin.right;
+            style.size.width = taffy::style::Dimension::length(width.max(0.0));
         }
         if stretch_height {
-            style.size.height =
-                taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
+            let height = size.height - margin.top - margin.bottom;
+            style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
@@ -574,9 +576,19 @@ impl TaffyLayoutEngine {
                             };
 
                             let to_logical = |d| logical_measurement_limit(d, scale_factor);
+                            // Taffy's known dimensions include padding and border. In an axis
+                            // with a known size, the available space is what is left of it
+                            // for the content.
+                            let content_size =
+                                |known: Option<f32>, available: TaffyAvailableSpace| {
+                                    known.and(available.into_option()).map(to_logical)
+                                };
                             let known_dimensions = Size {
-                                width: known_dimensions.width.map(to_logical),
-                                height: known_dimensions.height.map(to_logical),
+                                width: content_size(known_dimensions.width, available_space.width),
+                                height: content_size(
+                                    known_dimensions.height,
+                                    available_space.height,
+                                ),
                             };
 
                             let available_space: Size<AvailableSpace> = available_space.into();
@@ -1268,9 +1280,9 @@ mod tests {
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
         InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, px,
+        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, div, point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        rems,
+        relative, rems,
     };
     use proptest::prelude::*;
     use std::{cell::Cell, rc::Rc};
@@ -1451,6 +1463,29 @@ mod tests {
     }
 
     #[crate::test]
+    fn stretched_root_leaves_room_for_its_margin(cx: &mut TestAppContext) {
+        let root = frame(|_| {
+            div()
+                .mt(px(10.))
+                .mr(px(20.))
+                .mb(px(30.))
+                .ml(relative(0.05))
+                .debug_selector(|| "root".into())
+                .into_any_element()
+        });
+        assert_frames_match_uncached_with(
+            cx,
+            vec![root],
+            |_| {},
+            |window| {
+                let bounds = window.rendered_frame.debug_bounds["root"];
+                assert_eq!(bounds.origin, point(px(40.), px(10.)));
+                assert_eq!(bounds.size, size(px(740.), px(560.)));
+            },
+        );
+    }
+
+    #[crate::test]
     fn root_is_detached_from_a_parent_no_longer_requested(cx: &mut TestAppContext) {
         // The second frame's root reuses the first frame's innermost node, whose parent
         // sat inside padding.
@@ -1538,6 +1573,36 @@ mod tests {
             measured,
             [false, false, true, false, true],
             "measurements per frame: {measurements:?}"
+        );
+    }
+
+    #[crate::test]
+    fn known_width_of_a_measured_leaf_excludes_its_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(200.), px(200.)),
+            |window, cx| {
+                let mut style = Style::default();
+                style.padding = Edges::all(px(10.).into());
+                // Like wrapped text, the content is taller when it is narrower.
+                let leaf = window.request_measured_layout(style, |known, available, _, _| {
+                    let width = known.width.unwrap_or(match available.width {
+                        AvailableSpace::Definite(width) => width,
+                        AvailableSpace::MinContent | AvailableSpace::MaxContent => px(400.),
+                    });
+                    size(width, px(800. / width.0))
+                });
+                let mut style = Style::default();
+                style.display = crate::Display::Flex;
+                style.flex_direction = crate::FlexDirection::Column;
+                style.size.width = px(100.).into();
+                let column = window.request_layout(style, [leaf], cx);
+                window.compute_layout(column, AvailableSpace::min_size(), cx);
+
+                assert_eq!(window.layout_bounds(leaf).size, size(px(100.), px(30.)));
+                div()
+            },
         );
     }
 

@@ -91,16 +91,18 @@ impl Animation {
             return (if self.oneshot { 1.0 } else { 0.0 }, NextFrame::Done);
         }
 
-        let elapsed = if self.synced {
-            let elapsed = now - cx.synced_animation_epoch;
-            // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
-            Duration::from_nanos((elapsed.as_nanos() % self.duration.as_nanos()) as u64)
+        let mut elapsed = if self.synced {
+            now - cx.synced_animation_epoch
         } else {
             now - start
         };
 
-        if self.oneshot && elapsed >= self.duration {
-            return (1.0, NextFrame::Done);
+        if elapsed >= self.duration {
+            if self.oneshot {
+                return (1.0, NextFrame::Done);
+            }
+            // Reduce to the current cycle before f32 conversion loses the time between frames.
+            elapsed = Duration::from_nanos_u128(elapsed.as_nanos() % self.duration.as_nanos());
         }
 
         if let Some(steps) = self.steps {
@@ -108,16 +110,13 @@ impl Animation {
             let (elapsed, duration) = (elapsed.as_nanos(), self.duration.as_nanos());
             let steps = steps.get() as u128;
             let step = elapsed * steps / duration;
-            let delta = (step % steps) as f32 / steps as f32;
+            let delta = step as f32 / steps as f32;
             let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
             let deadline = now + Duration::from_nanos(starts_in as u64);
             return (delta, NextFrame::At(deadline));
         }
 
-        let mut delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        if delta > 1.0 {
-            delta %= 1.0;
-        }
+        let delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
         let next = match self.max_fps {
             Some(fps) if fps.is_finite() && fps > 0.0 => {
                 NextFrame::At(now + Duration::from_secs_f32(1.0 / fps))
@@ -1023,6 +1022,18 @@ mod tests {
             assert_eq!(simulate_next_frame(&window, cx), 1);
             assert_eq!(rendered_deltas.borrow().len(), expected_frames);
         }
+    }
+
+    #[gpui::test]
+    fn repeating_animation_keeps_subframe_precision_after_days(cx: &mut TestAppContext) {
+        let (deltas, window) = open_test_window(cx);
+        cx.executor()
+            .advance_clock(Duration::from_secs(4 * 24 * 60 * 60));
+        for _ in 0..2 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            simulate_next_frame(&window, cx);
+        }
+        assert_eq!(*deltas.borrow(), [0.0, 0.016, 0.032]);
     }
 
     #[gpui::test]

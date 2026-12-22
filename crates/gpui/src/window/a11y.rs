@@ -828,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn captured_tree_matches_each_update_as_children_change() {
+        let mut a11y = new_a11y();
+        for ids in [&[1, 2][..], &[3], &[2, 1, 3]] {
+            a11y.begin_frame(accesskit::Rect::ZERO);
+            for &id in ids {
+                let mut node = test_node();
+                node.set_label(format!("Item {id}"));
+                assert!(a11y.nodes.push_leaf(NodeId(id), node));
+            }
+            a11y.nodes.set_focus(NodeId(ids[0]));
+            let update = a11y.end_frame(Default::default());
+            assert_eq!(a11y.debug.last_tree_update.as_ref(), Some(&update));
+        }
+    }
+
+    #[test]
     fn accessibility_enabled_is_independent_of_activation() {
         for force_disabled in [false, true] {
             for active in [false, true] {

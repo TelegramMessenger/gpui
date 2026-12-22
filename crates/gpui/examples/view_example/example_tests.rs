@@ -6,7 +6,9 @@
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Context, Entity, KeyBinding, TestAppContext, Window, prelude::*};
+    use gpui::{
+        Context, Entity, EntityInputHandler as _, KeyBinding, TestAppContext, Window, prelude::*,
+    };
 
     use crate::example_editor::Editor;
     use crate::example_input::Input;
@@ -116,6 +118,58 @@ mod tests {
         cx.read_entity(&editor, |editor, _| {
             assert_eq!(editor.cursor, 3, "cursor must clamp to a char boundary");
         });
+    }
+
+    #[gpui::test]
+    fn composition_replaces_the_marked_text(cx: &mut TestAppContext) {
+        let (editor, a_value, _b_value, cx) = setup(cx);
+        cx.simulate_input("a");
+
+        for marked in ["n", "ni"] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.replace_and_mark_text_in_range(None, marked, None, window, cx)
+            });
+        }
+        cx.read_entity(&a_value, |value, _| assert_eq!(value, "ani"));
+
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.marked_text_range(window, cx), Some(1..3));
+            editor.replace_text_in_range(None, "に", window, cx);
+            assert_eq!(editor.marked_text_range(window, cx), None);
+        });
+        cx.read_entity(&a_value, |value, _| assert_eq!(value, "aに"));
+        cx.read_entity(&editor, |editor, _| assert_eq!(editor.cursor, 4));
+    }
+
+    #[gpui::test]
+    fn unmarked_text_stays_when_typing_continues(cx: &mut TestAppContext) {
+        let (editor, a_value, _b_value, cx) = setup(cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            editor.unmark_text(window, cx);
+        });
+
+        cx.simulate_input("x");
+
+        cx.read_entity(&a_value, |value, _| assert_eq!(value, "nix"));
+    }
+
+    #[gpui::test]
+    fn external_writes_drop_a_stale_composition(cx: &mut TestAppContext) {
+        let (editor, a_value, _b_value, cx) = setup(cx);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "abc", None, window, cx)
+        });
+
+        cx.update(|_, cx| {
+            a_value.update(cx, |value, cx| {
+                value.clear();
+                cx.notify();
+            })
+        });
+        cx.simulate_input("x");
+
+        cx.read_entity(&a_value, |value, _| assert_eq!(value, "x"));
     }
 
     #[gpui::test]

@@ -1678,7 +1678,7 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
 }
 
 /// The shell only parses absolute paths with backslashes and without the `\\?\` prefix.
-fn shell_path(path: &Path) -> Result<PathBuf> {
+pub(crate) fn shell_path(path: &Path) -> Result<PathBuf> {
     // `dunce` leaves verbatim shares alone.
     let share = path
         .to_str()
