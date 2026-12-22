@@ -1,5 +1,6 @@
 use gpui::{Modifiers, TouchId};
 use gpui_util::collections::FxHashMap;
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(crate) struct TouchIds {
@@ -32,11 +33,11 @@ const INPUT_METHOD_KEY_CODE: u32 = 229;
 /// longer than one character. A non-ASCII character that an input method is composing
 /// with is left to the composition events.
 pub(crate) fn key_char_from_dom_key(key: &str, key_code: u32) -> Option<String> {
-    let mut characters = key.chars();
-    let character = characters.next()?;
-    let types_text =
-        characters.next().is_none() && (character.is_ascii() || key_code != INPUT_METHOD_KEY_CODE);
-    types_text.then(|| key.to_string())
+    if key.is_ascii() {
+        return (key.len() == 1).then(|| key.to_string());
+    }
+    (key_code != INPUT_METHOD_KEY_CODE && key.graphemes(true).next() == Some(key))
+        .then(|| key.to_string())
 }
 
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
@@ -96,6 +97,14 @@ mod tests {
             key_chars.each_ref().map(Option::as_deref),
             [Some("a"), Some("é"), Some("ф"), Some("€"), None, None]
         );
+    }
+
+    #[test]
+    fn combining_keys_preserve_the_whole_character() {
+        let key = "ḍ̇";
+        assert_eq!(key_char_from_dom_key(key, 68).as_deref(), Some(key));
+        assert_eq!(key_char_from_dom_key(key, 229), None);
+        assert_eq!(key_char_from_dom_key("Dead", 0), None);
     }
 
     #[test]
