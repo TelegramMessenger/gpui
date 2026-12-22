@@ -1335,6 +1335,12 @@ impl CosmicTextSystemState {
             }
         }
 
+        // GPUI takes the edge of a cluster from its first glyph. A mark can come before its
+        // letter, and is placed away from that edge.
+        for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
+            cluster.sort_by_key(|glyph| glyph.w == 0.);
+        }
+
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
             let mut font_id = span_font_id(glyph.metadata);
@@ -2380,6 +2386,29 @@ mod tests {
             assert_eq!(cluster.len(), 2);
             assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn marked_letters_start_at_their_own_left_edge() -> Result<()> {
+        let (text_system, font_id) = hebrew_text_system()?;
+        let layout_line = |text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            text_system.layout_line(text, gpui::px(16.), &runs)
+        };
+        // A mark must not move the edge of its letter when the letter reads against the line.
+        let marked = [
+            layout_line("a \u{5d1}\u{5b8}\u{5d1}").x_for_index(2),
+            layout_line("\u{5d0} x\u{301} \u{5d0}").x_for_index(3),
+        ];
+        let plain = [
+            layout_line("a \u{5d1}\u{5d1}").x_for_index(2),
+            layout_line("\u{5d0} x \u{5d0}").x_for_index(3),
+        ];
+        assert_eq!(marked, plain);
         Ok(())
     }
 
