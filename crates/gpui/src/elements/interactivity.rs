@@ -2752,7 +2752,7 @@ impl Interactivity {
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - origin;
+                            let cursor_offset = mouse_down.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
@@ -6527,6 +6527,64 @@ mod tests {
         assert_eq!(element_width.get(), px(20.), "active style while pressed");
         release(cx, point(px(5.), px(5.)));
         assert_eq!(element_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn drag_offset_is_measured_from_the_mouse_down_position(cx: &mut TestAppContext) {
+        struct Preview(Rc<Cell<Point<Pixels>>>);
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let origin = self.0.clone();
+                canvas(
+                    move |bounds, _, _| origin.set(bounds.origin),
+                    |_, _, _, _| {},
+                )
+                .size(px(10.))
+            }
+        }
+
+        struct View {
+            offset: Rc<Cell<Point<Pixels>>>,
+            preview_origin: Rc<Cell<Point<Pixels>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let offset = self.offset.clone();
+                let preview_origin = self.preview_origin.clone();
+                div().size_full().child(
+                    div()
+                        .id("item")
+                        .ml(px(20.))
+                        .mt(px(20.))
+                        .size(px(100.))
+                        .on_drag((), move |_, position, _, cx| {
+                            offset.set(position);
+                            cx.new(|_| Preview(preview_origin.clone()))
+                        }),
+                )
+            }
+        }
+
+        let offset = Rc::new(Cell::new(Point::default()));
+        let preview_origin = Rc::new(Cell::new(Point::default()));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            offset: offset.clone(),
+            preview_origin: preview_origin.clone(),
+        });
+        cx.simulate_mouse_down(
+            point(px(30.), px(40.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(
+            point(px(60.), px(80.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert_eq!(offset.get(), point(px(10.), px(20.)));
+        assert_eq!(preview_origin.get(), point(px(50.), px(60.)));
     }
 
     struct ContentSizedGrid;
