@@ -1116,6 +1116,7 @@ struct ResidentImageTile {
     bytes: usize,
     last_used_frame: u64,
     evict_when_inactive: bool,
+    animated: bool,
 }
 
 #[derive(Default)]
@@ -1164,8 +1165,9 @@ impl WindowImageAtlasCache {
             .entry(data.id)
             .or_insert_with(|| Arc::downgrade(data));
         let frame_count = data.frame_count();
+        let animated = frame_count > 1;
         let evict_when_inactive =
-            frame_count > 1 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
+            animated && bytes.saturating_mul(frame_count) > self.max_inactive_bytes;
         self.resident_tiles.insert(
             key,
             ResidentImageTile {
@@ -1174,6 +1176,7 @@ impl WindowImageAtlasCache {
                 bytes,
                 last_used_frame: self.frame_counter,
                 evict_when_inactive,
+                animated,
             },
         );
     }
@@ -1229,7 +1232,11 @@ impl WindowImageAtlasCache {
             let image_dropped = live_images
                 .get(&key.image_id())
                 .is_some_and(|weak| weak.strong_count() == 0);
-            if tile.evict_when_inactive || image_dropped {
+            // Static images that left the previous frame are released after one
+            // unused frame. A media-grid fling would otherwise keep every tile
+            // that still fits in the inactive byte budget.
+            let unused_frames = current_frame.wrapping_sub(tile.last_used_frame);
+            if tile.evict_when_inactive || image_dropped || (!tile.animated && unused_frames > 1) {
                 sprite_atlas.remove(&AtlasKey::from(tile.params));
                 return false;
             }
@@ -12364,7 +12371,6 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
 
         view.update(cx, |view, cx| {
@@ -12373,7 +12379,6 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_a.id, 0)));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_b.id, 0)));
         assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_c.id, 0)));
     }
 
@@ -12397,7 +12402,8 @@ mod tests {
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(!cx.update(|window, _| window.has_image_frame_atlas_entry(image_id, 0)));
 
         drop(image);
         cx.update(|_, _| {});
@@ -12712,6 +12718,183 @@ mod tests {
 
     fn make_test_render_image(frame_count: usize, width: u32, height: u32) -> Arc<RenderImage> {
         Arc::new(RenderImage::for_test(frame_count, width, height))
+    }
+
+    struct MediaGridFlingView {
+        images: Vec<Arc<RenderImage>>,
+        first: Rc<Cell<usize>>,
+        visible: usize,
+    }
+
+    impl Render for MediaGridFlingView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let first = self.first.get();
+            let visible = self.visible;
+            let images = self.images[first..first + visible].to_vec();
+            div().size_full().children(images.into_iter().map(|image| {
+                crate::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        window
+                            .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                            .unwrap();
+                    },
+                )
+                .size(px(32.))
+            }))
+        }
+    }
+
+    fn atlas_resident_count(window: &Window, images: &[Arc<RenderImage>]) -> usize {
+        images
+            .iter()
+            .filter(|image| window.has_image_atlas_entry(image))
+            .count()
+    }
+
+    #[gpui::test]
+    fn test_media_grid_fling_releases_static_images_after_one_unused_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let images: Vec<_> = (0..400)
+            .map(|_| make_test_render_image(1, 128, 128))
+            .collect();
+        let first = Rc::new(Cell::new(0usize));
+        let visible = 40usize;
+        let (_view, cx) = cx.add_window_view({
+            let images = images.clone();
+            let first = first.clone();
+            move |_, _| MediaGridFlingView {
+                images,
+                first,
+                visible,
+            }
+        });
+
+        let mut peak_resident = 0usize;
+        for start in 0..=(images.len() - visible) {
+            first.set(start);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                peak_resident = peak_resident.max(atlas_resident_count(window, &images));
+            });
+        }
+
+        let final_resident = cx.update(|window, _| atlas_resident_count(window, &images));
+        assert!(
+            peak_resident <= visible + 2,
+            "fling kept {peak_resident} atlas images for a {visible}-image window"
+        );
+        assert!(
+            final_resident <= visible + 1,
+            "final residency {final_resident} exceeded the visible window"
+        );
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[images.len() - 1])));
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+    }
+
+    #[gpui::test]
+    fn test_media_grid_scroll_back_one_step_reuses_cached_tile(cx: &mut TestAppContext) {
+        let images: Vec<_> = (0..8).map(|_| make_test_render_image(1, 64, 64)).collect();
+        let first = Rc::new(Cell::new(0usize));
+        let visible = 4usize;
+        let (_view, cx) = cx.add_window_view({
+            let images = images.clone();
+            let first = first.clone();
+            move |_, _| MediaGridFlingView {
+                images,
+                first,
+                visible,
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        first.set(1);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+
+        first.set(0);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+        assert_eq!(
+            cx.update(|window, _| atlas_resident_count(window, &images)),
+            visible + 1
+        );
+    }
+
+    #[gpui::test]
+    fn test_media_grid_zoom_repaint_hits_existing_tiles(cx: &mut TestAppContext) {
+        let images: Vec<_> = (0..24).map(|_| make_test_render_image(1, 96, 96)).collect();
+        let first = Rc::new(Cell::new(0usize));
+        let visible = 12usize;
+        let (_view, cx) = cx.add_window_view({
+            let images = images.clone();
+            move |_, _| MediaGridFlingView {
+                images,
+                first,
+                visible,
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        for image in &images[..visible] {
+            assert!(cx.update(|window, _| window.has_image_atlas_entry(image)));
+        }
+
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert_eq!(
+            cx.update(|window, _| atlas_resident_count(window, &images)),
+            visible
+        );
+        for image in &images[..visible] {
+            assert!(cx.update(|window, _| window.has_image_atlas_entry(image)));
+        }
+    }
+
+    #[gpui::test]
+    fn test_media_grid_reuploads_after_eviction(cx: &mut TestAppContext) {
+        let images: Vec<_> = (0..8).map(|_| make_test_render_image(1, 64, 64)).collect();
+        let first = Rc::new(Cell::new(0usize));
+        let visible = 3usize;
+        let (_view, cx) = cx.add_window_view({
+            let images = images.clone();
+            let first = first.clone();
+            move |_, _| MediaGridFlingView {
+                images,
+                first,
+                visible,
+            }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+
+        first.set(4);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+
+        first.set(0);
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[0])));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[1])));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&images[2])));
     }
 }
 
