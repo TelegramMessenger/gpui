@@ -961,6 +961,15 @@ impl WaylandWindowStatePtr {
         Rc::ptr_eq(&self.state, &other.state)
     }
 
+    /// The window this one is anchored to, if it is a popup.
+    pub(crate) fn popup_parent(&self) -> Option<Self> {
+        let state = self.state.borrow();
+        match state.surface_state {
+            WaylandSurfaceState::Popup(_) => state.parent.clone(),
+            WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => None,
+        }
+    }
+
     pub(crate) fn add_child(&self, child: ObjectId, blocking: bool) {
         let mut state = self.state.borrow_mut();
         state.children.insert(child, blocking);

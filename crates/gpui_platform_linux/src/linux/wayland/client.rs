@@ -491,6 +491,15 @@ pub(crate) struct WaylandClientState {
     ime_enabled: Option<bool>,
 }
 
+/// Follows `window` out of the popups it is in. Closing a popup closes its children, so a
+/// window opened while a menu has the keyboard belongs to the window below the menu.
+fn outside_popups<W>(mut window: W, popup_parent: impl Fn(&W) -> Option<W>) -> W {
+    while let Some(parent) = popup_parent(&window) {
+        window = parent;
+    }
+    window
+}
+
 /// Double-buffered text-input state, applied by the next `done`.
 #[derive(Debug, Default, PartialEq)]
 struct PendingIme {
@@ -1492,7 +1501,13 @@ impl WaylandConnection {
                 });
                 (Some(parent), popup_grab.flatten())
             }
-            _ => (state.keyboard_focused_window.clone(), None),
+            _ => {
+                let parent = state
+                    .keyboard_focused_window
+                    .clone()
+                    .map(|focused| outside_popups(focused, WaylandWindowStatePtr::popup_parent));
+                (parent, None)
+            }
         };
 
         let target_output = params.display_id.and_then(|display_id| {
@@ -3592,6 +3607,19 @@ mod tests {
             (Transform::Flipped270, on_its_side),
         ] {
             assert_eq!(size_with_transform(transform), expected, "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
+        // A window with a menu open, and a submenu open from that menu.
+        let popup_parent = |window: &&str| match *window {
+            "submenu" => Some("menu"),
+            "menu" => Some("window"),
+            _ => None,
+        };
+        for focused in ["window", "menu", "submenu"] {
+            assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
         }
     }
 
