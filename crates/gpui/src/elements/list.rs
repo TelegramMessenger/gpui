@@ -9,9 +9,8 @@
 
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
-    Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
-    size,
+    Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, Overflow,
+    Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -896,14 +895,11 @@ impl StateInner {
         scroll_top: &mut ListOffset,
         height: Pixels,
         delta: Pixels,
-        current_view: EntityId,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    ) -> Option<ListScrollEvent> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
-            return;
+            return None;
         }
 
         let padding = self.last_padding.unwrap_or_default();
@@ -922,24 +918,15 @@ impl StateInner {
             self.follow_state.stop_following();
         }
 
-        if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
-            handler(
-                &ListScrollEvent {
-                    visible_range,
-                    count: self.items.summary().count,
-                    is_scrolled: self.scroll_anchor.is_some(),
-                    is_following_tail: matches!(
-                        self.follow_state,
-                        FollowState::Tail { is_following: true }
-                    ),
-                },
-                window,
-                cx,
-            );
-        }
-
-        cx.notify(current_view);
+        Some(ListScrollEvent {
+            visible_range: Self::visible_range(&self.items, height, scroll_top),
+            count: self.items.summary().count,
+            is_scrolled: self.scroll_anchor.is_some(),
+            is_following_tail: matches!(
+                self.follow_state,
+                FollowState::Tail { is_following: true }
+            ),
+        })
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1662,14 +1649,29 @@ impl Element for List {
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                list_state.0.borrow_mut().scroll(
-                    &mut scroll_top,
-                    height,
-                    event.delta.pixel_delta(px(20.)).y,
-                    current_view,
-                    window,
-                    cx,
-                )
+                let delta = event.delta.pixel_delta(px(20.)).y;
+                let Some(scroll_event) =
+                    list_state
+                        .0
+                        .borrow_mut()
+                        .scroll(&mut scroll_top, height, delta)
+                else {
+                    return;
+                };
+
+                // The handler runs without the state borrowed, so it can use the `ListState`.
+                let handler = list_state.0.borrow_mut().scroll_handler.take();
+                if let Some(mut handler) = handler {
+                    handler(&scroll_event, window, cx);
+                    // A handler set during the call replaces this one.
+                    list_state
+                        .0
+                        .borrow_mut()
+                        .scroll_handler
+                        .get_or_insert(handler);
+                }
+
+                cx.notify(current_view);
             }
         });
 
@@ -2259,6 +2261,49 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_handler_can_call_list_state(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        state.set_scroll_handler({
+            let state = state.clone();
+            let calls = calls.clone();
+            move |_, _, _| {
+                calls
+                    .borrow_mut()
+                    .push(("original", state.logical_scroll_top()));
+                if calls.borrow().len() == 2 {
+                    let replacement_state = state.clone();
+                    let calls = calls.clone();
+                    state.set_scroll_handler(move |_, _, _| {
+                        calls
+                            .borrow_mut()
+                            .push(("replacement", replacement_state.logical_scroll_top()));
+                    });
+                }
+            }
+        });
+
+        for _ in 0..3 {
+            draw_list(&state, 100., |_| div().h(px(20.)).into_any(), cx);
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+                ..Default::default()
+            });
+        }
+
+        assert_eq!(
+            *calls.borrow(),
+            [
+                ("original", list_offset(1, 10.)),
+                ("original", list_offset(3, 0.)),
+                ("replacement", list_offset(4, 10.)),
+            ]
+        );
     }
 
     #[gpui::test]
