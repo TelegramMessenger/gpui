@@ -597,6 +597,16 @@ impl A11yNodeBuilder {
         self.nodes_stack.last_mut()
     }
 
+    /// Hides the node on top of the stack if it is `id`. An element without a
+    /// node has its parent's node there.
+    pub(crate) fn hide_if_current(&mut self, id: NodeId) {
+        if self.ids_stack.last() == Some(&id)
+            && let Some(node) = self.current_node_mut()
+        {
+            node.set_hidden();
+        }
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {
