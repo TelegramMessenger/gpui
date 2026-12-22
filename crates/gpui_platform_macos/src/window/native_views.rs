@@ -161,6 +161,13 @@ impl NativeViews {
             .any(|attached| attached.placement.is_some())
     }
 
+    fn hit_test_position(&self, convert: impl FnOnce() -> Option<NSPoint>) -> Option<NSPoint> {
+        if !self.is_showing_any() || self.delivering_press_kept_by_gpui {
+            return None;
+        }
+        convert()
+    }
+
     /// Whether the mouse press AppKit is delivering to the GPUI view is one GPUI
     /// was already told of, which the view must not dispatch again.
     pub(super) fn is_delivering_press_kept_by_gpui(&self) -> bool {
@@ -799,13 +806,11 @@ fn window_superclass(this: &AnyObject) -> &'static AnyClass {
 /// Asks GPUI which native view, if any, a point in window coordinates reaches.
 fn hit_test_native_view(
     window_state: &Rc<Mutex<MacWindowState>>,
-    position_in_window: NSPoint,
+    position_in_window: impl FnOnce() -> Option<NSPoint>,
 ) -> Option<NativeViewId> {
     // AppKit can hit-test while the state is locked for another call into it.
     let mut lock = window_state.try_lock()?;
-    if !lock.native_views.is_showing_any() || lock.native_views.delivering_press_kept_by_gpui {
-        return None;
-    }
+    let position_in_window = lock.native_views.hit_test_position(position_in_window)?;
     let position = convert_mouse_position(position_in_window, lock.content_size().height);
     let mut callback = lock.native_views.hit_test_callback.take()?;
     drop(lock);
@@ -821,15 +826,15 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
     unsafe {
         // AppKit can ask while the view is being torn down, after its state
         // has gone and it has left its superview.
-        let superview: *mut AnyObject = msg_send![this, superview];
         if let Some(window_state) = window_state_if_set(this)
-            && !superview.is_null()
+            && hit_test_native_view(&window_state, || {
+                let superview: *mut AnyObject = msg_send![this, superview];
+                let superview = superview.as_ref()?;
+                Some(msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()])
+            })
+            .is_some()
         {
-            let position_in_window: NSPoint =
-                msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
-            if hit_test_native_view(&window_state, position_in_window).is_some() {
-                return ptr::null_mut();
-            }
+            return ptr::null_mut();
         }
         msg_send![super(this, class!(NSView)), hitTest: point]
     }
@@ -901,7 +906,7 @@ extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
             let position: NSPoint = msg_send![event, locationInWindow];
             // GPUI knows where its own content leaves a native view uncovered,
             // but not what else AppKit has in front of the view there.
-            hit_test_native_view(&window_state, position)
+            hit_test_native_view(&window_state, || Some(position))
                 .and_then(|_| native_view_under_press(&window_state, this, position))
         } else {
             None
@@ -992,7 +997,7 @@ unsafe fn native_view_under_press(
 /// Notes whether the pointer is over a native view, and has AppKit rebuild the
 /// GPUI view's cursor rectangles when that changes.
 fn update_pointer_over_view(window_state: &Rc<Mutex<MacWindowState>>, position_in_window: NSPoint) {
-    let over_view = hit_test_native_view(window_state, position_in_window).is_some();
+    let over_view = hit_test_native_view(window_state, || Some(position_in_window)).is_some();
     let Some(mut lock) = window_state.try_lock() else {
         return;
     };
@@ -1470,6 +1475,15 @@ extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    fn hit_testing_without_native_views_skips_coordinate_conversion() {
+        let views = NativeViews::default();
+        assert_eq!(
+            views.hit_test_position(|| panic!("unexpected conversion")),
+            None
+        );
+    }
 
     #[test]
     fn placement_clips_a_view_to_its_content_mask() {
