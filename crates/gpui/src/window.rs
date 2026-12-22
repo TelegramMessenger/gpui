@@ -10380,6 +10380,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn answering_a_replacement_prompt_restores_the_original_focus(cx: &mut TestAppContext) {
+        struct AnswerablePrompt(FocusHandle);
+
+        impl crate::EventEmitter<crate::PromptResponse> for AnswerablePrompt {}
+
+        impl crate::Focusable for AnswerablePrompt {
+            fn focus_handle(&self, _: &crate::App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for AnswerablePrompt {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().track_focus(&self.0)
+            }
+        }
+
+        let prompts = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let prompts = prompts.clone();
+            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| AnswerablePrompt(cx.focus_handle()));
+                prompts.borrow_mut().push(prompt.clone());
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let window = cx.add_window(|_, _| Empty);
+        let original_focus = window
+            .update(cx, |_, window, cx| {
+                let original_focus = cx.focus_handle();
+                window.focus(&original_focus, cx);
+                drop(window.prompt(crate::PromptLevel::Info, "First", None, &["Ok"], cx));
+                drop(window.prompt(crate::PromptLevel::Info, "Second", None, &["Ok"], cx));
+                original_focus
+            })
+            .unwrap();
+
+        let second = prompts.borrow()[1].clone();
+        cx.update(|cx| second.update(cx, |_, cx| cx.emit(crate::PromptResponse(0))));
+
+        window
+            .update(cx, |_, window, cx| {
+                assert!(!window.has_active_prompt());
+                assert_eq!(window.focused(cx), Some(original_focus));
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn test_fullscreen_toggle_reports_current_bounds(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let handle = AnyWindowHandle::from(window);

@@ -38,19 +38,26 @@ impl PromptHandle {
         cx: &mut App,
     ) -> RenderablePromptHandle {
         let mut sender = Some(self.sender);
-        let previous_focus = window.focused(cx);
+        // A prompt that replaces another one returns focus to where the first one found it.
+        let previous_focus = match &window.prompt {
+            Some(replaced) => replaced.previous_focus.clone(),
+            None => window.focused(cx),
+        };
         let window_handle = window.window_handle();
-        cx.subscribe(&view, move |_: Entity<V>, e: &PromptResponse, cx| {
-            if let Some(sender) = sender.take() {
-                sender.send(e.0).ok();
-                window_handle
-                    .update(cx, |_, window, cx| {
-                        window.prompt.take();
-                        if let Some(previous_focus) = &previous_focus {
-                            window.focus(previous_focus, cx);
-                        }
-                    })
-                    .ok();
+        cx.subscribe(&view, {
+            let previous_focus = previous_focus.clone();
+            move |_: Entity<V>, e: &PromptResponse, cx| {
+                if let Some(sender) = sender.take() {
+                    sender.send(e.0).ok();
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            window.prompt.take();
+                            if let Some(previous_focus) = &previous_focus {
+                                window.focus(previous_focus, cx);
+                            }
+                        })
+                        .ok();
+                }
             }
         })
         .detach();
@@ -59,6 +66,7 @@ impl PromptHandle {
 
         RenderablePromptHandle {
             view: Box::new(view),
+            previous_focus,
         }
     }
 }
@@ -66,6 +74,7 @@ impl PromptHandle {
 /// A prompt handle capable of being rendered in a window.
 pub struct RenderablePromptHandle {
     pub(crate) view: Box<dyn PromptViewHandle>,
+    previous_focus: Option<FocusHandle>,
 }
 
 /// Use this function in conjunction with [App::set_prompt_builder] to force
