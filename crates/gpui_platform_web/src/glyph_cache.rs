@@ -1,6 +1,8 @@
 use anyhow::Result;
 use gpui::{FontId, GlyphId, SharedString};
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::FxBuildHasher;
+use hashbrown::HashTable;
+use std::hash::BuildHasher as _;
 
 #[derive(Clone)]
 pub(crate) struct CanvasGlyph {
@@ -9,15 +11,26 @@ pub(crate) struct CanvasGlyph {
     pub(crate) color: bool,
 }
 
+impl CanvasGlyph {
+    fn key(&self) -> (FontId, bool, &str) {
+        (self.font_id, self.color, &self.text)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GlyphCache {
     glyphs: Vec<CanvasGlyph>,
-    ids_by_font: FxHashMap<(FontId, bool), FxHashMap<SharedString, GlyphId>>,
+    ids: HashTable<GlyphId>,
 }
 
 impl GlyphCache {
     pub(crate) fn id_for(&self, font_id: FontId, text: &str, color: bool) -> Option<GlyphId> {
-        self.ids_by_font.get(&(font_id, color))?.get(text).copied()
+        let key = (font_id, color, text);
+        self.ids
+            .find(FxBuildHasher.hash_one(key), |id| {
+                self.glyphs[id.0 as usize].key() == key
+            })
+            .copied()
     }
 
     pub(crate) fn get_or_insert(
@@ -30,16 +43,13 @@ impl GlyphCache {
             return Ok(glyph_id);
         }
         let glyph_id = GlyphId(u32::try_from(self.glyphs.len())?);
-        let text = SharedString::from(text.to_owned());
         self.glyphs.push(CanvasGlyph {
             font_id,
-            text: text.clone(),
+            text: SharedString::from(text),
             color,
         });
-        self.ids_by_font
-            .entry((font_id, color))
-            .or_default()
-            .insert(text, glyph_id);
+        let hash = |id: &GlyphId| FxBuildHasher.hash_one(self.glyphs[id.0 as usize].key());
+        self.ids.insert_unique(hash(&glyph_id), glyph_id, hash);
         Ok(glyph_id)
     }
 
@@ -99,6 +109,12 @@ mod tests {
         let text = cache.get_or_insert(first_font, "❤", false)?;
         let color = cache.get_or_insert(first_font, "❤", true)?;
         let other_font = cache.get_or_insert(second_font, "❤", false)?;
+
+        // Grow the index before looking up the original glyphs again.
+        for grapheme in ["中", "文", "日", "本", "語", "한", "글"] {
+            let id = cache.get_or_insert(first_font, grapheme, false)?;
+            assert_ne!(id, text);
+        }
 
         assert_ne!(text, color);
         assert_ne!(text, other_font);
