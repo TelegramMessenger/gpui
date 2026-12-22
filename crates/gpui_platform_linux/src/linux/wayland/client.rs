@@ -92,11 +92,10 @@ use super::{
 };
 
 use crate::linux::{
-    DOUBLE_CLICK_INTERVAL, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT,
-    SCROLL_LINES, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
-    get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
-    keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context, open_uri_internal,
-    paths_from_uri_list, read_fd_with_timeout, reveal_path_internal,
+    ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
+    apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
+    keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
+    open_uri_internal, paths_from_uri_list, read_fd_with_timeout, reveal_path_internal,
     wayland::{
         clipboard::{
             Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
@@ -795,13 +794,6 @@ impl HeldButtons {
     }
 }
 
-struct ClickState {
-    last_mouse_button: Option<MouseButton>,
-    last_click: Instant,
-    last_location: Point<Pixels>,
-    current_count: usize,
-}
-
 pub(crate) struct KeyRepeat {
     interval: Option<Duration>,
     delay: Duration,
@@ -1473,12 +1465,7 @@ impl WaylandConnection {
                 previous_drop: None,
             },
             external_drag: None,
-            click: ClickState {
-                last_click: Instant::now(),
-                last_mouse_button: None,
-                last_location: Point::default(),
-                current_count: 0,
-            },
+            click: ClickState::default(),
             repeat: KeyRepeat {
                 interval: Some(Duration::from_secs(1) / 16),
                 delay: Duration::from_millis(500),
@@ -3146,35 +3133,21 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 state = client.borrow_mut();
                             }
                         }
-                        let click_elapsed = state.click.last_click.elapsed();
-
-                        if click_elapsed < DOUBLE_CLICK_INTERVAL
-                            && state
-                                .click
-                                .last_mouse_button
-                                .is_some_and(|prev_button| prev_button == button)
-                            && is_within_click_distance(
-                                state.click.last_location,
-                                state.mouse_location.unwrap(),
-                            )
-                        {
-                            state.click.current_count += 1;
-                        } else {
-                            state.click.current_count = 1;
-                        }
-
-                        state.click.last_click = Instant::now();
-                        state.click.last_mouse_button = Some(button);
-                        state.click.last_location = state.mouse_location.unwrap();
-
                         state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
+                            let position = state.mouse_location.unwrap();
+                            let click_count = state.click.press(
+                                window.handle().window_id(),
+                                button,
+                                position,
+                                Instant::now(),
+                            );
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
-                                position: state.mouse_location.unwrap(),
+                                position,
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count,
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);

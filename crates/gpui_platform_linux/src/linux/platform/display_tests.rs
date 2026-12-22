@@ -736,9 +736,9 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
 enum Event {
     Down(String, bool),
     Up(String),
-    Press(Point<i32>),
+    Press(Point<i32>, usize),
     Drag(Point<i32>, bool),
-    Release(Point<i32>, bool),
+    Release(Point<i32>, bool, usize),
     Scroll(Point<i32>, ScrollSource, Point<f32>),
     PreciseScroll,
 }
@@ -795,7 +795,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                 {
                     window.capture_pointer(hitbox.id);
                     let at = device_point(event.position, window.scale_factor());
-                    let _ = presses.unbounded_send(Event::Press(at));
+                    let _ = presses.unbounded_send(Event::Press(at, event.click_count));
                 }
             });
             let moves = events.clone();
@@ -815,6 +815,7 @@ fn drag_target(events: mpsc::UnboundedSender<Event>) -> impl IntoElement {
                     let _ = events.unbounded_send(Event::Release(
                         device_point(event.position, window.scale_factor()),
                         window.captured_hitbox().is_some(),
+                        event.click_count,
                     ));
                 }
             });
@@ -939,7 +940,18 @@ async fn check_pointer(
     let position = device_point(point(px(64.), px(80.)), scale);
     let end = device_point(point(px(160.), px(120.)), scale);
     let id = x11_window(handle, cx);
+    // Click at the same local position in a different window before starting the drag.
+    let other = open_window(cx, point(px(440.), px(320.)), |_| gpui::EmptyView).await;
+    let other_id = x11_window(other, cx);
     let status = Command::new("xdotool")
+        .args([
+            "mousemove",
+            "--window",
+            &other_id,
+            &position.x.to_string(),
+            &position.y.to_string(),
+        ])
+        .args(["mousedown", "1", "mouseup", "1"])
         .args([
             "mousemove",
             "--window",
@@ -963,9 +975,12 @@ async fn check_pointer(
         .await
         .unwrap();
     assert!(status.success());
-    assert_eq!(events.next().await, Some(Event::Press(position)));
+    assert_eq!(events.next().await, Some(Event::Press(position, 1)));
     assert_eq!(events.next().await, Some(Event::Drag(end, true)));
-    assert_eq!(events.next().await, Some(Event::Release(end, true)));
+    assert_eq!(events.next().await, Some(Event::Release(end, true, 1)));
+    other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
     assert!(
         handle
             .update(cx, |_, window, _| window.captured_hitbox().is_none())
