@@ -270,7 +270,13 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = self.measure_item(None, window, cx);
+        let text_style = self
+            .interactivity
+            .compute_style(global_id, None, window, cx)
+            .text_style()
+            .cloned();
+        let item_size =
+            window.with_text_style(text_style, |window| self.measure_item(None, window, cx));
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
@@ -346,7 +352,9 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(None, window, cx);
+        let longest_item_size = window.with_text_style(style.text_style().cloned(), |window| {
+            self.measure_item(None, window, cx)
+        });
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -783,6 +791,62 @@ mod test {
         assert_eq!(base.logical_scroll_bottom(), (6, px(4.)));
         base.set_offset(point(px(0.), px(-36.)));
         assert_eq!(base.logical_scroll_bottom(), (5, px(-6.)));
+    }
+
+    #[gpui::test]
+    fn rows_are_measured_with_the_list_text_style(cx: &mut TestAppContext) {
+        use crate::{ListSizingBehavior, ParentElement, div};
+
+        struct StyledList {
+            handle: UniformListScrollHandle,
+            rows: Rc<RefCell<Vec<(Pixels, Pixels)>>>,
+        }
+
+        impl Render for StyledList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                uniform_list("entries", 3, move |range, _, _| {
+                    range
+                        .map(|_| {
+                            let rows = rows.clone();
+                            div().relative().child("row").child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        rows.borrow_mut().push((bounds.top(), bounds.bottom()))
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .size_full(),
+                            )
+                        })
+                        .collect()
+                })
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .track_scroll(&self.handle)
+                .line_height(px(40.))
+                .w_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, cx| {
+            cx.new(|_| StyledList {
+                handle: handle.clone(),
+                rows: rows.clone(),
+            })
+            .into_any_element()
+        });
+
+        let base = handle.0.borrow().base_handle.clone();
+        assert_eq!(base.bounds().size.height, px(120.));
+        assert_eq!(
+            rows.take(),
+            [(px(0.), px(40.)), (px(40.), px(80.)), (px(80.), px(120.))]
+        );
     }
 
     #[gpui::test]
