@@ -630,25 +630,52 @@ impl LineLayout {
         text: &str,
         wrap_width: Pixels,
         max_lines: Option<usize>,
-        scratch: &mut WrapScratch,
     ) -> SmallVec<[WrapBoundary; 1]> {
-        let plan = self.wrap_plan(text, scratch);
+        let plan = self.wrap_plan(text);
         self.wrap(&plan, wrap_width, max_lines)
     }
 
-    fn wrap_plan(&self, text: &str, scratch: &mut WrapScratch) -> WrapPlan {
-        let WrapScratch {
-            cluster_starts,
-            break_indices,
-        } = scratch;
-        cluster_starts.clear();
-        cluster_starts.resize(text.len(), text.len());
-        let mut glyph_count = 0usize;
-        for run in &self.runs {
-            glyph_count += run.glyphs.len();
-            for glyph in &run.glyphs {
-                cluster_starts[glyph.index] = glyph.index;
-            }
+    fn wrap_plan(&self, text: &str) -> WrapPlan {
+        if !self.is_byte_ordered() {
+            return self.indexed_wrap_plan(text);
+        }
+        fn at(
+            indices: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
+            index: usize,
+        ) -> bool {
+            while indices.next_if(|&i| i < index).is_some() {}
+            indices.peek() == Some(&index)
+        }
+
+        let ascii = text.is_ascii();
+        let mut graphemes = text.grapheme_indices(true).map(|(i, _)| i).peekable();
+        let mut breaks = LineWrapper::break_indices(text).peekable();
+        let mut cluster = 0;
+        let mut segment = 0;
+        let mut previous_segment = None;
+        self.build_wrap_plan(
+            |index| {
+                if ascii || at(&mut graphemes, index) {
+                    cluster = index;
+                }
+                cluster
+            },
+            |index| {
+                if at(&mut breaks, index) {
+                    segment = index;
+                }
+                text.as_bytes()[index] != b' '
+                    && previous_segment
+                        .replace(segment)
+                        .is_some_and(|last| last != segment)
+            },
+        )
+    }
+
+    fn indexed_wrap_plan(&self, text: &str) -> WrapPlan {
+        let mut cluster_starts = SmallVec::<[usize; 128]>::from_elem(text.len(), text.len());
+        for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
+            cluster_starts[glyph.index] = glyph.index;
         }
         if !text.is_ascii() {
             let mut start = 0;
@@ -661,11 +688,48 @@ impl LineLayout {
                 }
             }
         }
-        break_indices.clear();
-        break_indices.extend(
-            LineWrapper::break_indices(text).filter(|&i| cluster_starts.get(i) == Some(&i)),
-        );
+        let mut break_indices: SmallVec<[usize; 32]> = LineWrapper::break_indices(text)
+            .filter(|&i| cluster_starts.get(i) == Some(&i))
+            .collect();
+        let mut current_segment: Option<Range<usize>> = None;
+        let rtl = self.is_rtl();
+        self.build_wrap_plan(
+            |index| cluster_starts[index],
+            |index| {
+                if rtl {
+                    while break_indices.last().is_some_and(|&offset| offset > index) {
+                        break_indices.pop();
+                    }
+                    return break_indices.last() == Some(&index);
+                }
+                if text.as_bytes()[index] == b' '
+                    || current_segment
+                        .as_ref()
+                        .is_some_and(|segment| segment.contains(&index))
+                {
+                    return false;
+                }
+                // Detect transitions between line-break segments rather than matching glyph
+                // indices directly, to accommodate RTL text. Workaround for the lack of complete
+                // UAX #9 support.
+                let segment = break_indices.partition_point(|break_index| *break_index <= index);
+                let start = segment
+                    .checked_sub(1)
+                    .and_then(|previous| break_indices.get(previous))
+                    .copied()
+                    .unwrap_or(0);
+                let end = break_indices.get(segment).copied().unwrap_or(text.len());
+                current_segment.replace(start..end).is_some()
+            },
+        )
+    }
 
+    fn build_wrap_plan(
+        &self,
+        mut cluster_start: impl FnMut(usize) -> usize,
+        mut preferred: impl FnMut(usize) -> bool,
+    ) -> WrapPlan {
+        let glyph_count: usize = self.runs.iter().map(|run| run.glyphs.len()).sum();
         let word_count = glyph_count.div_ceil(64);
         let inline = glyph_count <= 64;
         let mut inline_preferred = 0u64;
@@ -683,11 +747,9 @@ impl LineLayout {
             words.as_mut_slice()
         };
 
-        let mut current_segment: Option<Range<usize>> = None;
         let mut previous = None;
-        let rtl = self.is_rtl();
         for (glyph_ix, glyph) in self.runs.iter().flat_map(|run| &run.glyphs).enumerate() {
-            let index = cluster_starts[glyph.index];
+            let index = cluster_start(glyph.index);
             if previous.replace(index) == Some(index) {
                 if !has_continuation {
                     if !inline {
@@ -703,35 +765,8 @@ impl LineLayout {
                 continuation_slice[glyph_ix / 64] |= 1u64 << (glyph_ix % 64);
                 continue;
             }
-            if rtl {
-                while break_indices.last().is_some_and(|&offset| offset > index) {
-                    break_indices.pop();
-                }
-                if break_indices.last() == Some(&index) {
-                    preferred_slice[glyph_ix / 64] |= 1u64 << (glyph_ix % 64);
-                }
-                continue;
-            }
-            let byte = text.as_bytes()[index];
-            if byte != b' '
-                && current_segment
-                    .as_ref()
-                    .is_none_or(|segment| !segment.contains(&index))
-            {
-                // Detect transitions between line-break segments rather than matching glyph
-                // indices directly, to accommodate RTL text. Workaround for the lack of complete
-                // UAX #9 support.
-                let segment = break_indices.partition_point(|break_index| *break_index <= index);
-                if current_segment.is_some() {
-                    preferred_slice[glyph_ix / 64] |= 1u64 << (glyph_ix % 64);
-                }
-                let start = segment
-                    .checked_sub(1)
-                    .and_then(|previous| break_indices.get(previous))
-                    .copied()
-                    .unwrap_or(0);
-                let end = break_indices.get(segment).copied().unwrap_or(text.len());
-                current_segment = Some(start..end);
+            if preferred(index) {
+                preferred_slice[glyph_ix / 64] |= 1u64 << (glyph_ix % 64);
             }
         }
 
@@ -2572,7 +2607,6 @@ fn recycle_layout_buffers<V>(
 
 pub(super) struct LineLayoutCache {
     state: RefCell<LineLayoutCacheState>,
-    wrap_scratch: RefCell<WrapScratch>,
     platform_text_system: Arc<dyn PlatformTextSystem>,
     /// Layouts that would take the cache past this size are returned uncached.
     byte_budget: usize,
@@ -2580,13 +2614,6 @@ pub(super) struct LineLayoutCache {
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
     cached_font_generation: AtomicUsize,
-}
-
-#[derive(Default)]
-struct WrapScratch {
-    /// Maps each glyph's byte index to the last boundary shared by shaping and grapheme segmentation.
-    cluster_starts: Vec<usize>,
-    break_indices: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -2845,10 +2872,9 @@ impl CachedLine {
         text: &str,
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
-        scratch: &RefCell<WrapScratch>,
     ) -> Arc<WrappedLineLayout> {
         let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
-            self.wrap_boundaries(text, width, max_lines, scratch)
+            self.wrap_boundaries(text, width, max_lines)
         });
         Arc::new(WrappedLineLayout {
             unwrapped_layout: self.layout.clone(),
@@ -2862,7 +2888,6 @@ impl CachedLine {
         text: &str,
         width: Pixels,
         max_lines: Option<usize>,
-        scratch: &RefCell<WrapScratch>,
     ) -> SmallVec<[WrapBoundary; 1]> {
         let line = &self.layout;
         if max_lines.is_some_and(|limit| limit <= 1)
@@ -2870,9 +2895,7 @@ impl CachedLine {
         {
             return SmallVec::new();
         }
-        let plan = self
-            .plan
-            .get_or_init(|| line.wrap_plan(text, &mut scratch.borrow_mut()));
+        let plan = self.plan.get_or_init(|| line.wrap_plan(text));
         line.wrap(plan, width, max_lines)
     }
 }
@@ -2903,7 +2926,6 @@ impl LineLayoutCache {
         let cached_font_generation = font_generation.load(Ordering::Acquire);
         Self {
             state: RefCell::default(),
-            wrap_scratch: RefCell::default(),
             platform_text_system,
             byte_budget: CACHE_BYTE_BUDGET,
             font_generation,
@@ -3053,7 +3075,7 @@ impl LineLayoutCache {
             if current_frame.has_layout_index {
                 current_frame.used_lines.push(key.clone());
             }
-            return line.wrapped_layout(&key.text, wrap_width, max_lines, &self.wrap_scratch);
+            return line.wrapped_layout(&key.text, wrap_width, max_lines);
         }
         let key = &lookup as &dyn AsCacheKeyRef;
         if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
@@ -3076,8 +3098,7 @@ impl LineLayoutCache {
                 runs,
                 None,
                 |line, key, line_cached| {
-                    let layout =
-                        line.wrapped_layout(&key.text, wrap_width, max_lines, &self.wrap_scratch);
+                    let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
                     let key = (line_cached && has_room).then(|| CacheKey {
                         wrap_width,
                         max_lines,
@@ -4595,8 +4616,7 @@ mod tests {
         );
         layout.width = px(indices.len() as f32 * 10.);
         layout.len = text.len();
-        let wrap_boundaries =
-            layout.compute_wrap_boundaries(text, px(width), limit, &mut WrapScratch::default());
+        let wrap_boundaries = layout.compute_wrap_boundaries(text, px(width), limit);
         WrappedLineLayout {
             unwrapped_layout: Arc::new(layout),
             wrap_boundaries,
@@ -4812,8 +4832,7 @@ mod tests {
             font_id: FontId(1),
             glyphs,
         });
-        layout.wrap_boundaries =
-            line.compute_wrap_boundaries("abcde", px(30.), None, &mut WrapScratch::default());
+        layout.wrap_boundaries = line.compute_wrap_boundaries("abcde", px(30.), None);
         assert_eq!(
             layout
                 .rows()
@@ -4876,9 +4895,8 @@ mod tests {
                 glyph_at(3., 3),
             ])
         };
-        let mut scratch = WrapScratch::default();
         for (limit, expected) in [(None, &[2, 3][..]), (Some(2), &[2]), (Some(1), &[])] {
-            let breaks = line.compute_wrap_boundaries("a aa", px(3.), limit, &mut scratch);
+            let breaks = line.compute_wrap_boundaries("a aa", px(3.), limit);
             assert_eq!(breaks.iter().map(|at| at.glyph_ix).collect_vec(), expected);
         }
     }
@@ -4958,7 +4976,6 @@ mod tests {
             }).collect());
             line.len = text.len();
             line.width = px(x);
-            let mut scratch = WrapScratch::default();
             for (width, limit) in widths {
                 let mut expected = Vec::new();
                 let mut start = 0;
@@ -4972,7 +4989,7 @@ mod tests {
                     expected.push(end);
                     start = end;
                 }
-                let breaks = line.compute_wrap_boundaries(&text, px(f32::from(width)), limit, &mut scratch);
+                let breaks = line.compute_wrap_boundaries(&text, px(f32::from(width)), limit);
                 let actual = breaks.iter().map(|at| at.glyph_ix).collect_vec();
                 prop_assert_eq!(actual, expected, "text={:?}, width={}, limit={:?}", text, width, limit);
             }
@@ -4998,7 +5015,7 @@ mod tests {
             }
             let width = px(8.) * columns;
             let layout = WrappedLineLayout {
-                wrap_boundaries: line.compute_wrap_boundaries(&text, width, None, &mut WrapScratch::default()),
+                wrap_boundaries: line.compute_wrap_boundaries(&text, width, None),
                 unwrapped_layout: Arc::new(line),
                 wrap_width: Some(width),
             };
@@ -5121,7 +5138,6 @@ mod tests {
                 text.push_str(span);
             }
             let breaks = groups.iter().skip(1).map(|(start, _, _)| *start).collect_vec();
-            let mut scratch = WrapScratch::default();
             for reverse in [false, true] {
                 if reverse { groups.reverse(); }
                 let mut line = LineLayout { len: text.len(), ..Default::default() };
@@ -5136,7 +5152,7 @@ mod tests {
                     line.width += px(*advance);
                 }
                 let layout = WrappedLineLayout {
-                    wrap_boundaries: line.compute_wrap_boundaries(&text, Pixels::ZERO, None, &mut scratch),
+                    wrap_boundaries: line.compute_wrap_boundaries(&text, Pixels::ZERO, None),
                     unwrapped_layout: Arc::new(line),
                     wrap_width: Some(Pixels::ZERO),
                 };
@@ -5173,7 +5189,7 @@ mod tests {
         layout.len = "你好".len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries("你好", px(15.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries("你好", px(15.), None)
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -5186,7 +5202,7 @@ mod tests {
         layout.len = 1;
         assert!(
             layout
-                .compute_wrap_boundaries("a", px(10.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries("a", px(10.), None)
                 .is_empty()
         );
     }
@@ -5244,12 +5260,7 @@ mod tests {
         layout.len = "אבגדהוז".len();
         let limit = px(14.599_998);
         let line = WrappedLineLayout {
-            wrap_boundaries: layout.compute_wrap_boundaries(
-                "אבגדהוז",
-                limit,
-                None,
-                &mut WrapScratch::default(),
-            ),
+            wrap_boundaries: layout.compute_wrap_boundaries("אבגדהוז", limit, None),
             unwrapped_layout: Arc::new(layout),
             wrap_width: Some(limit),
         };
@@ -5268,12 +5279,7 @@ mod tests {
         layout.len = text.len();
         layout.width = px(30.);
         let line = WrappedLineLayout {
-            wrap_boundaries: layout.compute_wrap_boundaries(
-                text,
-                px(10.),
-                None,
-                &mut WrapScratch::default(),
-            ),
+            wrap_boundaries: layout.compute_wrap_boundaries(text, px(10.), None),
             unwrapped_layout: Arc::new(layout),
             wrap_width: Some(px(10.)),
         };
@@ -5313,12 +5319,7 @@ mod tests {
         layout.width = px(40.);
         layout.len = "אבגד".len();
         let line = WrappedLineLayout {
-            wrap_boundaries: layout.compute_wrap_boundaries(
-                "אבגד",
-                px(24.),
-                None,
-                &mut WrapScratch::default(),
-            ),
+            wrap_boundaries: layout.compute_wrap_boundaries("אבגד", px(24.), None),
             unwrapped_layout: Arc::new(layout),
             wrap_width: Some(px(24.)),
         };
@@ -5375,7 +5376,7 @@ mod tests {
             layout.width = px(indices.len() as f32 * 10.);
             layout.len = text.len();
             assert_eq!(
-                layout.compute_wrap_boundaries(text, px(40.), None, &mut WrapScratch::default()),
+                layout.compute_wrap_boundaries(text, px(40.), None),
                 expected_boundaries
                     .into_iter()
                     .map(|glyph_ix| WrapBoundary {
@@ -5401,7 +5402,7 @@ mod tests {
         layout.len = text.len();
         assert_eq!(
             layout
-                .compute_wrap_boundaries(text, px(60.), None, &mut WrapScratch::default())
+                .compute_wrap_boundaries(text, px(60.), None)
                 .as_slice(),
             &[WrapBoundary {
                 run_ix: 0,
@@ -5529,6 +5530,31 @@ mod tests {
         let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
+    }
+
+    #[test]
+    fn ordered_wrap_plans_only_break_at_shaped_graphemes() {
+        let mut line = make_layout(vec![glyph_at(0., 0), glyph_at(1., 1), glyph_at(2., 2)]);
+        line.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs: ShapedGlyphs::from_vec(vec![
+                glyph_at(2., 2),
+                glyph_at(2., 3),
+                glyph_at(3., 5),
+                glyph_at(4., 6),
+                glyph_at(5., 7),
+                glyph_at(6., 10),
+            ]),
+        });
+        let text = "a e\u{301}  日月";
+        line.len = text.len();
+        line.width = px(7.);
+        assert_wrap_parity(&line, text, px(3.), None);
+        let mut skipped = make_layout(vec![glyph_at(0., 0), glyph_at(1., 1), glyph_at(2., 3)]);
+        skipped.len = 4;
+        assert_eq!(skipped.wrap_plan("a bc"), WrapPlan::InlinePreferred(0));
+        assert_eq!(line.wrap_plan(text), line.indexed_wrap_plan(text));
+        assert_eq!(skipped.wrap_plan("a bc"), skipped.indexed_wrap_plan("a bc"));
     }
 
     #[test]
@@ -5732,7 +5758,7 @@ mod tests {
             }),
             plan: Default::default(),
         };
-        let breaks = line.wrap_boundaries("abcd", px(3.), None, &RefCell::default());
+        let breaks = line.wrap_boundaries("abcd", px(3.), None);
         assert_eq!(
             breaks.as_slice(),
             &[WrapBoundary {
@@ -6096,13 +6122,8 @@ mod tests {
     }
 
     fn reference_wrap_plan(layout: &LineLayout, text: &str) -> Vec<ReferenceBreak> {
-        let mut scratch = WrapScratch::default();
-        let WrapScratch {
-            cluster_starts,
-            break_indices,
-        } = &mut scratch;
-        cluster_starts.clear();
-        cluster_starts.resize(text.len(), text.len());
+        let mut cluster_starts = vec![text.len(); text.len()];
+        let mut break_indices = Vec::new();
         for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
             cluster_starts[glyph.index] = glyph.index;
         }
@@ -6117,7 +6138,6 @@ mod tests {
                 }
             }
         }
-        break_indices.clear();
         break_indices.extend(
             LineWrapper::break_indices(text).filter(|&i| cluster_starts.get(i) == Some(&i)),
         );
@@ -6205,8 +6225,7 @@ mod tests {
         wrap_width: Pixels,
         max_lines: Option<usize>,
     ) {
-        let mut scratch = WrapScratch::default();
-        let plan = layout.wrap_plan(text, &mut scratch);
+        let plan = layout.wrap_plan(text);
         let ref_plan = reference_wrap_plan(layout, text);
         let bitsets = plan.bitsets();
         let (preferred, continuation) = bitsets.slices();
@@ -6248,8 +6267,7 @@ mod tests {
             }),
             plan: Default::default(),
         };
-        let cached_breaks =
-            cached.wrap_boundaries(text, wrap_width, max_lines, &RefCell::default());
+        let cached_breaks = cached.wrap_boundaries(text, wrap_width, max_lines);
         assert_eq!(
             cached_breaks, fast,
             "CachedLine::wrap_boundaries mismatch at width={wrap_width:?}, max_lines={max_lines:?}"
@@ -6262,8 +6280,6 @@ mod tests {
         assert_eq!(size_of::<std::cell::OnceCell<WrapPlan>>(), 16);
         assert_eq!(size_of::<CachedLine>(), 24);
 
-        let mut scratch = WrapScratch::default();
-        let mut no_cont_scratch = WrapScratch::default();
         for glyph_count in [0usize, 1, 31, 32, 33, 63, 64, 65, 128, 129] {
             for with_continuations in [false, true] {
                 if glyph_count < 2 && with_continuations {
@@ -6285,11 +6301,7 @@ mod tests {
                 let mut layout = make_layout(glyphs);
                 layout.len = text.len();
                 layout.width = px(glyph_count as f32 * 8.);
-                let plan = if with_continuations {
-                    layout.wrap_plan(&text, &mut scratch)
-                } else {
-                    layout.wrap_plan(&text, &mut no_cont_scratch)
-                };
+                let plan = layout.wrap_plan(&text);
 
                 if glyph_count <= 32 {
                     assert_eq!(plan.heap_bytes(), 0);
@@ -6707,8 +6719,7 @@ mod tests {
                 runs,
                 len: text.len(),
             };
-            let mut scratch = WrapScratch::default();
-            let plan = layout.wrap_plan(&text, &mut scratch);
+            let plan = layout.wrap_plan(&text);
             for (width, max_lines) in queries {
                 let fast = layout.wrap(&plan, px(width), max_lines);
                 let linear = layout.wrap_linear(&plan, px(width), max_lines);
@@ -6800,7 +6811,6 @@ mod tests {
             boundaries
         }
 
-        let mut scratch = WrapScratch::default();
         for glyph_count in [16usize, 32, 33, 64, 65, 130] {
             for with_continuations in [false, true] {
                 let mut text = String::new();
@@ -6841,7 +6851,7 @@ mod tests {
                     layout.is_rtl(),
                     "expected RTL layout for count={glyph_count}"
                 );
-                let plan = layout.wrap_plan(&text, &mut scratch);
+                let plan = layout.wrap_plan(&text);
                 for width in [px(24.), px(48.), px(96.), px(x)] {
                     for max_lines in [None, Some(1), Some(2), Some(3)] {
                         assert_eq!(
