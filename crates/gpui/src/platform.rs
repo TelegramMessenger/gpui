@@ -3801,8 +3801,8 @@ impl ClipboardItem {
         }
     }
 
-    /// Concatenates together all the ClipboardString entries in the item.
-    /// Returns None if there were no ClipboardString entries.
+    /// Concatenates the item's string entries. If the result is empty, returns
+    /// the file paths separated by newlines, or `None` if there are no paths.
     pub fn text(&self) -> Option<String> {
         let mut answer = String::new();
 
@@ -3817,6 +3817,9 @@ impl ClipboardItem {
                 if let ClipboardEntry::ExternalPaths(paths) = entry {
                     for path in &paths.0 {
                         use std::fmt::Write as _;
+                        if !answer.is_empty() {
+                            answer.push('\n');
+                        }
                         _ = write!(answer, "{}", path.display());
                     }
                 }
@@ -3950,6 +3953,41 @@ impl From<String> for ClipboardString {
             text: value,
             metadata: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use crate::{App, ClipboardEntry, ClipboardItem, ExternalPaths};
+
+    #[gpui::test]
+    fn pasting_files_as_text_separates_paths(cx: &App) {
+        let files = |paths: &[&str]| {
+            ClipboardEntry::ExternalPaths(ExternalPaths(
+                paths.iter().copied().map(Into::into).collect(),
+            ))
+        };
+        let paste = |entries| {
+            cx.write_to_clipboard(ClipboardItem { entries });
+            cx.read_from_clipboard().and_then(|item| item.text())
+        };
+
+        assert_eq!(
+            paste(vec![files(&["/one file"])]).as_deref(),
+            Some("/one file")
+        );
+        assert_eq!(
+            paste(vec![files(&["/one file", "/資料/two"]), files(&["/three"])]).as_deref(),
+            Some("/one file\n/資料/two\n/three")
+        );
+        assert_eq!(
+            paste(vec![
+                files(&["/one", "/two"]),
+                "custom text".to_owned().into()
+            ])
+            .as_deref(),
+            Some("custom text")
+        );
     }
 }
 
