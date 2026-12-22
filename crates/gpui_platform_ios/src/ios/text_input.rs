@@ -343,12 +343,26 @@ define_class!(
         #[unsafe(method_id(positionFromPosition:inDirection:offset:))]
         fn position_direction(&self, position: &UITextPosition, direction: UITextLayoutDirection, offset: isize) -> Option<Retained<UITextPosition>> {
             (|| {
-            self.validated_offset(position)?;
-            if direction == UITextLayoutDirection::Left {
-                return self.positionFromPosition_offset(position, offset.checked_neg()?);
-            }
-            if direction == UITextLayoutDirection::Right {
-                return self.positionFromPosition_offset(position, offset);
+            let current = self.validated_offset(position)?;
+            if direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Right {
+                let is_left = if offset < 0 {
+                    direction != UITextLayoutDirection::Left
+                } else {
+                    direction == UITextLayoutDirection::Left
+                };
+                let count = offset.unsigned_abs();
+                let next = self
+                    .with_text_window(current, |text, local| {
+                        super::bidi::visual_step_utf16(text, local, is_left, count)
+                            .map(|resolved| current as isize + (resolved as isize - local as isize))
+                    })
+                    .flatten()
+                    .and_then(|value| usize::try_from(value).ok());
+                if let Some(next) = next {
+                    let range = self.document_range()?;
+                    return (next >= range.start && next <= range.end).then(|| self.new_position(next));
+                }
+                return None;
             }
             let rectangle = self.caretRectForPosition(position);
             let sign = if direction == UITextLayoutDirection::Up { -1.0 } else { 1.0 };
@@ -389,7 +403,21 @@ define_class!(
         fn farthest_position(&self, range: &UITextRange, direction: UITextLayoutDirection) -> Option<Retained<UITextPosition>> {
             (|| {
             let range = self.validated_range(range)?;
-            let offset = if direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Up { range.start } else { range.end };
+            let is_rtl = self
+                .with_text_window(range.start, |text, local| {
+                    super::bidi::paragraph_base_direction(text, local)
+                        == super::bidi::BaseDirection::RightToLeft
+                })
+                .unwrap_or(false);
+            let offset = if direction == UITextLayoutDirection::Up {
+                range.start
+            } else if direction == UITextLayoutDirection::Down {
+                range.end
+            } else if (direction == UITextLayoutDirection::Left) ^ is_rtl {
+                range.start
+            } else {
+                range.end
+            };
             Some(self.new_position(offset))
             })()
         }
@@ -397,7 +425,20 @@ define_class!(
         fn extending_range(&self, position: &UITextPosition, direction: UITextLayoutDirection) -> Option<Retained<UITextRange>> {
             (|| {
             let offset = self.validated_offset(position)?;
-            let backwards = direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Up;
+            if direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Right {
+                let is_left = direction == UITextLayoutDirection::Left;
+                let next = self
+                    .with_text_window(offset, |text, local| {
+                        super::bidi::visual_step_utf16(text, local, is_left, 1)
+                            .map(|resolved| offset as isize + (resolved as isize - local as isize))
+                    })
+                    .flatten()
+                    .and_then(|value| usize::try_from(value).ok())?;
+                let start = offset.min(next);
+                let end = offset.max(next);
+                return (start < end).then(|| self.new_range(start..end));
+            }
+            let backwards = direction == UITextLayoutDirection::Up;
             self.character_range(if backwards { offset.checked_sub(1)? } else { offset })
             })()
         }
@@ -548,28 +589,36 @@ impl TextInputView {
         *self.ivars().session.borrow_mut() = Rc::new(());
     }
 
+    fn with_text_window<R>(
+        &self,
+        offset: usize,
+        f: impl FnOnce(&str, usize) -> R,
+    ) -> Option<R> {
+        const WINDOW_UTF16: usize = 4096;
+        self.with_handler(|handler| {
+            let editable = document_range(handler)?;
+            if offset < editable.start || offset > editable.end {
+                return None;
+            }
+            let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
+                ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
+            let mut adjusted = None;
+            let text = handler.text_for_range(window.clone(), &mut adjusted)?;
+            if adjusted.is_some_and(|adjusted| adjusted != window) {
+                return None;
+            }
+            Some(f(&text, offset - window.start))
+        })
+        .flatten()
+    }
+
     fn text_direction(
         &self,
         offset: usize,
         resolver: fn(&str, usize) -> super::bidi::BaseDirection,
     ) -> NSWritingDirection {
-        const WINDOW_UTF16: usize = 4096;
         let direction = self
-            .with_handler(|handler| {
-                let editable = document_range(handler)?;
-                if offset < editable.start || offset > editable.end {
-                    return None;
-                }
-                let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
-                    ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
-                let mut adjusted = None;
-                let text = handler.text_for_range(window.clone(), &mut adjusted)?;
-                if adjusted.is_some_and(|adjusted| adjusted != window) {
-                    return None;
-                }
-                Some(resolver(&text, offset - window.start))
-            })
-            .flatten()
+            .with_text_window(offset, resolver)
             .unwrap_or(super::bidi::BaseDirection::Natural);
         match direction {
             super::bidi::BaseDirection::LeftToRight => NSWritingDirection::LeftToRight,

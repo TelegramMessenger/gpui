@@ -49,10 +49,108 @@ pub(crate) fn run_direction(text: &str, offset_utf16: usize) -> BaseDirection {
     }
 }
 
-/// Extracts the `\n`/`\r`-delimited paragraph surrounding `offset_utf16`
-/// without scanning beyond the paragraph boundaries, along with the byte
-/// offset of `offset_utf16` inside that slice.
-fn paragraph_slice_and_byte(text: &str, offset_utf16: usize) -> (&str, usize) {
+/// Steps visually left (`is_left = true`) or right (`is_left = false`) by
+/// `count` Unicode scalar values within the `\n`/`\r`-delimited paragraph
+/// containing `offset_utf16`, using UAX #9 visual run order.
+/// Returns `None` when stepping past the visual edge of the paragraph.
+pub(crate) fn visual_step_utf16(
+    text: &str,
+    offset_utf16: usize,
+    is_left: bool,
+    count: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return Some(offset_utf16);
+    }
+    let (paragraph, para_start_utf16, _local_byte) =
+        paragraph_slice_and_start_utf16(text, offset_utf16);
+    if paragraph.is_empty() {
+        return None;
+    }
+    let bidi = BidiInfo::new(paragraph, None);
+    let para = bidi.paragraphs.first()?;
+    let para_is_rtl = para.level.is_rtl();
+    let (_, runs) = bidi.visual_runs(para, 0..paragraph.len());
+
+    let mut char_spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cur_utf16 = para_start_utf16;
+    for (byte_idx, ch) in paragraph.char_indices() {
+        let len = ch.len_utf16();
+        char_spans.push((byte_idx, cur_utf16, cur_utf16 + len));
+        cur_utf16 += len;
+    }
+    let para_end_utf16 = cur_utf16;
+
+    // Each visual entry stores `(start_utf16, end_utf16, run_is_rtl)` in left-to-right order.
+    let mut visual: Vec<(usize, usize, bool)> = Vec::with_capacity(char_spans.len());
+    for run in runs {
+        let is_rtl = bidi.levels[run.start].is_rtl();
+        let iter = char_spans
+            .iter()
+            .filter(|&&(b, _, _)| run.contains(&b))
+            .map(|&(_, s, e)| (s, e, is_rtl));
+        if is_rtl {
+            let start = visual.len();
+            visual.extend(iter);
+            visual[start..].reverse();
+        } else {
+            visual.extend(iter);
+        }
+    }
+    if visual.is_empty() {
+        return None;
+    }
+
+    // Build visual left-to-right caret boundaries. For an LTR char `(s, e)`, its
+    // left edge is `s` and right edge is `e`. For an RTL char `(s, e)`, its
+    // left edge is `e` and right edge is `s`.
+    let mut boundaries: Vec<usize> = Vec::with_capacity(visual.len() + 1);
+    for (i, &(s, e, is_rtl)) in visual.iter().enumerate() {
+        let left_edge = if is_rtl { e } else { s };
+        let right_edge = if is_rtl { s } else { e };
+        if i == 0 {
+            boundaries.push(left_edge);
+        }
+        boundaries.push(right_edge);
+    }
+
+    // Pure paragraph endpoints map directly to the paragraph's visual edges.
+    let pos = if offset_utf16 == para_start_utf16 {
+        if para_is_rtl {
+            boundaries.len() - 1
+        } else {
+            0
+        }
+    } else if offset_utf16 == para_end_utf16 {
+        if para_is_rtl {
+            0
+        } else {
+            boundaries.len() - 1
+        }
+    } else {
+        boundaries
+            .iter()
+            .position(|&b| b == offset_utf16)
+            .unwrap_or_else(|| if para_is_rtl { boundaries.len() - 1 } else { 0 })
+    };
+
+    let target = if is_left {
+        pos.checked_sub(count)?
+    } else {
+        let next = pos.checked_add(count)?;
+        if next >= boundaries.len() {
+            return None;
+        }
+        next
+    };
+
+    Some(boundaries[target])
+}
+
+/// Extracts the `\n`/`\r`-delimited paragraph surrounding `offset_utf16`,
+/// along with its starting UTF-16 offset in `text` and the byte offset of
+/// `offset_utf16` inside that slice.
+fn paragraph_slice_and_start_utf16(text: &str, offset_utf16: usize) -> (&str, usize, usize) {
     let mut byte_at_offset = text.len();
     let mut utf16 = 0usize;
     for (byte_idx, ch) in text.char_indices() {
@@ -69,7 +167,16 @@ fn paragraph_slice_and_byte(text: &str, offset_utf16: usize) -> (&str, usize) {
     let end = text[byte_at_offset..]
         .find(['\n', '\r'])
         .map_or(text.len(), |rel| byte_at_offset + rel);
-    (&text[start..end], byte_at_offset - start)
+    let para_start_utf16 = text[..start].encode_utf16().count();
+    (&text[start..end], para_start_utf16, byte_at_offset - start)
+}
+
+/// Extracts the `\n`/`\r`-delimited paragraph surrounding `offset_utf16`
+/// without scanning beyond the paragraph boundaries, along with the byte
+/// offset of `offset_utf16` inside that slice.
+fn paragraph_slice_and_byte(text: &str, offset_utf16: usize) -> (&str, usize) {
+    let (para, _, local_byte) = paragraph_slice_and_start_utf16(text, offset_utf16);
+    (para, local_byte)
 }
 
 #[cfg(test)]
@@ -172,5 +279,59 @@ mod tests {
     fn empty_or_neutral_run_direction_is_natural() {
         assert_eq!(run_direction("", 0), BaseDirection::Natural);
         assert_eq!(run_direction("...", 1), BaseDirection::Natural);
+    }
+
+    #[test]
+    fn visual_step_ltr_moves_normally() {
+        let text = "Hello";
+        assert_eq!(visual_step_utf16(text, 1, false, 1), Some(2));
+        assert_eq!(visual_step_utf16(text, 3, true, 2), Some(1));
+        assert_eq!(visual_step_utf16(text, 0, true, 1), None);
+        assert_eq!(visual_step_utf16(text, 5, false, 1), None);
+    }
+
+    #[test]
+    fn visual_step_arabic_reverses_left_and_right() {
+        let text = "مرحبا";
+        // Visual order left-to-right boundaries: [5, 4, 3, 2, 1, 0].
+        assert_eq!(visual_step_utf16(text, 0, true, 1), Some(1));
+        assert_eq!(visual_step_utf16(text, 1, true, 1), Some(2));
+        assert_eq!(visual_step_utf16(text, 0, false, 1), None);
+        assert_eq!(visual_step_utf16(text, 5, true, 1), None);
+        assert_eq!(visual_step_utf16(text, 5, false, 1), Some(4));
+        assert_eq!(visual_step_utf16(text, 1, false, 1), Some(0));
+    }
+
+    #[test]
+    fn visual_step_emoji_never_splits_surrogate_pair() {
+        let text = "👍 مرحبا";
+        // RTL paragraph: '👍' (0..2) sits on the visual right edge.
+        // Stepping left from 0 crosses the full surrogate pair to 2.
+        assert_eq!(visual_step_utf16(text, 0, true, 1), Some(2));
+        assert_eq!(visual_step_utf16(text, 0, false, 1), None);
+    }
+
+    #[test]
+    fn visual_step_multi_paragraph_stays_in_paragraph() {
+        let text = "Hi\nمرحبا\nOk";
+        // Inside "Hi" (offsets 0..2), stepping right past 2 returns None.
+        assert_eq!(visual_step_utf16(text, 2, false, 1), None);
+        // Inside "Ok" (offsets 9..11), stepping left past 9 returns None.
+        assert_eq!(visual_step_utf16(text, 9, true, 1), None);
+    }
+
+    #[test]
+    fn visual_step_arabic_with_digits_crosses_runs() {
+        let text = "مرحبا 123";
+        // "123" is an LTR run on the visual left of RTL "مرحبا ".
+        assert_eq!(visual_step_utf16(text, 0, true, 1), Some(1));
+        assert_eq!(visual_step_utf16(text, 0, false, 1), None);
+    }
+
+    #[test]
+    fn visual_step_hebrew_link_crosses_runs() {
+        let text = "https://t.me/test שלום";
+        assert_eq!(visual_step_utf16(text, 0, false, 1), Some(1));
+        assert_eq!(visual_step_utf16(text, 0, true, 1), None);
     }
 }
