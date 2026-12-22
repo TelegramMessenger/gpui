@@ -1374,6 +1374,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// The button whose release ends the capture, once one was pressed for it.
+    capture_button: Option<MouseButton>,
     /// Дополнительные кнопки, удерживаемые во время перетаскивания.
     secondary_drag_buttons: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2573,6 +2575,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            capture_button: None,
             secondary_drag_buttons: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
@@ -3899,9 +3902,11 @@ impl Window {
     /// regardless of actual hit testing. This enables drag operations that continue
     /// even when the pointer moves outside the element's bounds.
     ///
-    /// The capture is automatically released on mouse up.
+    /// The capture is automatically released on mouse up. If it started on a button press, a click
+    /// of another button doesn't release it while that button is held.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
         self.captured_hitbox = Some(hitbox_id);
+        self.capture_button = None;
     }
 
     /// Releases any active pointer capture.
@@ -7128,7 +7133,15 @@ impl Window {
         }
 
         // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
+        if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
+            self.capture_button.get_or_insert(mouse_down.button);
+        } else if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>()
+            && !self.capture_button.is_some_and(|button| {
+                button != mouse_up.button
+                    && self.pressed_buttons.contains(&button)
+                    && self.pressed_buttons.contains(&mouse_up.button)
+            })
+        {
             self.captured_hitbox = None;
         }
 
@@ -12042,6 +12055,57 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_survives_a_click_of_another_button(cx: &mut TestAppContext) {
+        struct Slider;
+
+        impl Render for Slider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble()
+                                && event.button == MouseButton::Left
+                                && hitbox.is_hovered(window)
+                            {
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Slider);
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let captured = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.captured_hitbox().is_some())
+        };
+        let none = crate::Modifiers::none();
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_down(outside, MouseButton::Right, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(captured(cx), "released by a click of another button");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(!captured(cx));
+
+        cx.simulate_mouse_down(outside, MouseButton::Right, none);
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(captured(cx), "released by a button pressed before");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(!captured(cx));
+
+        // A release of a button that was never pressed stands for the held one.
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(!captured(cx));
     }
 
     #[gpui::test]
