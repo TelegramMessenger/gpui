@@ -329,10 +329,7 @@ impl Element for UniformList {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Hitbox> {
-        let style = self
-            .interactivity
-            .compute_style(global_id, None, window, cx);
-        let border = style.border_widths.to_pixels(window.rem_size());
+        let border = window.element_border();
         let padding = window.element_padding();
 
         let padded_bounds = Bounds::from_corners(

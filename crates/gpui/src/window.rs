@@ -6112,6 +6112,16 @@ impl Window {
             .snapped_padding(layout_id, scale_factor)
     }
 
+    pub(crate) fn element_border(&self) -> Edges<Pixels> {
+        let layout_id = self
+            .prepaint_layout_id
+            .expect("element border requires prepaint");
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .snapped_border(layout_id, self.scale_factor())
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///

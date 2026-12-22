@@ -2274,8 +2274,8 @@ impl Interactivity {
         style: &Style,
         window: &mut Window,
     ) -> Point<Pixels> {
-        fn scroll_extent(content: Pixels, padding: Pixels, viewport: Pixels) -> PrecisePixels {
-            let extent = PrecisePixels::from(content) + PrecisePixels::from(padding)
+        fn scroll_extent(content: Pixels, insets: Pixels, viewport: Pixels) -> PrecisePixels {
+            let extent = PrecisePixels::from(content) + PrecisePixels::from(insets)
                 - PrecisePixels::from(viewport);
             extent.round_to_hundredth().max(PrecisePixels::ZERO)
         }
@@ -2299,8 +2299,8 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let padding = window.element_padding();
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+            let insets = window.element_padding() + window.element_border();
+            let insets = size(insets.left + insets.right, insets.top + insets.bottom);
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -2308,9 +2308,9 @@ impl Interactivity {
             // high for the maximum scroll, we round the scroll max to 2 decimal
             // places here.
             let scroll_max = point(
-                scroll_extent(content_size.width, padding_size.width, bounds.size.width),
+                scroll_extent(content_size.width, insets.width, bounds.size.width),
                 self.uniform_scroll_max_y.unwrap_or_else(|| {
-                    scroll_extent(content_size.height, padding_size.height, bounds.size.height)
+                    scroll_extent(content_size.height, insets.height, bounds.size.height)
                 }),
             );
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
@@ -6511,5 +6511,52 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn scroll_extent_includes_border_widths(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        column.draw(cx, &[px(200.)]);
+        assert_eq!(column.handle.max_offset().y, px(120.));
+        column.draw(cx, &[]);
+        assert_eq!(column.handle.max_offset().y, px(0.));
+
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().w(px(200.)).h(px(200.))).collect()
+            })
+            .with_horizontal_sizing_behavior(crate::ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&list)
+            .size_full()
+            .border(px(10.));
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(
+            list.0.borrow().base_handle.max_offset(),
+            point(px(120.), px(120.))
+        );
+    }
+
+    #[gpui::test]
+    fn fractional_border_does_not_make_a_uniform_list_scroll_sideways(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        let list = UniformListScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let rows = uniform_list("rows", 1, |range, _, _| {
+                range.map(|_| div().h(px(20.))).collect()
+            })
+            .track_scroll(&list)
+            .size_full()
+            .border_1();
+            ScrollView::wrap(rows, cx)
+        });
+        assert_eq!(list.0.borrow().base_handle.max_offset().x, px(0.));
     }
 }

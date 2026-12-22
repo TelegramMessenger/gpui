@@ -18,7 +18,7 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
-    ParentElement, Pixels, Point, StyleRefinement, Styled, Window,
+    ParentElement, Pixels, Point, Size, StyleRefinement, Styled, Window,
     element::{ElementBox, element_box},
     point,
 };
@@ -221,7 +221,7 @@ impl Element for Div {
             if let Some(handle) = &self.interactivity.tracked_scroll_handle {
                 handle.set_children(Vec::new());
             }
-            bounds.size
+            Size::default()
         } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
             let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
             for child_layout_id in &request_layout.child_layout_ids {
