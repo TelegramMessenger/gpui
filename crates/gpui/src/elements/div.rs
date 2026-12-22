@@ -134,11 +134,7 @@ impl Element for Div {
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {
-        // Nodes with `GenericContainer` should never be reported to accesskit.
-        // Equivalent to an HTML div with no role.
-        self.interactivity
-            .override_role
-            .filter(|role| *role != accesskit::Role::GenericContainer)
+        self.interactivity.a11y_role()
     }
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {

@@ -1177,3 +1177,69 @@ mod a11y_rect_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod a11y_info_tests {
+    use crate::{
+        Context, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+        RenderImage, StatefulInteractiveElement, Styled as _, TestAppContext, Window, div, img,
+        svg, uniform_list,
+    };
+    use std::sync::Arc;
+
+    fn labeled<E: StatefulInteractiveElement>(element: E, label: &'static str) -> E {
+        element
+            .role(accesskit::Role::Group)
+            .aria_label(label)
+            .a11y_synthetic_children(move |builder| {
+                let mut child = accesskit::Node::new(accesskit::Role::Label);
+                child.set_label(format!("{label} child"));
+                builder.push_child(builder.synthetic_node_id("child"), child);
+            })
+    }
+
+    struct LabeledElements;
+
+    impl Render for LabeledElements {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = ImageSource::Render(Arc::new(RenderImage::for_test(1, 1, 1)));
+            let list = uniform_list("list", 1, |range, _, _| {
+                range.map(|_| div().h_4()).collect::<Vec<_>>()
+            });
+            div()
+                .size_full()
+                .child(labeled(img(image).id("img").size_4(), "img"))
+                .child(labeled(svg().id("svg").size_4(), "svg"))
+                .child(labeled(list.id("list").h_4(), "uniform_list"))
+        }
+    }
+
+    #[crate::test]
+    fn img_svg_and_uniform_list_report_accessibility_info(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| LabeledElements);
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+
+            let update = window.last_a11y_tree_update().unwrap();
+            let mut labels: Vec<_> = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label())
+                .collect();
+            labels.sort_unstable();
+            assert_eq!(
+                labels,
+                [
+                    "img",
+                    "img child",
+                    "svg",
+                    "svg child",
+                    "uniform_list",
+                    "uniform_list child"
+                ]
+            );
+        });
+    }
+}
