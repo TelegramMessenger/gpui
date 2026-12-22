@@ -1875,6 +1875,7 @@ impl Window {
                     })
                 },
             });
+            platform_window.a11y_update_window_bounds();
 
             // A11y can be activated at any time, and so we cannot compute a
             // correct `TreeUpdate` on-demand. When this happens, we return a
@@ -3084,6 +3085,7 @@ impl Window {
             }
         }
         self.viewport_size = self.platform_window.content_size();
+        self.platform_window.a11y_update_window_bounds();
         cx.sync_window_update_display(self);
         self.mouse_position = self.platform_window.mouse_position();
 
@@ -10724,6 +10726,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(child_bounds.get().size, size(px(300.), px(200.)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_adapter_is_told_about_the_window_bounds(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let platform_window = cx.platform_window();
+        let opened = cx.update(|window, _| window.bounds());
+        assert_eq!(platform_window.a11y_window_bounds(), Some(opened));
+
+        // A move without a resize, as when the user drags the title bar.
+        let moved = Bounds::new(opened.origin + point(px(40.), px(60.)), opened.size);
+        cx.update(|window, _| window.set_bounds(moved, None));
+        cx.run_until_parked();
+        assert_eq!(platform_window.a11y_window_bounds(), Some(moved));
     }
 
     #[gpui::test]

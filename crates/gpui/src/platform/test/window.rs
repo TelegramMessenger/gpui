@@ -21,6 +21,7 @@ use std::{
 
 pub(super) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
+    a11y_window_bounds: Option<Bounds<Pixels>>,
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -145,6 +146,11 @@ impl TestWindow {
         self.0.lock().previewed_file.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn a11y_window_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.0.lock().a11y_window_bounds
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
@@ -168,6 +174,7 @@ impl TestWindow {
         let registration = (platform.clone(), handle.window_id());
         let state = TestWindowState {
             a11y_callbacks: None,
+            a11y_window_bounds: None,
             bounds: params.window_bounds.get_bounds(),
             display,
             platform,
@@ -545,6 +552,11 @@ impl TestWindow {
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    fn a11y_update_window_bounds(&self) {
+        let mut state = self.0.lock();
+        state.a11y_window_bounds = Some(state.bounds);
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
