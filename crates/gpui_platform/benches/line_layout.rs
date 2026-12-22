@@ -45,7 +45,7 @@ fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
-#[gpui::bench(inputs = ["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label"], input_name = "reflow", group = "LineLayout")]
+#[gpui::bench(inputs = ["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label", "cold-arabic", "cold-hebrew"], input_name = "reflow", group = "LineLayout")]
 fn reflow(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
     let cold = case.starts_with("cold-");
@@ -55,6 +55,8 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
         "accented" => "café au lait ",
         "combining" => "cafe\u{301} au lait ",
         "cjk" => "春眠不覺曉處處聞啼鳥夜來風",
+        "arabic" => "مَرْحَبًا بِالْعَالَمِ ",
+        "hebrew" => "שלום לכולם ",
         _ => unreachable!(),
     };
     let text = SharedString::from(word.repeat(if *case == "cold-label" { 1 } else { 256 }));

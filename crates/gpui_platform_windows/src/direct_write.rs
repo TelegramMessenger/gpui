@@ -1876,14 +1876,9 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let glyphs = if is_rtl {
                 // Reversed, the glyphs go from left to right. A letter still comes before its marks,
                 // because GPUI takes the edge of a cluster from its first glyph.
-                let mut glyphs: Vec<_> = glyphs.zip(glyph_advances).collect();
-                glyphs.reverse();
-                for letter in glyphs.chunk_by_mut(|(glyph, advance), (next, _)| {
-                    **advance == 0.0 && glyph.index == next.index
-                }) {
-                    letter.reverse();
-                }
-                glyphs.into_iter().map(|(glyph, _)| glyph).collect()
+                let mut glyphs: Vec<_> = glyphs.collect();
+                reorder_rtl_glyphs(&mut glyphs, glyph_advances);
+                ShapedGlyphs::from_vec(glyphs)
             } else {
                 glyphs.collect()
             };
@@ -1941,6 +1936,18 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             "DrawInlineObject unimplemented",
         ))
     }
+}
+
+fn reorder_rtl_glyphs(glyphs: &mut [ShapedGlyph], advances: &[f32]) {
+    let mut start = 0;
+    for (i, &advance) in advances.iter().enumerate().skip(1) {
+        if advance != 0.0 || glyphs[i].index != glyphs[i - 1].index {
+            glyphs[start..i].reverse();
+            start = i;
+        }
+    }
+    glyphs[start..].reverse();
+    glyphs.reverse();
 }
 
 /// The advances the font gives `glyphs`, in DIPs, before kerning and mark positioning.
@@ -2964,6 +2971,24 @@ mod tests {
             [0]
         );
         assert_eq!(scratch.as_ptr(), allocation);
+    }
+
+    #[test]
+    fn rtl_order_keeps_marks_with_their_advancing_glyph() {
+        let mut glyphs = [0, 0, 0, 2, 2, 2, 5, 7]
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| gpui::ShapedGlyph {
+                id: GlyphId(i as u32),
+                position: gpui::point(px(0.), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect::<Vec<_>>();
+        let advances = [4., 0., 0., 0., 5., 0., 0., 3.];
+        super::reorder_rtl_glyphs(&mut glyphs, &advances);
+        let ids = glyphs.iter().map(|glyph| glyph.id.0).collect::<Vec<_>>();
+        assert_eq!(ids, [7, 6, 4, 5, 3, 0, 1, 2]);
     }
 
     #[test]
