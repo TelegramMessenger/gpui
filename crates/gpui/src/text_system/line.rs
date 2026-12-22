@@ -1795,6 +1795,37 @@ mod tests {
         cx.quit();
     }
 
+    #[gpui::test]
+    fn emoji_use_both_text_and_element_opacity(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, cx| {
+            let run = |alpha| TextRun {
+                len: "👋".len(),
+                color: black().opacity(alpha),
+                ..TextRun::default()
+            };
+            let line =
+                window
+                    .text_system()
+                    .shape_line("👋👋".into(), px(16.), &[run(0.), run(0.5)], None);
+            let origin = point(px(8.), px(8.));
+            line.paint(origin, px(20.), TextAlign::Left, None, window, cx)
+                .unwrap();
+            let first_run = &line.layout.runs[0];
+            window
+                .paint_emoji(origin, first_run.font_id, first_run.glyphs[0].id, px(16.))
+                .unwrap();
+
+            let element_opacity = window.element_opacity();
+            let opacities = window
+                .flatten_painted_scene()
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.opacity)
+                .collect::<Vec<_>>();
+            assert_eq!(opacities, [0.5 * element_opacity, element_opacity]);
+        });
+    }
+
     fn decoration_columns(scene: &Scene) -> Vec<(i32, i32, ScaledPixels, Hsla, Option<bool>)> {
         let backgrounds = scene
             .quads

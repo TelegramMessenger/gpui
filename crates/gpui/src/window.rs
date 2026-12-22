@@ -5733,6 +5733,16 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
+        // A prepared text run already includes the element opacity. Direct calls have no run.
+        let opacity = if state.raw_color.is_some() {
+            state.color.a
+        } else {
+            self.element_opacity
+        };
+        if opacity == 0. {
+            return Ok(());
+        }
+
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
@@ -5763,7 +5773,7 @@ impl Window {
                 corner_radii: Default::default(),
                 content_mask: state.content_mask,
                 tile,
-                opacity: self.element_opacity,
+                opacity,
             });
         }
         Ok(())
