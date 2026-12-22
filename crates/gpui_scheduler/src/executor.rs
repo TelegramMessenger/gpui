@@ -392,7 +392,7 @@ impl BackgroundExecutor {
     fn spawn_with_dispatch<F>(
         &self,
         future: F,
-        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Send + Sync + 'static,
+        dispatch: impl Fn(&dyn Scheduler, Runnable<RunnableMeta>) + Copy + Send + Sync + 'static,
     ) -> Task<F::Output>
     where
         F: Future + Send + 'static,
@@ -407,7 +407,7 @@ impl BackgroundExecutor {
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
             .spawn(move |_| future, schedule);
-        runnable.schedule();
+        dispatch(self.scheduler.as_ref(), runnable);
         Task(TaskState::Spawned(task))
     }
 
@@ -555,7 +555,7 @@ impl DedicatedExecutor {
                     }
                 },
             );
-        runnable.schedule();
+        let _ = self.sender.send(runnable);
         Task(TaskState::Spawned(task))
     }
 }

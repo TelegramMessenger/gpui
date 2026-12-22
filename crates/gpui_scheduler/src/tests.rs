@@ -201,6 +201,21 @@ fn test_dedicated_executor_spawn() {
 }
 
 #[test]
+fn dedicated_task_wakes_after_background_task_resumes() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let background = scheduler.background();
+    let dedicated = DedicatedExecutor::new(&background);
+    let (sender, receiver) = oneshot::channel();
+    let task = dedicated.spawn(background.spawn_with_priority(Priority::High, receiver));
+
+    scheduler.run();
+    assert!(!task.is_ready());
+    sender.send(42).unwrap();
+    scheduler.run();
+    assert_eq!(task.now_or_never(), Some(Ok(42)));
+}
+
+#[test]
 fn test_dropping_dedicated_executor_cancels_queued_tasks() {
     TestScheduler::once(async |scheduler| {
         let dedicated = DedicatedExecutor::new(&scheduler.background());
