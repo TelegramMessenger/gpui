@@ -1194,6 +1194,9 @@ impl CosmicTextSystemState {
         let mut max_descent = 0.0f32;
         let mut prev_font_id = None;
         for run in font_runs {
+            if run.len == 0 && !text.is_empty() {
+                continue;
+            }
             let run_end = offs + run.len;
 
             if prev_font_id != Some(run.font_id) {
@@ -2576,6 +2579,29 @@ mod tests {
             assert!(layout.width > Pixels::ZERO, "{text:?}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn empty_font_runs_leave_nonempty_line_metrics_unchanged() -> Result<()> {
+        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+        ])?;
+        let letter = FontRun {
+            len: 1,
+            font_id: system.font_id(&gpui::font("GpuiTestColor"))?,
+        };
+        let empty = FontRun {
+            len: 0,
+            font_id: system.font_id(&gpui::font("Lilex"))?,
+        };
+        let metrics = |runs: &[FontRun]| {
+            let layout = system.layout_line("A", gpui::px(20.), runs);
+            (layout.ascent, layout.descent)
+        };
+        assert_eq!(metrics(&[empty, letter]), metrics(&[letter]));
         Ok(())
     }
 
