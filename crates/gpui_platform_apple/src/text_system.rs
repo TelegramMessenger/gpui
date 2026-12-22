@@ -145,6 +145,7 @@ unsafe impl Sync for TabParagraphStyle {}
 struct LoadedFont {
     font: FontKitFont,
     face_info: FontFaceInfo,
+    metrics: font_kit::metrics::Metrics,
     weight_axis: Option<WeightAxis>,
 }
 
@@ -540,6 +541,7 @@ impl AppleTextSystemState {
                 .insert(postscript_name, font_id);
             self.fonts.push(LoadedFont {
                 face_info: font_face_info(&font),
+                metrics: font.metrics(),
                 font,
                 weight_axis,
             });
@@ -560,8 +562,10 @@ impl AppleTextSystemState {
             .or_insert_with(|| {
                 let id = FontId(self.fonts.len());
                 let source = &self.fonts[font_id.0];
+                let font = axis.apply(&source.font);
                 self.fonts.push(LoadedFont {
-                    font: axis.apply(&source.font),
+                    metrics: font.metrics(),
+                    font,
                     face_info: source.face_info.clone(),
                     weight_axis: Some(axis),
                 });
@@ -597,6 +601,7 @@ impl AppleTextSystemState {
                 font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
             self.fonts.push(LoadedFont {
                 face_info: font_face_info(&font),
+                metrics: font.metrics(),
                 font,
                 weight_axis: None,
             });
@@ -810,12 +815,17 @@ impl AppleTextSystemState {
                 let text_run;
                 (text_run, text) = text.split_at(run.len);
 
-                let length = text_run.encode_utf16().count() as CFIndex;
+                let length = if text_run.is_ascii() {
+                    text_run.len() as CFIndex
+                } else {
+                    text_run.encode_utf16().count() as CFIndex
+                };
                 let cf_range = CFRange::init(utf16_start, length);
                 utf16_start += length;
-                let font = &self.fonts[run.font_id.0].font;
+                let loaded = &self.fonts[run.font_id.0];
+                let font = &loaded.font;
 
-                let font_metrics = font.metrics();
+                let font_metrics = &loaded.metrics;
                 let font_scale = f32::from(font_size) / font_metrics.units_per_em as f32;
                 max_ascent = max_ascent.max(font_metrics.ascent * font_scale);
                 max_descent = max_descent.max(-font_metrics.descent * font_scale);
@@ -840,7 +850,9 @@ impl AppleTextSystemState {
                 }
             }
         }
-        if let Some(first_run) = font_runs.first() {
+        if text.as_bytes().contains(&b'\t')
+            && let Some(first_run) = font_runs.first()
+        {
             let paragraph_style = self
                 .tab_paragraph_styles
                 .entry((first_run.font_id, font_size))
