@@ -65,7 +65,7 @@ pub struct InstanceBufferPool {
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: 64 * 1024,
             buffers: Vec::new(),
         }
     }
@@ -2463,6 +2463,25 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+
+    #[test]
+    fn small_instance_buffers_grow_and_reuse_the_larger_allocation() -> Result<()> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let pool = Context::default();
+        let mut writer = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
+        assert_eq!(writer.current.size, 64 * 1024);
+        writer.write(&[1_u32])?;
+        writer.write(&vec![2_u8; 64 * 1024])?;
+        let grown = writer.finish();
+        assert_eq!(grown.size, 128 * 1024);
+        let buffer = grown.metal_buffer.clone();
+        pool.lock().release(grown);
+        let next = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
+        assert!(std::ptr::eq(&*next.current.metal_buffer, &*buffer));
+        Ok(())
+    }
 
     #[cfg(feature = "bench-support")]
     #[test]
