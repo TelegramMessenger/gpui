@@ -509,13 +509,14 @@ impl Scene {
             !hide
         });
         self.monochrome_sprites.retain(|sprite| {
-            let hide = is_occluded(
-                &occluders,
-                sprite.order,
-                false,
-                sprite.transformation.transform_bounds(sprite.bounds),
-                &sprite.content_mask,
-            );
+            let hide = sprite.animation == SpriteAnimationId::NONE
+                && is_occluded(
+                    &occluders,
+                    sprite.order,
+                    false,
+                    sprite.transformation.transform_bounds(sprite.bounds),
+                    &sprite.content_mask,
+                );
             culled += usize::from(hide);
             !hide
         });
@@ -1610,7 +1611,8 @@ impl Occluder {
         let top = clipped.origin.y.0 + 1.0;
         let right = clipped.origin.x.0 + clipped.size.width.0 - 1.0;
         let bottom = clipped.origin.y.0 + clipped.size.height.0 - 1.0;
-        if right <= left || bottom <= top {
+        // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
+        if right - left < 64.0 || bottom - top < 64.0 {
             return None;
         }
         Some(Self {
@@ -2208,5 +2210,58 @@ mod tests {
 
         assert_eq!(scene.culled_primitives(), 0);
         assert_eq!(scene.quads.len(), 2);
+    }
+
+    #[test]
+    fn animated_sprite_behind_opaque_quad_is_kept() {
+        let mut scene = Scene::default();
+        let sprite = MonochromeSprite {
+            order: 0,
+            animation: SpriteAnimationId::NONE,
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            bounds: Bounds {
+                origin: point(ScaledPixels(120.), ScaledPixels(120.)),
+                size: size(ScaledPixels(20.), ScaledPixels(20.)),
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+                },
+            },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: 1.0,
+            },
+            transformation: TransformationMatrix::unit(),
+        };
+        let timed = crate::TimedTransformation::new(std::time::Duration::from_secs(2))
+            .from(crate::Transformation::translate(point(
+                crate::px(0.),
+                crate::px(0.),
+            )))
+            .to(crate::Transformation::translate(point(
+                crate::px(300.),
+                crate::px(0.),
+            )));
+        let animation = SpriteAnimation::new(timed, point(crate::px(130.), crate::px(130.)), 1.0);
+        scene.insert_animated_sprite(sprite, animation);
+        scene.insert_primitive(test_quad(100., 100., 100., 100., 1.0));
+        scene.finish();
+
+        assert_eq!(scene.monochrome_sprites.len(), 1);
+        assert_eq!(scene.culled_primitives(), 0);
+        scene.advance_animations(std::time::Duration::from_secs(1));
+        assert!(scene.monochrome_sprites[0].transformation.translation[0] > 100.0);
     }
 }
