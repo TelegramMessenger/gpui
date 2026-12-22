@@ -1640,9 +1640,8 @@ fn default_bounds(
     let default_placement = || Bounds::new(point(px(0.), px(0.)), DEFAULT_WINDOW_SIZE);
 
     // Use visible_bounds to exclude taskbar/dock areas
-    let display_bounds = display
-        .map(|d| d.visible_bounds())
-        .unwrap_or_else(default_placement);
+    let visible_bounds = display.map(|d| d.visible_bounds());
+    let display_bounds = visible_bounds.unwrap_or_else(default_placement);
 
     let (
         Bounds {
@@ -1664,6 +1663,8 @@ fn default_bounds(
         ),
     };
 
+    let base_size = visible_bounds.map_or(base_size, |visible| base_size.min(&visible.size));
+
     let cascade_offset = point(px(CASCADE_OFFSET), px(CASCADE_OFFSET));
     let proposed_origin = base_origin + cascade_offset;
     let proposed_bounds = Bounds::new(proposed_origin, base_size);
@@ -1682,6 +1683,9 @@ fn default_bounds(
         (true, false) => point(base_origin.x, display_bounds.origin.y),
         (false, false) => display_bounds.origin,
     };
+    // A taskbar or dock along the top or left also has to stay clear of the window.
+    let final_origin =
+        visible_bounds.map_or(final_origin, |visible| final_origin.max(&visible.origin));
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
@@ -10265,6 +10269,27 @@ mod tests {
             second_bounds.get_bounds().origin,
             first_bounds.get_bounds().origin + point(px(25.), px(25.))
         );
+    }
+
+    #[gpui::test]
+    async fn default_window_fits_in_the_visible_area_of_its_display(cx: &mut TestAppContext) {
+        // A taskbar along the bottom, then along the top of the 1920x1080 test display.
+        for top in [px(0.), px(48.)] {
+            let visible_bounds = Bounds::new(point(px(0.), top), size(px(1920.), px(1032.)));
+            cx.platform()
+                .set_display_visible_bounds(crate::DisplayId(1), visible_bounds);
+            let window = cx
+                .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)))
+                .await
+                .unwrap();
+            window
+                .update(cx, |_, window, _| {
+                    let bounds = window.bounds();
+                    assert_eq!(bounds.intersect(&visible_bounds), bounds);
+                    window.remove_window();
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]

@@ -161,6 +161,19 @@ impl TestPlatform {
         self.report_displays_changed();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_display_visible_bounds(
+        &self,
+        display_id: DisplayId,
+        visible_bounds: crate::Bounds<crate::Pixels>,
+    ) {
+        for display in self.displays.borrow_mut().iter_mut() {
+            if display.id() == display_id {
+                display.visible_bounds = Some(visible_bounds);
+            }
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     fn report_displays_changed(&self) {
         let callback = self.displays_changed_callback.borrow_mut().take();
