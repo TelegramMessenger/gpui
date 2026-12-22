@@ -625,9 +625,16 @@ impl AppleTextSystem {
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Bounds<DevicePixels> {
         // Optical sizing changes the outline, so measure the font we draw rather
         // than scaling the bounds of the base font.
-        let rect = self.raster_font(params).get_bounding_rects_for_glyphs(
-            kCTFontOrientationDefault,
-            &[params.glyph_id.0 as CGGlyph],
+        let rect = self.sized_fonts.with(
+            params.font_id,
+            params.font_size,
+            || self.state.read().fonts[params.font_id.0].font.native_font(),
+            |font| {
+                font.get_bounding_rects_for_glyphs(
+                    kCTFontOrientationDefault,
+                    &[params.glyph_id.0 as CGGlyph],
+                )
+            },
         );
         // Core Text's y axis points up. Flip it, round outward in device pixels,
         // and leave one pixel on each side for antialiasing.
@@ -744,23 +751,34 @@ impl AppleTextSystem {
 
 impl SizedFonts {
     fn get(&self, font_id: FontId, size: Pixels, base_font: impl FnOnce() -> CTFont) -> CTFont {
+        self.with(font_id, size, base_font, CTFont::clone)
+    }
+
+    fn with<R>(
+        &self,
+        font_id: FontId,
+        size: Pixels,
+        base_font: impl FnOnce() -> CTFont,
+        f: impl FnOnce(&CTFont) -> R,
+    ) -> R {
         let key = (font_id, f32::from(size).to_bits());
         if let Some(font) = self.0.read().get(&key) {
-            return font.clone();
+            return f(font);
         }
         // Layout already holds the state lock. Never acquire it from inside
         // the cache lock when resolving a fallback face for rasterization.
         let base = base_font();
         let mut fonts = self.0.write();
         if let Some(font) = fonts.get(&key) {
-            return font.clone();
+            return f(font);
         }
         if fonts.len() >= MAX_SIZED_FONTS {
             fonts.clear();
         }
         let font = base.clone_with_font_size(size.into());
-        fonts.insert(key, font.clone());
-        font
+        let result = f(&font);
+        fonts.insert(key, font);
+        result
     }
 }
 
