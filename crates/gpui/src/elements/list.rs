@@ -735,7 +735,7 @@ impl ListState {
 
         let bounds = state.last_layout_bounds.unwrap_or_default();
         let padding = state.last_padding.unwrap_or_default();
-        let scroll_top = state.logical_scroll_top();
+        let scroll_top = state.viewport_scroll_top();
         if ix < scroll_top.item_ix {
             return None;
         }
@@ -825,9 +825,9 @@ impl ListState {
     pub fn item_is_above_viewport(&self, ix: usize) -> Option<bool> {
         let viewport_bounds = self.0.borrow().last_layout_bounds?;
 
-        let scroll_top = self.logical_scroll_top();
+        let scroll_top = self.0.borrow().viewport_scroll_top();
         if ix < scroll_top.item_ix {
-            // Rows before the logical scroll top have no item bounds, but
+            // Rows before the top of the viewport have no item bounds, but
             // their position relative to the viewport is known from scroll state.
             return Some(true);
         }
@@ -844,9 +844,9 @@ impl ListState {
     pub fn item_is_below_viewport(&self, ix: usize) -> Option<bool> {
         let viewport_bounds = self.0.borrow().last_layout_bounds?;
 
-        let scroll_top = self.logical_scroll_top();
+        let scroll_top = self.0.borrow().viewport_scroll_top();
         if ix < scroll_top.item_ix {
-            // Rows before the logical scroll top have no item bounds, but
+            // Rows before the top of the viewport have no item bounds, but
             // their position relative to the viewport is known from scroll state.
             return Some(false);
         }
@@ -955,6 +955,21 @@ impl StateInner {
                     offset_in_item: px(0.),
                 },
             })
+    }
+
+    /// The item at the top of the viewport. A bottom-aligned list resting at its end has no
+    /// scroll anchor, so its logical scroll top is past the last item.
+    fn viewport_scroll_top(&self) -> ListOffset {
+        match (self.scroll_anchor, self.alignment) {
+            (None, ListAlignment::Bottom) => {
+                let bounds = self.last_layout_bounds.unwrap_or_default();
+                let padding = self.last_padding.unwrap_or_default();
+                self.list_offset_at_y(
+                    self.items.summary().height + padding.top + padding.bottom - bounds.size.height,
+                )
+            }
+            (None, ListAlignment::Top) | (Some(_), _) => self.logical_scroll_top(),
+        }
     }
 
     fn scroll_top(&self, logical_scroll_top: &ListOffset) -> Pixels {
@@ -2387,6 +2402,28 @@ mod test {
         assert_eq!(state.logical_scroll_top().item_ix, state.item_count());
         assert_eq!(state.item_is_above_viewport(0), Some(true));
         assert_eq!(state.item_is_below_viewport(0), Some(false));
+    }
+
+    #[gpui::test]
+    fn test_item_queries_for_bottom_aligned_list_at_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        // Two rows leave room above them, ten rows overflow the viewport.
+        for count in [2, 10] {
+            let state = ListState::new(count, crate::ListAlignment::Bottom, px(0.));
+            let painted = draw_painted_list(&state, [0.; 2], |_| 30., cx);
+
+            assert_eq!(
+                painted.last().copied(),
+                Some((count - 1, px(70.), px(100.)))
+            );
+            for (ix, top, bottom) in painted {
+                let bounds = state.bounds_for_item(ix).expect("painted item");
+                assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+                assert_eq!(state.item_is_above_viewport(ix), Some(false));
+                assert_eq!(state.item_is_below_viewport(ix), Some(false));
+            }
+        }
     }
 
     #[gpui::test]
