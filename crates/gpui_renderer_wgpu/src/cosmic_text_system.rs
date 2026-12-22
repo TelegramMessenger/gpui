@@ -1257,7 +1257,10 @@ impl CosmicTextSystemState {
             &mut self.scratch,
             f32::from(font_size),
             None, // We do our own wrapping
-            cosmic_text::Wrap::None,
+            // With `Wrap::None`, cosmic-text 0.19 drops a number at the start of a
+            // right-to-left line. Fixed by https://github.com/pop-os/cosmic-text/pull/514,
+            // not released yet. Without a width, `Wrap::Word` keeps one line.
+            cosmic_text::Wrap::Word,
             Ellipsize::None,
             None,
             &mut layout_lines,
@@ -2217,6 +2220,61 @@ mod tests {
             assert_eq!(cluster.len(), 2);
             assert!(cluster[0].position.y > cluster[1].position.y, "{cluster:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_layout_keeps_a_leading_number() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+            )),
+        ])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Arabic".into(),
+                "Noto Sans Hebrew".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let layout = |text: &str| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            text_system.layout_line(text, gpui::px(16.), &runs)
+        };
+        for text in [
+            "12 עברי",
+            "12,345.67 עברי",
+            "$50 עברי",
+            "12:30 עברי",
+            "03-1234567 עברי",
+            "050 123 עברי",
+            "1. עברי",
+            "50% مرحبا",
+            "22/12/2026 مرحبا",
+            "עברי 12",
+            "abc 12 עברי",
+        ] {
+            let mut indices = layout(text)
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .map(|glyph| glyph.index)
+                .collect::<Vec<_>>();
+            indices.sort_unstable();
+            indices.dedup();
+            let characters = text.char_indices().map(|(index, _)| index);
+            assert_eq!(indices, characters.collect::<Vec<_>>(), "{text:?}");
+        }
+        let (whole, number, word) = (layout("12 עברי"), layout("12"), layout(" עברי"));
+        let difference = whole.width - number.width - word.width;
+        assert!(f32::from(difference).abs() < 0.01, "{difference:?}");
         Ok(())
     }
 
