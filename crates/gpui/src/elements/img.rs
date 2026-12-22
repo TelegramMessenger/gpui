@@ -416,7 +416,7 @@ impl Element for Img {
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(frame_index));
+                        .fit(bounds, data.render_size(frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
@@ -786,6 +786,36 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    #[gpui::test]
+    fn svg_image_keeps_its_display_size_when_not_scaled(cx: &mut TestAppContext) {
+        // The SVG is 24x24, and its raster has twice as many pixels along each axis.
+        let image = test_svg_image(cx);
+        let window = cx.add_empty_window();
+        for (object_fit, origin) in [
+            (ObjectFit::None, point(px(0.), px(0.))),
+            (ObjectFit::ScaleDown, point(px(38.), px(38.))),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size_full()
+                    .object_fit(object_fit)
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("SVG image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds,
+                    Bounds::new(origin, size(px(24.), px(24.))).scale(window.scale_factor()),
+                );
+            });
+        }
     }
 
     #[gpui::test]
