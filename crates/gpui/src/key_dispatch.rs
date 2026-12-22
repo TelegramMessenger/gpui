@@ -1827,6 +1827,55 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_replayed_key_preserves_its_repeat_flag(cx: &mut TestAppContext) {
+        struct View {
+            focus: FocusHandle,
+            presses: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let presses = self.presses.clone();
+                crate::div()
+                    .track_focus(&self.focus)
+                    .on_key_down(move |event, _, _| {
+                        if event.keystroke.key == "space" {
+                            presses.borrow_mut().push(event.is_held);
+                        }
+                    })
+            }
+        }
+
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("space x", TestAction, None)]));
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            View {
+                focus,
+                presses: presses.clone(),
+            }
+        });
+        cx.run_until_parked();
+        for is_held in [false, true] {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("space").expect("valid key"),
+                        is_held,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        assert_eq!(*presses.borrow(), [false]);
+        cx.simulate_keystrokes("f2");
+        assert_eq!(*presses.borrow(), [false, true]);
+    }
+
+    #[crate::test]
     fn test_replayed_unbound_keystrokes_are_observed(cx: &mut TestAppContext) {
         let (cx, _, _) = setup_pending_input_test(
             cx,

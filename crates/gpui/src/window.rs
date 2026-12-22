@@ -1626,12 +1626,17 @@ impl PendingInputTimeout {
     }
 }
 
+#[derive(Debug)]
+struct PendingKeyFlags {
+    is_held: bool,
+    prefer_character_input: bool,
+}
+
 #[derive(Default, Debug)]
 struct PendingInput {
     keystrokes: SmallVec<[Keystroke; 1]>,
-    // Keep the platform's preference for each key, independent of whether the
-    // input handler accepts text when we eventually replay it.
-    prefer_character_input: SmallVec<[bool; 4]>,
+    // Preserve the original platform flags, even if focus or the input handler changes.
+    key_flags: SmallVec<[PendingKeyFlags; 4]>,
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
 }
@@ -7189,9 +7194,8 @@ impl Window {
             return;
         };
 
-        let prefer_character_input = event
-            .downcast_ref::<KeyDownEvent>()
-            .is_some_and(|key_down_event| key_down_event.prefer_character_input);
+        let key_down = event.downcast_ref::<KeyDownEvent>();
+        let prefer_character_input = key_down.is_some_and(|event| event.prefer_character_input);
         let input_preference = self.input_preference(prefer_character_input, cx);
 
         cx.propagate();
@@ -7217,20 +7221,17 @@ impl Window {
         );
 
         if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(
-                match_result.to_replay,
-                &mut currently_pending.prefer_character_input,
-                cx,
-            );
+            self.replay_pending_input(match_result.to_replay, &mut currently_pending.key_flags, cx);
             cx.propagate();
         }
 
         if !match_result.pending.is_empty() {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
-            currently_pending
-                .prefer_character_input
-                .push(prefer_character_input);
+            currently_pending.key_flags.push(PendingKeyFlags {
+                is_held: key_down.is_some_and(|event| event.is_held),
+                prefer_character_input,
+            });
             currently_pending.focus = self.focus;
 
             let text_input_requires_timeout = event
@@ -7346,7 +7347,7 @@ impl Window {
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, &mut currently_pending.prefer_character_input, cx)
+        self.replay_pending_input(to_replay, &mut currently_pending.key_flags, cx)
     }
 
     fn finish_dispatch_key_event(
@@ -7559,7 +7560,7 @@ impl Window {
     fn replay_pending_input(
         &mut self,
         replays: SmallVec<[Replay; 1]>,
-        prefer_character_input: &mut SmallVec<[bool; 4]>,
+        key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
         cx: &mut App,
     ) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
@@ -7568,10 +7569,11 @@ impl Window {
         let mut consumed = 0;
         'replay: for replay in replays {
             consumed += replay.keystroke_count;
+            let flags = &key_flags[consumed - 1];
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
-                is_held: false,
-                prefer_character_input: prefer_character_input[consumed - 1],
+                is_held: flags.is_held,
+                prefer_character_input: flags.prefer_character_input,
             };
 
             cx.propagate();
@@ -7610,7 +7612,7 @@ impl Window {
                 self.platform_window.set_input_handler(input_handler)
             }
         }
-        prefer_character_input.drain(..consumed);
+        key_flags.drain(..consumed);
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> Option<DispatchNodeId> {
