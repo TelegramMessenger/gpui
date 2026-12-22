@@ -125,6 +125,8 @@ pub struct WgpuSurfaceConfig {
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
+    clear_opaque: wgpu::RenderPipeline,
+    clear_transparent: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
@@ -1033,9 +1035,80 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let clear_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpui_clear_rect_shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                "
+                @vertex
+                fn vs_clear(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
+                    let x = select(-1.0, 1.0, (vertex_index & 1u) != 0u);
+                    let y = select(-1.0, 1.0, (vertex_index & 2u) != 0u);
+                    return vec4<f32>(x, y, 0.0, 1.0);
+                }
+
+                @fragment
+                fn fs_clear_opaque() -> @location(0) vec4<f32> {
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                }
+
+                @fragment
+                fn fs_clear_transparent() -> @location(0) vec4<f32> {
+                    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                }
+                "
+                .into(),
+            ),
+        });
+        let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("clear_rect_layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let clear_target = wgpu::ColorTargetState {
+            format: surface_format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        };
+        let make_clear = |label: &str, entry_point: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&clear_layout),
+                vertex: wgpu::VertexState {
+                    module: &clear_shader,
+                    entry_point: Some("vs_clear"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &clear_shader,
+                    entry_point: Some(entry_point),
+                    targets: &[Some(clear_target.clone())],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let clear_opaque = make_clear("clear_rect_opaque", "fs_clear_opaque");
+        let clear_transparent = make_clear("clear_rect_transparent", "fs_clear_transparent");
+
         WgpuPipelines {
             quads,
             opaque_quads,
+            clear_opaque,
+            clear_transparent,
             shadows,
             path_tiles,
             underlines,
@@ -1390,6 +1463,18 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
+        self.render_frame_damaged(scene, target_view, size, clear_color, None, queries)
+    }
+
+    fn render_frame_damaged(
+        &mut self,
+        scene: &Scene,
+        target_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        clear_color: wgpu::Color,
+        damage: Option<gpui::Bounds<DevicePixels>>,
+        queries: Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
         anyhow::ensure!(
             size.width.0 > 0 && size.height.0 > 0,
             "invalid render target size: {size:?}"
@@ -1416,19 +1501,20 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
+        self.record_frame_damaged(scene, target_view, size, clear_color, damage, queries)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
             })
     }
 
-    fn record_frame(
+    fn record_frame_damaged(
         &mut self,
         scene: &Scene,
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
+        damage: Option<gpui::Bounds<DevicePixels>>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
@@ -1480,7 +1566,18 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        let scissor = damage
+            .and_then(|rect| clamp_wgpu_scissor(rect, size))
+            .filter(|&(x, y, w, h)| {
+                x > 0 || y > 0 || w < size.width.0 as u32 || h < size.height.0 as u32
+            });
+
         {
+            let color_load = if scissor.is_some() {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(clear_color)
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
                 timestamp_writes: queries
@@ -1490,7 +1587,7 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: color_load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1507,6 +1604,16 @@ impl WgpuRendererCore {
             });
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
+            }
+            if let Some((x, y, w, h)) = scissor {
+                pass.set_scissor_rect(x, y, w, h);
+                let pipeline = if clear_color.a >= 1.0 {
+                    &self.resources().pipelines.clear_opaque
+                } else {
+                    &self.resources().pipelines.clear_transparent
+                };
+                pass.set_pipeline(pipeline);
+                pass.draw(0..4, 0..1);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
@@ -1613,6 +1720,9 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Customs(range) => {
                         custom::draw(&scene.customs[range], &mut pass, size, minimum_depth);
                         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+                        if let Some((x, y, w, h)) = scissor {
+                            pass.set_scissor_rect(x, y, w, h);
+                        }
                         last_depth = None;
                     }
                     // Surfaces are macOS-only for video playback and are not
@@ -2656,8 +2766,32 @@ impl WgpuHeadlessRenderer {
         size: Size<DevicePixels>,
         time_on_gpu: bool,
     ) -> anyhow::Result<()> {
+        self.render_damaged(scene, size, None, time_on_gpu)
+    }
+
+    pub fn render_scene_damaged(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        damage: Option<gpui::Bounds<DevicePixels>>,
+    ) -> anyhow::Result<()> {
+        self.render_damaged(scene, size, damage, false)
+    }
+
+    fn render_damaged(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        damage: Option<gpui::Bounds<DevicePixels>>,
+        time_on_gpu: bool,
+    ) -> anyhow::Result<()> {
         self.check_gpu_errors()?;
+        let had_target = self.render_target.as_ref().is_some_and(|target| {
+            target.texture.width() == size.width.0 as u32
+                && target.texture.height() == size.height.0 as u32
+        });
         self.ensure_render_target(size)?;
+        let effective_damage = if had_target { damage } else { None };
         let view = self
             .render_target
             .as_ref()
@@ -2680,9 +2814,14 @@ impl WgpuHeadlessRenderer {
             _ = time_on_gpu;
             None
         };
-        let result = self
-            .core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+        let result = self.core.render_frame_damaged(
+            scene,
+            &view,
+            size,
+            wgpu::Color::BLACK,
+            effective_damage,
+            queries,
+        );
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {
@@ -3368,5 +3507,96 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+
+    #[test]
+    fn clamp_wgpu_scissor_handles_edges_and_empty() {
+        let viewport = gpui::size(DevicePixels(100), DevicePixels(80));
+        let off = gpui::Bounds {
+            origin: gpui::point(DevicePixels(120), DevicePixels(90)),
+            size: gpui::size(DevicePixels(10), DevicePixels(10)),
+        };
+        assert_eq!(clamp_wgpu_scissor(off, viewport), None);
+        let partial = gpui::Bounds {
+            origin: gpui::point(DevicePixels(-5), DevicePixels(70)),
+            size: gpui::size(DevicePixels(20), DevicePixels(30)),
+        };
+        assert_eq!(clamp_wgpu_scissor(partial, viewport), Some((0, 70, 15, 10)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_partial_redraw_matches_full_redraw_for_moving_quad() {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let viewport = gpui::size(DevicePixels(128), DevicePixels(128));
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        let make = |x: f32, y: f32| {
+            let mut scene = Scene::default();
+            for (qx, qy, qw, qh, color) in [
+                (0., 0., 128., 128., gpui::rgb(0x203040).into()),
+                (x, y, 22., 22., gpui::rgb(0xff4080).into()),
+            ] {
+                scene.insert_primitive(gpui::Quad {
+                    bounds: gpui::Bounds {
+                        origin: gpui::point(gpui::ScaledPixels(qx), gpui::ScaledPixels(qy)),
+                        size: gpui::size(gpui::ScaledPixels(qw), gpui::ScaledPixels(qh)),
+                    },
+                    content_mask: gpui::ContentMask {
+                        bounds: gpui::Bounds {
+                            origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                            size: gpui::size(gpui::ScaledPixels(256.), gpui::ScaledPixels(256.)),
+                        },
+                    },
+                    background: color,
+                    ..Default::default()
+                });
+            }
+            scene.finish();
+            scene
+        };
+        let scene_a = make(10., 10.);
+        let scene_b = make(20., 14.);
+
+        renderer.render_scene(&scene_a, viewport).unwrap();
+        let damage = gpui::Bounds {
+            origin: gpui::point(DevicePixels(8), DevicePixels(8)),
+            size: gpui::size(DevicePixels(36), DevicePixels(30)),
+        };
+        renderer
+            .render_scene_damaged(&scene_b, viewport, Some(damage))
+            .unwrap();
+        let partial = renderer.read_image().unwrap();
+        let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
+        assert_eq!(partial, full);
+    }
+}
+
+fn clamp_wgpu_scissor(
+    bounds: gpui::Bounds<DevicePixels>,
+    viewport_size: Size<DevicePixels>,
+) -> Option<(u32, u32, u32, u32)> {
+    let left = bounds.origin.x.0.max(0).min(viewport_size.width.0);
+    let top = bounds.origin.y.0.max(0).min(viewport_size.height.0);
+    let right = bounds
+        .origin
+        .x
+        .0
+        .saturating_add(bounds.size.width.0)
+        .max(0)
+        .min(viewport_size.width.0);
+    let bottom = bounds
+        .origin
+        .y
+        .0
+        .saturating_add(bounds.size.height.0)
+        .max(0)
+        .min(viewport_size.height.0);
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 0 || height <= 0 {
+        None
+    } else {
+        Some((left as u32, top as u32, width as u32, height as u32))
     }
 }
