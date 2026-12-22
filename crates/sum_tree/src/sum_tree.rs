@@ -242,9 +242,12 @@ impl<T: Item> SumTree<T> {
     }
 
     pub fn from_item(item: T, cx: <T::Summary as Summary>::Context<'_>) -> Self {
-        let mut tree = Self::new(cx);
-        tree.push(item, cx);
-        tree
+        let summary = item.summary(cx);
+        SumTree(Arc::new(Node::Leaf {
+            summary: summary.clone(),
+            items: ArrayVec::from_iter([item]),
+            item_summaries: ArrayVec::from_iter([summary]),
+        }))
     }
 
     pub fn from_iter<I: IntoIterator<Item = T>>(
@@ -763,14 +766,72 @@ impl<T: Item> SumTree<T> {
 
     pub fn push(&mut self, item: T, cx: <T::Summary as Summary>::Context<'_>) {
         let summary = item.summary(cx);
-        self.append(
-            SumTree(Arc::new(Node::Leaf {
-                summary: summary.clone(),
-                items: ArrayVec::from_iter(Some(item)),
-                item_summaries: ArrayVec::from_iter(Some(summary)),
-            })),
-            cx,
-        );
+        if let Some(right) = self.push_recursive(item, summary, cx) {
+            *self = Self::from_child_trees(self.clone(), right, cx);
+        }
+    }
+
+    fn push_recursive(
+        &mut self,
+        item: T,
+        item_summary: T::Summary,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) -> Option<Self> {
+        match Arc::make_mut(&mut self.0) {
+            Node::Leaf {
+                summary,
+                items,
+                item_summaries,
+            } => {
+                if !items.is_full() {
+                    if items.is_empty() {
+                        *summary = item_summary.clone();
+                    } else {
+                        Summary::add_summary(summary, &item_summary, cx);
+                    }
+                    items.push(item).unwrap_oob();
+                    item_summaries.push(item_summary).unwrap_oob();
+                    return None;
+                }
+
+                let right_items = split_with(items, item);
+                let right_summaries = split_with(item_summaries, item_summary);
+                *summary = sum(item_summaries.iter(), cx);
+                Some(SumTree(Arc::new(Node::Leaf {
+                    summary: sum(right_summaries.iter(), cx),
+                    items: right_items,
+                    item_summaries: right_summaries,
+                })))
+            }
+            Node::Internal {
+                height,
+                summary,
+                child_trees,
+                child_summaries,
+            } => {
+                Summary::add_summary(summary, &item_summary, cx);
+                let last = child_trees.last_mut().unwrap();
+                let split = last.push_recursive(item, item_summary, cx);
+                *child_summaries.last_mut().unwrap() = last.summary().clone();
+                let right = split?;
+                let right_summary = right.summary().clone();
+                if !child_trees.is_full() {
+                    child_trees.push(right).unwrap_oob();
+                    child_summaries.push(right_summary).unwrap_oob();
+                    return None;
+                }
+
+                let right_trees = split_with(child_trees, right);
+                let right_summaries = split_with(child_summaries, right_summary);
+                *summary = sum(child_summaries.iter(), cx);
+                Some(SumTree(Arc::new(Node::Internal {
+                    height: *height,
+                    summary: sum(right_summaries.iter(), cx),
+                    child_trees: right_trees,
+                    child_summaries: right_summaries,
+                })))
+            }
+        }
     }
 
     pub fn append(&mut self, mut other: Self, cx: <T::Summary as Summary>::Context<'_>) {
@@ -1533,6 +1594,13 @@ impl<T: KeyedItem> Edit<T> {
     }
 }
 
+fn split_with<T>(
+    full: &mut ArrayVec<T, { 2 * TREE_BASE }, u8>,
+    item: T,
+) -> ArrayVec<T, { 2 * TREE_BASE }, u8> {
+    full.drain(TREE_BASE + 1..).chain([item]).collect()
+}
+
 fn sum<'a, T, I>(iter: I, cx: T::Context<'_>) -> T
 where
     T: 'a + Summary,
@@ -1589,6 +1657,23 @@ mod tests {
 
         tree1.append(tree2, ());
         assert_eq!(tree1.items(()), (0..20).chain(50..100).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn test_push_across_splits() {
+        let mut tree = SumTree::<u8>::default();
+        let mut expected = SumTree::default();
+        for item in 0..100 {
+            let snapshot = tree.clone();
+            tree.push(item, ());
+            assert_eq!(snapshot, expected);
+            assert_eq!(snapshot.summary(), expected.summary());
+            expected.append(SumTree::from_item(item, ()), ());
+            assert_eq!(tree, expected);
+            assert_eq!(tree.summary(), expected.summary());
+            assert_eq!(tree.0.height(), expected.0.height());
+            assert_eq!(tree.0.child_summaries(), expected.0.child_summaries());
+        }
     }
 
     #[test]
