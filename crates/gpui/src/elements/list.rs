@@ -424,21 +424,7 @@ impl ListState {
                     Some(PendingScroll::Absolute(anchor.position.offset_in_item))
                 }
                 ScrollAnchorMode::Proportional => {
-                    let (_, _, item) = state.items.find::<Count, _>(
-                        (),
-                        &Count(anchor.position.item_ix),
-                        Bias::Right,
-                    );
-                    item.and_then(|item| item.size())
-                        .map(|size| {
-                            let fraction = if size.height > px(0.) {
-                                (anchor.position.offset_in_item / size.height).clamp(0., 1.)
-                            } else {
-                                0.
-                            };
-                            PendingScroll::Proportional(fraction)
-                        })
-                        .or(anchor.pending)
+                    proportional_scroll(&state.items, &anchor.position).or(anchor.pending)
                 }
             };
         }
@@ -868,6 +854,18 @@ impl ListState {
         let item_bounds = self.bounds_for_item(ix)?;
         Some(item_bounds.top() >= viewport_bounds.bottom())
     }
+}
+
+/// The part of the item at `position` that is scrolled past, or `None` if it isn't measured.
+fn proportional_scroll(items: &SumTree<ListItem>, position: &ListOffset) -> Option<PendingScroll> {
+    let (_, _, item) = items.find::<Count, _>((), &Count(position.item_ix), Bias::Right);
+    let height = item?.size()?.height;
+    let fraction = if height > px(0.) {
+        (position.offset_in_item / height).clamp(0., 1.)
+    } else {
+        0.
+    };
+    Some(PendingScroll::Proportional(fraction))
 }
 
 fn replace_item_range(
@@ -1638,6 +1636,13 @@ impl Element for List {
         if last_item_width
             .is_none_or(|width| width != bounds.size.width - padding.along(Axis::Horizontal))
         {
+            // The item at the top of the viewport may wrap to another height.
+            if let Some(anchor) = state.scroll_anchor.as_mut()
+                && anchor.pending.is_none()
+            {
+                anchor.pending = proportional_scroll(&state.items, &anchor.position);
+            }
+
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
                     size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
@@ -2682,6 +2687,44 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 2);
         assert_eq!(offset.offset_in_item, px(20.));
+    }
+
+    #[gpui::test]
+    fn test_width_change_preserves_proportional_scroll_position(cx: &mut TestAppContext) {
+        struct WrappingList(ListState);
+        impl Render for WrappingList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .children((0..12).map(|_| div().size(px(50.))))
+                        .into_any()
+                })
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(100.));
+        let draw = |width, cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, cx| {
+                cx.new(|_| WrappingList(state.clone())).into_any_element()
+            });
+        };
+
+        draw(100., cx);
+        state.scroll_to(list_offset(3, 150.));
+        draw(100., cx);
+        assert_eq!(state.bounds_for_item(3).unwrap().size.height, px(300.));
+        assert_eq!(state.logical_scroll_top(), list_offset(3, 150.));
+
+        // The rows wrap into two lines instead of six, so row 3 stays halfway scrolled.
+        draw(300., cx);
+        assert_eq!(state.bounds_for_item(3).unwrap().size.height, px(100.));
+        assert_eq!(state.logical_scroll_top(), list_offset(3, 50.));
+        draw(100., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(3, 150.));
     }
 
     #[gpui::test]
