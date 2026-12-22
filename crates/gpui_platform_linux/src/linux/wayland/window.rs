@@ -1157,6 +1157,7 @@ impl WaylandWindowStatePtr {
 
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let was_maximized = state.maximized;
+                    let was_fullscreen = state.fullscreen;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
@@ -1177,7 +1178,9 @@ impl WaylandWindowStatePtr {
                                 // Only xdg sizes describe window geometry excluding client insets.
                                 configure.size = configure.windowed_size(
                                     state.inset(),
-                                    was_maximized.then_some(state.window_bounds.size),
+                                    was_maximized,
+                                    was_fullscreen,
+                                    state.window_bounds.size,
                                 );
                             }
                             if let Some(size) = configure.size {
@@ -2613,10 +2616,18 @@ impl InProgressConfigure {
         configure
     }
 
-    fn windowed_size(&self, inset: Pixels, restore: Option<Size<Pixels>>) -> Option<Size<Pixels>> {
+    /// The outer size of a window that this configure leaves neither maximized nor fullscreen.
+    /// `saved` is the size it last had in that state.
+    fn windowed_size(
+        &self,
+        inset: Pixels,
+        was_maximized: bool,
+        was_fullscreen: bool,
+        saved: Size<Pixels>,
+    ) -> Option<Size<Pixels>> {
         // Fall back to the saved outer size only when the compositor gave no complete geometry.
         let Some(mut outer) = self.size else {
-            return restore;
+            return (was_maximized || was_fullscreen).then_some(saved);
         };
         if !self.tiling.top {
             outer.height += inset;
@@ -2667,15 +2678,43 @@ mod toplevel_size_tests {
             &(xdg_toplevel::State::Maximized as u32).to_ne_bytes(),
         );
         let resizing = (xdg_toplevel::State::Resizing as u32).to_ne_bytes();
-        let fallback = previous.maximized.then_some(restore);
         let resize = InProgressConfigure::toplevel(3042, 1670, &resizing);
         assert_eq!(
-            resize.windowed_size(inset, fallback),
+            resize.windowed_size(inset, previous.maximized, previous.fullscreen, restore),
             Some(size(px(3062.), px(1690.)))
         );
 
         let unspecified = InProgressConfigure::toplevel(0, 0, &[]);
-        assert_eq!(unspecified.windowed_size(inset, fallback), Some(restore));
+        assert_eq!(
+            unspecified.windowed_size(inset, previous.maximized, previous.fullscreen, restore),
+            Some(restore)
+        );
+    }
+
+    #[test]
+    fn leaving_fullscreen_without_a_size_restores_the_windowed_one() {
+        let saved = size(px(800.), px(600.));
+        let previous = InProgressConfigure::toplevel(
+            1920,
+            1080,
+            &(xdg_toplevel::State::Fullscreen as u32).to_ne_bytes(),
+        );
+        let unspecified = InProgressConfigure::toplevel(0, 0, &[]);
+        assert_eq!(
+            unspecified.windowed_size(px(10.), previous.maximized, previous.fullscreen, saved),
+            Some(saved)
+        );
+
+        // A window that was already windowed keeps the size it has.
+        assert_eq!(
+            unspecified.windowed_size(
+                px(10.),
+                unspecified.maximized,
+                unspecified.fullscreen,
+                saved
+            ),
+            None
+        );
     }
 }
 
