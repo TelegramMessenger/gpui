@@ -1,4 +1,4 @@
-use gpui::{Modifiers, TouchId};
+use gpui::{CursorStyle, Modifiers, TouchId};
 use gpui_util::collections::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -69,6 +69,31 @@ pub(crate) fn is_modifier_only_key(key: &str) -> bool {
             | "compose"
             | "process"
     )
+}
+
+/// The CSS `cursor` value for a GPUI cursor style.
+pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
+    match style {
+        CursorStyle::Arrow => "default",
+        CursorStyle::IBeam => "text",
+        CursorStyle::Crosshair => "crosshair",
+        CursorStyle::ClosedHand => "grabbing",
+        CursorStyle::OpenHand => "grab",
+        CursorStyle::PointingHand => "pointer",
+        CursorStyle::ResizeLeft | CursorStyle::ResizeRight | CursorStyle::ResizeLeftRight => {
+            "ew-resize"
+        }
+        CursorStyle::ResizeUp | CursorStyle::ResizeDown | CursorStyle::ResizeUpDown => "ns-resize",
+        CursorStyle::ResizeUpLeftDownRight => "nwse-resize",
+        CursorStyle::ResizeUpRightDownLeft => "nesw-resize",
+        CursorStyle::ResizeColumn => "col-resize",
+        CursorStyle::ResizeRow => "row-resize",
+        CursorStyle::IBeamCursorForVerticalLayout => "vertical-text",
+        CursorStyle::OperationNotAllowed => "not-allowed",
+        CursorStyle::DragLink => "alias",
+        CursorStyle::DragCopy => "copy",
+        CursorStyle::ContextualMenu => "context-menu",
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +176,17 @@ mod tests {
         for key in ["a", "enter", "@"] {
             assert!(!is_modifier_only_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn diagonal_resize_cursors_follow_their_direction() {
+        assert_eq!(
+            css_cursor(CursorStyle::ResizeUpLeftDownRight),
+            "nwse-resize"
+        );
+        assert_eq!(
+            css_cursor(CursorStyle::ResizeUpRightDownLeft),
+            "nesw-resize"
+        );
     }
 }
