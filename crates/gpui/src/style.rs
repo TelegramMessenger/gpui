@@ -825,7 +825,9 @@ impl HighlightStyle {
                 .fade_out
                 .map(|source_fade| {
                     self.fade_out
-                        .map(|dest_fade| (dest_fade * (1. + source_fade)).clamp(0., 1.))
+                        .map(|dest_fade| {
+                            1. - (1. - dest_fade.clamp(0., 1.)) * (1. - source_fade.clamp(0., 1.))
+                        })
                         .unwrap_or(source_fade)
                 })
                 .or(self.fade_out),
@@ -1300,6 +1302,21 @@ mod tests {
             style_c, expected_style,
             "Blending styles should blend properties where possible and override all others"
         );
+    }
+
+    #[test]
+    fn test_overlapping_highlights_compound_fade_out() {
+        let fade = |factor| HighlightStyle {
+            fade_out: Some(factor),
+            ..Default::default()
+        };
+        // Each factor fades what the other one leaves, in either order.
+        let factors = [(0.25, 0.5), (0.5, 0.25), (0., 0.5), (0.25, 1.)].map(|(first, second)| {
+            combine_highlights([(0..1, fade(first))], [(0..1, fade(second))])
+                .filter_map(|(_, style)| style.fade_out)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(factors, [[0.625], [0.625], [0.5], [1.]]);
     }
 
     #[test]
