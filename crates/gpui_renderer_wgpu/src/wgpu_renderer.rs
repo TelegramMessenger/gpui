@@ -3267,6 +3267,9 @@ impl WgpuHeadlessRenderer {
             target.texture.width() == size.width.0 as u32
                 && target.texture.height() == size.height.0 as u32
         });
+        if had_target && damage.is_some_and(|rect| clamp_wgpu_scissor(rect, size).is_none()) {
+            return Ok(());
+        }
         self.ensure_render_target(size)?;
         let effective_damage = if had_target { damage } else { None };
         let view = self
@@ -3305,8 +3308,10 @@ impl WgpuHeadlessRenderer {
                 profiler.passes_per_frame.pop();
             }
         }
-        result?;
-        Ok(())
+        if result.is_err() && !had_target {
+            self.render_target = None;
+        }
+        result
     }
 
     /// Copies the current render target back to the CPU. Dimensions come from the
@@ -4339,6 +4344,25 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_offscreen_damage_preserves_the_previous_frame() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(8, 8);
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+        let original = renderer.render_scene_to_image(&scene, viewport)?;
+        for damage in [
+            Bounds::new(gpui::point(DevicePixels(8), DevicePixels(0)), viewport),
+            Bounds::new(Point::default(), device_size(0, 8)),
+        ] {
+            renderer.render_scene_damaged(&Scene::default(), viewport, Some(damage))?;
+            assert_eq!(renderer.read_image()?, original);
+        }
+        Ok(())
+    }
+
     #[test]
     fn clamp_wgpu_scissor_handles_edges_and_empty() {
         let viewport = gpui::size(DevicePixels(100), DevicePixels(80));
@@ -4352,6 +4376,29 @@ mod tests {
             size: gpui::size(DevicePixels(20), DevicePixels(30)),
         };
         assert_eq!(clamp_wgpu_scissor(partial, viewport), Some((0, 70, 15, 10)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_partial_redraw_after_failed_first_frame() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(8, 8);
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+
+        let capacity = renderer.core.instance_data_capacity;
+        let limit = renderer.core.max_instance_data_size;
+        renderer.core.instance_data_capacity = 16;
+        renderer.core.max_instance_data_size = 16;
+        assert!(renderer.render_scene(&scene, viewport).is_err());
+        renderer.core.instance_data_capacity = capacity;
+        renderer.core.max_instance_data_size = limit;
+
+        let damage = Bounds::new(Point::default(), device_size(1, 1));
+        renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
+        assert_eq!(renderer.read_image()?.pixels()[63], [0, 0, 255, 255]);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4399,6 +4446,49 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_custom_pass_larger_than_the_viewport_limit_is_an_error() -> anyhow::Result<()> {
+        const SHADER: &str = "
+            @group(0) @binding(0) var<uniform> color: vec4<f32>;
+
+            @vertex
+            fn vertex() -> @builtin(position) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return color;
+            }
+        ";
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = gpui::Bounds {
+            origin: Default::default(),
+            size: gpui::size(gpui::ScaledPixels(8.), gpui::ScaledPixels(100_000.)),
+        };
+        let mut scene = Scene::default();
+        let result = renderer.paint_custom(
+            &mut scene,
+            gpui::CustomPass {
+                bounds,
+                content_mask: gpui::ContentMask { bounds },
+                source: SHADER,
+                vertex: "vertex",
+                fragment: "fragment",
+                uniforms: &[0.; 4],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        );
+        assert!(result.is_err());
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -4458,6 +4548,31 @@ mod tests {
         };
         renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
         assert_eq!(renderer.read_image()?, full);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_custom_pass_with_a_bad_shader_is_an_error() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let result = renderer.paint_custom(
+            &mut scene,
+            gpui::CustomPass {
+                bounds: Default::default(),
+                content_mask: Default::default(),
+                source: "not a shader",
+                vertex: "vertex",
+                fragment: "fragment",
+                uniforms: &[0.],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        );
+        assert!(result.is_err());
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(8, 8))?;
         Ok(())
     }
 

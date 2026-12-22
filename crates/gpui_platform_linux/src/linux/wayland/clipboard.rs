@@ -5,12 +5,13 @@ use std::{
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui_util::ResultExt as _;
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
@@ -30,6 +31,10 @@ pub(crate) struct Clipboard {
     // Internal clipboard
     contents: Option<ClipboardItem>,
     primary_contents: Option<ClipboardItem>,
+    /// Whether `contents` is newer than `current_offer`: the compositor has not yet
+    /// announced a selection since it was written.
+    contents_unannounced: bool,
+    primary_contents_unannounced: bool,
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
@@ -163,6 +168,8 @@ impl Clipboard {
 
             contents: None,
             primary_contents: None,
+            contents_unannounced: false,
+            primary_contents_unannounced: false,
 
             cached_read: None,
             current_offer: None,
@@ -173,14 +180,17 @@ impl Clipboard {
 
     pub(super) fn set(&mut self, item: ClipboardItem) {
         self.contents = Some(item);
+        self.contents_unannounced = true;
     }
 
     pub(super) fn set_primary(&mut self, item: ClipboardItem) {
         self.primary_contents = Some(item);
+        self.primary_contents_unannounced = true;
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
+        self.contents_unannounced = false;
         self.current_offer = data_offer;
     }
 
@@ -189,6 +199,7 @@ impl Clipboard {
         data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
     ) {
         self.cached_primary_read = None;
+        self.primary_contents_unannounced = false;
         self.current_primary_offer = data_offer;
     }
 
@@ -242,6 +253,9 @@ impl Clipboard {
         &mut self,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
+        if self.contents_unannounced {
+            return self.contents.clone();
+        }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
@@ -263,6 +277,9 @@ impl Clipboard {
         &mut self,
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
+        if self.primary_contents_unannounced {
+            return self.primary_contents.clone();
+        }
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
@@ -281,6 +298,14 @@ impl Clipboard {
     }
 
     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // The receiver made the pipe, usually in blocking mode. The duplicate shares its mode.
+        if FileDescriptor::dup(&fd)
+            .and_then(|mut fd| fd.set_non_blocking(true))
+            .log_err()
+            .is_none()
+        {
+            return;
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -313,7 +338,29 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use calloop::EventLoop;
+    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+
+    #[test]
+    fn written_items_can_be_read_before_the_compositor_answers() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let preferences = ClipboardImagePreferences::new(&[]);
+        let item = ClipboardItem::new_string("new".into());
+
+        clipboard.set(item.clone());
+        assert_eq!(clipboard.read(&preferences), Some(item.clone()));
+        clipboard.set_primary(item.clone());
+        assert_eq!(clipboard.read_primary(&preferences), Some(item));
+
+        // Another program took the selections, then cleared them.
+        clipboard.set_offer(None);
+        assert_eq!(clipboard.read(&preferences), None);
+        clipboard.set_primary_offer(None);
+        assert_eq!(clipboard.read_primary(&preferences), None);
+    }
 
     #[test]
     fn an_image_is_offered_in_its_own_format_and_text_as_text() {
@@ -341,6 +388,42 @@ mod tests {
         }
         assert_eq!(push_offer(&mut offers, Offer(5)), None);
         assert_eq!(push_offer(&mut offers, Offer(6)), Some(Offer(1)));
+    }
+
+    #[test]
+    fn a_slow_paste_does_not_block_the_event_loop() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle());
+
+        // More than a pipe holds, so the transfer has to wait for the reader.
+        let bytes = vec![7; 1 << 20];
+        let (mut pipe, writer) = std::io::pipe().unwrap();
+        let (returned, event_loop_returned) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            // Start to read only when the event loop is free again.
+            let was_free = event_loop_returned
+                .recv_timeout(Duration::from_secs(10))
+                .is_ok();
+            let mut received = Vec::new();
+            pipe.read_to_end(&mut received).unwrap();
+            (was_free, received)
+        });
+
+        clipboard.send_bytes(writer.into(), bytes.clone());
+        event_loop.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        // Fails when the reader gave up waiting, which `was_free` reports.
+        let _ = returned.send(());
+        while !reader.is_finished() {
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+        }
+
+        let (was_free, received) = reader.join().unwrap();
+        assert!(was_free, "the event loop waited for the reader");
+        assert!(received == bytes);
     }
 
     #[test]

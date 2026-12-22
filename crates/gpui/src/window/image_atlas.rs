@@ -72,6 +72,7 @@ struct ImageOwner {
 struct ImageOwners {
     indices: FxHashMap<ImageId, usize>,
     entries: Vec<ImageOwner>,
+    checked_generation: usize,
 }
 
 impl ImageOwners {
@@ -109,10 +110,24 @@ impl ImageOwners {
             == 0
     }
 
-    fn any_dropped(&self) -> bool {
-        self.entries
+    fn any_dropped(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let generation = RenderImage::drop_generation();
+        if self.checked_generation == generation {
+            return false;
+        }
+        if self
+            .entries
             .iter()
             .any(|entry| entry.image.strong_count() == 0)
+        {
+            // A paint record may still pin the tile. Retry even without another drop.
+            return true;
+        }
+        self.checked_generation = generation;
+        false
     }
 }
 
@@ -1217,6 +1232,58 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
+    }
+
+    #[test]
+    fn a_drop_reaches_each_atlas_and_waits_for_the_last_paint() {
+        let image = make_test_render_image(1, 8, 8);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let key = super::ImageTileKey::Frame(params);
+        let records = super::FrameRecords::default();
+        let make_cache = || {
+            let atlas = FixedTextureBytesAtlas::new(1024);
+            let mut cache = super::WindowImageAtlasCache::new(4096);
+            let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+            cache.record_tile(&image, key, params, &atlas, tile);
+            cache.reap_dropped_images(&atlas, &[], &records);
+            assert!(atlas.contains(&params.into()));
+            (cache, atlas)
+        };
+        let (mut first, first_atlas) = make_cache();
+        let (mut second, second_atlas) = make_cache();
+
+        drop(image);
+        first.reap_dropped_images(&first_atlas, &[key], &records);
+        second.reap_dropped_images(&second_atlas, &[], &records);
+        assert!(first_atlas.contains(&params.into()));
+        assert!(!second_atlas.contains(&params.into()));
+
+        first.reap_dropped_images(&first_atlas, &[], &records);
+        assert!(!first_atlas.contains(&params.into()));
+    }
+
+    #[test]
+    fn an_unwrapped_image_loses_its_inactive_tile_on_the_next_frame() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let image = make_test_render_image(1, 8, 8);
+        let params = crate::RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        };
+        let key = super::ImageTileKey::Frame(params);
+        let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+        cache.record_tile(&image, key, params, &atlas, tile);
+        cache.finish_frame(&atlas, &[key]);
+
+        // Unwrapping invalidates the weak reference without dropping the image.
+        let image = Arc::try_unwrap(image).unwrap();
+        cache.finish_frame(&atlas, &[]);
+        assert!(!atlas.contains(&params.into()));
+        drop(image);
     }
 
     #[test]
