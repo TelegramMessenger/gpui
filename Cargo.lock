@@ -2485,6 +2485,8 @@ dependencies = [
  "serde_json",
  "smallvec",
  "unicode-bidi",
+ "unicode-properties",
+ "unicode-segmentation",
  "uuid",
  "windows",
  "windows-core",

@@ -8,9 +8,17 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gpui_util::{ResultExt, collections::FxHashMap, defer, font_data_cache::FontDataCache, maybe};
+use gpui_util::{
+    ResultExt,
+    collections::{FxHashMap, FxHashSet},
+    defer,
+    font_data_cache::FontDataCache,
+    maybe,
+};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
+use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
+use unicode_segmentation::UnicodeSegmentation as _;
 use windows::{
     Win32::{
         Foundation::*,
@@ -79,6 +87,20 @@ struct FontInfo {
     font_collection: IDWriteFontCollection1,
 }
 
+impl FontInfo {
+    fn glyph_for_char(&self, ch: char) -> Option<GlyphId> {
+        let codepoint = ch as u32;
+        let mut glyph_index = 0u16;
+        // SAFETY: Both pointers are to a single live value, as the count says.
+        unsafe {
+            self.font_face
+                .GetGlyphIndices(&raw const codepoint, 1, &raw mut glyph_index)
+                .log_err()
+        }
+        .map(|_| GlyphId(glyph_index as u32))
+    }
+}
+
 pub(crate) struct DirectWriteTextSystem {
     components: DirectWriteComponents,
     state: RwLock<DirectWriteState>,
@@ -111,6 +133,9 @@ struct DirectWriteState {
     font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
+    /// Segoe UI Emoji, looked up on first use. It has no `FontId` here: that would replace the id
+    /// of the same face served by DirectWrite, and a line shaped again would get another id.
+    emoji_font: OnceLock<Option<FontInfo>>,
     tab_intervals_em: FxHashMap<FontId, f32>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -168,6 +193,7 @@ impl DirectWriteTextSystem {
                 font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
+                emoji_font: OnceLock::new(),
                 tab_intervals_em: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
@@ -933,30 +959,22 @@ impl DirectWriteState {
                 break_ligatures = !break_ligatures;
             }
 
-            if right_to_left {
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                text_layout.GetMetrics(&mut metrics)?;
-                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
-            }
-
             self.index_converter.reset(text);
-            self.run_order_scratch.clear();
-            let mut renderer_context = RendererContext {
-                text_system: self,
-                components,
-                runs: Vec::new(),
-                runs_in_visual_order: true,
-                layout: &text_layout,
-                width: 0.0,
-            };
-            text_layout.Draw(
-                Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
-                &components.text_renderer.0,
-                0.0,
-                0.0,
-            )?;
-            let width = px(renderer_context.width);
-            let runs = renderer_context.finish_runs();
+            let (mut width, mut runs) =
+                self.draw_text_layout(components, &text_layout, right_to_left)?;
+            if text.contains(starts_or_requests_emoji)
+                && let Some(emoji_font) = self.emoji_font(components)
+            {
+                let monochrome_emoji = monochrome_emoji(text, &runs, emoji_font);
+                if !monochrome_emoji.is_empty() {
+                    for range in monochrome_emoji {
+                        text_layout.SetFontCollection(&emoji_font.font_collection, range)?;
+                        text_layout.SetFontFamilyName(&emoji_font.font_family_h, range)?;
+                    }
+                    (width, runs) =
+                        self.draw_text_layout(components, &text_layout, right_to_left)?;
+                }
+            }
 
             Ok(LineLayout {
                 font_size,
@@ -967,6 +985,60 @@ impl DirectWriteState {
                 len: text.len(),
             })
         }
+    }
+
+    /// Returns the width and the glyphs of a layout whose fonts are set.
+    fn draw_text_layout(
+        &mut self,
+        components: &DirectWriteComponents,
+        text_layout: &IDWriteTextLayout,
+        right_to_left: bool,
+    ) -> Result<(Pixels, Vec<ShapedRun>)> {
+        if right_to_left {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: `text_layout` is a live COM object and `metrics` outlives the call.
+            unsafe {
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
+            }
+        }
+
+        self.run_order_scratch.clear();
+        let mut renderer_context = RendererContext {
+            text_system: self,
+            components,
+            runs: Vec::new(),
+            runs_in_visual_order: true,
+            layout: text_layout,
+            width: 0.0,
+        };
+        // SAFETY: `Draw` passes the context to our renderer's callbacks and doesn't keep it. The
+        // context outlives the call and nothing else uses it until `Draw` returns.
+        unsafe {
+            text_layout.Draw(
+                Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
+                &components.text_renderer.0,
+                0.0,
+                0.0,
+            )?;
+        }
+        let width = px(renderer_context.width);
+        Ok((width, renderer_context.finish_runs()))
+    }
+
+    fn emoji_font(&self, components: &DirectWriteComponents) -> Option<&FontInfo> {
+        self.emoji_font
+            .get_or_init(|| {
+                Self::make_font_from_font_collection(
+                    &font(EMOJI_FONT_FAMILY),
+                    &self.system_font_collection,
+                    &components.factory,
+                    &self.system_font_collection,
+                    &self.custom_font_collection,
+                    &components.system_ui_font_name,
+                )
+            })
+            .as_ref()
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -1178,16 +1250,7 @@ impl DirectWriteState {
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
-        let font_info = &self.fonts[font_id.0];
-        let codepoints = ch as u32;
-        let mut glyph_indices = 0u16;
-        unsafe {
-            font_info
-                .font_face
-                .GetGlyphIndices(&raw const codepoints, 1, &raw mut glyph_indices)
-                .log_err()
-        }
-        .map(|_| GlyphId(glyph_indices as u32))
+        self.fonts[font_id.0].glyph_for_char(ch)
     }
 
     fn rasterize_glyph(
@@ -1901,6 +1964,88 @@ fn design_advances(
         .collect())
 }
 
+/// The color emoji font that comes with Windows.
+const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
+
+/// Returns the UTF-16 ranges of the emoji in `text` that `runs` draw in black although
+/// `emoji_font` has them in color.
+///
+/// DirectWrite picks the first font that maps a character, whether or not it should look like
+/// an emoji. Segoe UI maps the `1` of `1️⃣`, and the system fallback has `⭐` in Segoe UI Symbol.
+fn monochrome_emoji(
+    text: &str,
+    runs: &[ShapedRun],
+    emoji_font: &FontInfo,
+) -> Vec<DWRITE_TEXT_RANGE> {
+    let color_glyph_indices: FxHashSet<usize> = runs
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .filter(|glyph| glyph.is_emoji)
+        .map(|glyph| glyph.index)
+        .collect();
+    let has_color_glyph = |character: char| {
+        // The digits, `#` and `*` get their color from the keycap around them.
+        character.is_ascii()
+            || emoji_font
+                .glyph_for_char(character)
+                .is_some_and(|glyph_id| emoji_font.face_info.is_color_glyph(glyph_id))
+    };
+    let mut utf16_offset = 0;
+    text.grapheme_indices(true)
+        .filter_map(|(index, grapheme)| {
+            let range = DWRITE_TEXT_RANGE {
+                startPosition: utf16_offset,
+                length: grapheme.encode_utf16().count() as u32,
+            };
+            utf16_offset += range.length;
+            (has_emoji_presentation(grapheme)
+                && !color_glyph_indices.contains(&index)
+                && grapheme.chars().next().is_some_and(has_color_glyph))
+            .then_some(range)
+        })
+        .collect()
+}
+
+/// Returns whether `grapheme` should look like an emoji rather than text, by the rules of
+/// UTS #51.
+fn has_emoji_presentation(grapheme: &str) -> bool {
+    let mut characters = grapheme.chars();
+    let Some(base) = characters.next().filter(|base| base.is_emoji_char()) else {
+        return false;
+    };
+    match characters.next() {
+        Some('\u{FE0E}') => false,
+        // Digits, `#` and `*` are emoji only in a keycap.
+        Some('\u{FE0F}') => !base.is_ascii() || characters.next() == Some('\u{20E3}'),
+        // Skin tones
+        Some('\u{1F3FB}'..='\u{1F3FF}') => true,
+        _ => is_emoji_by_default(base),
+    }
+}
+
+/// Returns whether a grapheme with `character` can have emoji presentation. Rules out most text
+/// without splitting it into graphemes.
+fn starts_or_requests_emoji(character: char) -> bool {
+    character == '\u{FE0F}' || is_emoji_by_default(character)
+}
+
+fn is_emoji_by_default(character: char) -> bool {
+    // Every shaped character comes through here, and `emoji_status` searches a table. Skip it for
+    // most scripts.
+    matches!(character, '\u{231A}'..='\u{2B55}' | '\u{1F004}'..='\u{1FFFF}')
+        && has_emoji_presentation_property(character)
+}
+
+fn has_emoji_presentation_property(character: char) -> bool {
+    matches!(
+        character.emoji_status(),
+        EmojiStatus::EmojiPresentation
+            | EmojiStatus::EmojiPresentationAndModifierBase
+            | EmojiStatus::EmojiPresentationAndEmojiComponent
+            | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+    )
+}
+
 /// Interprets an optional DirectWrite array pointer as a slice, treating a
 /// null pointer with a zero length as an empty slice. A null pointer with a
 /// nonzero length fails with `null_error_message`.
@@ -2449,8 +2594,8 @@ mod tests {
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::{Context, Result};
     use gpui::{
-        Font, FontFallbacks, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams,
-        px,
+        Font, FontFallbacks, FontRun, FontStyle, FontWeight, GlyphId, PlatformTextSystem,
+        RenderGlyphParams, px,
     };
     use windows::{
         Win32::Graphics::DirectWrite::{
@@ -3245,6 +3390,184 @@ mod tests {
                 assert!(glyph.is_emoji, "{text:?} in {family} isn't an emoji");
             }
         }
+        Ok(())
+    }
+
+    fn is_emoji_by_grapheme(
+        fonts: &DirectWriteTextSystem,
+        text: &str,
+        runs: &[FontRun],
+    ) -> Vec<(usize, bool)> {
+        fonts
+            .layout_line(text, px(16.), runs)
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.index, glyph.is_emoji))
+            .collect()
+    }
+
+    /// DirectWrite takes these from a font that draws them in black: the base font when it maps
+    /// the first character, and otherwise Segoe UI Symbol.
+    #[test]
+    fn emoji_presentation_is_drawn_in_color() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        for (family, weight, style) in [
+            ("Segoe UI", FontWeight::NORMAL, FontStyle::Normal),
+            ("Segoe UI", FontWeight::BOLD, FontStyle::Italic),
+            ("Consolas", FontWeight::NORMAL, FontStyle::Normal),
+        ] {
+            let font_id = fonts.font_id(&Font {
+                family: family.into(),
+                weight,
+                style,
+                ..Default::default()
+            })?;
+            for emoji in [
+                "\u{2B50}",
+                "\u{2B1B}",
+                "\u{25B6}\u{FE0F}",
+                "\u{2665}\u{FE0F}",
+                "\u{A9}\u{FE0F}",
+                "1\u{FE0F}\u{20E3}",
+                "#\u{FE0F}\u{20E3}",
+            ] {
+                let text = format!("ж{emoji}b");
+                let run = FontRun {
+                    font_id,
+                    len: text.len(),
+                };
+                assert_eq!(
+                    is_emoji_by_grapheme(&fonts, &text, &[run]),
+                    [(0, false), (2, true), (2 + emoji.len(), false)],
+                    "{emoji:?} in {family} {weight:?} {style:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_presentation_is_not_drawn_in_color() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for text in [
+            "1",
+            "1\u{FE0F}",
+            "\u{A9}",
+            "\u{2665}",
+            "\u{2B50}\u{FE0E}",
+            "ж\u{FE0F}",
+        ] {
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            let glyphs = is_emoji_by_grapheme(&fonts, text, &[run]);
+            assert!(!glyphs.is_empty(), "{text:?} has no glyphs");
+            assert!(
+                glyphs.iter().all(|(_, is_emoji)| !is_emoji),
+                "{text:?} is drawn in color"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_by_default_covers_the_unicode_property() {
+        for character in '\0'..=char::MAX {
+            assert_eq!(
+                super::is_emoji_by_default(character),
+                super::has_emoji_presentation_property(character),
+                "{character:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_follows_selectors_and_keycaps() {
+        for emoji in [
+            "\u{2B50}",
+            "\u{1F600}",
+            "\u{25B6}\u{FE0F}",
+            "\u{261D}\u{1F3FD}",
+            "1\u{FE0F}\u{20E3}",
+        ] {
+            assert!(super::has_emoji_presentation(emoji), "{emoji:?}");
+        }
+        for text in [
+            "",
+            "1",
+            "1\u{FE0F}",
+            "a\u{FE0F}\u{20E3}",
+            "\u{25B6}",
+            "\u{25B6}\u{FE0E}",
+            "\u{2B50}\u{FE0E}",
+        ] {
+            assert!(!super::has_emoji_presentation(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_is_drawn_in_color_in_any_run_and_direction() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let [segoe, consolas] = ["Segoe UI", "Consolas"].map(|family| {
+            fonts
+                .font_id(&Font {
+                    family: family.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+        });
+
+        let text = "a\u{2B50}b1\u{FE0F}\u{20E3}";
+        let runs = [
+            FontRun {
+                font_id: segoe,
+                len: "a\u{2B50}".len(),
+            },
+            FontRun {
+                font_id: consolas,
+                len: "b1\u{FE0F}\u{20E3}".len(),
+            },
+        ];
+        assert_eq!(
+            is_emoji_by_grapheme(&fonts, text, &runs),
+            [(0, false), (1, true), (4, false), (5, true)]
+        );
+
+        // The emoji are wider than the glyphs they replace. The line still starts at zero and
+        // ends at its width.
+        let text = "ש\u{2B50}ש1\u{FE0F}\u{20E3}";
+        let layout = fonts.layout_line(
+            text,
+            px(16.),
+            &[FontRun {
+                font_id: segoe,
+                len: text.len(),
+            }],
+        );
+        let glyphs = layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            glyphs
+                .iter()
+                .map(|glyph| (glyph.index, glyph.is_emoji))
+                .collect::<Vec<_>>(),
+            [(7, true), (5, false), (2, true), (0, false)]
+        );
+        assert!(
+            glyphs[0].position.x.abs() < px(0.01),
+            "the line starts at {:?}",
+            glyphs[0].position.x
+        );
+        assert!(glyphs[3].position.x < layout.width);
         Ok(())
     }
 }

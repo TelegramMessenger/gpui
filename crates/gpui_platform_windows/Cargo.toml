@@ -48,6 +48,8 @@ gpui_scheduler.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 unicode-bidi.workspace = true
+unicode-properties = "0.1.3"
+unicode-segmentation.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 windows = { workspace = true, features = [
     "Data_Xml_Dom",
