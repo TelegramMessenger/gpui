@@ -2768,8 +2768,15 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            let left_is_pending = pending_mouse_down
+                                .as_ref()
+                                .is_some_and(|mouse_down| mouse_down.button == MouseButton::Left)
+                                && window.pressed_buttons.contains(&MouseButton::Left);
+                            if event.button == MouseButton::Left || !left_is_pending {
+                                *pending_mouse_down = Some(event.clone());
+                                window.refresh();
+                            }
                         }
                     }
                 });
@@ -2914,8 +2921,7 @@ impl Interactivity {
                         DispatchPhase::Capture => {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
-                                mouse_down.button == MouseButton::Left
-                                    && event.button != MouseButton::Left
+                                mouse_down.button != event.button
                                     && window.pressed_buttons.contains(&event.button)
                             }) {
                                 return;
@@ -4406,6 +4412,48 @@ mod tests {
             cx.simulate_mouse_up(inside, left, Modifiers::none());
             assert_eq!(row.clicks.get(), 0, "{release:?}");
         }
+    }
+
+    #[gpui::test]
+    fn clicks_use_the_release_of_their_own_button(cx: &mut TestAppContext) {
+        struct Button(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let clicks = self.0.clone();
+                    move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                        clicks.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .on_click(record("left"))
+                    .on_aux_click(record("aux"))
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+
+        // Pressing the right button doesn't replace the left press.
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.take(), ["left"]);
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert!(clicks.take().is_empty());
+
+        // Releasing the left button doesn't complete the right click.
+        cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert!(clicks.take().is_empty());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(clicks.take(), ["aux"]);
     }
 
     // macOS reports a release as the right button when Control is down, whatever was pressed.
