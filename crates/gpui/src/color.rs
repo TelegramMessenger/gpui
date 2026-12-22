@@ -140,11 +140,8 @@ impl Rgba {
 
 impl From<Rgba> for u32 {
     fn from(rgba: Rgba) -> Self {
-        let r = (rgba.r * 255.0) as u32;
-        let g = (rgba.g * 255.0) as u32;
-        let b = (rgba.b * 255.0) as u32;
-        let a = (rgba.a * 255.0) as u32;
-        (r << 24) | (g << 16) | (b << 8) | a
+        let Rgba { r, g, b, a } = rgba;
+        u32::from_be_bytes([r, g, b, a].map(|channel| (channel * 255.0).round() as u8))
     }
 }
 
@@ -1076,6 +1073,29 @@ mod tests {
         let actual: Rgba = serde_json::from_value(json!("#DeAdbEeF")).unwrap();
 
         assert_eq!(actual, rgba(0xdeadbeef))
+    }
+
+    #[test]
+    fn test_rgba_to_u32_rounds_to_the_nearest_channel_value() {
+        for hex in [0x336699ff, 0xf5f5f5ff, 0x0d1117ff, 0xdeadbeef] {
+            let color = Hsla::from(rgba(hex)).to_rgb();
+            assert_eq!(
+                format!("{:#010x}", u32::from(color)),
+                format!("{hex:#010x}")
+            );
+            assert_eq!(
+                serde_json::to_value(color).unwrap(),
+                json!(format!("#{hex:08x}"))
+            );
+        }
+        assert_eq!(u32::from(rgb(0xffffff).opacity(0.5)), 0xffffff80);
+
+        // An overshooting spring can carry a channel past 1.
+        let overshot = Rgba {
+            g: 1.1,
+            ..rgb(0x000000)
+        };
+        assert_eq!(u32::from(overshot), 0x00ff00ff);
     }
 
     #[test]
