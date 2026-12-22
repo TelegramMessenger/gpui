@@ -7614,16 +7614,14 @@ impl Window {
         f: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Subscription {
         let window_handle = self.handle;
-        let (subscription, activate) = cx.global_observers.insert_pending(
+        cx.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 window_handle
                     .update(cx, |_, window, cx| f(window, cx))
                     .is_ok()
             }),
-        );
-        cx.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Focus the current window and bring it to the foreground at the platform level.

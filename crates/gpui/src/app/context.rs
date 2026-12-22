@@ -176,12 +176,10 @@ impl<'a, T: 'static> Context<'a, T> {
         T: 'static,
     {
         let handle = self.weak_entity();
-        let (subscription, activate) = self.global_observers.insert_pending(
+        self.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| handle.update(cx, |view, cx| f(view, cx)).is_ok()),
-        );
-        self.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Register a callback to be invoked when the application is about to restart.
@@ -680,7 +678,7 @@ impl<'a, T: 'static> Context<'a, T> {
     ) -> Subscription {
         let window_handle = window.handle;
         let view = self.weak_entity();
-        let (subscription, activate) = self.global_observers.insert_pending(
+        self.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 // If the entity has been dropped, remove this observer.
@@ -697,9 +695,7 @@ impl<'a, T: 'static> Context<'a, T> {
                 };
                 entity_alive
             }),
-        );
-        self.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Register a callback to be invoked when the given Action type is dispatched to the window.

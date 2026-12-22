@@ -1690,6 +1690,16 @@ impl App {
 
     pub(crate) fn new_observer(&mut self, key: EntityId, value: Handler) -> Subscription {
         let (subscription, activate) = self.observers.insert_pending(key, value);
+        // A notification queued before this observer becomes active won't reach it, so
+        // it must not absorb later ones.
+        self.pending_notifications.remove(&key);
+        self.defer(move |_| activate());
+        subscription
+    }
+
+    pub(crate) fn new_global_observer(&mut self, key: TypeId, value: Handler) -> Subscription {
+        let (subscription, activate) = self.global_observers.insert_pending(key, value);
+        self.pending_global_notifications.remove(&key);
         self.defer(move |_| activate());
         subscription
     }
@@ -2920,15 +2930,13 @@ impl App {
         &mut self,
         mut f: impl FnMut(&mut Self) + 'static,
     ) -> Subscription {
-        let (subscription, activate) = self.global_observers.insert_pending(
+        self.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 f(cx);
                 true
             }),
-        );
-        self.defer(move |_| activate());
-        subscription
+        )
     }
 
     /// Move the global of the given type to the stack.
@@ -3985,6 +3993,40 @@ mod test {
         assert_eq!(load.get(), Some(42));
         assert_eq!(notifications.get(), 1);
         assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&closing_id)));
+    }
+
+    #[gpui::test]
+    fn observers_added_while_a_notification_is_pending_see_later_changes(cx: &mut TestAppContext) {
+        struct Counter(usize);
+        struct Setting(usize);
+        impl crate::Global for Setting {}
+
+        let counts = Rc::new(RefCell::new(Vec::new()));
+        let settings = Rc::new(RefCell::new(Vec::new()));
+        let counter = cx.new(|_| Counter(0));
+        cx.update(|cx| {
+            counter.update(cx, |_, cx| cx.notify());
+            let observed = counts.clone();
+            cx.observe(&counter, move |counter, cx| {
+                observed.borrow_mut().push(counter.read(cx).0)
+            })
+            .detach();
+            counter.update(cx, |counter, cx| {
+                counter.0 = 1;
+                cx.notify();
+            });
+
+            cx.set_global(Setting(0));
+            let observed = settings.clone();
+            cx.observe_global::<Setting>(move |cx| {
+                observed.borrow_mut().push(cx.global::<Setting>().0)
+            })
+            .detach();
+            cx.global_mut::<Setting>().0 = 1;
+        });
+
+        assert_eq!(counts.take(), [1]);
+        assert_eq!(settings.take(), [1]);
     }
 
     #[gpui::test]
