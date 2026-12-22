@@ -179,9 +179,11 @@ pub struct HttpClientWithProxy {
 
 impl HttpClientWithProxy {
     /// Returns a new [`HttpClientWithProxy`] with the given proxy URL.
+    /// Proxy addresses without a scheme use HTTP, as they do in proxy environment variables.
     pub fn new(client: Arc<dyn HttpClient>, proxy_url: Option<String>) -> Self {
         let proxy_url = proxy_url
-            .and_then(|proxy| proxy.parse().ok())
+            .as_deref()
+            .and_then(parse_proxy_url)
             .or_else(read_proxy_from_env);
 
         Self::new_url(client, proxy_url)
@@ -324,13 +326,16 @@ fn proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Url> {
     ENV_VARS
         .iter()
         .find_map(|name| var(name).filter(|value| !value.is_empty()))
-        .and_then(|value| {
-            if value.contains("://") {
-                value.parse().ok()
-            } else {
-                format!("http://{value}").parse().ok()
-            }
-        })
+        .as_deref()
+        .and_then(parse_proxy_url)
+}
+
+fn parse_proxy_url(value: &str) -> Option<Url> {
+    if value.contains("://") {
+        value.parse().ok()
+    } else {
+        format!("http://{value}").parse().ok()
+    }
 }
 
 pub fn read_no_proxy_from_env() -> Option<String> {
@@ -506,6 +511,23 @@ mod tests {
         };
         assert_eq!(status(), StatusCode::OK);
         assert_eq!(status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn explicit_proxy_addresses_default_to_http() {
+        let transport = Arc::new(BlockedHttpClient);
+        for (address, expected) in [
+            ("proxy.test:3128", "http://proxy.test:3128/"),
+            ("127.0.0.1:3128", "http://127.0.0.1:3128/"),
+            ("[::1]:3128", "http://[::1]:3128/"),
+            ("socks5://proxy.test:1080", "socks5://proxy.test:1080"),
+        ] {
+            let client = HttpClientWithProxy::new(transport.clone(), Some(address.into()));
+            assert_eq!(client.proxy().map(Url::as_str), Some(expected), "{address}");
+            let client =
+                HttpClientWithUrl::new(transport.clone(), "https://api.test", Some(address.into()));
+            assert_eq!(client.proxy().map(Url::as_str), Some(expected), "{address}");
+        }
     }
 
     #[test]
