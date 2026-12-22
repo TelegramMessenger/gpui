@@ -87,15 +87,33 @@ x11rb::atom_manager! {
     }
 }
 
-fn query_render_extent(
-    xcb: &Rc<XCBConnection>,
-    x_window: xproto::Window,
+fn render_extent(
+    geometry: Result<Cookie<'_, Rc<XCBConnection>, xproto::GetGeometryReply>, ConnectionError>,
 ) -> anyhow::Result<Size<DevicePixels>> {
-    let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
+    let reply = get_reply(|| "X11 GetGeometry failed.", geometry)?;
     Ok(Size {
         width: DevicePixels(reply.width as i32),
         height: DevicePixels(reply.height as i32),
     })
+}
+
+fn configure_bounds(
+    event: Bounds<i32>,
+    translation: Option<anyhow::Result<TranslateCoordinatesReply>>,
+    previous_origin: Point<Pixels>,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    let logical = |value: i32| px(value as f32 / scale_factor);
+    let origin = match translation {
+        // Synthetic ConfigureNotify events carry root coordinates (ICCCM §4.1.5).
+        None => event.origin.map(logical),
+        Some(Ok(reply)) => Point::new(logical(reply.dst_x.into()), logical(reply.dst_y.into())),
+        Some(Err(error)) => {
+            log::debug!("X11 TranslateCoordinates failed on ConfigureNotify: {error}");
+            previous_origin
+        }
+    };
+    Bounds::new(origin, event.size.map(logical))
 }
 
 // WM_NORMAL_HINTS are in device pixels, while `window_min_size` is logical.
@@ -822,7 +840,7 @@ impl X11WindowState {
                 let config = WgpuSurfaceConfig {
                     // Note: this has to be done after the GPU init, or otherwise
                     // the sizes are immediately invalidated.
-                    size: query_render_extent(xcb, x_window)?,
+                    size: render_extent(xcb.get_geometry(x_window))?,
                     // We set it to transparent by default, even if we have client-side
                     // decorations, since those seem to work on X11 even without `true` here.
                     // If the window appearance changes, then the renderer will get updated
@@ -1325,40 +1343,23 @@ impl X11WindowStatePtr {
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
         let (did_move, is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
+            // Real events are parent-relative. Queue both requests before waiting for either reply.
+            let translation = (!is_synthetic).then(|| {
+                self.xcb
+                    .translate_coordinates(self.x_window, state.x_root_window, 0, 0)
+            });
+            let geometry = self.xcb.get_geometry(self.x_window);
+            let bounds = configure_bounds(
+                bounds,
+                translation.map(|cookie| get_reply(|| "X11 TranslateCoordinates failed.", cookie)),
+                state.bounds.origin,
+                state.scale_factor,
+            );
+            let is_resize = bounds.size != state.bounds.size;
+            let did_move = bounds.origin != state.bounds.origin;
+            state.bounds = bounds;
 
-            let is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
-            let previous_origin = state.bounds.origin;
-
-            if is_synthetic {
-                // Per ICCCM §4.1.5, synthetic ConfigureNotify events carry root-relative
-                // coordinates directly.
-                state.bounds.origin = bounds.origin;
-            } else {
-                // Real server ConfigureNotify coordinates are parent-relative (frame-relative
-                // under a reparenting WM), so translate `(0, 0)` to root coordinates.
-                match get_reply(
-                    || "X11 TranslateCoordinates failed.",
-                    self.xcb
-                        .translate_coordinates(self.x_window, state.x_root_window, 0, 0),
-                ) {
-                    Ok(reply) => {
-                        state.bounds.origin = Point::new(
-                            px(reply.dst_x as f32 / state.scale_factor),
-                            px(reply.dst_y as f32 / state.scale_factor),
-                        );
-                    }
-                    Err(error) => {
-                        log::debug!("X11 TranslateCoordinates failed on ConfigureNotify: {error}");
-                    }
-                }
-            }
-            state.bounds.size = bounds.size;
-
-            let did_move = state.bounds.origin != previous_origin;
-
-            let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
+            let gpu_size = render_extent(geometry)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
@@ -2288,6 +2289,26 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::size;
+
+    #[test]
+    fn configure_notify_uses_root_coordinates_and_event_size() {
+        let event = Bounds::new(Point::new(6, 9), size(600, 450));
+        let previous = Point::new(px(10.), px(20.));
+        let translated = TranslateCoordinatesReply {
+            dst_x: -30,
+            dst_y: 60,
+            ..Default::default()
+        };
+        let bounds = |translation| configure_bounds(event, translation, previous, 1.5);
+        let expected = |origin| Bounds::new(origin, size(px(400.), px(300.)));
+
+        assert_eq!(bounds(None), expected(Point::new(px(4.), px(6.))));
+        assert_eq!(
+            bounds(Some(Ok(translated))),
+            expected(Point::new(px(-20.), px(40.)))
+        );
+        assert_eq!(bounds(Some(Err(anyhow!("BadWindow")))), expected(previous));
+    }
 
     #[test]
     fn min_size_hint_is_in_device_pixels() {
