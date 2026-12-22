@@ -5656,11 +5656,13 @@ impl Window {
             round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
+        // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
+        let integer_origin = quantized_origin.map(f32::floor);
+        let fraction = quantized_origin - integer_origin;
         let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
+            (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let params = RenderGlyphParams {
             font_id: state.font_id,
             glyph_id,
@@ -5674,7 +5676,7 @@ impl Window {
 
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
-            integer_origin,
+            integer_origin.map(ScaledPixels),
             state.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
@@ -10110,6 +10112,41 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[gpui::test]
+    fn negative_glyph_origins_reuse_the_matching_subpixel_variant(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::Arc;
+
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(CountingTextSystem::new(1)),
+        );
+        test_paint_at_scales(&mut cx, |window| {
+            let scale = window.scale_factor();
+            for x in [-0.25, 0.75, 0.] {
+                window
+                    .paint_glyph(
+                        point(px(x / scale), px(12.)),
+                        FontId(1),
+                        GlyphId(42),
+                        px(14.),
+                        crate::black(),
+                    )
+                    .unwrap();
+            }
+            let sprites = &window.flatten_painted_scene().monochrome_sprites;
+            assert_eq!(sprites.len(), 3);
+            assert_eq!(sprites[0].tile, sprites[1].tile);
+            assert_ne!(sprites[0].tile, sprites[2].tile);
+            assert_eq!(
+                sprites[1].bounds.left() - sprites[0].bounds.left(),
+                ScaledPixels(1.)
+            );
+        });
+        cx.quit();
     }
 
     #[test]
