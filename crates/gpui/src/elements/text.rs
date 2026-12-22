@@ -756,6 +756,29 @@ impl TextMeasure {
                 runs,
             );
             (text, Cow::Owned(runs))
+        } else if truncate_width.is_some()
+            && let Some(max_lines) = text_style.line_clamp
+            && let Some(wrap_width) = wrap_width
+            && let Some(lines) = window
+                .text_system()
+                .shape_text(
+                    text.clone(),
+                    font_size,
+                    &runs,
+                    Some(wrap_width),
+                    Some(match truncate_from {
+                        TruncateFrom::Start | TruncateFrom::End => max_lines,
+                        // Middle truncation leaves a single row.
+                        TruncateFrom::Middle => 1,
+                    }),
+                )
+                .log_err()
+            && lines.len() == text.split('\n').count()
+            && lines.iter().all(|line| line.content_width() <= wrap_width)
+        {
+            // The truncation below sums per-character advances, which can cut
+            // text that fits once shaped.
+            (text.clone(), Cow::Borrowed(runs.as_slice()))
         } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -1569,11 +1592,15 @@ mod tests {
         assert_eq!(lines[1].decoration_runs[1].color, blue);
     }
 
-    /// Gives the "Override" family its own font and records the runs sent to shaping.
+    /// Gives the "Override" family its own font, records the runs sent to shaping and
+    /// moves each glyph closer to the one before it by `kerning`.
     #[derive(Default)]
-    struct FontRunRecorder(parking_lot::Mutex<Vec<(usize, FontId)>>);
+    struct TestTextSystem {
+        shaped_runs: parking_lot::Mutex<Vec<(usize, FontId)>>,
+        kerning: Pixels,
+    }
 
-    impl PlatformTextSystem for FontRunRecorder {
+    impl PlatformTextSystem for TestTextSystem {
         fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
             Ok(())
         }
@@ -1622,10 +1649,22 @@ mod tests {
         }
 
         fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-            self.0
+            self.shaped_runs
                 .lock()
                 .extend(runs.iter().map(|run| (run.len, run.font_id)));
-            NoopTextSystem.layout_line(text, font_size, runs)
+            let mut layout = NoopTextSystem.layout_line(text, font_size, runs);
+            for run in &mut layout.runs {
+                layout.width -= self.kerning * run.glyphs.len().saturating_sub(1);
+                run.glyphs = mem::take(&mut run.glyphs)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, mut glyph)| {
+                        glyph.position.x -= self.kerning * ix;
+                        glyph
+                    })
+                    .collect();
+            }
+            layout
         }
 
         fn recommended_rendering_mode(
@@ -1639,13 +1678,16 @@ mod tests {
 
     #[crate::test]
     fn font_family_overrides_apply_to_parts_of_runs(cx: &mut TestAppContext) {
-        let recorder = Arc::new(FontRunRecorder::default());
-        let mut cx =
-            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, recorder.clone());
+        let text_system = Arc::new(TestTextSystem::default());
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
         let window = cx.add_empty_window();
         let mut shaped_runs = |text: StyledText| {
             window.draw(point(px(0.), px(0.)), size(px(800.), px(100.)), |_, _| text);
-            mem::take(&mut *recorder.0.lock())
+            mem::take(&mut *text_system.shaped_runs.lock())
         };
         let family = SharedString::from("Override");
         let (base, overridden) = (FontId(1), FontId(2));
@@ -1672,6 +1714,43 @@ mod tests {
             [(4, base), (2, overridden), (3, overridden), (4, base)]
         );
 
+        cx.quit();
+    }
+
+    #[crate::test]
+    fn text_layout_keeps_clamped_text_that_fits_once_shaped(cx: &mut TestAppContext) {
+        // At 20px a character measured alone is 12px wide, and each one that follows
+        // another in shaped text adds 10px.
+        let text_system = Arc::new(TestTextSystem {
+            kerning: px(2.),
+            ..Default::default()
+        });
+        let mut cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, text_system);
+        let window = cx.add_empty_window();
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let middle = TextOverflow::TruncateMiddle("…".into());
+        for (overflow, source, width, expected) in [
+            (end.clone(), "abcd efgh", 52., "abcd efgh"),
+            (end.clone(), "abcde\nfghij", 52., "abcde\nfghij"),
+            (start, "abcd efgh", 52., "abcd efgh"),
+            (middle.clone(), "abcd", 44., "abcd"),
+            (end, "abcd efgh ijkl", 52., "abcd ef…"),
+            (middle, "abcd efgh", 52., "ab…h"),
+        ] {
+            let text = StyledText::new(source);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .line_clamp(2)
+                    .text_overflow(overflow)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), expected, "{source:?} in {width}px");
+        }
         cx.quit();
     }
 
