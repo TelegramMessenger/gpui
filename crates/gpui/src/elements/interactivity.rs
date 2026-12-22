@@ -2792,6 +2792,7 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
+                            window.track_preheld_drag_buttons(mouse_down.button);
                             cx.start_local_drag(AnyDrag {
                                 view: drag,
                                 value: listener.value,

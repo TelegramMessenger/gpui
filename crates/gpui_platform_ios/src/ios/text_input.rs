@@ -152,6 +152,7 @@ define_class!(
                 // without changing GPUI focus. A repaint must not reclaim it.
                 self.ivars().keyboard_desired.set(false);
                 self.ivars().keyboard_eligible.set(false);
+                self.invalidate_session();
             }
             resigned
         }
@@ -173,6 +174,9 @@ define_class!(
                 let previous = self.ivars().reconciling_responder.replace(true);
                 self.resignFirstResponder();
                 self.ivars().reconciling_responder.set(previous);
+                if !self.ivars().keyboard_desired.get() {
+                    self.invalidate_session();
+                }
             }
             if self.ivars().configuration_changed.replace(false) && self.isFirstResponder() {
                 self.reloadInputViews();
@@ -1060,6 +1064,7 @@ pub(super) mod tests {
     )]
     pub(crate) fn native_protocol_smoke_test(main_thread: MainThreadMarker) {
         stale_native_objects_test(main_thread);
+        focus_swaps_reject_previous_session_positions(main_thread);
         let view = TextInputView::new(CGRect::ZERO, main_thread);
         let position = view.new_position(3);
         assert_eq!(view.validated_offset(&position), Some(3));
@@ -1225,6 +1230,48 @@ pub(super) mod tests {
         // Resigning an already inactive view must not cancel a queued request.
         view.resignFirstResponder();
         assert!(view.ivars().keyboard_desired.get());
+
+        view.set_keyboard_visible(true);
+        view.ivars().keyboard_eligible.set(true);
+        assert!(view.becomeFirstResponder());
+        let session_range = view.new_range(1..3);
+        let session_position = view.new_position(2);
+        view.state_changed(TextInputStateChange::SelectionChanged);
+        view.setSelectedTextRange(Some(&session_range));
+        assert_eq!(view.validated_range(&session_range), Some(1..3));
+        assert_eq!(view.validated_offset(&session_position), Some(2));
+        assert!(view.resignFirstResponder());
+        assert_eq!(
+            view.validated_range(&session_range),
+            None,
+            "resigning the responder must reject positions from that responder session"
+        );
+        assert_eq!(view.validated_offset(&session_position), None);
+        view.setSelectedTextRange(Some(&session_range));
+        view.replaceRange_withText(&session_range, &NSString::from_str("x"));
+
+        view.set_keyboard_visible(true);
+        view.ivars().keyboard_eligible.set(true);
+        assert!(view.becomeFirstResponder());
+        let hidden_range = view.new_range(1..3);
+        assert_eq!(view.validated_range(&hidden_range), Some(1..3));
+        view.set_keyboard_visible(false);
+        view.reconcile_text_input(sel!(reconcileTextInput));
+        assert!(!view.isFirstResponder());
+        assert_eq!(view.validated_range(&hidden_range), None);
+
+        view.set_keyboard_visible(true);
+        view.ivars().keyboard_eligible.set(true);
+        assert!(view.becomeFirstResponder());
+        let temporary_range = view.new_range(1..3);
+        view.reconcile_text_input(sel!(reconcileTextInput));
+        assert!(!view.isFirstResponder());
+        assert!(view.ivars().keyboard_desired.get());
+        assert_eq!(
+            view.validated_range(&temporary_range),
+            Some(1..3),
+            "a temporary reconciliation must keep positions from the current responder session"
+        );
         window.setHidden(true);
     }
 
@@ -1316,6 +1363,48 @@ pub(super) mod tests {
                 )
                 .is_none()
         );
+    }
+
+    fn focus_swaps_reject_previous_session_positions(main_thread: MainThreadMarker) {
+        let view = TextInputView::new(CGRect::ZERO, main_thread);
+        let mut fields = slotmap::SlotMap::<gpui::FocusId, ()>::with_key();
+        let first = fields.insert(());
+        let second = fields.insert(());
+        view.set_input_field(Some(first));
+        let mut previous_range = view.new_range(1..3);
+        let mut previous_marked = view.new_range(0..2);
+        let replacement = NSString::from_str("x");
+
+        for swap in 0..100 {
+            let field = if swap % 2 == 0 { second } else { first };
+            view.set_input_field(Some(field));
+            assert_eq!(
+                view.validated_range(&previous_range),
+                None,
+                "focus swap {swap} must reject a range from the previous responder session"
+            );
+            assert_eq!(view.validated_range(&previous_marked), None);
+            assert_eq!(view.validated_offset(&previous_range.start()), None);
+            assert!(view.textInRange(&previous_range).is_none());
+            assert!(view.textInRange(&previous_marked).is_none());
+            view.replaceRange_withText(&previous_range, &replacement);
+            view.setSelectedTextRange(Some(&previous_range));
+            assert_eq!(view.firstRectForRange(&previous_marked), CGRect::ZERO);
+            assert!(view.selectionRectsForRange(&previous_range).is_empty());
+
+            let fresh = view.new_range(1..3);
+            assert_eq!(view.validated_range(&fresh), Some(1..3));
+            view.setSelectedTextRange(Some(&fresh));
+            previous_range = fresh;
+            previous_marked = view.new_range(0..2);
+        }
+
+        view.state_changed(TextInputStateChange::FocusLost);
+        assert_eq!(view.validated_range(&previous_range), None);
+        view.state_changed(TextInputStateChange::FocusGained);
+        view.set_input_field(Some(first));
+        assert_eq!(view.validated_range(&previous_range), None);
+        assert_eq!(view.validated_range(&view.new_range(1..3)), Some(1..3));
     }
 
     #[allow(

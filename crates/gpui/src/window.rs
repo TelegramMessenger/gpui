@@ -1362,9 +1362,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
-    /// Buttons pressed while a drag was already active. Releasing one of them
-    /// leaves the drag running.
-    buttons_pressed_during_drag: SmallVec<[MouseButton; 2]>,
+    /// Дополнительные кнопки, удерживаемые во время перетаскивания.
+    secondary_drag_buttons: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2539,7 +2538,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
-            buttons_pressed_during_drag: SmallVec::new(),
+            secondary_drag_buttons: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -3868,8 +3867,18 @@ impl Window {
         self.captured_hitbox
     }
 
+    pub(crate) fn track_preheld_drag_buttons(&mut self, drag_button: MouseButton) {
+        self.secondary_drag_buttons.clear();
+        self.secondary_drag_buttons.extend(
+            self.pressed_buttons
+                .iter()
+                .copied()
+                .filter(|&button| button != drag_button),
+        );
+    }
+
     pub(crate) fn releases_drag(&self, button: MouseButton) -> bool {
-        !self.buttons_pressed_during_drag.contains(&button)
+        !self.secondary_drag_buttons.contains(&button)
     }
 
     /// Captures the current long press for the given entity.
@@ -6762,6 +6771,7 @@ impl Window {
             && !self.pressed_buttons.remove(&mouse_up.button)
         {
             self.pressed_buttons.clear();
+            self.secondary_drag_buttons.clear();
         }
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
@@ -6965,10 +6975,10 @@ impl Window {
         }
 
         if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
-            self.buttons_pressed_during_drag
+            self.secondary_drag_buttons
                 .retain(|button| *button != mouse_down.button);
             if cx.has_active_drag() {
-                self.buttons_pressed_during_drag.push(mouse_down.button);
+                self.secondary_drag_buttons.push(mouse_down.button);
             }
         }
 
@@ -6987,7 +6997,7 @@ impl Window {
             if self.releases_drag(mouse_up.button) {
                 cx.finish_mouse_drag(self);
             }
-            self.buttons_pressed_during_drag
+            self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             self.refresh();
@@ -7566,6 +7576,13 @@ impl Window {
             if !cx.is_propagating() {
                 continue 'replay;
             }
+            cx.dispatch_keystroke_observers(
+                &replay.keystroke,
+                InputPreference::KeyBindings,
+                None,
+                self.context_stack(),
+                self,
+            );
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
                 && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {
@@ -11051,6 +11068,15 @@ mod tests {
     }
 
     fn start_drag(cx: &mut TestAppContext, path: PathBuf, platform_result: bool) -> Drag {
+        start_drag_with_preheld_buttons(cx, path, platform_result, &[])
+    }
+
+    fn start_drag_with_preheld_buttons(
+        cx: &mut TestAppContext,
+        path: PathBuf,
+        platform_result: bool,
+        preheld_buttons: &[MouseButton],
+    ) -> Drag {
         let observed_drag_moves = Rc::new(RefCell::new(Vec::new()));
         let observed_drops = Rc::new(RefCell::new(Vec::new()));
         let window: AnyWindowHandle = cx
@@ -11070,17 +11096,19 @@ mod tests {
 
         let update_result = cx.update_window(window, |_, window, cx| {
             window.draw(cx).clear(cx);
-            window.dispatch_event(
-                MouseDownEvent {
-                    position: point(px(10.), px(10.)),
-                    button: MouseButton::Left,
-                    modifiers: Default::default(),
-                    click_count: 1,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
+            for button in preheld_buttons.iter().copied().chain([MouseButton::Left]) {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position: point(px(10.), px(10.)),
+                        button,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
             window.dispatch_event(
                 MouseMoveEvent {
                     position: point(px(20.), px(20.)),
@@ -11446,6 +11474,89 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn drag_survives_release_of_a_button_held_before_it_started(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-preheld-button");
+        let drag = start_drag_with_preheld_buttons(cx, path.clone(), false, &[MouseButton::Right]);
+        let release = |button| {
+            MouseUpEvent {
+                position: point(px(20.), px(20.)),
+                button,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input()
+        };
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(release(MouseButton::Right), cx);
+            assert!(drag.observed_drops.borrow().is_empty());
+            assert!(cx.has_active_drag());
+
+            window.dispatch_event(release(MouseButton::Left), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn release_reported_as_an_unpressed_button_completes_the_drag(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-renamed-release");
+        let drag = start_drag(cx, path.clone(), false);
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(20.), px(20.)),
+                    button: MouseButton::Right,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn left_release_with_control_completes_drag_while_right_is_held(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-control-and-held-right-button");
+        let drag = start_drag_with_preheld_buttons(cx, path.clone(), false, &[MouseButton::Right]);
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::ModifiersChanged(crate::ModifiersChangedEvent {
+                    modifiers: crate::Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    capslock: Default::default(),
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: point(px(20.), px(20.)),
+                    button: MouseButton::Left,
+                    modifiers: crate::Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert_eq!(drag.observed_drops.borrow().as_slice(), [path]);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
     }
 
     #[gpui::test]

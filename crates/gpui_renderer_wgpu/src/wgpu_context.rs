@@ -202,6 +202,18 @@ impl WgpuContext {
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        let device_id_filter = Self::device_id_filter();
+        #[cfg(target_os = "linux")]
+        if device_id_filter.is_none() {
+            let vulkan = Self::instance_with_backends(None, wgpu::Backends::VULKAN);
+            if let Ok(context) = Self::create_headless_on(vulkan, None, headless_vulkan_precedes_gl)
+            {
+                return Ok(context);
+            }
+            // Retry with the usual adapter order if Vulkan has no preferred device
+            // or if every preferred device failed to initialize.
+        }
+
         #[cfg(target_os = "macos")]
         let instance = Self::instance_with_backends(
             None,
@@ -209,7 +221,15 @@ impl WgpuContext {
         );
         #[cfg(not(target_os = "macos"))]
         let instance = Self::instance(None);
-        let device_id_filter = Self::device_id_filter();
+        Self::create_headless_on(instance, device_id_filter, |_| true)
+    }
+
+    #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
+    fn create_headless_on(
+        instance: wgpu::Instance,
+        device_id_filter: Option<u32>,
+        accept_adapter: impl Fn(&wgpu::AdapterInfo) -> bool,
+    ) -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =
             gpui::block_on(async {
                 let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
@@ -217,6 +237,9 @@ impl WgpuContext {
 
                 for adapter in adapters {
                     let adapter_info = adapter.get_info();
+                    if !accept_adapter(&adapter_info) {
+                        continue;
+                    }
                     let Some(target_format) = Self::headless_target_format(&adapter) else {
                         log::warn!(
                             "Adapter {:?} has no supported headless render target format",
@@ -893,6 +916,17 @@ fn vulkan_choice_is_final(
     outranks_gl && is_compositor_gpu
 }
 
+#[cfg(all(target_os = "linux", any(test, feature = "headless-renderer")))]
+fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
+    // wgpu's GLES backend reports IntegratedGpu, Other or Cpu. An integrated Vulkan
+    // adapter wins the backend tiebreaker, but a Vulkan adapter of type Other can
+    // lose to an integrated GLES adapter.
+    matches!(
+        info.device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -987,6 +1021,27 @@ mod tests {
         // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
         let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
         assert!(!vulkan_choice_is_final(&virtual_gpu, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_vulkan_only_skips_gles_when_it_cannot_outrank_vulkan() {
+        use super::headless_vulkan_precedes_gl;
+        use wgpu::DeviceType;
+
+        for (device_type, preferred) in [
+            (DeviceType::DiscreteGpu, true),
+            (DeviceType::IntegratedGpu, true),
+            (DeviceType::Other, false),
+            (DeviceType::VirtualGpu, false),
+            (DeviceType::Cpu, false),
+        ] {
+            assert_eq!(
+                headless_vulkan_precedes_gl(&adapter_info(device_type, 0, 0)),
+                preferred,
+                "Vulkan {device_type:?} priority over GLES"
+            );
+        }
     }
 
     #[test]

@@ -75,7 +75,20 @@ struct GlobalParams {
     pad: u32,
 }
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH32_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH16_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
+
+fn scene_depth_format(scene: &Scene, depth_scale: f32) -> wgpu::TextureFormat {
+    // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
+    // quantize together. Keep adjacent ordering depths at least two steps apart.
+    // Custom passes are compiled before their scene is complete and use depth32.
+    if scene.customs.is_empty() && depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP {
+        DEPTH16_FORMAT
+    } else {
+        DEPTH32_FORMAT
+    }
+}
 
 struct DepthTexture {
     texture: wgpu::Texture,
@@ -141,6 +154,8 @@ struct WgpuPipelines {
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     premultiplied_alpha: bool,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    depth_format: wgpu::TextureFormat,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -911,6 +926,7 @@ impl WgpuRendererCore {
         layouts: &WgpuBindGroupLayouts,
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
+        depth_format: wgpu::TextureFormat,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
     ) -> WgpuPipelines {
@@ -1011,7 +1027,7 @@ impl WgpuRendererCore {
                     conservative: false,
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: depth_format,
                     depth_write_enabled: Some(depth_write_enabled),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
@@ -1220,7 +1236,7 @@ impl WgpuRendererCore {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: depth_format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Always),
                     stencil: wgpu::StencilState::default(),
@@ -1247,6 +1263,8 @@ impl WgpuRendererCore {
             poly_sprites,
             surfaces,
             premultiplied_alpha,
+            alpha_mode,
+            depth_format,
         }
     }
 }
@@ -1470,6 +1488,7 @@ impl WgpuRendererCore {
             &bind_group_layouts,
             target_format,
             alpha_mode,
+            DEPTH16_FORMAT,
             dual_source_blending,
             uses_texture_instance_data,
         );
@@ -1598,15 +1617,38 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.rebuild_pipelines_with_depth(
+            surface_format,
+            alpha_mode,
+            self.resources.pipelines.depth_format,
+        );
+    }
+
+    fn rebuild_pipelines_with_depth(
+        &mut self,
+        surface_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        depth_format: wgpu::TextureFormat,
+    ) {
         self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
             surface_format,
             alpha_mode,
+            depth_format,
             self.dual_source_blending,
             self.uses_texture_instance_data,
         );
+    }
+
+    fn use_depth_format(&mut self, depth_format: wgpu::TextureFormat) {
+        if self.resources.pipelines.depth_format == depth_format {
+            return;
+        }
+        let surface_format = self.target_format;
+        let alpha_mode = self.resources.pipelines.alpha_mode;
+        self.rebuild_pipelines_with_depth(surface_format, alpha_mode, depth_format);
     }
 
     fn resources_mut(&mut self) -> &mut WgpuResources {
@@ -1711,6 +1753,9 @@ impl WgpuRendererCore {
         damage: Option<gpui::Bounds<DevicePixels>>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        let depth_format = scene_depth_format(scene, depth_scale);
+        self.use_depth_format(depth_format);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances(scene, &mut instance_offset)
@@ -1726,7 +1771,6 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -1742,7 +1786,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&globals),
         );
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
+        self.ensure_depth_texture(size, depth_format);
         let depth_view = &self
             .depth_texture
             .as_ref()
@@ -2044,12 +2088,13 @@ impl WgpuRendererCore {
             .submit(std::iter::once(encoder.finish())))
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, format: wgpu::TextureFormat) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
+            && depth_texture.texture.format() == format
         {
             return;
         }
@@ -2072,7 +2117,7 @@ impl WgpuRendererCore {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
+                format,
                 usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -3479,9 +3524,9 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, ContentMask, Corners, Edges, Hsla, MonochromeSprite, PathCurve,
-        PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        BorderStyle, ColorSpace, ContentMask, Corners, CustomPass, Edges, Hsla, MonochromeSprite,
+        PathCurve, PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size,
+        SubpixelSprite, Underline, linear_color_stop, linear_gradient,
     };
     #[cfg(not(target_family = "wasm"))]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
@@ -3677,8 +3722,15 @@ mod tests {
 
         let mut tiles = Vec::new();
         for image in 0..40 {
-            tiles.push((image, insert(&renderer, image, large)?));
+            let size = if image == 1 {
+                device_size(513, 7)
+            } else {
+                large
+            };
+            tiles.push((image, insert(&renderer, image, size)?));
         }
+        assert_ne!(tiles[0].1.texture_id, tiles[1].1.texture_id);
+        assert_eq!(tiles[0].1.texture_id, tiles[2].1.texture_id);
         check(&mut renderer, &tiles)?;
 
         // Evict every third tile, then upload mixed sizes into the holes while their
@@ -4829,6 +4881,85 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn depth_texture_uses_unorm16_only_when_quad_depths_stay_separate() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(64, 48);
+
+        let mut small_scene = Scene::default();
+        small_scene.insert_primitive(composite_quad(0.0, 0.0, 16.0, 16.0));
+        small_scene.finish();
+        renderer.render_scene(&small_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+
+        let mut boundary_scene = Scene::default();
+        for index in 0..32_766u32 {
+            let mut quad = composite_quad(0.0, 0.0, 16.0, 16.0);
+            quad.order = index;
+            boundary_scene.insert_primitive(quad);
+        }
+        let mut front = composite_quad(0.0, 0.0, 16.0, 16.0);
+        front.order = 32_766;
+        front.background = gpui::rgb(0x00ff00).into();
+        front.border_color = gpui::rgb(0x00ff00).into();
+        boundary_scene.insert_primitive(front);
+        boundary_scene.finish();
+        let boundary_image = renderer.render_scene_to_image(&boundary_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        assert_eq!(boundary_image.pixels()[0], [0, 255, 0, 255]);
+
+        let mut large_scene = Scene::default();
+        for index in 0..32_768u32 {
+            let mut quad = composite_quad(0.0, 0.0, 16.0, 16.0);
+            quad.order = index;
+            large_scene.insert_primitive(quad);
+        }
+        large_scene.finish();
+        renderer.render_scene(&large_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+
+        let quad = composite_quad(0.0, 0.0, 16.0, 16.0);
+        let mut custom_scene = Scene::default();
+        let uniforms = [0.0; 4];
+        renderer.paint_custom(
+            &mut custom_scene,
+            CustomPass {
+                bounds: quad.bounds,
+                content_mask: quad.content_mask,
+                source: r#"
+struct Uniforms {
+    values: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> uniforms: Uniforms;
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(positions[index], 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(uniforms.values.x, 0.0, 0.0, 1.0);
+}
+"#,
+                vertex: "vs_main",
+                fragment: "fs_main",
+                uniforms: &uniforms,
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        )?;
+        custom_scene.finish();
+        renderer.render_scene(&custom_scene, viewport)?;
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        Ok(())
+    }
+
     #[test]
     fn wgpu_instance_texture_dimensions_cover_startup_growth_and_non_power_of_two_limits() {
         assert_eq!(
@@ -4879,7 +5010,7 @@ mod tests {
 
         renderer.render_scene(&scene, device_size(64, 48))?;
         renderer.retire_group_targets()?;
-        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
         assert_eq!(renderer.cached_group_target_count(), 1);
         assert!(renderer.path_scratch_capacity_bytes() > 0);
 
@@ -4890,7 +5021,7 @@ mod tests {
 
         let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
         assert_eq!(recovered.size(), device_size(64, 48));
-        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 4);
+        assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
         Ok(())
     }
 }

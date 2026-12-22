@@ -693,7 +693,9 @@ impl WgpuAtlasTextures {
             }
             self.strip_bytes.extend_from_slice(bytes);
         } else {
-            self.flush_image_strip();
+            if self.image_strip.is_some_and(|(target, _)| target == id) {
+                self.flush_image_strip();
+            }
             self.write_texture(id, bounds, bytes);
         }
         self.tiles_changed = true;
@@ -963,6 +965,18 @@ mod tests {
 
     #[test]
     fn adjacent_images_share_one_upload_until_their_page_is_released() -> anyhow::Result<()> {
+        check_adjacent_image_uploads(None)
+    }
+
+    #[test]
+    fn interleaved_mask_keeps_adjacent_images_pending_until_page_release() -> anyhow::Result<()> {
+        check_adjacent_image_uploads(Some(gpui::RenderSvgParams {
+            path: "mask".into(),
+            size: gpui::size(DevicePixels(16), DevicePixels(16)),
+        }))
+    }
+
+    fn check_adjacent_image_uploads(mask: Option<gpui::RenderSvgParams>) -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
         let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
         let size = Size {
@@ -984,6 +998,15 @@ mod tests {
         };
 
         let first = insert(1)?;
+        let mut mask_bytes = 0;
+        if let Some(mask) = &mask {
+            mask_bytes = (mask.size.width.0 * mask.size.height.0) as usize;
+            atlas
+                .get_or_insert_with(AtlasKey::Svg(mask.clone()), &mut || {
+                    Ok(Some((mask.size, Cow::Owned(vec![0x80; mask_bytes]))))
+                })?
+                .context("missing mask")?;
+        }
         let second = insert(2)?;
         {
             let textures = &atlas.state.borrow().backend;
@@ -1002,12 +1025,48 @@ mod tests {
 
         atlas.remove(&key(1));
         atlas.remove(&key(2));
-        assert_eq!(atlas.memory_stats().pending_upload_bytes, 0);
+        assert_eq!(atlas.memory_stats().pending_upload_bytes, mask_bytes);
         let replacement = insert(3)?;
         assert_eq!(replacement.texture_id, first.texture_id);
-        assert_eq!(atlas.state.borrow().backend.strip_bytes.len(), 64 * 64 * 4);
+        assert_eq!(
+            atlas.state.borrow().backend.strip_bytes,
+            vec![3; 64 * 64 * 4]
+        );
         atlas.before_frame();
         assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert_eq!(atlas.memory_stats().pending_upload_bytes, 0);
+        atlas.remove(&key(3));
+        if let Some(mask) = mask {
+            atlas.remove(&AtlasKey::Svg(mask));
+        }
+        assert_eq!(atlas.memory_stats().total_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_upload_to_same_image_page_flushes_pending_strip() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let insert = |side: i32| {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(side as usize),
+                frame_index: 0,
+            });
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            let pixels = vec![0x7f; (side * side * 4) as usize];
+            atlas
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")
+        };
+        let first = insert(64)?;
+        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        let large = insert(256)?;
+        assert_eq!(first.texture_id, large.texture_id);
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert_eq!(
+            atlas.memory_stats().pending_upload_bytes,
+            (64 * 64 + 256 * 256) * 4
+        );
         Ok(())
     }
 

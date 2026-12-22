@@ -143,7 +143,10 @@ async fn check_held_key(
     events: &mut mpsc::UnboundedReceiver<Event>,
     cx: &mut AsyncApp,
 ) {
-    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+    use x11rb::protocol::xproto::{
+        ConnectionExt as _, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        KeyPressEvent,
+    };
 
     let id = x11_window(handle, cx);
     let xdotool = async |args: &[&str]| {
@@ -172,6 +175,36 @@ async fn check_held_key(
     }
     assert_eq!(event, Some(Event::Down("f8".into(), false)));
     assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+
+    // Queue both releases before yielding to the event loop. On Xvfb's US
+    // keymap, 38 is A and 56 is B.
+    let window = id.parse().unwrap();
+    for (response_type, detail) in [
+        (KEY_PRESS_EVENT, 38),
+        (KEY_PRESS_EVENT, 56),
+        (KEY_RELEASE_EVENT, 56),
+        (KEY_RELEASE_EVENT, 38),
+        (KEY_PRESS_EVENT, 56),
+        (KEY_RELEASE_EVENT, 56),
+    ] {
+        let key = KeyPressEvent {
+            response_type,
+            detail,
+            event: window,
+            ..Default::default()
+        };
+        connection
+            .send_event(false, window, EventMask::NO_EVENT, key)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    assert_eq!(events.next().await, Some(Event::Down("a".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("b".into())));
+    assert_eq!(events.next().await, Some(Event::Up("a".into())));
+    assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("b".into())));
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";

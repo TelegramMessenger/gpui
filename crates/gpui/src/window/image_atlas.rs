@@ -1220,6 +1220,33 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_animation_releases_its_weak_reference_with_the_last_tile() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let image = make_test_render_image(2, 8, 8);
+        let keys = [0, 1].map(|frame_index| {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            };
+            let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+            let key = super::ImageTileKey::Frame(params);
+            cache.record_tile(&image, key, params, &atlas, tile);
+            key
+        });
+
+        let records = super::FrameRecords::default();
+        cache.request_drop(&image, &atlas, &keys[..1], &records);
+        assert!(cache.resident_tiles.contains_key(&keys[0]));
+        assert!(!cache.resident_tiles.contains_key(&keys[1]));
+        assert_eq!(Arc::weak_count(&image), 1);
+
+        cache.request_drop(&image, &atlas, &[], &records);
+        assert!(cache.resident_tiles.is_empty());
+        assert_eq!(Arc::weak_count(&image), 0);
+    }
+
+    #[test]
     fn test_inactive_budget_accounts_for_retained_texture_bytes() {
         const TEXTURE_BYTES: usize = 4 * 1024 * 1024;
         let atlas = FixedTextureBytesAtlas::new(TEXTURE_BYTES);

@@ -14,11 +14,11 @@ pub(super) struct Cache {
     pipelines: HashMap<(Source, Source, Source), Pipeline>,
     sampler: Option<Sampler>,
     blur: [Option<BlurPipelines>; 2],
-    blur_targets: Vec<BlurTarget>,
+    pub(super) blur_targets: Vec<BlurTarget>,
     frame: u64,
 }
 
-struct BlurTarget {
+pub(super) struct BlurTarget {
     texture: Texture,
     used: u64,
     busy: bool,
@@ -43,7 +43,7 @@ struct Backdrop {
 
 const BLUR_REACH: f32 = 3.;
 const REDUCED_SIGMA: f32 = 4.;
-const BLUR_IDLE_FRAMES: u64 = 8;
+const BLUR_IDLE_FRAMES: u64 = 2;
 
 struct Draw {
     backdrop: Option<Backdrop>,
@@ -275,14 +275,15 @@ pub(super) struct Blurred {
 }
 
 impl MetalRenderer {
-    pub(super) fn begin_backdrops(&mut self) {
+    /// Drops the blur targets that recent frames left unused, also when no
+    /// backdrop follows them.
+    pub(super) fn begin_blur_frame(&mut self) {
         let cache = &mut self.custom;
         cache.frame += 1;
         let frame = cache.frame;
         cache
             .blur_targets
             .retain(|target| frame - target.used <= BLUR_IDLE_FRAMES);
-        self.end_backdrops();
     }
 
     pub(super) fn end_backdrops(&mut self) {
@@ -321,11 +322,13 @@ impl MetalRenderer {
             ((x + w + reach).min(width) - left) as f32,
             ((y + h + reach).min(height) - top) as f32,
         ];
-        let texture = self.encode_blur(command_buffer, target, area, backdrop.blur)?;
+        let texture = self.encode_blur(command_buffer, target, area, backdrop.blur, false)?;
         Ok(Some(Blurred { texture, area }))
     }
 
-    /// Blurs all of `source` before the next frame, in its command buffer.
+    /// Blurs all of `source`, a texture from [`Self::new_scene_texture`], before
+    /// the next frame, in its command buffer. Returns `source` itself if the
+    /// blur is too small to work on a reduced copy.
     pub fn blur(&mut self, source: &Texture, sigma: f32) -> Result<Texture> {
         objc2::rc::autoreleasepool(|_| {
             let command_buffer = self.offscreen_command_buffer()?;
@@ -334,7 +337,7 @@ impl MetalRenderer {
                 sigma,
                 linear: false,
             };
-            let texture = self.encode_blur(&command_buffer, source, area, blur)?;
+            let texture = self.encode_blur(&command_buffer, source, area, blur, true)?;
             self.custom.blur_targets.retain(|target| !target.busy);
             Ok(texture)
         })
@@ -384,6 +387,7 @@ impl MetalRenderer {
         source: &ProtocolObject<dyn MTLTexture>,
         area: [f32; 4],
         blur: BackdropBlur,
+        overwrites_source: bool,
     ) -> Result<Texture> {
         let BackdropBlur { sigma, linear } = blur;
         let format = if linear {
@@ -407,7 +411,12 @@ impl MetalRenderer {
         }
         let width = (area[2] / factor).ceil().max(1.) as usize;
         let height = (area[3] / factor).ceil().max(1.) as usize;
-        let first = self.blur_target(width, height, format)?;
+        let in_place = overwrites_source && factor == 1.;
+        let first = if in_place {
+            source.retain()
+        } else {
+            self.blur_target(width, height, format)?
+        };
         let second = if sigma > 0. {
             Some(self.blur_target(width, height, format)?)
         } else {
@@ -421,14 +430,16 @@ impl MetalRenderer {
         let across = [sigma * width as f32 / area[2], 0., 0., 0., 0., 1., 0., 0.];
         let down = [sigma * height as f32 / area[3], 0., 0., 0., 0., 0., 1., 0.];
         let gauss = &pipelines.gauss;
-        fill(
-            command_buffer,
-            &pipelines.reduce,
-            &sampler,
-            source,
-            &first,
-            &reduce,
-        )?;
+        if !in_place {
+            fill(
+                command_buffer,
+                &pipelines.reduce,
+                &sampler,
+                source,
+                &first,
+                &reduce,
+            )?;
+        }
         if let Some(second) = second {
             fill(command_buffer, gauss, &sampler, &first, &second, &across)?;
             fill(command_buffer, gauss, &sampler, &second, &first, &down)?;

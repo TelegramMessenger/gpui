@@ -4,8 +4,8 @@ mod context;
 pub use binding::*;
 pub use context::*;
 
-use crate::{Action, AsKeystroke, Keystroke, Unbind, is_no_action, is_unbind};
-use gpui_util::collections::TypeIdHashMap;
+use crate::{Action, AsKeystroke, KeybindingKeystroke, Keystroke, Unbind, is_no_action, is_unbind};
+use gpui_util::collections::{FxHashMap, TypeIdHashMap};
 use smallvec::SmallVec;
 
 /// An opaque identifier of which version of the keymap is currently active.
@@ -141,16 +141,20 @@ impl Keymap {
     }
 
     /// Returns bindings that dispatch this action in the given context, in registration order.
+    /// Leaves out a multi-keystroke binding if its first keystrokes run another binding.
     pub fn bindings_for_action_in_context<'a>(
         &'a self,
         action: &'a dyn Action,
         context: &'a [KeyContext],
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
-            self.bindings_for_input(binding.keystrokes(), context)
+            let keystrokes = binding.keystrokes();
+            self.bindings_for_input(keystrokes, context)
                 .0
                 .first()
                 .is_some_and(|winner| winner.action().partial_eq(action))
+                && (1..keystrokes.len())
+                    .all(|len| self.bindings_for_input(&keystrokes[..len], context).1)
         })
     }
 
@@ -217,7 +221,10 @@ impl Keymap {
         keymap_bindings: impl IntoIterator<Item = (usize, &'a KeyBinding)>,
     ) -> (SmallVec<[(BindingIndex, &'a KeyBinding); 1]>, bool) {
         let mut matched_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
-        let mut pending_bindings = SmallVec::<[(BindingIndex, &KeyBinding); 1]>::new();
+        let mut pending_bindings = FxHashMap::<
+            &[KeybindingKeystroke],
+            SmallVec<[(usize, BindingIndex, &KeyBinding); 1]>,
+        >::default();
 
         for (ix, binding) in keymap_bindings {
             let Some(pending) = binding.match_keystrokes(input) else {
@@ -230,16 +237,37 @@ impl Keymap {
             if !pending {
                 matched_bindings.push((depth, BindingIndex(ix), binding));
             } else {
-                pending_bindings.push((BindingIndex(ix), binding));
+                pending_bindings
+                    .entry(binding.keystrokes())
+                    .or_default()
+                    .push((depth, BindingIndex(ix), binding));
             }
         }
 
+        let bindings = Self::remove_disabled_bindings(matched_bindings);
+        let first_binding_index = bindings.first().map(|(ix, _)| *ix);
+
+        // Wait for more input only if it can complete a binding that dispatch would run. A binding
+        // for the current input takes precedence over longer bindings that were added before it.
+        let pending = pending_bindings.into_values().any(|same_keystrokes| {
+            Self::remove_disabled_bindings(same_keystrokes)
+                .iter()
+                .any(|(ix, _)| first_binding_index.is_none_or(|first_ix| *ix > first_ix))
+        });
+
+        (bindings, pending)
+    }
+
+    /// Sorts bindings that match the same input by precedence and removes those disabled by a
+    /// `null` or `Unbind` binding, along with the disabling bindings themselves.
+    fn remove_disabled_bindings(
+        mut matched_bindings: SmallVec<[(usize, BindingIndex, &KeyBinding); 1]>,
+    ) -> SmallVec<[(BindingIndex, &KeyBinding); 1]> {
         matched_bindings.sort_by(|(depth_a, ix_a, _), (depth_b, ix_b, _)| {
             depth_b.cmp(depth_a).then(ix_b.cmp(ix_a))
         });
 
         let mut bindings: SmallVec<[_; 1]> = SmallVec::new();
-        let mut first_binding_index = None;
         let mut unbound_bindings: Vec<&KeyBinding> = Vec::new();
         // A `NoAction` binding suppresses out-ranked bindings from sources with
         // equal or weaker precedence, while bindings from stronger sources (a
@@ -271,33 +299,11 @@ impl Keymap {
             }
 
             bindings.push((ix, binding));
-            first_binding_index.get_or_insert(ix);
         }
 
-        let mut pending: Vec<&KeyBinding> = Vec::new();
-        for (ix, binding) in pending_bindings.into_iter().rev() {
-            if let Some(binding_ix) = first_binding_index
-                && binding_ix > ix
-            {
-                continue;
-            }
-            if is_no_action(&*binding.action) {
-                let disabled_source_precedence = binding_source_precedence(binding);
-                pending.retain(|pending_binding| {
-                    pending_binding.keystrokes != binding.keystrokes
-                        || binding_source_precedence(pending_binding) < disabled_source_precedence
-                });
-                continue;
-            }
-            if is_unbind(&*binding.action) {
-                pending.retain(|pending_binding| !binding_is_unbound(binding, pending_binding));
-                continue;
-            }
-            pending.push(binding);
-        }
-
-        (bindings, !pending.is_empty())
+        bindings
     }
+
     /// Check if the given binding is enabled, given a certain key context.
     /// Returns the deepest depth at which the binding matches, or None if it doesn't match.
     fn binding_enabled(&self, binding: &KeyBinding, contexts: &[KeyContext]) -> Option<usize> {
@@ -824,6 +830,48 @@ mod tests {
         assert_eq!(matched.0.len(), 1);
         assert!(matched.0[0].action.partial_eq(&ActionBeta));
         assert!(!matched.1);
+    }
+
+    #[test]
+    fn test_pending_match_survives_null_in_shallower_context() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-k a", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-k a", NoAction, Some("Workspace")),
+        ]);
+        let context_stack =
+            [KeyContext::parse("Workspace"), KeyContext::parse("Editor")].map(Result::unwrap);
+        let ctrl_k = Keystroke::parse("ctrl-k").unwrap();
+        let a = Keystroke::parse("a").unwrap();
+
+        // Like a single keystroke, the chord still runs in the deeper context.
+        let (result, _) = keymap.bindings_for_input(&[ctrl_k.clone(), a], &context_stack);
+        assert_eq!(result.len(), 1);
+        assert!(result[0].action.partial_eq(&ActionAlpha));
+
+        // So its first keystroke has to wait for the second one.
+        let (_, pending) = keymap.bindings_for_input(std::slice::from_ref(&ctrl_k), &context_stack);
+        assert!(pending);
+
+        let (_, pending) = keymap.bindings_for_input(&[ctrl_k], &context_stack[..1]);
+        assert!(!pending);
+    }
+
+    #[test]
+    fn test_no_pending_match_for_null_in_deeper_context_added_first() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("space a", NoAction, Some("Editor")),
+            KeyBinding::new("space a", ActionAlpha, Some("Workspace")),
+        ]);
+        let context_stack =
+            [KeyContext::parse("Workspace"), KeyContext::parse("Editor")].map(Result::unwrap);
+        let space = Keystroke::parse("space").unwrap();
+        let a = Keystroke::parse("a").unwrap();
+
+        let (result, _) = keymap.bindings_for_input(&[space.clone(), a], &context_stack);
+        assert!(result.is_empty());
+
+        let (_, pending) = keymap.bindings_for_input(&[space], &context_stack);
+        assert!(!pending);
     }
 
     #[test]

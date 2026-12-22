@@ -701,6 +701,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.begin_blur_frame();
         let offscreen = self.offscreen.take();
         let has_offscreen = offscreen.is_some();
         let command_buffer = offscreen
@@ -1012,7 +1013,7 @@ impl MetalRenderer {
         let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
         let damage = damage.filter(|_| !reads_target);
         if reads_target {
-            self.begin_backdrops();
+            self.end_backdrops();
         }
         let scissor_bounds = damage
             .and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
@@ -2434,7 +2435,6 @@ impl MetalHeadlessRenderer {
 }
 
 /// Fails unless Metal can create a render target of `size`.
-#[cfg(any(test, feature = "headless-renderer"))]
 fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
     use crate::metal_atlas::MAX_TEXTURE_SIZE;
 
@@ -2827,6 +2827,22 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
             let center = (16 * 32 + 16) * 4;
             let pixel = &image.as_bytes()[center..center + 3];
             assert_eq!([pixel[2], pixel[1], pixel[0]], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blur_targets_of_changing_sizes_are_dropped_without_a_backdrop() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = size(DevicePixels(8), DevicePixels(8));
+        for step in 0..20 {
+            let source =
+                renderer.new_scene_texture(size(DevicePixels(16 + step), DevicePixels(16)))?;
+            renderer.encode_offscreen(&Scene::default(), &source)?;
+            let blurred = renderer.blur(&source, if step < 10 { 2. } else { 9. })?;
+            assert_eq!(ptr::eq(&*blurred, &*source), step < 10);
+            renderer.render_scene(&Scene::default(), frame)?;
+            assert!(renderer.custom.blur_targets.len() <= 3);
         }
         Ok(())
     }
