@@ -11828,6 +11828,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_content_masks_ignore_float_error_at_fractional_scales(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            div().size_full().child(
+                div()
+                    .absolute()
+                    .left(px(9.))
+                    .top(px(9.))
+                    .size(px(10.))
+                    .overflow_hidden()
+                    .child(div().size(px(20.)).bg(crate::red())),
+            )
+        });
+        let quads = cx.update(|window, _| window.painted_quads());
+        assert_eq!(quads.len(), 1);
+        // Layout puts the clipping div on device pixels 13 to 28.
+        assert_eq!(
+            quads[0].content_mask.bounds,
+            Bounds::from_corners(
+                point(ScaledPixels(13.), ScaledPixels(13.)),
+                point(ScaledPixels(28.), ScaledPixels(28.)),
+            )
+        );
+    }
+
+    #[gpui::test]
     fn test_empty_shadow_bounds_are_not_painted(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let shadow = crate::BoxShadow::new(px(0.25), px(0.5), crate::red()).blur_radius(px(4.));

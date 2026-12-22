@@ -150,14 +150,19 @@ pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f
     }
 }
 
+/// Layout bounds are device pixels divided by the scale factor, so scaling them back can miss a
+/// whole device pixel by a float error. Rounding outward ignores errors up to this size, which
+/// would otherwise cover one more pixel.
+const DEVICE_PIXEL_TOLERANCE: f32 = 1. / 256.;
+
 #[inline]
 pub(crate) fn floor_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    (logical * scale_factor).floor()
+    (logical * scale_factor + DEVICE_PIXEL_TOLERANCE).floor()
 }
 
 #[inline]
 pub(crate) fn ceil_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    (logical * scale_factor).ceil()
+    (logical * scale_factor - DEVICE_PIXEL_TOLERANCE).ceil()
 }
 
 #[cfg(test)]
