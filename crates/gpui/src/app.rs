@@ -1819,11 +1819,6 @@ impl App {
                         pending_image_drops: Vec::new(),
                     });
                     let root_view = build_root_view(&mut window, cx);
-                    if let Some(entry) = cx.window_update_stack.pop() {
-                        for image in entry.pending_image_drops {
-                            window.drop_image(image).log_err();
-                        }
-                    }
                     window.root.replace(root_view.into());
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
@@ -1834,6 +1829,11 @@ impl App {
                     let clear = window.draw(cx);
                     clear.clear(cx);
 
+                    if let Some(entry) = cx.window_update_stack.pop() {
+                        for image in entry.pending_image_drops {
+                            window.drop_image(image).log_err();
+                        }
+                    }
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));
                     Ok(handle)
@@ -3878,6 +3878,34 @@ mod test {
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
+
+    #[gpui::test]
+    fn entities_created_in_the_first_draw_use_the_drawn_window(cx: &mut TestAppContext) {
+        struct Created;
+        struct CreatesOnRender(Vec<crate::Entity<Created>>);
+        impl Render for CreatesOnRender {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.0.push(cx.new(|_| Created));
+                Empty
+            }
+        }
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |_, window, _| {
+                observed
+                    .borrow_mut()
+                    .push(window.map(|w| w.window_handle()));
+            })
+        });
+        let window = cx.add_window(|_, _| CreatesOnRender(Vec::new()));
+        assert_eq!(observed.take(), [Some(window.into())]);
+
+        // Later draws already used the window.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        assert_eq!(observed.take(), [Some(window.into())]);
+    }
 
     #[gpui::test]
     fn reserved_entities_use_the_insertion_window(cx: &mut TestAppContext) {
