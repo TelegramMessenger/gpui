@@ -1002,6 +1002,11 @@ impl<'a> PlacedLine<'a> {
 /// Upper bound on the bytes of shaped text that the two frame caches retain.
 const CACHE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 
+/// Wrapped lines are only cached while the cache is below this fraction of its budget.
+/// The rest is kept for unwrapped lines, which are much costlier to shape again than
+/// to rewrap.
+const WRAPPED_LINES_BUDGET_DIVISOR: usize = 4;
+
 /// An `Arc` allocation: its two reference counts and the value.
 const fn arc_bytes<T>() -> usize {
     2 * size_of::<usize>() + size_of::<T>()
@@ -1329,9 +1334,10 @@ impl LineLayoutCache {
                 force_width: None,
             };
 
+            let budget = self.byte_budget / WRAPPED_LINES_BUDGET_DIVISOR;
             // A wrapped line keeps its unwrapped line alive, so it is only cached
             // while that line is cached and therefore counted.
-            if line_cached && state.reserve(wrapped_line_bytes(&key, &layout), self.byte_budget) {
+            if line_cached && state.reserve(wrapped_line_bytes(&key, &layout), budget) {
                 let key = Arc::new(key);
                 state
                     .current_frame
@@ -1412,6 +1418,11 @@ impl LineLayoutCache {
                 max_lines: None,
                 force_width,
             };
+            // Shapers push glyphs one at a time, leaving up to half of a buffer unused.
+            for run in &mut layout.runs {
+                run.glyphs.glyphs.shrink_to_fit();
+            }
+            layout.runs.shrink_to_fit();
             let bytes = line_bytes(&key, &layout);
             let line = CachedLine {
                 layout: Arc::new(layout),
@@ -2617,6 +2628,24 @@ mod tests {
         assert_wrapped_lines_are_counted(&cache);
         assert!(Arc::ptr_eq(&shape_numbered(&cache, 0), &lines[0]));
         assert!(!Arc::ptr_eq(&shape_numbered(&cache, 99), &lines[99]));
+    }
+
+    #[test]
+    fn wrapped_lines_leave_room_for_unwrapped_ones() {
+        let budget = 128 * 1024;
+        let cache = cache_with_budget(budget, Arc::default());
+        let first = shape_numbered(&cache, 0);
+        let lines = (1..60)
+            .map(|number| shape_numbered(&cache, number))
+            .collect::<Vec<_>>();
+        assert!(Arc::ptr_eq(&shape_numbered(&cache, 0), &first));
+        // Past its share of the budget a line is rewrapped, not reshaped.
+        let last = &lines[58];
+        let again = shape_numbered(&cache, 59);
+        assert!(!Arc::ptr_eq(&again, last));
+        assert!(Arc::ptr_eq(&again.unwrapped_layout, &last.unwrapped_layout));
+        assert_eq!(again.wrap_boundaries, last.wrap_boundaries);
+        assert_eq!(measured_bytes(&cache), cache.state.borrow().retained_bytes);
     }
 
     #[test]
