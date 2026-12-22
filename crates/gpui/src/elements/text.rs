@@ -1646,7 +1646,7 @@ mod tests {
                 wrap_width: Some(px(20.)),
             }),
             text: text.into(),
-            decoration_runs: Vec::new(),
+            decoration_runs: SmallVec::new(),
         };
         let layout = TextLayout::default();
         layout.0.replace(Some(TextLayoutInner {
