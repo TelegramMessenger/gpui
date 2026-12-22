@@ -2136,6 +2136,43 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_intercepted_keystroke_does_not_reach_capture_listeners(cx: &mut TestAppContext) {
+        struct CaptureKeyDownView {
+            focus_handle: FocusHandle,
+            captured: Rc<Cell<usize>>,
+        }
+
+        impl Render for CaptureKeyDownView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let captured = self.captured.clone();
+                crate::div()
+                    .track_focus(&self.focus_handle)
+                    .capture_key_down(move |_, _, _| captured.set(captured.get() + 1))
+            }
+        }
+
+        let captured = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            CaptureKeyDownView {
+                focus_handle,
+                captured: captured.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("a");
+        assert_eq!(captured.get(), 1);
+
+        let _interceptor =
+            cx.update(|_, cx| cx.intercept_keystrokes(|_, _, cx| cx.stop_propagation()));
+        cx.simulate_keystrokes("a");
+        assert_eq!(captured.get(), 1);
+    }
+
+    #[crate::test]
     fn test_consumed_modifier_preserves_pending_input(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
