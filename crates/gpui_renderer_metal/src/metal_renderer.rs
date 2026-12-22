@@ -607,9 +607,13 @@ impl MetalRenderer {
                 .is_none_or(|drawable| std::ptr::eq(&*drawable.layer(), &*layer)),
             "drawable must come from this renderer's layer"
         );
-        if layer.framebufferOnly() && scene.customs.iter().any(|custom| custom.reads_target) {
+        let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
+        if reads_target && layer.framebufferOnly() {
             layer.setFramebufferOnly(false);
         }
+        // A drawable acquired before the layer changed can't be sampled.
+        let acquired =
+            acquired.filter(|drawable| !reads_target || !drawable.texture().isFramebufferOnly());
         let observer = self.observer.take();
         let waiting = std::time::Instant::now();
         let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
@@ -2879,6 +2883,29 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 assert!((red as i32 + blue as i32 - 255).abs() <= 3);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn first_backdrop_samples_a_drawable_acquired_before_it() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        let acquired = renderer
+            .layer()
+            .context("renderer has no layer")?
+            .nextDrawable()
+            .context("acquiring a drawable")?;
+        assert!(acquired.texture().isFramebufferOnly());
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 64., 64., gpui::red()));
+        insert_backdrop(&mut renderer, &mut scene, [16., 16., 32., 32.], 2.)?;
+        scene.finish();
+        renderer.draw_with_drawable(&scene, Some(acquired));
+        assert!(
+            !renderer.custom.blur_targets.is_empty(),
+            "the backdrop did not sample the drawable"
+        );
         Ok(())
     }
 
