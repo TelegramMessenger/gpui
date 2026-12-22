@@ -54,7 +54,8 @@ use windows::{
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
-                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -150,6 +151,7 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    depth_format: DXGI_FORMAT,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -378,6 +380,22 @@ impl D3D11Renderer {
     #[cfg(test)]
     pub(crate) fn render_target(&self) -> Option<ID3D11Texture2D> {
         self.resources.as_ref()?.render_target.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn depth_stencil_bytes(&self) -> usize {
+        let Some(resources) = self.resources.as_ref() else {
+            return 0;
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `depth_stencil_texture` is a live COM texture object.
+        unsafe { resources.depth_stencil_texture.GetDesc(&mut desc) };
+        let bytes_per_pixel = match desc.Format {
+            DEPTH16_FORMAT => 2,
+            DEPTH32_FORMAT => 4,
+            _ => unreachable!("unexpected depth format: {:?}", desc.Format),
+        };
+        (desc.Width as usize) * (desc.Height as usize) * bytes_per_pixel
     }
 
     /// Draw each pass in isolation. For a scene of shaped quads the second pass
@@ -662,6 +680,7 @@ impl D3D11Renderer {
         damage: Option<&Damage>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        self.ensure_depth_format(scene_depth_format(depth_scale))?;
         self.pre_draw(&clear_color, depth_scale, damage)?;
         self.upload_scene_buffers(scene)?;
 
@@ -831,6 +850,12 @@ impl D3D11Renderer {
         } else {
             gpui::BgraImage::from_premultiplied_bgra(width, height, pixels)
         }
+    }
+
+    fn ensure_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        resources.ensure_depth_format(&devices.device, self.width, self.height, depth_format)
     }
 
     fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
@@ -1227,13 +1252,14 @@ impl DirectXResources {
             RenderTargetKind::Offscreen => None,
         };
 
+        let depth_format = DEPTH16_FORMAT;
         let (
             render_target,
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
+        ) = create_resources(devices, swap_chain.as_ref(), width, height, depth_format)?;
 
         Ok(Self {
             swap_chain,
@@ -1241,6 +1267,7 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            depth_format,
             viewport,
         })
     }
@@ -1258,12 +1285,36 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
-        ) = create_resources(devices, self.swap_chain.as_ref(), width, height)?;
+        ) = create_resources(
+            devices,
+            self.swap_chain.as_ref(),
+            width,
+            height,
+            self.depth_format,
+        )?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
+        Ok(())
+    }
+
+    fn ensure_depth_format(
+        &mut self,
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        depth_format: DXGI_FORMAT,
+    ) -> Result<()> {
+        if self.depth_format == depth_format {
+            return Ok(());
+        }
+        let (depth_stencil_texture, depth_stencil_view) =
+            create_depth_stencil_texture_and_view(device, width, height, depth_format)?;
+        self.depth_stencil_texture = depth_stencil_texture;
+        self.depth_stencil_view = depth_stencil_view;
+        self.depth_format = depth_format;
         Ok(())
     }
 }
@@ -1748,6 +1799,7 @@ fn create_resources(
     swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
+    depth_format: DXGI_FORMAT,
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
@@ -1758,7 +1810,7 @@ fn create_resources(
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let (depth_stencil_texture, depth_stencil_view) =
-        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+        create_depth_stencil_texture_and_view(&devices.device, width, height, depth_format)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((
         render_target,
@@ -1818,11 +1870,26 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
     viewport[0]
 }
 
+const DEPTH32_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D32_FLOAT;
+const DEPTH16_FORMAT: DXGI_FORMAT = DXGI_FORMAT_D16_UNORM;
+const MIN_DEPTH16_QUAD_DEPTH_STEP: f32 = 1.0 / 32_768.0;
+
+fn scene_depth_format(depth_scale: f32) -> DXGI_FORMAT {
+    // A unorm16 depth step is 1/65,535, so single-step power-of-two depths can
+    // quantize together. Keep adjacent ordering depths at least two steps apart.
+    if depth_scale >= MIN_DEPTH16_QUAD_DEPTH_STEP {
+        DEPTH16_FORMAT
+    } else {
+        DEPTH32_FORMAT
+    }
+}
+
 #[inline]
 fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
     let texture = unsafe {
         let mut output = None;
@@ -1831,7 +1898,7 @@ fn create_depth_stencil_texture_and_view(
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_D32_FLOAT,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,

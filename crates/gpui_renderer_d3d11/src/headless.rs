@@ -50,6 +50,11 @@ impl D3D11HeadlessRenderer {
     fn render_target(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
         self.renderer.render_target()
     }
+
+    #[cfg(test)]
+    fn depth_stencil_bytes(&self) -> usize {
+        self.renderer.depth_stencil_bytes()
+    }
 }
 
 /// Fixed text rendering parameters, so output doesn't depend on the machine's
@@ -776,6 +781,93 @@ mod tests {
         let stats = renderer.take_gpu_stats()?;
         assert!(stats.frame_times.is_empty());
         assert!(stats.vertex_shader_invocations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn depth_texture_uses_unorm16_only_when_quad_depths_stay_separate() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let viewport = device_size(64, 48);
+
+        let mut small_scene = Scene::default();
+        small_scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red()));
+        small_scene.finish();
+        let small_image = renderer.render_scene_to_image(&small_scene, viewport)?;
+        assert_eq!(renderer.depth_stencil_bytes(), 64 * 48 * 2);
+        assert_eq!(small_image.pixels()[0], [0, 0, 255, 255]);
+
+        // 32,767 quads give depth_scale = 1 / 32,768, the finest step where adjacent
+        // depths and a trailing non-quad batch stay distinct in 16-bit unorm depth.
+        // Filler quads stay translucent so occlusion culling preserves the full count.
+        let build_boundary_scene = |with_underline: bool| {
+            let mut scene = Scene::default();
+            for index in 0..32_765u32 {
+                let mut quad = solid_quad(20.0, 0.0, 4.0, 4.0, gpui::red().opacity(0.5));
+                quad.order = index;
+                scene.insert_primitive(quad);
+            }
+            let mut back_quad = solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red());
+            back_quad.order = 32_765;
+            scene.insert_primitive(back_quad);
+            let mut front_quad = solid_quad(0.0, 0.0, 8.0, 8.0, gpui::rgb(0x00ff00).into());
+            front_quad.order = 32_766;
+            scene.insert_primitive(front_quad);
+            if with_underline {
+                let underline_bounds = scaled_bounds(0.0, 0.0, 8.0, 8.0);
+                scene.insert_primitive(gpui::Underline {
+                    order: 32_767,
+                    bounds: underline_bounds,
+                    content_mask: ContentMask {
+                        bounds: underline_bounds,
+                    },
+                    color: gpui::blue(),
+                    thickness: 8.0.into(),
+                    wave_thickness: 1.0.into(),
+                    wavy: false.into(),
+                });
+            }
+            scene.finish();
+            assert_eq!(scene.quads.len(), 32_767);
+            scene
+        };
+
+        let boundary_scene = build_boundary_scene(false);
+        let boundary_image = renderer.render_scene_to_image(&boundary_scene, viewport)?;
+        assert_eq!(renderer.depth_stencil_bytes(), 64 * 48 * 2);
+        assert_eq!(boundary_image.pixels()[0], [0, 255, 0, 255]);
+        assert_eq!(boundary_image.pixels()[12 * 64 + 12], [0, 0, 255, 255]);
+
+        // A non-quad batch after the 32,767th quad gets depth 1.0, which must still
+        // pass GREATER over quad 32,766 in 16-bit unorm depth.
+        let boundary_with_underline = build_boundary_scene(true);
+        let underline_image = renderer.render_scene_to_image(&boundary_with_underline, viewport)?;
+        assert_eq!(renderer.depth_stencil_bytes(), 64 * 48 * 2);
+        assert_eq!(underline_image.pixels()[0], [255, 0, 0, 255]);
+
+        // 32,768 quads push depth_scale to 1 / 65,536 and require 32-bit float depth.
+        let mut large_scene = Scene::default();
+        for index in 0..32_766u32 {
+            let mut quad = solid_quad(20.0, 0.0, 4.0, 4.0, gpui::red().opacity(0.5));
+            quad.order = index;
+            large_scene.insert_primitive(quad);
+        }
+        let mut large_back = solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red());
+        large_back.order = 32_766;
+        large_scene.insert_primitive(large_back);
+        let mut large_front = solid_quad(0.0, 0.0, 8.0, 8.0, gpui::blue());
+        large_front.order = 32_767;
+        large_scene.insert_primitive(large_front);
+        large_scene.finish();
+        assert_eq!(large_scene.quads.len(), 32_768);
+        let large_image = renderer.render_scene_to_image(&large_scene, viewport)?;
+        assert_eq!(renderer.depth_stencil_bytes(), 64 * 48 * 4);
+        assert_eq!(large_image.pixels()[0], [255, 0, 0, 255]);
+        assert_eq!(large_image.pixels()[12 * 64 + 12], [0, 0, 255, 255]);
+
+        // Returning to a normal scene switches back to 16-bit depth immediately.
+        let recovered_image = renderer.render_scene_to_image(&small_scene, viewport)?;
+        assert_eq!(renderer.depth_stencil_bytes(), 64 * 48 * 2);
+        assert_eq!(recovered_image.pixels()[0], [0, 0, 255, 255]);
         Ok(())
     }
 }
