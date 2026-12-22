@@ -86,6 +86,7 @@ struct SelectionRectIvars {
     rect: CGRect,
     contains_start: bool,
     contains_end: bool,
+    writing_direction: NSWritingDirection,
 }
 
 define_class!(
@@ -105,7 +106,7 @@ define_class!(
         #[unsafe(method(isVertical))]
         fn is_vertical(&self) -> bool { false }
         #[unsafe(method(writingDirection))]
-        fn writing_direction(&self) -> NSWritingDirection { NSWritingDirection::Natural }
+        fn writing_direction(&self) -> NSWritingDirection { self.ivars().writing_direction }
     }
 );
 
@@ -402,35 +403,10 @@ define_class!(
         }
         #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
         fn base_writing_direction(&self, position: &UITextPosition, _direction: UITextStorageDirection) -> NSWritingDirection {
-            const WINDOW_UTF16: usize = 4096;
             let Some(offset) = self.validated_offset(position) else {
                 return NSWritingDirection::Natural;
             };
-            let direction = self
-                .with_handler(|handler| {
-                    let editable = document_range(handler)?;
-                    if offset < editable.start || offset > editable.end {
-                        return None;
-                    }
-                    let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
-                        ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
-                    let mut adjusted = None;
-                    let text = handler.text_for_range(window.clone(), &mut adjusted)?;
-                    if adjusted.is_some_and(|adjusted| adjusted != window) {
-                        return None;
-                    }
-                    Some(super::bidi::paragraph_base_direction(
-                        &text,
-                        offset - window.start,
-                    ))
-                })
-                .flatten()
-                .unwrap_or(super::bidi::BaseDirection::Natural);
-            match direction {
-                super::bidi::BaseDirection::LeftToRight => NSWritingDirection::LeftToRight,
-                super::bidi::BaseDirection::RightToLeft => NSWritingDirection::RightToLeft,
-                super::bidi::BaseDirection::Natural => NSWritingDirection::Natural,
-            }
+            self.text_direction(offset, super::bidi::paragraph_base_direction)
         }
         #[unsafe(method(setBaseWritingDirection:forRange:))]
         fn set_base_writing_direction(&self, direction: NSWritingDirection, range: &UITextRange) {
@@ -456,14 +432,31 @@ define_class!(
             let Some(range) = self.validated_range(range) else { return NSArray::new(); };
             let bounds = self.with_handler(|handler| {
                 if !allowed_range(handler, &range) { return Vec::new(); }
-                handler.selection_bounds_for_range(range)
+                handler.selection_bounds_for_range(range.clone())
             }).unwrap_or_default();
+            if bounds.is_empty() {
+                return NSArray::new();
+            }
+            let start_direction = self.text_direction(range.start, super::bidi::run_direction);
+            let end_direction = if range.end == range.start {
+                start_direction
+            } else {
+                self.text_direction(range.end.saturating_sub(1), super::bidi::run_direction)
+            };
             let count = bounds.len();
             let rectangles = bounds.into_iter().enumerate().map(|(index, bounds)| {
+                    let contains_start = index == 0;
+                    let contains_end = index + 1 == count;
+                    let writing_direction = if contains_end && !contains_start {
+                        end_direction
+                    } else {
+                        start_direction
+                    };
                     let this = SelectionRect::alloc(self.mtm()).set_ivars(SelectionRectIvars {
                         rect: native_rect(bounds),
-                        contains_start: index == 0,
-                        contains_end: index + 1 == count,
+                        contains_start,
+                        contains_end,
+                        writing_direction,
                     });
                     let this: Retained<SelectionRect> = unsafe { msg_send![super(this), init] };
                     this.into_super()
@@ -553,6 +546,36 @@ impl TextInputView {
         // Retaining the token in native objects prevents identity reuse, even
         // after returning to a field or destroying and recreating a responder.
         *self.ivars().session.borrow_mut() = Rc::new(());
+    }
+
+    fn text_direction(
+        &self,
+        offset: usize,
+        resolver: fn(&str, usize) -> super::bidi::BaseDirection,
+    ) -> NSWritingDirection {
+        const WINDOW_UTF16: usize = 4096;
+        let direction = self
+            .with_handler(|handler| {
+                let editable = document_range(handler)?;
+                if offset < editable.start || offset > editable.end {
+                    return None;
+                }
+                let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
+                    ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
+                let mut adjusted = None;
+                let text = handler.text_for_range(window.clone(), &mut adjusted)?;
+                if adjusted.is_some_and(|adjusted| adjusted != window) {
+                    return None;
+                }
+                Some(resolver(&text, offset - window.start))
+            })
+            .flatten()
+            .unwrap_or(super::bidi::BaseDirection::Natural);
+        match direction {
+            super::bidi::BaseDirection::LeftToRight => NSWritingDirection::LeftToRight,
+            super::bidi::BaseDirection::RightToLeft => NSWritingDirection::RightToLeft,
+            super::bidi::BaseDirection::Natural => NSWritingDirection::Natural,
+        }
     }
 
     fn with_handler<R>(&self, callback: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
