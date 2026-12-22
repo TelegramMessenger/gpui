@@ -22,6 +22,8 @@ use gpui::{
     Image, ImageDecodeLimits, ImageFormat,
 };
 
+use crate::platform::shell_path;
+
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
 static CLIPBOARD_HASH_FORMAT: LazyLock<u32> =
@@ -183,11 +185,7 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
                 for path in files.paths() {
                     file_index.get_or_insert(formats.len());
                     anyhow::ensure!(path.to_str().is_some(), "invalid UTF-16 clipboard path");
-                    if path.is_absolute() {
-                        paths.push(path)?;
-                    } else {
-                        paths.push(&std::path::absolute(path)?)?;
-                    }
+                    paths.push(path)?;
                 }
             }
         }
@@ -306,6 +304,7 @@ pub(crate) struct DropFiles {
 
 impl DropFiles {
     pub(crate) fn push(&mut self, path: &Path) -> Result<()> {
+        let path = shell_path(path)?;
         let start = self.wide.len();
         self.wide.extend(path.as_os_str().encode_wide());
         if self.wide[start..].contains(&0) {
@@ -659,6 +658,28 @@ mod tests {
             names.push(std::path::PathBuf::from(name))
         });
         assert_eq!(names, [std::path::absolute("relative.txt").unwrap()]);
+    }
+
+    #[test]
+    fn clipboard_writes_file_paths_the_shell_can_open() {
+        let item = ClipboardItem {
+            entries: vec![files(&[
+                r"\\?\C:\Temp\file.txt",
+                r"\\?\UNC\server\share\file.txt",
+                "C:/Temp/folder/file.txt",
+            ])],
+        };
+        let formats = prepare_formats(&item).unwrap();
+        let mut names = Vec::new();
+        with_file_names(HDROP(formats[0].1.0), |name| names.push(name));
+        assert_eq!(
+            names,
+            [
+                r"C:\Temp\file.txt",
+                r"\\server\share\file.txt",
+                r"C:\Temp\folder\file.txt",
+            ]
+        );
     }
 
     #[test]

@@ -5050,6 +5050,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_drop_files_global_writes_paths_the_shell_can_open() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from(r"\\?\C:\Temp\file.txt"), false),
+            (PathBuf::from(r"\\?\UNC\server\share\file.txt"), false),
+            (PathBuf::from("C:/Temp/folder"), true),
+        ]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(name));
+        assert_eq!(
+            names,
+            [
+                r"C:\Temp\file.txt",
+                r"\\server\share\file.txt",
+                r"C:\Temp\folder",
+            ]
+        );
+    }
+
+    #[test]
     fn test_double_click_interval() {
         let state = ClickState::new();
         assert_eq!(
