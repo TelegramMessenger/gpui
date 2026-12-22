@@ -455,27 +455,37 @@ impl Scene {
             return;
         }
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
-        let mut union_left = f32::INFINITY;
-        let mut union_top = f32::INFINITY;
-        let mut union_right = f32::NEG_INFINITY;
-        let mut union_bottom = f32::NEG_INFINITY;
         for (quad_index, quad) in self.quads.iter().enumerate().rev() {
             if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
                 if occluders.iter().any(|existing| existing.contains(&occluder)) {
                     continue;
                 }
-                union_left = union_left.min(occluder.left);
-                union_top = union_top.min(occluder.top);
-                union_right = union_right.max(occluder.right);
-                union_bottom = union_bottom.max(occluder.bottom);
-                occluders.push(occluder);
                 if occluders.len() == MAX_OCCLUDERS {
-                    break;
+                    let (smallest_index, smallest) = occluders
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| a.area().total_cmp(&b.area()))
+                        .expect("non-empty occluders");
+                    if occluder.area() <= smallest.area() {
+                        continue;
+                    }
+                    occluders.remove(smallest_index);
                 }
+                occluders.push(occluder);
             }
         }
         if occluders.is_empty() {
             return;
+        }
+        let mut union_left = f32::INFINITY;
+        let mut union_top = f32::INFINITY;
+        let mut union_right = f32::NEG_INFINITY;
+        let mut union_bottom = f32::NEG_INFINITY;
+        for occluder in &occluders {
+            union_left = union_left.min(occluder.left);
+            union_top = union_top.min(occluder.top);
+            union_right = union_right.max(occluder.right);
+            union_bottom = union_bottom.max(occluder.bottom);
         }
         let max_order = occluders[0].order;
         let union = (union_left, union_top, union_right, union_bottom);
@@ -1643,6 +1653,11 @@ struct Occluder {
 
 impl Occluder {
     #[inline]
+    fn area(&self) -> f32 {
+        (self.right - self.left) * (self.bottom - self.top)
+    }
+
+    #[inline]
     fn contains(&self, other: &Self) -> bool {
         other.left >= self.left
             && other.top >= self.top
@@ -2334,5 +2349,52 @@ mod tests {
         assert_eq!(scene.culled_primitives(), 0);
         scene.advance_animations(std::time::Duration::from_secs(1));
         assert!(scene.monochrome_sprites[0].transformation.translation[0] > 100.0);
+    }
+
+    #[test]
+    fn large_panel_under_twelve_opaque_cards_still_culls_background() {
+        let mut scene = Scene::default();
+        for i in 0..100 {
+            let x = 120. + ((i % 10) as f32) * 140.;
+            let y = 100. + ((i / 10) as f32) * 78.;
+            scene.push_layer();
+            scene.insert_primitive(test_quad(x, y, 100., 60., 0.5));
+            scene.insert_primitive(Underline {
+                order: 0,
+                wave_thickness: ScaledPixels(2.),
+                bounds: Bounds {
+                    origin: point(ScaledPixels(x + 8.), ScaledPixels(y + 20.)),
+                    size: size(ScaledPixels(60.), ScaledPixels(2.)),
+                },
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                        size: size(ScaledPixels(1920.), ScaledPixels(1080.)),
+                    },
+                },
+                color: Hsla {
+                    h: 0.1,
+                    s: 0.8,
+                    l: 0.5,
+                    a: 0.8,
+                },
+                thickness: ScaledPixels(2.),
+                wavy: PaddedBool32(0),
+            });
+            scene.pop_layer();
+        }
+        // Large opaque panel covering all 100 nested groups.
+        scene.insert_primitive(test_quad(80., 60., 1600., 960., 1.0));
+        // Twelve smaller opaque cards drawn on top of the panel.
+        for i in 0..12 {
+            let x = 120. + ((i % 4) as f32) * 320.;
+            let y = 120. + ((i / 4) as f32) * 260.;
+            scene.insert_primitive(test_quad(x, y, 220., 190., 1.0));
+        }
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 200);
+        assert_eq!(scene.quads.len(), 13);
+        assert!(scene.underlines.is_empty());
     }
 }
