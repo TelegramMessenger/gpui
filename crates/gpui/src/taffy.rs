@@ -419,6 +419,9 @@ impl TaffyLayoutEngine {
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. The node's margins are
     /// kept inside `size`. Explicitly styled dimensions are preserved.
+    ///
+    /// If the node has an aspect ratio and one explicit dimension, those determine
+    /// the other dimension instead.
     pub(crate) fn stretch_auto_size_to_fill(
         &mut self,
         id: LayoutId,
@@ -429,6 +432,9 @@ impl TaffyLayoutEngine {
         let stretch_width = style.size.width.is_auto();
         let stretch_height = style.size.height.is_auto();
         if !stretch_width && !stretch_height {
+            return;
+        }
+        if stretch_width != stretch_height && style.aspect_ratio.is_some() {
             return;
         }
         // The next request for this node must restore its style, unless it is stretched
@@ -1482,6 +1488,32 @@ mod tests {
                 assert_eq!(bounds.origin, point(px(40.), px(10.)));
                 assert_eq!(bounds.size, size(px(740.), px(560.)));
             },
+        );
+    }
+
+    #[crate::test]
+    fn root_with_one_explicit_dimension_keeps_its_aspect_ratio(cx: &mut TestAppContext) {
+        let root_size = |cx: &mut TestAppContext, root: fn() -> crate::Div| {
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    root().debug_selector(|| "root".into()).into_any_element()
+                })]),
+            });
+            window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds["root"].size
+                })
+                .unwrap()
+        };
+
+        assert_eq!(
+            root_size(cx, || div().w_full().aspect_ratio(4.)),
+            size(px(800.), px(200.))
+        );
+        assert_eq!(
+            root_size(cx, || div().flex().h(px(100.)).aspect_square()),
+            size(px(100.), px(100.))
         );
     }
 
