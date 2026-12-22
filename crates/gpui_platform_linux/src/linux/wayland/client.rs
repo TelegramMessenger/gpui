@@ -2135,20 +2135,27 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
 
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     fn event(
-        state: &mut Self,
+        this: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         if let wl_seat::Event::Capabilities {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            let client = state.get_client();
+            let client = this.get_client();
             let mut state = client.borrow_mut();
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
+            if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(wl_keyboard) = state.wl_keyboard.take() {
+                    wl_keyboard.release();
+                    // No key release will follow.
+                    state.repeat.current_id += 1;
+                    state.modifiers = Modifiers::default();
+                }
+            } else if state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
 
                 if let Some(text_input) = state.text_input.take() {
@@ -2165,13 +2172,36 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
 
-                if let Some(wl_keyboard) = &state.wl_keyboard {
-                    wl_keyboard.release();
-                }
-
                 state.wl_keyboard = Some(keyboard);
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) {
+            if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(wl_pointer) = state.wl_pointer.take() {
+                    if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
+                        cursor_shape_device.destroy();
+                    }
+                    if let Some(pinch_gesture) = state.pinch_gesture.take() {
+                        pinch_gesture.destroy();
+                    }
+                    let window = state.mouse_focused_window.clone();
+                    drop(state);
+                    // The compositor sends nothing more to this pointer, not even that it left.
+                    if let Some(window) = window {
+                        let leave = wl_pointer::Event::Leave {
+                            serial: 0,
+                            surface: window.surface(),
+                        };
+                        <Self as Dispatch<_, _>>::event(
+                            this,
+                            &wl_pointer,
+                            leave,
+                            &(),
+                            connection,
+                            qh,
+                        );
+                    }
+                    wl_pointer.release();
+                }
+            } else if state.wl_pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
@@ -2184,15 +2214,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
 
+                if let Some(pinch_gesture) = state.pinch_gesture.take() {
+                    pinch_gesture.destroy();
+                }
                 state.pinch_gesture = state.globals.gesture_manager.as_ref().map(
                     |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
                     },
                 );
-
-                if let Some(wl_pointer) = &state.wl_pointer {
-                    wl_pointer.release();
-                }
 
                 state.wl_pointer = Some(pointer);
             }
@@ -3474,10 +3503,13 @@ impl Dispatch<XdgDialogV1, ()> for WaylandClientStatePtr {
 }
 
 #[cfg(test)]
+mod test_client;
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
-    use super::*;
+    use super::{test_client::TestClient, *};
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -3569,6 +3601,37 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn input_devices_follow_the_seat_capabilities() {
+        use wl_seat::Capability;
+
+        let client = TestClient::connect();
+        let seat = client.state().wl_seat.clone();
+        let devices_with = |capabilities| {
+            client.send(
+                &seat,
+                wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(capabilities),
+                },
+            );
+            let state = client.state();
+            (
+                state.wl_keyboard.as_ref().map(Proxy::id),
+                state.wl_pointer.as_ref().map(Proxy::id),
+            )
+        };
+
+        let (keyboard, pointer) = devices_with(Capability::Keyboard | Capability::Pointer);
+        assert!(keyboard.is_some() && pointer.is_some());
+        // A touchscreen was plugged in. The other devices stay as they are.
+        assert_eq!(
+            devices_with(Capability::Keyboard | Capability::Pointer | Capability::Touch),
+            (keyboard.clone(), pointer)
+        );
+        assert_eq!(devices_with(Capability::Keyboard), (keyboard, None));
+        assert_eq!(devices_with(Capability::empty()), (None, None));
     }
 
     #[test]
