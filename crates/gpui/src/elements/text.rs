@@ -4,9 +4,9 @@ use crate::elements::interactivity::tooltip::{
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
     Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine,
-    WrappedLineLayout, taffy::LeafMeasurement,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
+    WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1333,11 +1333,26 @@ impl Element for InteractiveText {
                     });
                 }
 
-                window.on_mouse_event({
+                let update_hover = Rc::new({
                     let hover_listener = self.hover_listener.take();
+                    let hovered_index = interactive_state.hovered_index.clone();
+                    move |updated: Option<usize>,
+                          event: MouseMoveEvent,
+                          window: &mut Window,
+                          cx: &mut App| {
+                        if hovered_index.replace(updated) != updated {
+                            if let Some(hover_listener) = hover_listener.as_ref() {
+                                hover_listener(updated, event, window, cx);
+                            }
+                            cx.notify(current_view);
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
+                    let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
                     let text_layout = text_layout.clone();
-                    let hovered_index = interactive_state.hovered_index.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble {
                             return;
@@ -1347,12 +1362,24 @@ impl Element for InteractiveText {
                         } else {
                             None
                         };
-                        if hovered_index.replace(updated) != updated {
-                            if let Some(hover_listener) = hover_listener.as_ref() {
-                                hover_listener(updated, event.clone(), window, cx);
-                            }
-                            cx.notify(current_view);
-                        }
+                        update_hover(updated, event.clone(), window, cx);
+                    }
+                });
+
+                // The pointer can leave the window without a final MouseMove.
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let MouseExitEvent {
+                            position,
+                            pressed_button,
+                            modifiers,
+                        } = event.clone();
+                        let event = MouseMoveEvent {
+                            position,
+                            pressed_button,
+                            modifiers,
+                        };
+                        update_hover(None, event, window, cx);
                     }
                 });
 
@@ -1771,6 +1798,25 @@ mod tests {
             window.dispatch_mouse_move(outside, cx);
             window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
+        });
+    }
+
+    #[crate::test]
+    fn interactive_text_reports_hover_exit_when_pointer_leaves_window(cx: &mut TestAppContext) {
+        with_links(cx, |links, window, cx| {
+            let inside = links.at(3);
+            let exit = MouseExitEvent {
+                position: point(px(-1.), inside.y),
+                ..Default::default()
+            };
+            window.dispatch_mouse_move(inside, cx);
+            window.dispatch_event(exit.clone().to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            window.dispatch_event(exit.to_platform_input(), cx);
+            assert_eq!(*links.hovers.borrow(), [Some(3), None]);
+
+            window.dispatch_mouse_move(inside, cx);
+            assert_eq!(*links.hovers.borrow(), [Some(3), None, Some(3)]);
         });
     }
 
