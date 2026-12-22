@@ -102,9 +102,11 @@ pub(crate) struct DispatchNode {
     parent: Option<DispatchNodeId>,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
+    /// A shorter binding can consume several pending keys in one replay.
+    pub(crate) keystroke_count: usize,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
 }
 
@@ -702,6 +704,7 @@ impl DispatchTree {
             if !bindings.is_empty() {
                 to_replay.push(Replay {
                     keystroke: input.drain(0..=last).next_back().unwrap(),
+                    keystroke_count: last + 1,
                     bindings,
                 });
                 break;
@@ -710,7 +713,8 @@ impl DispatchTree {
         if to_replay.is_empty() {
             to_replay.push(Replay {
                 keystroke: input.remove(0),
-                ..Default::default()
+                keystroke_count: 1,
+                bindings: SmallVec::new(),
             });
         }
         (input, to_replay)
@@ -2149,6 +2153,79 @@ mod tests {
                 );
             });
         }
+    }
+
+    fn setup_altgr_chord_test(
+        cx: &mut TestAppContext,
+    ) -> (Entity<PendingTextInputTestView>, &mut VisualTestContext) {
+        let (test, cx) = setup_altgr_test(cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-alt-a x",
+                TestAction,
+                Some("Terminal"),
+            )]);
+        });
+        (test, cx)
+    }
+
+    #[crate::test]
+    fn test_altgr_replay_after_chord_timeout(cx: &mut TestAppContext) {
+        let (test, cx) = setup_altgr_chord_test(cx);
+        for (prefer_character_input, accepts_text, text, actions) in [
+            (true, true, "ą", 0),
+            (false, true, "", 1),
+            (true, false, "", 1),
+        ] {
+            test.update(cx, |test, _| {
+                test.accepts_text_input.set(accepts_text);
+                test.action_count.set(0);
+                test.text.borrow_mut().clear();
+            });
+            assert!(!dispatch_altgr_key_down(cx, prefer_character_input).propagate);
+            cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+            test.read_with(cx, |test, _| {
+                assert_eq!(test.text.borrow().as_str(), text);
+                assert_eq!(test.action_count.get(), actions);
+            });
+        }
+    }
+
+    #[crate::test]
+    fn test_altgr_replay_after_chord_mismatch(cx: &mut TestAppContext) {
+        let (test, cx) = setup_altgr_chord_test(cx);
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("b");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąb");
+            assert_eq!(test.action_count.get(), 0);
+        });
+
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("x");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąb");
+            assert_eq!(test.action_count.get(), 1);
+        });
+
+        // One replay consumes both function keys. The remaining AltGr key
+        // keeps its own preference even when it starts a new pending chord.
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new("f1 f2", TestAction, Some("Terminal")),
+                KeyBinding::new("f1 f2 f3", TestAction, Some("Terminal")),
+            ]);
+        });
+        cx.simulate_keystrokes("f1 f2");
+        assert!(!dispatch_altgr_key_down(cx, true).propagate);
+        cx.simulate_keystrokes("b");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "ąbąb");
+            assert_eq!(test.action_count.get(), 2);
+        });
     }
 
     #[crate::test]
