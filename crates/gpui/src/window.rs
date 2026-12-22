@@ -6994,6 +6994,11 @@ impl Window {
             return;
         }
 
+        // An exit says the pointer is no longer here, so it can't claim the drag preview.
+        if !event.is::<crate::MouseExitEvent>() {
+            cx.move_drag_pointer(self.handle.window_id());
+        }
+
         if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_down.button);

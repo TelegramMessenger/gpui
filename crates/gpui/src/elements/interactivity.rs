@@ -4420,6 +4420,61 @@ mod tests {
     }
 
     #[gpui::test]
+    fn only_the_window_under_the_pointer_draws_the_drag_preview(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(20.))
+                    .bg(crate::rgb(0xff0000))
+                    .debug_selector(|| "preview".into())
+            }
+        }
+
+        struct Slot;
+
+        impl Render for Slot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| Preview))
+            }
+        }
+
+        let source = cx.add_window(|_, _| Slot);
+        let other = cx.add_window(|_, _| Slot);
+        let mut source = VisualTestContext::from_window(source.into(), cx);
+        let mut other = VisualTestContext::from_window(other.into(), cx);
+
+        source.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        source.simulate_mouse_move(
+            point(px(30.), px(30.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert!(source.debug_bounds("preview").is_some());
+
+        // The other window redraws for a reason of its own while the drag goes on.
+        other.update(|window, _| window.refresh());
+        assert!(other.debug_bounds("preview").is_none());
+
+        // The preview follows the pointer into a window that receives it.
+        other.simulate_mouse_move(
+            point(px(30.), px(30.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert!(other.debug_bounds("preview").is_some());
+        assert!(source.debug_bounds("preview").is_none());
+    }
+
+    #[gpui::test]
     fn every_drop_listener_of_the_dragged_type_receives_the_drop(cx: &mut TestAppContext) {
         struct View(Rc<RefCell<Vec<(&'static str, u32)>>>);
 
