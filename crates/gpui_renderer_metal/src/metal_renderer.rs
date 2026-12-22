@@ -516,6 +516,10 @@ impl MetalRenderer {
         self.draw_with_drawable_and_damage(scene, acquired, None);
     }
 
+    fn invalidate_drawable_damage(&mut self) {
+        self.drawable_damage.clear();
+    }
+
     fn take_drawable_damage(
         &mut self,
         texture_key: usize,
@@ -595,6 +599,7 @@ impl MetalRenderer {
         let observer = self.observer.take();
         let waiting = std::time::Instant::now();
         let Some(drawable) = acquired.or_else(|| layer.nextDrawable()) else {
+            self.invalidate_drawable_damage();
             log::error!(
                 "failed to retrieve next drawable, drawable size: {:?}",
                 layer.drawableSize()
@@ -617,6 +622,7 @@ impl MetalRenderer {
             match self.render_frame_damaged(scene, &texture, viewport_size, effective_damage) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
+                self.invalidate_drawable_damage();
                 log::error!("failed to render: {error:#}");
                 return;
             }
@@ -2392,6 +2398,27 @@ mod tests {
         assert_eq!(expected_d2, d2);
         let resized = size(DevicePixels(240), DevicePixels(200));
         assert_eq!(renderer.take_drawable_damage(1, resized, Some(d1)), None);
+    }
+
+    #[test]
+    fn invalidate_drawable_damage_forces_full_redraw_on_all_drawables() {
+        let viewport = size(DevicePixels(200), DevicePixels(200));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let d1 = Bounds {
+            origin: gpui::point(DevicePixels(10), DevicePixels(10)),
+            size: size(DevicePixels(20), DevicePixels(20)),
+        };
+        assert_eq!(renderer.take_drawable_damage(1, viewport, Some(d1)), None);
+        assert_eq!(renderer.take_drawable_damage(2, viewport, Some(d1)), None);
+        assert_eq!(
+            renderer.take_drawable_damage(1, viewport, Some(d1)),
+            Some(d1)
+        );
+        renderer.invalidate_drawable_damage();
+        assert_eq!(renderer.take_drawable_damage(1, viewport, Some(d1)), None);
+        assert_eq!(renderer.take_drawable_damage(2, viewport, Some(d1)), None);
     }
 
     #[test]
