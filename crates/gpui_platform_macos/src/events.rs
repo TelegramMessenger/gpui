@@ -449,6 +449,9 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
                 if alt {
                     text_mods |= OPTION_MOD;
                 }
+                if modifiers.contains(NSEventModifierFlags::CapsLock) {
+                    text_mods |= CAPS_LOCK_MOD;
+                }
                 key_char = Some(chars_for_modified_key(code, text_mods));
             }
 
@@ -508,6 +511,7 @@ fn always_use_command_layout() -> bool {
 const NO_MOD: u32 = 0;
 const CMD_MOD: u32 = 1;
 const SHIFT_MOD: u32 = 2;
+const CAPS_LOCK_MOD: u32 = 4;
 const OPTION_MOD: u32 = 8;
 
 fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
@@ -578,7 +582,6 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
 mod tests {
     use super::*;
     use gpui::{KeyBinding, NoAction};
-    use objc2::rc::Retained;
     use objc2_core_graphics::{CGEvent, CGEventField, CGScrollEventUnit};
 
     #[test]
@@ -612,6 +615,39 @@ mod tests {
             };
             assert_eq!(scroll.touch_phase, expected, "phase {scroll_phase}");
         }
+    }
+
+    use objc2::{class, rc::Retained};
+    use objc2_foundation::{NSPoint, NSString};
+
+    #[test]
+    fn key_char_follows_caps_lock() {
+        let characters = NSString::from_str("A");
+        let characters_ignoring_modifiers = NSString::from_str("a");
+        // SAFETY: The arguments match the method's signature, and the strings outlive the call.
+        let event: Option<Retained<NSEvent>> = unsafe {
+            msg_send![
+                class!(NSEvent),
+                keyEventWithType: NSEventType::KeyDown,
+                location: NSPoint::new(0., 0.),
+                modifierFlags: NSEventModifierFlags::CapsLock,
+                timestamp: 0f64,
+                windowNumber: 0isize,
+                context: None::<&AnyObject>,
+                characters: &*characters,
+                charactersIgnoringModifiers: &*characters_ignoring_modifiers,
+                isARepeat: false,
+                keyCode: 0u16
+            ]
+        };
+        let keystroke = parse_keystroke(&event.expect("AppKit creates a key event"));
+
+        assert_eq!(keystroke.key, "a");
+        // Key code 0 is the A key on the runner's layout.
+        assert_eq!(
+            keystroke.key_char,
+            Some(chars_for_modified_key(0, SHIFT_MOD))
+        );
     }
 
     #[test]
