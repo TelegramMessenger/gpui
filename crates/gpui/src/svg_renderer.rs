@@ -456,8 +456,12 @@ fn rasterize_tree(
     let svg_size = tree.size();
     let (width, height) = match size {
         SvgSize::Size(size) => {
-            let scale = i32::from(size.width) as f32 / svg_size.width();
-            (svg_size.width() * scale, svg_size.height() * scale)
+            // Scaling the width by a rounded ratio can land just below the
+            // requested one, which would drop the last column of pixels.
+            let width = i32::from(size.width);
+            let height =
+                f64::from(width) * f64::from(svg_size.height()) / f64::from(svg_size.width());
+            (width as f32, height as f32)
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
@@ -810,6 +814,25 @@ mod tests {
         )?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        Ok(())
+    }
+
+    #[test]
+    fn width_constrained_raster_has_the_requested_width() -> Result<()> {
+        let renderer = test_renderer();
+        for intrinsic in [23, 24, 41] {
+            let svg = renderer.parse_svg(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {intrinsic} {intrinsic}"/>"#
+                )
+                .as_bytes(),
+            )?;
+            for side in 1..=128 {
+                let size = Size::new(DevicePixels(side), DevicePixels(side));
+                let mask = svg.render_alpha_mask(size, MAX_SIZE)?;
+                assert_eq!(mask.size, size, "a {intrinsic}px square icon");
+            }
+        }
         Ok(())
     }
 
