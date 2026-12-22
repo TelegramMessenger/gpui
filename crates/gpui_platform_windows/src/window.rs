@@ -1407,6 +1407,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        // A window maximized while fullscreen stays maximized after leaving fullscreen.
+        if self.state.is_fullscreen() {
+            return;
+        }
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
@@ -4265,6 +4269,25 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_is_ignored_while_fullscreen() -> anyhow::Result<()> {
+        let (before, restored) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let before = visible_frame(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                update_and_wait(cx, |window| window.zoom_window()).await;
+                // Deliver the asynchronous show that a maximize would send.
+                minimized_after_pending_shows(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                (before, visible_frame(hwnd))
+            },
+        )?;
+        assert_eq!(restored, before);
         Ok(())
     }
 
