@@ -154,6 +154,14 @@ impl App {
     ) -> Option<R> {
         let drag = self.drag.active.take()?;
         let result = callback(&drag.item, self);
+        // Closing the source during the callback cannot cancel a drag hidden from the app.
+        if drag
+            .local_source
+            .is_some_and(|id| !self.windows.contains_key(id))
+        {
+            self.refresh_windows();
+            return None;
+        }
         self.drag.active = Some(drag);
         Some(result)
     }
