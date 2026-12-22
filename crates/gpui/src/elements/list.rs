@@ -1617,22 +1617,24 @@ impl Element for List {
         }
 
         let mut autoscroll = true;
-        let layout = loop {
-            match state.prepaint_items(
-                bounds,
-                padding,
-                autoscroll,
-                &mut self.render_item,
-                window,
-                cx,
-            ) {
-                Ok(layout) => break layout,
-                Err(autoscroll_request) => {
-                    state.scroll_to(autoscroll_request);
-                    autoscroll = false;
+        let layout = window.with_text_style(style.text_style().cloned(), |window| {
+            loop {
+                match state.prepaint_items(
+                    bounds,
+                    padding,
+                    autoscroll,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                ) {
+                    Ok(layout) => break layout,
+                    Err(autoscroll_request) => {
+                        state.scroll_to(autoscroll_request);
+                        autoscroll = false;
+                    }
                 }
             }
-        };
+        });
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
@@ -1673,10 +1675,14 @@ impl Element for List {
             }
         });
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
-                item.element.paint(window, cx);
-            }
+        let mut style = Style::default();
+        style.refine(&self.style);
+        window.with_text_style(style.text_style().cloned(), |window| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                for item in &mut prepaint.layout.item_layouts {
+                    item.element.paint(window, cx);
+                }
+            });
         });
     }
 }
@@ -2259,6 +2265,51 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_rows_inherit_the_list_text_style(cx: &mut TestAppContext) {
+        struct StyledList {
+            state: ListState,
+            colors: Rc<RefCell<Vec<crate::Hsla>>>,
+        }
+        impl Render for StyledList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let colors = self.colors.clone();
+                list(self.state.clone(), move |_, _, _| {
+                    let prepaint_colors = colors.clone();
+                    let paint_colors = colors.clone();
+                    div()
+                        .child("row")
+                        .child(canvas(
+                            move |_, window, _| {
+                                prepaint_colors.borrow_mut().push(window.text_style().color)
+                            },
+                            move |_, _, window, _| {
+                                paint_colors.borrow_mut().push(window.text_style().color)
+                            },
+                        ))
+                        .into_any()
+                })
+                .line_height(px(40.))
+                .text_color(crate::red())
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(1, crate::ListAlignment::Top, px(0.));
+        let colors = Rc::new(RefCell::new(Vec::new()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| StyledList {
+                state: state.clone(),
+                colors: colors.clone(),
+            })
+            .into_any_element()
+        });
+
+        assert_eq!(state.bounds_for_item(0).unwrap().size.height, px(40.));
+        assert_eq!(*colors.borrow(), [crate::red(), crate::red()]);
     }
 
     #[gpui::test]
