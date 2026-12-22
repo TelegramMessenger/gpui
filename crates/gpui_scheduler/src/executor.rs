@@ -543,13 +543,16 @@ impl DedicatedExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let sender = self.sender.clone();
+        // A queued runnable must not keep its own queue alive.
+        let sender = self.sender.downgrade();
         let (runnable, task) = async_task::Builder::new()
             .metadata(RunnableMeta::new_with_callers_location())
             .spawn(
                 move |_| future,
                 move |runnable| {
-                    let _ = sender.send(runnable);
+                    if let Some(sender) = sender.upgrade() {
+                        let _ = sender.send(runnable);
+                    }
                 },
             );
         runnable.schedule();
