@@ -821,6 +821,7 @@ const SURROUNDING_TEXT_LIMIT: usize = 4000;
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         self.0.frame_loop.set(FrameLoop::Parked);
+        self.0.destroy_child_popups();
 
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
@@ -986,6 +987,21 @@ impl WaylandWindowStatePtr {
         match state.surface_state {
             WaylandSurfaceState::Popup(_) => state.parent.clone(),
             WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => None,
+        }
+    }
+
+    /// Destroys the popups anchored to this window, the innermost first. Their windows close
+    /// only after this one, but destroying a popup before its child is a protocol error, which
+    /// disconnects the application.
+    fn destroy_child_popups(&self) {
+        let state = self.state.borrow();
+        let client = state.client.get_client();
+        for child in state.children.keys() {
+            let child = get_window(&mut client.borrow_mut(), child);
+            if let Some(child) = child.filter(|child| child.popup_parent().is_some()) {
+                child.destroy_child_popups();
+                child.state.borrow_mut().surface_state.destroy();
+            }
         }
     }
 
