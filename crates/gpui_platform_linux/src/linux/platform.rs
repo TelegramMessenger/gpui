@@ -1561,11 +1561,11 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_iota => Some("ͅ".to_owned()),
         Keysym::dead_voiced_sound => Some("゙".to_owned()),
         Keysym::dead_semivoiced_sound => Some("゚".to_owned()),
-        Keysym::dead_belowdot => Some("̣̣".to_owned()),
+        Keysym::dead_belowdot => Some("̣".to_owned()),
         Keysym::dead_hook => Some("̡".to_owned()),
         Keysym::dead_horn => Some("̛".to_owned()),
-        Keysym::dead_stroke => Some("̶̶".to_owned()),
-        Keysym::dead_abovecomma => Some("̓̓".to_owned()),
+        Keysym::dead_stroke => Some("̶".to_owned()),
+        Keysym::dead_abovecomma => Some("̓".to_owned()),
         Keysym::dead_abovereversedcomma => Some("ʽ".to_owned()),
         Keysym::dead_doublegrave => Some("̏".to_owned()),
         Keysym::dead_belowring => Some("˳".to_owned()),
@@ -1750,6 +1750,19 @@ mod tests {
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
         Ok(())
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn dead_keys_show_their_combining_mark_once() {
+        let shown = [
+            Keysym::dead_belowdot,
+            Keysym::dead_stroke,
+            Keysym::dead_abovecomma,
+        ]
+        .map(keystroke_underlying_dead_key);
+        let marks = ["\u{323}", "\u{336}", "\u{313}"].map(|mark| Some(mark.to_owned()));
+        assert_eq!(shown, marks);
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
