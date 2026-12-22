@@ -548,8 +548,13 @@ impl ListState {
             return;
         }
 
-        let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        // A bottom-aligned list resting at its end has a logical scroll top past the last
+        // item, but shows the content one viewport above it.
+        let current_offset = match (state.scroll_anchor, state.alignment) {
+            (None, ListAlignment::Bottom) => state.list_offset_at_y(state.max_scroll_offset()),
+            (None, ListAlignment::Top) | (Some(_), _) => state.logical_scroll_top(),
+        };
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -2160,6 +2165,22 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_by_up_from_end_of_bottom_aligned_list(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+        };
+
+        draw(cx);
+        state.scroll_by(px(-30.));
+        draw(cx);
+
+        // The end is at 100px of 200px, so 30px above it is 10px into row 3.
+        assert_eq!(state.logical_scroll_top(), list_offset(3, 10.));
     }
 
     #[gpui::test]
