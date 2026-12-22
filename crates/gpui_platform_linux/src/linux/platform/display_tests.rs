@@ -17,6 +17,10 @@ mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
 
+thread_local! {
+    static LOADED_NEEDLESS_GL: Cell<bool> = const { Cell::new(false) };
+}
+
 #[test]
 #[ignore = "requires a private display and input devices"]
 fn isolated_display_input_and_clipboard() {
@@ -29,6 +33,8 @@ fn isolated_display_input_and_clipboard() {
             }
         })
     });
+    // Not checked in the app, because a panic there can crash in the Wayland teardown.
+    assert!(!LOADED_NEEDLESS_GL.get(), "loaded GL without a GPU");
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {
@@ -52,6 +58,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
         copy: None,
     })
     .await;
+    LOADED_NEEDLESS_GL.set(loads_gl_without_a_gpu(handle, cx));
     let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
     let mixed = ClipboardItem {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
@@ -96,6 +103,22 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+}
+
+/// Whether GL is loaded for a window that lavapipe draws because there is no GPU. The GL
+/// driver could only offer another software renderer.
+fn loads_gl_without_a_gpu(handle: WindowHandle<Probe>, cx: &mut AsyncApp) -> bool {
+    let specs = handle.update(cx, |_, window, _| window.gpu_specs());
+    let is_software = specs.unwrap().unwrap().is_software_emulated;
+    // Other systems don't have these files.
+    let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let mut nodes = std::fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten();
+    let has_gpu = std::path::Path::new("/dev/dxg").exists()
+        || nodes.any(|node| node.file_name().to_string_lossy().starts_with("renderD"));
+    is_software && !has_gpu && mapped.contains("libvulkan_lvp") && mapped.contains("libEGL")
 }
 
 #[cfg(feature = "x11")]

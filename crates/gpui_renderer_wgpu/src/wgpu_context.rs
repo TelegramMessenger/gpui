@@ -5,6 +5,8 @@ use anyhow::Context as _;
 #[cfg(not(target_family = "wasm"))]
 use gpui_util::ResultExt;
 use parking_lot::Mutex;
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
@@ -547,6 +549,10 @@ impl WgpuContext {
     /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
     ///   report no device ID, so they never match it.
     ///
+    /// On a machine without a GPU, the GL backend can only add another software renderer, and
+    /// [`Self::sort_adapters`] ranks that behind a software Vulkan adapter. There, the first
+    /// instance is kept with the software adapter it has.
+    ///
     /// Otherwise it drops that instance and creates the `VULKAN | GL` one. `create_surface`
     /// creates the window's surface on the instance it is given, since a surface can only be
     /// used with the instance that created it.
@@ -562,21 +568,28 @@ impl WgpuContext {
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         if Self::device_id_filter().is_none() {
+            let gpu_possible = may_have_gpu(Path::new("/"));
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
                 wgpu::Backends::VULKAN,
             );
             let attempt = create_surface(&vulkan).and_then(|surface| {
-                let context =
-                    Self::new_rejecting_software(vulkan.clone(), &surface, config, compositor_gpu)?;
+                let context = Self::new_with_options(
+                    vulkan.clone(),
+                    &surface,
+                    config,
+                    compositor_gpu,
+                    reject_software || gpu_possible,
+                )?;
                 Ok((surface, context))
             });
             match attempt {
                 Ok((surface, context))
-                    if vulkan_choice_is_final(
-                        &context.adapter.get_info(),
-                        compositor_gpu.as_ref(),
-                    ) =>
+                    if !gpu_possible
+                        || vulkan_choice_is_final(
+                            &context.adapter.get_info(),
+                            compositor_gpu.as_ref(),
+                        ) =>
                 {
                     return Ok((surface, context));
                 }
@@ -585,7 +598,7 @@ impl WgpuContext {
                     context.adapter.get_info().name
                 ),
                 Err(error) => {
-                    log::info!("No hardware Vulkan adapter ({error:#}), trying every backend")
+                    log::info!("No suitable Vulkan adapter ({error:#}), trying every backend")
                 }
             }
         }
@@ -927,6 +940,50 @@ fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
     )
 }
 
+/// Whether the machine with the root directory `root` may have a GPU for the GL backend.
+///
+/// The drivers in the Linux kernel create a DRM render node for every GPU. Drivers that
+/// vendors ship themselves, and the one for GPUs of a Windows host, create other devices.
+#[cfg(not(target_family = "wasm"))]
+fn may_have_gpu(root: &Path) -> bool {
+    const OTHER_DEVICES: [&str; 7] = [
+        "nvidiactl",
+        "nvmap",
+        "dxg",
+        "mali0",
+        "kgsl-3d0",
+        "pvrsrvkm",
+        "galcore",
+    ];
+    let devices = root.join("dev");
+    if !cfg!(target_os = "linux") || OTHER_DEVICES.iter().any(|name| devices.join(name).exists()) {
+        return true;
+    }
+    // A sandbox can hide either directory.
+    let nodes = ["dev/dri", "sys/class/drm"].map(|directory| root.join(directory).read_dir());
+    nodes.into_iter().any(|nodes| match nodes {
+        Ok(nodes) => nodes.flatten().any(|node| {
+            let name = node.file_name();
+            name.to_string_lossy().starts_with("renderD")
+                && !is_virtio_without_3d(&root.join("sys/class/drm").join(name).join("device"))
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    })
+}
+
+/// Whether `device` holds the virtio GPU of a virtual machine whose host doesn't render for
+/// it. Such a GPU has a render node all the same.
+#[cfg(not(target_family = "wasm"))]
+fn is_virtio_without_3d(device: &Path) -> bool {
+    let mut children = device.read_dir().into_iter().flatten().flatten();
+    children.any(|child| {
+        let is_virtio = child.file_name().to_string_lossy().starts_with("virtio");
+        // One digit for each feature bit. The first one is `VIRTIO_GPU_F_VIRGL`.
+        let features = std::fs::read_to_string(child.path().join("features"));
+        is_virtio && features.is_ok_and(|features| features.starts_with('0'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1042,6 +1099,38 @@ mod tests {
                 "Vulkan {device_type:?} priority over GLES"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gpu_shows_in_the_device_files() {
+        let root = std::env::temp_dir().join(format!("gpui-may-have-gpu-{}", std::process::id()));
+        let check = |files: &[(&str, &str)]| {
+            for (path, content) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            let found = super::may_have_gpu(&root);
+            std::fs::remove_dir_all(&root).unwrap();
+            found
+        };
+        let card = ("dev/dri/card0", "");
+        let render = ("dev/dri/renderD128", "");
+        let other_render = ("dev/dri/renderD129", "");
+        let hidden_render = ("sys/class/drm/renderD128/dev", "226:128\n");
+        let virtio = "sys/class/drm/renderD128/device/virtio2/features";
+
+        assert!(!check(&[("dev/null", "")]));
+        assert!(!check(&[card, ("sys/class/drm/card0/dev", "226:0\n")]));
+        assert!(check(&[card, render]));
+        assert!(check(&[hidden_render]));
+        assert!(check(&[("dev/nvidiactl", "")]));
+        assert!(check(&[("dev/dxg", "")]));
+
+        assert!(!check(&[card, render, (virtio, "0100000000\n")]));
+        assert!(check(&[card, render, (virtio, "1100000000\n")]));
+        assert!(check(&[render, other_render, (virtio, "0100000000\n")]));
     }
 
     #[test]
