@@ -10,7 +10,7 @@ use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
     Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, Underline, linear_color_stop,
     linear_gradient,
 };
 
@@ -163,6 +163,43 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
     assert_pixel(&image, 56, 16, BLUE);
+    Ok(())
+}
+
+/// A translucent underline or strikethrough is as strong as its color's alpha, whether it
+/// is straight or wavy.
+#[test]
+fn underlines_apply_their_color_alpha_once() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::white()));
+    for (y, wavy) in [(0., false), (32., true)] {
+        let bounds = Bounds {
+            origin: Point::new(ScaledPixels(0.), ScaledPixels(y)),
+            size: Size::new(ScaledPixels(64.), ScaledPixels(16.)),
+        };
+        scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: ScaledPixels(4.),
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::black().opacity(0.5),
+            thickness: ScaledPixels(4.),
+            wavy: wavy.into(),
+        });
+    }
+    scene.finish();
+
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    let half_black = [128, 128, 128, 255];
+    assert_pixel(&image, 32, 8, half_black);
+    // The darkest pixel of the wave is one it covers completely.
+    let darkest = (32..48)
+        .flat_map(|y| (0..64).map(move |x| (x, y)))
+        .map(|(x, y)| rgba_pixel(&image, x, y))
+        .min_by_key(|[red, ..]| *red)
+        .context("the wavy underline has no pixels")?;
+    assert_color(darkest, half_black);
     Ok(())
 }
 
