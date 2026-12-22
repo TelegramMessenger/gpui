@@ -1101,14 +1101,25 @@ impl VelocityTracker {
         if times_seconds.len() < 3 {
             return point(endpoint_estimate(&horizontal), endpoint_estimate(&vertical));
         }
-        point(
-            quadratic_velocity_at_newest(&times_seconds, &horizontal).map_or_else(
-                || endpoint_estimate(&horizontal),
-                |velocity| velocity as f32,
-            ),
-            quadratic_velocity_at_newest(&times_seconds, &vertical)
-                .map_or_else(|| endpoint_estimate(&vertical), |velocity| velocity as f32),
-        )
+        let fitted_estimate = |values: &[f64]| -> f32 {
+            let Some(velocity) = quadratic_velocity_at_newest(&times_seconds, values) else {
+                return endpoint_estimate(values);
+            };
+            // A parabola through a hard brake turns around before the newest
+            // sample. A finger that never moved that way has merely stopped.
+            let newest = values.first().copied().unwrap_or(0.);
+            let last_movement = values
+                .iter()
+                .find(|value| **value != newest)
+                .map_or(0., |value| newest - value);
+            let total_movement = newest - values.last().copied().unwrap_or(0.);
+            if velocity * last_movement < 0. && velocity * total_movement < 0. {
+                0.
+            } else {
+                velocity as f32
+            }
+        };
+        point(fitted_estimate(&horizontal), fitted_estimate(&vertical))
     }
 }
 
@@ -2183,6 +2194,27 @@ mod tests {
             "expected ≈1000 px/s, got {} px/s",
             momentum.speed
         );
+    }
+
+    #[test]
+    fn a_hard_braking_swipe_does_not_fling_backwards() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        let touch = TouchId(1);
+
+        recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 300.), now);
+        for (step, y) in [270., 245., 235., 232., 231.].into_iter().enumerate() {
+            recognizer.handle_event_at(
+                &touch_event(touch, TouchPhase::Moved, 100., y),
+                now + Duration::from_millis((step as u64 + 1) * 10),
+            );
+        }
+        recognizer.handle_event_at(
+            &touch_event(touch, TouchPhase::Ended, 100., 231.),
+            now + Duration::from_millis(60),
+        );
+
+        assert!(!recognizer.has_momentum());
     }
 
     #[test]
