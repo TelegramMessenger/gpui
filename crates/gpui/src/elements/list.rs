@@ -296,6 +296,7 @@ struct ListItemSummary {
     height: Pixels,
     has_focus_handles: bool,
     has_unknown_height: bool,
+    has_unmeasured: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -513,6 +514,9 @@ impl ListState {
             }
         });
         state.items = replace_item_range(&state.items, old_range.clone(), replacements);
+        if spliced_count > 0 {
+            state.measuring_behavior.reset();
+        }
 
         if let Some(anchor) = state.scroll_anchor.as_mut() {
             if anchor.provisional && old_range.start <= anchor.position.item_ix {
@@ -1058,37 +1062,41 @@ impl StateInner {
         window: &mut Window,
         cx: &mut App,
     ) {
-        match &mut self.measuring_behavior {
-            ListMeasuringBehavior::Visible => {
-                return;
-            }
-            ListMeasuringBehavior::Measure(has_measured) => {
-                if *has_measured {
-                    return;
-                }
-                *has_measured = true;
-            }
-        }
-
         let available_item_space = size(
             AvailableSpace::Definite(available_width),
             AvailableSpace::MinContent,
         );
 
-        let mut all_ready = true;
-        let measured_items = self.items.iter().enumerate().map(|(ix, item)| {
-            let size = item.size().unwrap_or_else(|| {
-                let mut element = render_item(ix, window, cx);
-                element.layout_as_root(available_item_space, window, cx)
-            });
+        // Reuse measured subtrees between runs of new or invalidated rows.
+        // A height hint is enough for scrolling, but isn't a measurement.
+        self.items = {
+            let mut pending = self
+                .items
+                .filter::<_, Count>((), |summary| summary.has_unmeasured);
+            let mut cursor = self.items.cursor::<Count>(());
+            let mut items = SumTree::new(());
+            pending.next();
+            while pending.item().is_some() {
+                let start = pending.start().0;
+                items.append(cursor.slice(pending.start(), Bias::Right), ());
+                let mut end = start;
+                while pending.item().is_some() && pending.start().0 == end {
+                    end += 1;
+                    pending.next();
+                }
 
-            let ready = self.is_item_ready(ix, cx);
-            all_ready &= ready;
-            item.with_measurement(size, ready)
-        });
-
-        self.items = SumTree::from_iter(measured_items, ());
-        self.measuring_behavior = ListMeasuringBehavior::Measure(all_ready);
+                let measured = (start..end).zip(cursor.by_ref()).map(|(ix, item)| {
+                    let mut element = render_item(ix, window, cx);
+                    let size = element.layout_as_root(available_item_space, window, cx);
+                    item.with_measurement(size, self.is_item_ready(ix, cx))
+                });
+                items.extend(measured, ());
+            }
+            items.append(cursor.suffix(), ());
+            items
+        };
+        self.measuring_behavior =
+            ListMeasuringBehavior::Measure(!self.items.summary().has_unmeasured);
     }
 
     fn layout_items(
@@ -1752,6 +1760,7 @@ impl sum_tree::Item for ListItem {
                 },
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: size_hint.is_none(),
+                has_unmeasured: true,
             },
             ListItem::Measured {
                 size, focus_handle, ..
@@ -1760,6 +1769,7 @@ impl sum_tree::Item for ListItem {
                 height: size.height,
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: false,
+                has_unmeasured: false,
             },
         }
     }
@@ -1775,6 +1785,7 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
         self.height += summary.height;
         self.has_focus_handles |= summary.has_focus_handles;
         self.has_unknown_height |= summary.has_unknown_height;
+        self.has_unmeasured |= summary.has_unmeasured;
     }
 }
 
@@ -3255,6 +3266,41 @@ mod test {
                 view.clone().into_any_element()
             });
             assert_eq!(state.max_offset_for_scrollbar().y, px(800.));
+            assert_eq!(state.is_scrolled_to_end(), Some(false));
+        }
+    }
+
+    #[gpui::test]
+    fn measure_all_includes_offscreen_splices(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for hinted in [false, true] {
+            let state = ListState::new(64, crate::ListAlignment::Top, px(0.)).measure_all();
+            if hinted {
+                state.reset_with_uniform_height(64, px(12.));
+            }
+            draw_list(&state, 100., |_| div().h(px(20.)).w_full().into_any(), cx);
+            assert_eq!(state.max_offset_for_scrollbar().y, px(1180.));
+
+            state.splice(64..64, 2);
+            state.splice(37..38, 1);
+            state.set_item_measurement_readiness(|ix, _| {
+                assert!(ix < 5 || ix == 37 || ix >= 64, "rechecked cached row {ix}");
+                true
+            });
+            draw_list(
+                &state,
+                100.,
+                |ix| {
+                    let height = match ix {
+                        37 => 45.,
+                        64.. => 35.,
+                        _ => 20.,
+                    };
+                    div().h(px(height)).w_full().into_any()
+                },
+                cx,
+            );
+            assert_eq!(state.max_offset_for_scrollbar().y, px(1275.));
             assert_eq!(state.is_scrolled_to_end(), Some(false));
         }
     }
