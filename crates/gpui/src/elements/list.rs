@@ -2262,44 +2262,6 @@ mod test {
     }
 
     #[gpui::test]
-    fn test_bounds_for_item_include_top_border_and_padding(cx: &mut TestAppContext) {
-        struct InsetList {
-            state: ListState,
-            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
-        }
-        impl Render for InsetList {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let painted = self.painted.clone();
-                list(self.state.clone(), move |index, _, _| {
-                    painted_item(index, 20., &painted)
-                })
-                .border_t_4()
-                .pt(px(6.))
-                .size_full()
-            }
-        }
-
-        let cx = cx.add_empty_window();
-        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
-        let painted = Rc::new(RefCell::new(Vec::new()));
-        state.scroll_to(list_offset(1, 5.));
-        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
-            cx.new(|_| InsetList {
-                state: state.clone(),
-                painted: painted.clone(),
-            })
-            .into_any_element()
-        });
-
-        let painted = painted.borrow();
-        assert_eq!(painted.first(), Some(&(1, px(5.), px(25.))));
-        for &(index, top, bottom) in painted.iter() {
-            let bounds = state.bounds_for_item(index).unwrap();
-            assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
-        }
-    }
-
-    #[gpui::test]
     fn test_item_viewport_queries_return_none_before_layout(_cx: &mut TestAppContext) {
         let state = ListState::new(5, crate::ListAlignment::Top, px(10.)).measure_all();
 
@@ -4229,6 +4191,44 @@ mod test {
         let reported_bounds = state.bounds_for_item(0).expect("item 0 should be measured");
         assert_eq!(reported_bounds.origin.x, px(10.));
         assert_eq!(reported_bounds.size.width, px(60.));
+    }
+
+    #[gpui::test]
+    fn test_bounds_for_item_include_top_border_and_padding(cx: &mut TestAppContext) {
+        struct InsetList {
+            state: ListState,
+            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
+        }
+        impl Render for InsetList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted = self.painted.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    painted_item(index, 20., &painted)
+                })
+                .border_t_4()
+                .pt(px(6.))
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        state.scroll_to(list_offset(1, 5.));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+            cx.new(|_| InsetList {
+                state: state.clone(),
+                painted: painted.clone(),
+            })
+            .into_any_element()
+        });
+
+        let painted = painted.borrow();
+        assert_eq!(painted.first(), Some(&(1, px(5.), px(25.))));
+        for &(index, top, bottom) in painted.iter() {
+            let bounds = state.bounds_for_item(index).unwrap();
+            assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
+        }
     }
 
     fn draw_variable_list(
