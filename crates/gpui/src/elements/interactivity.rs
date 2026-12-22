@@ -2862,6 +2862,12 @@ impl Interactivity {
                         // propagation.
                         DispatchPhase::Capture => {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
+                                mouse_down.button == MouseButton::Left
+                                    && event.button != MouseButton::Left
+                            }) {
+                                return;
+                            }
                             if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
                                 captured_mouse_down = pending_mouse_down.take();
                                 window.refresh();
@@ -4154,6 +4160,34 @@ mod tests {
         assert_eq!(clicks.get(), 1);
         // Only down/up for click and active state, not hover or drag movement.
         assert!(listeners <= 4, "registered {listeners} listeners");
+    }
+
+    #[gpui::test]
+    fn releasing_another_button_keeps_the_click_pending(cx: &mut TestAppContext) {
+        struct Button(Rc<Cell<usize>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        for position in [inside, outside] {
+            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            assert_eq!(clicks.get(), 0);
+        }
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.get(), 1);
     }
 
     #[gpui::test]
