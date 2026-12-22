@@ -24,12 +24,13 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             cx,
         )
         .await;
-        let (fullscreen, frame, saved) = handle
+        let (fullscreen, frame, saved, inner) = handle
             .update(cx, |_, window, _| {
                 (
                     window.is_fullscreen(),
                     window.bounds(),
                     window.window_bounds(),
+                    window.inner_window_bounds(),
                 )
             })
             .unwrap();
@@ -39,11 +40,12 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             // A Wayland configure precedes presentation. Let the compositor
             // receive the fullscreen buffer before reversing the transition.
             crate::transition::wait_for_wayland_presentation(handle, cx).await;
+            let WindowBounds::Fullscreen(restore) = saved else {
+                panic!("expected fullscreen restore bounds, got {saved:?}");
+            };
+            assert_eq!(inner, saved);
             // X11 reports current geometry, not the WM's private restore frame.
             if cx.update(|cx| cx.compositor_name() != "X11") {
-                let WindowBounds::Fullscreen(restore) = saved else {
-                    panic!("expected fullscreen restore bounds, got {saved:?}");
-                };
                 assert_eq!(restore.size, initial.size);
                 #[cfg(target_os = "windows")]
                 assert_eq!(restore.origin, initial.origin);

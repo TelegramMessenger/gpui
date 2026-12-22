@@ -1470,7 +1470,9 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if state.wm_state.is_maximized() {
+        if state.wm_state.fullscreen {
+            WindowBounds::Fullscreen(state.bounds)
+        } else if state.wm_state.is_maximized() {
             WindowBounds::Maximized(state.bounds)
         } else {
             WindowBounds::Windowed(state.bounds)
@@ -1479,7 +1481,9 @@ impl PlatformWindow for X11Window {
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if state.wm_state.is_maximized() {
+        if state.wm_state.fullscreen {
+            WindowBounds::Fullscreen(state.bounds)
+        } else if state.wm_state.is_maximized() {
             WindowBounds::Maximized(state.bounds)
         } else {
             let mut bounds = state.bounds;
