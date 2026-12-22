@@ -5263,7 +5263,8 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: corner_radii.scale(scale_factor),
+                shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
+                    .scale(scale_factor),
                 inset: false.into(),
                 corner_curve: CornerCurve::Circular,
                 pad: 0,
@@ -5292,15 +5293,7 @@ impl Window {
                 continue;
             }
             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
-            // Clamp at zero so a large spread can't produce negative radii, which would
-            // break the SDF in the shader.
-            let zero = Pixels::ZERO;
-            let hole_corner_radii = Corners {
-                top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
-                top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
-                bottom_right: (corner_radii.bottom_right - shadow.spread_radius).max(zero),
-                bottom_left: (corner_radii.bottom_left - shadow.spread_radius).max(zero),
-            };
+            let hole_corner_radii = Self::spread_corner_radii(corner_radii, -shadow.spread_radius);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius: shadow.blur_radius.scale(scale_factor),
@@ -5315,6 +5308,24 @@ impl Window {
                 pad: 0,
             });
         }
+    }
+
+    /// The corner radii of a shadow's shape, once `spread` has moved its edges outward.
+    ///
+    /// As in CSS, the corners stay parallel to the element's, except that sharp corners
+    /// stay sharp and radii smaller than the spread grow less.
+    /// <https://drafts.csswg.org/css-backgrounds-3/#shadow-shape>
+    fn spread_corner_radii(corner_radii: Corners<Pixels>, spread: Pixels) -> Corners<Pixels> {
+        corner_radii.map(|&radius| {
+            let growth = if radius < spread {
+                1. + (radius / spread - 1.).powi(3)
+            } else {
+                1.
+            };
+            // Clamp at zero so a large negative spread can't produce negative radii,
+            // which would break the SDF in the shader.
+            (radius + spread * growth).max(Pixels::ZERO)
+        })
     }
 
     fn largest_border_interior(quad: &Quad) -> Bounds<ScaledPixels> {
@@ -12106,6 +12117,48 @@ mod tests {
 
             window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
             assert_eq!(window.flatten_painted_scene().len(), count + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn test_shadow_corners_follow_the_spread(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(40.), px(40.)));
+            for (radius, spread_radius, expected) in [
+                // The shadow of a circle is a circle.
+                (px(20.), px(4.), px(24.)),
+                (px(20.), px(-12.), px(8.)),
+                (px(8.), px(-12.), px(0.)),
+                (px(8.), px(0.), px(8.)),
+                // A sharp corner stays sharp, and an almost sharp one grows less.
+                (px(0.), px(8.), px(0.)),
+                (px(4.), px(8.), px(11.)),
+            ] {
+                let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+                window.clear_painted_scene();
+                window.paint_drop_shadows(
+                    bounds,
+                    Corners::all(radius),
+                    &[shadow.clone().spread_radius(spread_radius)],
+                );
+                // An inset shadow's spread shrinks the hole in it.
+                window.paint_inset_shadows(
+                    bounds,
+                    Corners::all(radius),
+                    &[shadow.spread_radius(-spread_radius).inset()],
+                );
+                let scale = window.scale_factor();
+                let shadows = &window.flatten_painted_scene().shadows;
+                assert_eq!(shadows.len(), 2);
+                for shadow in shadows {
+                    assert_eq!(
+                        shadow.shape_corner_radii,
+                        Corners::all(expected).scale(scale),
+                        "scale={scale}, radius={radius:?}, spread={spread_radius:?}, inset={:?}",
+                        shadow.inset
+                    );
+                }
+            }
         });
     }
 
