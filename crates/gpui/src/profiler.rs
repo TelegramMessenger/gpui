@@ -859,19 +859,19 @@ pub fn trace_enabled() -> bool {
     TRACE_STATE.load(Ordering::Relaxed) != 0
 }
 
+/// Drops the collected events but keeps counting them in `total_pushed`, which
+/// the cursors of existing collectors refer to.
 fn clear_trace_buffers() {
     for (_, timings) in upgraded_thread_timings() {
         let mut timings = timings.lock();
         timings.timings.clear();
         timings.timings.shrink_to_fit();
-        timings.total_pushed = 0;
     }
     #[cfg(feature = "profiler")]
     {
         let mut frames = FRAME_TIMINGS.lock();
         frames.timings.clear();
         frames.timings.shrink_to_fit();
-        frames.total_pushed = 0;
     }
 }
 
@@ -1876,6 +1876,8 @@ mod tests {
         let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
         let nested = dispatcher.clone();
         let foreground_inside = foreground.clone();
+        let pushed_before =
+            get_current_thread_task_timings(TasksIncluded::OnlyCompleted).total_pushed;
         foreground
             .spawn(async move {
                 let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
@@ -1892,7 +1894,7 @@ mod tests {
         let [inner, outer] = snapshot.timings.as_slice() else {
             panic!("expected two polls, got {:?}", snapshot.timings);
         };
-        assert_eq!(snapshot.total_pushed, 2);
+        assert_eq!(snapshot.total_pushed - pushed_before, 2);
         assert_ne!(inner.location, outer.location);
     }
 
@@ -2318,6 +2320,43 @@ mod tests {
                 .iter()
                 .all(|event| !event_matches_window(*event, window_id))
         );
+    }
+
+    #[test]
+    fn collectors_return_events_recorded_after_tracing_restarts() {
+        let _trace_test_guard = TraceTestGuard::new();
+        let window_id = WindowId::from(0x4E57);
+        let mut window_profiler =
+            WindowProfiler::new(window_id).expect("window profiler should initialize");
+        let mut frames = FrameTimingCollector::new();
+        let mut tasks = ProfilingCollector::new(Instant::now());
+        let thread_timings = || vec![get_current_thread_timings(TasksIncluded::OnlyCompleted)];
+        let mut record_and_collect = |draws: usize| {
+            for _ in 0..draws {
+                update_running_task(SpawnTime(Instant::now()), std::panic::Location::caller());
+                save_task_timing();
+                window_profiler.begin_draw();
+                window_profiler.end_draw(None, 0);
+            }
+            let frames = frames
+                .collect_unseen()
+                .into_iter()
+                .filter(|event| event_matches_window(*event, window_id))
+                .count();
+            let tasks: usize = tasks
+                .collect_unseen(thread_timings())
+                .iter()
+                .map(|delta| delta.new_timings.len())
+                .sum();
+            (frames, tasks)
+        };
+
+        set_trace_enabled(true);
+        assert_eq!(record_and_collect(3), (3, 3));
+        set_trace_enabled(false);
+        set_trace_enabled(true);
+        assert_eq!(record_and_collect(2), (2, 2));
+        assert_eq!(record_and_collect(0), (0, 0));
     }
 
     #[cfg(feature = "profiler")]
