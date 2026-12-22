@@ -261,6 +261,9 @@ impl EntityMap {
 
     pub(super) fn take_dropped(&mut self) -> Vec<(EntityId, Box<dyn Any>)> {
         let ref_counts = &mut *self.ref_counts.write();
+        if ref_counts.dropped_entity_ids.is_empty() {
+            return Vec::new();
+        }
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
         let accessed_entities = self.accessed_entities.get_mut();
 
