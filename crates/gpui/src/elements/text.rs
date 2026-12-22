@@ -1574,6 +1574,28 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_keeps_the_end_of_clamped_text_with_start_ellipsis(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        // At 20px a character is 12px wide. Word wrapping and hard breaks leave parts
+        // of rows empty, so two rows hold less than twice their width of text.
+        let texts =
+            [("zzzz aaaa bbbb cccc", 72.), ("abc\ndefgh\nij", 240.)].map(|(source, width)| {
+                let text = StyledText::new(source);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .line_clamp(2)
+                        .text_ellipsis_start()
+                        .child(text)
+                });
+                layout.text()
+            });
+        assert_eq!(texts, ["…bbbb cccc", "…defgh\nij"]);
+    }
+
+    #[crate::test]
     fn text_layout_clamps_nowrap_text_with_end_ellipsis(cx: &mut crate::TestAppContext) {
         let window = cx.add_empty_window();
         for (text, max_lines, width, expected) in [

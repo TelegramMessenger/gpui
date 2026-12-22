@@ -576,17 +576,28 @@ impl DirectWriteState {
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some((collection, fonts)) =
+                let Some((collection, family_name, fonts)) =
                     font_sets.iter().find_map(|(collection, font_set)| {
-                        let fonts = font_set
-                            .GetMatchingFonts(
-                                &family_name,
-                                DWRITE_FONT_WEIGHT_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL,
-                                DWRITE_FONT_STYLE_NORMAL,
-                            )
-                            .log_err()?;
-                        (fonts.GetFontCount() > 0).then_some((*collection, fonts))
+                        let matching_fonts = |family: &HSTRING| {
+                            font_set
+                                .GetMatchingFonts(
+                                    family,
+                                    DWRITE_FONT_WEIGHT_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL,
+                                    DWRITE_FONT_STYLE_NORMAL,
+                                )
+                                .log_err()
+                        };
+                        let mut family_name = family_name.clone();
+                        let mut fonts = matching_fonts(&family_name)?;
+                        if fonts.GetFontCount() == 0
+                            && let Some(wws_family) =
+                                wws_family_for_typographic_family(font_set, &family_name)
+                        {
+                            fonts = matching_fonts(&wws_family)?;
+                            family_name = wws_family;
+                        }
+                        (fonts.GetFontCount() > 0).then_some((*collection, family_name, fonts))
                     })
                 else {
                     continue;

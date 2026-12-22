@@ -93,6 +93,10 @@ impl Scheduler for PlatformScheduler {
             if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
                 break true;
             }
+            // A future that keeps waking itself never lets the park above time out.
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return false;
+            }
         }
     }
 
@@ -317,6 +321,22 @@ mod tests {
         let (thread, child) = futures::executor::block_on(task);
         assert_ne!(thread, std::thread::current().id());
         assert_eq!(child, thread);
+    }
+
+    #[test]
+    fn block_with_timeout_returns_while_the_future_keeps_waking_itself() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher::default()));
+        let mut polls = 0;
+        let future = std::future::poll_fn(|cx| {
+            polls += 1;
+            if polls == 100 {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        });
+        let result = foreground.block_with_timeout(Duration::ZERO, future);
+        assert!(result.is_err(), "the timeout should have elapsed");
     }
 
     #[test]

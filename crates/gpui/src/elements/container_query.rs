@@ -5,9 +5,9 @@
 use refineable::Refineable as _;
 
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
+    AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Window, relative,
+    Visibility, Window, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -88,6 +88,9 @@ impl Element for ContainerQuery {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if self.style.display == Some(Display::None) {
+            return None;
+        }
         let render = self.render.take()?;
         let mut child = render(bounds.size, window, cx);
         child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
@@ -105,6 +108,9 @@ impl Element for ContainerQuery {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.style.visibility == Some(Visibility::Hidden) {
+            return;
+        }
         if let Some(child) = prepaint {
             child.paint(window, cx);
         }
@@ -114,5 +120,39 @@ impl Element for ContainerQuery {
 impl Styled for ContainerQuery {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContainerQuery;
+    use crate::{TestAppContext, canvas, container_query, point, prelude::*, px, size};
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn hidden_and_invisible_queries_paint_nothing(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cases: [(fn(ContainerQuery) -> ContainerQuery, usize, usize); 3] = [
+            (|query| query, 1, 1),
+            (Styled::hidden, 0, 0),
+            (Styled::invisible, 1, 0),
+        ];
+        for (case, (style, expected_renders, expected_paints)) in cases.into_iter().enumerate() {
+            let renders = Rc::new(Cell::new(0));
+            let paints = Rc::new(Cell::new(0));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let renders = renders.clone();
+                let paints = paints.clone();
+                style(container_query(move |_, _, _| {
+                    renders.set(renders.get() + 1);
+                    canvas(|_, _, _| {}, move |_, _, _, _| paints.set(paints.get() + 1))
+                }))
+            });
+            assert_eq!(
+                (renders.get(), paints.get()),
+                (expected_renders, expected_paints),
+                "case {case}"
+            );
+        }
     }
 }
