@@ -2053,15 +2053,14 @@ impl Interactivity {
                     && self.tracked_focus_handle.is_none()
                     && let Some(element_state) = element_state.as_mut()
                 {
-                    let mut handle = element_state
+                    // The handle outlives the frame, so an index set in an earlier one
+                    // must not stay behind.
+                    let handle = element_state
                         .focus_handle
                         .get_or_insert_with(|| cx.focus_handle())
                         .clone()
-                        .tab_stop(self.tab_stop);
-
-                    if let Some(index) = self.tab_index {
-                        handle = handle.tab_index(index);
-                    }
+                        .tab_stop(self.tab_stop)
+                        .tab_index(self.tab_index.unwrap_or_default());
 
                     self.tracked_focus_handle = Some(handle);
                 }
@@ -6384,6 +6383,55 @@ mod tests {
                 assert_eq!(window.focused(cx).as_ref(), Some(start));
             });
         }
+    }
+
+    #[gpui::test]
+    fn removing_a_tab_index_returns_the_element_to_its_default_position(cx: &mut TestAppContext) {
+        struct PinnedLast {
+            pinned: bool,
+            focused: Rc<Cell<Option<&'static str>>>,
+        }
+
+        impl Render for PinnedLast {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let item = |id: &'static str| {
+                    let focused = self.focused.clone();
+                    div()
+                        .id(id)
+                        .focusable()
+                        .tab_stop(true)
+                        .size(px(10.))
+                        .on_key_down(move |_, _, _| focused.set(Some(id)))
+                };
+                div()
+                    .child(item("first").when(self.pinned, |item| item.tab_index(1)))
+                    .child(item("second"))
+            }
+        }
+
+        let focused = Rc::new(Cell::new(None));
+        let (view, cx) = cx.add_window_view({
+            let focused = focused.clone();
+            |_, _| PinnedLast {
+                pinned: true,
+                focused,
+            }
+        });
+        let focus_order = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.blur(cx));
+            [(); 2].map(|_| {
+                cx.update(|window, cx| window.focus_next(cx));
+                cx.simulate_keystrokes("x");
+                focused.take()
+            })
+        };
+        assert_eq!(focus_order(cx), [Some("second"), Some("first")]);
+
+        view.update(cx, |view, cx| {
+            view.pinned = false;
+            cx.notify();
+        });
+        assert_eq!(focus_order(cx), [Some("first"), Some("second")]);
     }
 
     #[gpui::test]
