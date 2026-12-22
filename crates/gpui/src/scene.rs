@@ -450,13 +450,24 @@ impl Scene {
     /// Removes primitives strictly behind and completely contained within a later
     /// opaque, unrounded, borderless solid quad (inset by 1 px for edge safety).
     fn cull_occluded(&mut self) {
-        const MAX_OCCLUDERS: usize = 64;
+        const MAX_OCCLUDERS: usize = 8;
         if !self.native_views.is_empty() || self.quads.is_empty() {
             return;
         }
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
+        let mut union_left = f32::INFINITY;
+        let mut union_top = f32::INFINITY;
+        let mut union_right = f32::NEG_INFINITY;
+        let mut union_bottom = f32::NEG_INFINITY;
         for (quad_index, quad) in self.quads.iter().enumerate().rev() {
             if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
+                if occluders.iter().any(|existing| existing.contains(&occluder)) {
+                    continue;
+                }
+                union_left = union_left.min(occluder.left);
+                union_top = union_top.min(occluder.top);
+                union_right = union_right.max(occluder.right);
+                union_bottom = union_bottom.max(occluder.bottom);
                 occluders.push(occluder);
                 if occluders.len() == MAX_OCCLUDERS {
                     break;
@@ -466,10 +477,16 @@ impl Scene {
         if occluders.is_empty() {
             return;
         }
+        let max_order = occluders[0].order;
+        let union = (union_left, union_top, union_right, union_bottom);
         let mut culled = 0usize;
         self.shadows.retain(|shadow| {
+            if shadow.order > max_order {
+                return true;
+            }
             let hide = is_occluded(
                 &occluders,
+                union,
                 shadow.order,
                 true,
                 shadow.bounds,
@@ -479,16 +496,24 @@ impl Scene {
             !hide
         });
         let mut quad_index = 0usize;
+        let max_quad_index = occluders[0].quad_index;
         self.quads.retain(|quad| {
             let idx = quad_index;
             quad_index += 1;
-            let hide = is_quad_occluded(&occluders, idx, quad.bounds, &quad.content_mask);
+            if idx >= max_quad_index {
+                return true;
+            }
+            let hide = is_quad_occluded(&occluders, union, idx, quad.bounds, &quad.content_mask);
             culled += usize::from(hide);
             !hide
         });
         self.paths.retain(|path| {
+            if path.order >= max_order {
+                return true;
+            }
             let hide = is_occluded(
                 &occluders,
+                union,
                 path.order,
                 false,
                 path.bounds,
@@ -498,8 +523,12 @@ impl Scene {
             !hide
         });
         self.underlines.retain(|underline| {
+            if underline.order >= max_order {
+                return true;
+            }
             let hide = is_occluded(
                 &occluders,
+                union,
                 underline.order,
                 false,
                 underline.bounds,
@@ -508,32 +537,54 @@ impl Scene {
             culled += usize::from(hide);
             !hide
         });
+        let unit = TransformationMatrix::unit();
         self.monochrome_sprites.retain(|sprite| {
-            let hide = sprite.animation == SpriteAnimationId::NONE
-                && is_occluded(
-                    &occluders,
-                    sprite.order,
-                    false,
-                    sprite.transformation.transform_bounds(sprite.bounds),
-                    &sprite.content_mask,
-                );
+            if sprite.animation != SpriteAnimationId::NONE || sprite.order >= max_order {
+                return true;
+            }
+            let bounds = if sprite.transformation == unit {
+                sprite.bounds
+            } else {
+                sprite.transformation.transform_bounds(sprite.bounds)
+            };
+            let hide = is_occluded(
+                &occluders,
+                union,
+                sprite.order,
+                false,
+                bounds,
+                &sprite.content_mask,
+            );
             culled += usize::from(hide);
             !hide
         });
         self.subpixel_sprites.retain(|sprite| {
+            if sprite.order >= max_order {
+                return true;
+            }
+            let bounds = if sprite.transformation == unit {
+                sprite.bounds
+            } else {
+                sprite.transformation.transform_bounds(sprite.bounds)
+            };
             let hide = is_occluded(
                 &occluders,
+                union,
                 sprite.order,
                 false,
-                sprite.transformation.transform_bounds(sprite.bounds),
+                bounds,
                 &sprite.content_mask,
             );
             culled += usize::from(hide);
             !hide
         });
         self.polychrome_sprites.retain(|sprite| {
+            if sprite.order >= max_order {
+                return true;
+            }
             let hide = is_occluded(
                 &occluders,
+                union,
                 sprite.order,
                 false,
                 sprite.bounds,
@@ -1591,6 +1642,14 @@ struct Occluder {
 }
 
 impl Occluder {
+    #[inline]
+    fn contains(&self, other: &Self) -> bool {
+        other.left >= self.left
+            && other.top >= self.top
+            && other.right <= self.right
+            && other.bottom <= self.bottom
+    }
+
     fn from_quad(quad_index: usize, quad: &Quad) -> Option<Self> {
         if quad.background.tag != crate::color::BackgroundTag::Solid
             || quad.background.solid.a < 1.0
@@ -1643,6 +1702,7 @@ fn clipped_rect(
 #[inline]
 fn is_occluded(
     occluders: &[Occluder],
+    union: (f32, f32, f32, f32),
     order: DrawOrder,
     allow_equal_order: bool,
     bounds: Bounds<ScaledPixels>,
@@ -1651,18 +1711,24 @@ fn is_occluded(
     let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
         return true;
     };
-    occluders.iter().any(|occ| {
-        (occ.order > order || (allow_equal_order && occ.order == order))
-            && left >= occ.left
-            && top >= occ.top
-            && right <= occ.right
-            && bottom <= occ.bottom
-    })
+    if left < union.0 || top < union.1 || right > union.2 || bottom > union.3 {
+        return false;
+    }
+    for occ in occluders {
+        if occ.order < order || (!allow_equal_order && occ.order == order) {
+            break;
+        }
+        if left >= occ.left && top >= occ.top && right <= occ.right && bottom <= occ.bottom {
+            return true;
+        }
+    }
+    false
 }
 
 #[inline]
 fn is_quad_occluded(
     occluders: &[Occluder],
+    union: (f32, f32, f32, f32),
     quad_index: usize,
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
@@ -1670,13 +1736,18 @@ fn is_quad_occluded(
     let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
         return true;
     };
-    occluders.iter().any(|occ| {
-        occ.quad_index > quad_index
-            && left >= occ.left
-            && top >= occ.top
-            && right <= occ.right
-            && bottom <= occ.bottom
-    })
+    if left < union.0 || top < union.1 || right > union.2 || bottom > union.3 {
+        return false;
+    }
+    for occ in occluders {
+        if occ.quad_index <= quad_index {
+            break;
+        }
+        if left >= occ.left && top >= occ.top && right <= occ.right && bottom <= occ.bottom {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
