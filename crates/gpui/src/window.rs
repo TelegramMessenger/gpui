@@ -3424,7 +3424,11 @@ impl Window {
     /// Updates the window's title at the platform level.
     pub fn set_window_title(&mut self, title: &str) {
         self.platform_window.set_title(title);
-        self.a11y.set_window_title(title.to_string());
+        if self.a11y.set_window_title(title) && self.a11y.is_active() {
+            // Assistive technology reads the title from the root node, which only a new frame
+            // updates.
+            self.refresh();
+        }
     }
 
     /// Sets the position of the macOS traffic light buttons.
@@ -11056,6 +11060,50 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn a11y_root_node_follows_the_window_title(cx: &mut TestAppContext) {
+        struct TitledView {
+            title: &'static str,
+        }
+
+        impl Render for TitledView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if !self.title.is_empty() {
+                    window.set_window_title(self.title);
+                }
+                Empty
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| TitledView { title: "" });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+
+        let root_label = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let update = window.last_a11y_tree_update().unwrap();
+                let (_, root) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == super::a11y::ROOT_NODE_ID)
+                    .unwrap();
+                root.label().map(str::to_string)
+            })
+        };
+
+        // Nothing else redraws the window after this change.
+        cx.update(|window, _| window.set_window_title("Inbox"));
+        cx.run_until_parked();
+        assert_eq!(root_label(cx).as_deref(), Some("Inbox"));
+
+        view.update(cx, |view, cx| {
+            view.title = "Drafts";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(root_label(cx).as_deref(), Some("Drafts"));
     }
 
     struct ClippedButtonView {

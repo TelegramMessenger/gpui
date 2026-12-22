@@ -229,8 +229,13 @@ impl A11y {
         }
     }
 
-    pub(crate) fn set_window_title(&mut self, title: impl Into<SharedString>) {
-        self.window_title = Some(title.into());
+    /// Returns whether the title changed.
+    pub(crate) fn set_window_title(&mut self, title: &str) -> bool {
+        if self.window_title.as_deref() == Some(title) {
+            return false;
+        }
+        self.window_title = Some(SharedString::new(title));
+        true
     }
 
     /// Ensures that [`Self::is_active`] returns up to date information.
@@ -411,12 +416,17 @@ impl A11y {
         self.node_bounds.clear();
         self.node_content_masks.clear();
         self.action_listeners.clear();
-        self.nodes
-            .begin_frame(self.window_title.as_ref(), root_bounds);
+        self.nodes.begin_frame(root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        // A view may set the title while it renders, after the root node was pushed.
+        if let Some(title) = &self.window_title
+            && let Some(root_node) = self.nodes.nodes_stack.first_mut()
+        {
+            root_node.set_label(title.to_string());
+        }
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -629,7 +639,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
+    fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -638,9 +648,6 @@ impl A11yNodeBuilder {
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
         root_node.set_bounds(root_bounds);
-        if let Some(title) = window_title {
-            root_node.set_label(title.to_string());
-        }
 
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
@@ -817,7 +824,7 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None, accesskit::Rect::ZERO);
+        builder.begin_frame(accesskit::Rect::ZERO);
         builder
     }
 
