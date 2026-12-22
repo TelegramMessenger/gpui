@@ -26,8 +26,8 @@ use objc2_metal::{
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -148,12 +148,15 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    drawable_damage: Vec<(usize, Option<Bounds<DevicePixels>>)>,
+    last_drawable_size: Option<Size<DevicePixels>>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "headless-renderer"))]
@@ -322,6 +325,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        let clear_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "clear_rect",
+            "clear_rect_vertex",
+            "clear_rect_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            false,
+        )?;
         let underlines_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -408,12 +420,15 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            clear_pipeline_state,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
+            drawable_damage: Vec::new(),
+            last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
         })
@@ -459,13 +474,21 @@ impl MetalRenderer {
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        if self.last_drawable_size != Some(size) {
+            self.last_drawable_size = Some(size);
+            self.drawable_damage.clear();
+        }
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
         }
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
+        if self.opaque == !transparent {
+            return;
+        }
         self.opaque = !transparent;
+        self.drawable_damage.clear();
         if let Some(layer) = &self.layer {
             layer.setOpaque(self.opaque && !self.shows_native_views);
         }
@@ -476,7 +499,11 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
-        self.draw_with_drawable(scene, None);
+        self.draw_with_drawable_and_damage(scene, None, None);
+    }
+
+    pub fn draw_damaged(&mut self, scene: &Scene, damage: Option<Bounds<DevicePixels>>) {
+        self.draw_with_drawable_and_damage(scene, None, damage);
     }
 
     /// Draw into a drawable acquired in advance from this renderer's layer,
@@ -485,6 +512,54 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+    ) {
+        self.draw_with_drawable_and_damage(scene, acquired, None);
+    }
+
+    fn take_drawable_damage(
+        &mut self,
+        texture_key: usize,
+        viewport_size: Size<DevicePixels>,
+        current_damage: Option<Bounds<DevicePixels>>,
+    ) -> Option<Bounds<DevicePixels>> {
+        if self.last_drawable_size != Some(viewport_size) {
+            self.last_drawable_size = Some(viewport_size);
+            self.drawable_damage.clear();
+        }
+        let Some(current) = current_damage else {
+            self.drawable_damage.clear();
+            self.drawable_damage.push((texture_key, Some(Bounds::default())));
+            return None;
+        };
+        let clamped = clamp_scissor_bounds(current, viewport_size)?;
+        let mut effective: Option<Bounds<DevicePixels>> = None;
+        let mut found = false;
+        for (key, pending) in &mut self.drawable_damage {
+            if *key == texture_key {
+                found = true;
+                effective = pending
+                    .as_ref()
+                    .map(|p| union_device_bounds(*p, clamped));
+                *pending = Some(Bounds::default());
+            } else if let Some(existing) = pending {
+                *existing = union_device_bounds(*existing, clamped);
+            }
+        }
+        if !found {
+            if self.drawable_damage.len() >= 8 {
+                self.drawable_damage.clear();
+            }
+            self.drawable_damage.push((texture_key, Some(Bounds::default())));
+            return None;
+        }
+        effective.and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
+    }
+
+    fn draw_with_drawable_and_damage(
+        &mut self,
+        scene: &Scene,
+        acquired: Option<Retained<ProtocolObject<dyn CAMetalDrawable>>>,
+        damage: Option<Bounds<DevicePixels>>,
     ) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
@@ -536,7 +611,10 @@ impl MetalRenderer {
             (texture.height() as i32).into(),
         );
 
-        let command_buffer = match self.render_frame(scene, &drawable.texture(), viewport_size) {
+        let effective_damage =
+            self.take_drawable_damage(Retained::as_ptr(&texture) as usize, viewport_size, damage);
+        let command_buffer =
+            match self.render_frame_damaged(scene, &texture, viewport_size, effective_damage) {
             Ok(command_buffer) => command_buffer,
             Err(error) => {
                 log::error!("failed to render: {error:#}");
@@ -592,11 +670,21 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.render_frame_damaged(scene, texture, viewport_size, None)
+    }
+
+    fn render_frame_damaged(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        damage: Option<Bounds<DevicePixels>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let command_buffer = self
             .command_queue
             .commandBuffer()
             .context("creating command buffer")?;
-        self.encode_scene(scene, texture, viewport_size, &command_buffer)?;
+        self.encode_scene_damaged(scene, texture, viewport_size, &command_buffer, damage)?;
         Ok(command_buffer)
     }
 
@@ -606,6 +694,17 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> Result<()> {
+        self.encode_scene_damaged(scene, texture, viewport_size, command_buffer, None)
+    }
+
+    pub fn encode_scene_damaged(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
         let mut writer = InstanceBufferWriter::new(
             &self.device,
@@ -632,6 +731,7 @@ impl MetalRenderer {
             texture,
             viewport_size,
             &mut surface_textures,
+            damage,
         )?;
 
         let instance_buffer_pool = self.instance_buffer_pool.clone();
@@ -752,6 +852,16 @@ impl MetalRenderer {
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        self.render_scene_damaged(scene, size, None)
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn render_scene_damaged(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        damage: Option<Bounds<DevicePixels>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
@@ -775,12 +885,14 @@ impl MetalRenderer {
                         .context("allocating headless render target")?,
                 );
             }
+            let effective_damage = if needs_new_target { None } else { damage };
             let target_texture = self
                 .headless_render_target
                 .clone()
                 .context("retrieving headless render target")?;
 
-            let command_buffer = self.render_frame(scene, &target_texture, size)?;
+            let command_buffer =
+                self.render_frame_damaged(scene, &target_texture, size, effective_damage)?;
 
             // Commit without waiting, mirroring presentation to a real window where
             // the CPU doesn't block on the GPU.
@@ -797,8 +909,29 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+        damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
         let alpha = if self.opaque { 1. } else { 0. };
+        let clear_color = MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        };
+        let scissor = damage
+            .and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
+            .map(|rect| MTLScissorRect {
+                x: rect.origin.x.0 as usize,
+                y: rect.origin.y.0 as usize,
+                width: rect.size.width.0 as usize,
+                height: rect.size.height.0 as usize,
+            })
+            .filter(|scissor| {
+                scissor.x > 0
+                    || scissor.y > 0
+                    || scissor.width < viewport_size.width.0 as usize
+                    || scissor.height < viewport_size.height.0 as usize
+            });
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let command_encoder = new_command_encoder_for_texture(
@@ -806,13 +939,27 @@ impl MetalRenderer {
             texture,
             &depth_texture,
             viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
+            clear_color,
+            scissor.is_none(),
         )?;
+        if let Some(scissor) = scissor {
+            command_encoder.setScissorRect(scissor);
+            let clear = [0.0f32, 0.0f32, 0.0f32, alpha as f32];
+            command_encoder.setRenderPipelineState(&self.clear_pipeline_state);
+            // SAFETY: Metal copies the 16-byte float4 matching clear_rect_fragment buffer(0).
+            unsafe {
+                command_encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&clear).cast(),
+                    mem::size_of_val(&clear),
+                    0,
+                );
+                command_encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                );
+            }
+        }
         let depth_scale = quad_depth_scale(scene.quads.len());
         // SAFETY: Metal copies both values, which match every vertex shader's
         // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
@@ -900,6 +1047,9 @@ impl MetalRenderer {
                         viewport_size,
                         znear,
                     );
+                    if let Some(scissor) = scissor {
+                        command_encoder.setScissorRect(scissor);
+                    }
                     last_depth = None;
                 }
                 PrimitiveBatch::Surfaces(range) => {
@@ -1381,12 +1531,66 @@ impl MetalRenderer {
     }
 }
 
+fn clamp_scissor_bounds(
+    bounds: Bounds<DevicePixels>,
+    viewport_size: Size<DevicePixels>,
+) -> Option<Bounds<DevicePixels>> {
+    let left = bounds.origin.x.0.max(0).min(viewport_size.width.0);
+    let top = bounds.origin.y.0.max(0).min(viewport_size.height.0);
+    let right = (bounds.origin.x.0.saturating_add(bounds.size.width.0))
+        .max(0)
+        .min(viewport_size.width.0);
+    let bottom = (bounds.origin.y.0.saturating_add(bounds.size.height.0))
+        .max(0)
+        .min(viewport_size.height.0);
+    let width = right - left;
+    let height = bottom - top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(Bounds {
+        origin: gpui::point(DevicePixels(left), DevicePixels(top)),
+        size: size(DevicePixels(width), DevicePixels(height)),
+    })
+}
+
+fn union_device_bounds(
+    a: Bounds<DevicePixels>,
+    b: Bounds<DevicePixels>,
+) -> Bounds<DevicePixels> {
+    if a.size.width.0 <= 0 || a.size.height.0 <= 0 {
+        return b;
+    }
+    if b.size.width.0 <= 0 || b.size.height.0 <= 0 {
+        return a;
+    }
+    let left = a.origin.x.0.min(b.origin.x.0);
+    let top = a.origin.y.0.min(b.origin.y.0);
+    let right = a
+        .origin
+        .x
+        .0
+        .saturating_add(a.size.width.0)
+        .max(b.origin.x.0.saturating_add(b.size.width.0));
+    let bottom = a
+        .origin
+        .y
+        .0
+        .saturating_add(a.size.height.0)
+        .max(b.origin.y.0.saturating_add(b.size.height.0));
+    Bounds {
+        origin: gpui::point(DevicePixels(left), DevicePixels(top)),
+        size: size(DevicePixels(right - left), DevicePixels(bottom - top)),
+    }
+}
+
 fn new_command_encoder_for_texture(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     texture: &ProtocolObject<dyn MTLTexture>,
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
     clear_color: MTLClearColor,
+    clear_target: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1397,8 +1601,12 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if clear_target {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(clear_color);
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
@@ -2045,6 +2253,223 @@ mod tests {
         assert_eq!(
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image
+        );
+    }
+
+    fn make_quad_scene(quads: &[(f32, f32, f32, f32, gpui::Hsla)]) -> Scene {
+        let mut scene = Scene::default();
+        for &(x, y, w, h, color) in quads {
+            let bounds = Bounds {
+                origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+                size: size(ScaledPixels(w), ScaledPixels(h)),
+            };
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask {
+                    bounds: Bounds {
+                        origin: gpui::point(ScaledPixels(0.), ScaledPixels(0.)),
+                        size: size(ScaledPixels(4096.), ScaledPixels(4096.)),
+                    },
+                },
+                background: color.into(),
+                ..Default::default()
+            });
+        }
+        scene.finish();
+        scene
+    }
+
+    fn make_shared_test_target(
+        renderer: &MetalRenderer,
+        viewport: Size<DevicePixels>,
+    ) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: Test dimensions are positive 2D extents.
+        unsafe {
+            descriptor.setWidth(viewport.width.0 as usize);
+            descriptor.setHeight(viewport.height.0 as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        descriptor.setStorageMode(MTLStorageMode::Shared);
+        renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .unwrap()
+    }
+
+    #[test]
+    fn partial_redraw_matches_full_redraw_for_moving_quad_opaque() {
+        let viewport = size(DevicePixels(128), DevicePixels(128));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let target = make_shared_test_target(&renderer, viewport);
+        let bg = gpui::rgb(0x203040).into();
+        let fg = gpui::rgb(0xff4080).into();
+        let scene_a = make_quad_scene(&[(0., 0., 128., 128., bg), (10., 10., 22., 22., fg)]);
+        let scene_b = make_quad_scene(&[(0., 0., 128., 128., bg), (20., 14., 22., 22., fg)]);
+
+        let cb = renderer
+            .render_frame_damaged(&scene_a, &target, viewport, None)
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let damage = Bounds {
+            origin: gpui::point(DevicePixels(8), DevicePixels(8)),
+            size: size(DevicePixels(36), DevicePixels(30)),
+        };
+        let cb = renderer
+            .render_frame_damaged(&scene_b, &target, viewport, Some(damage))
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let partial = read_texture_to_image(&target, true).unwrap();
+        let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
+        assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn partial_redraw_matches_full_redraw_transparent_disappear() {
+        let viewport = size(DevicePixels(128), DevicePixels(128));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        renderer.update_transparency(true);
+        let target = make_shared_test_target(&renderer, viewport);
+        let fg = gpui::rgb(0x00ccff).into();
+        let scene_a = make_quad_scene(&[(32., 32., 24., 24., fg), (90., 90., 16., 16., fg)]);
+        let scene_b = make_quad_scene(&[(90., 90., 16., 16., fg)]);
+
+        let cb = renderer
+            .render_frame_damaged(&scene_a, &target, viewport, None)
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let damage = Bounds {
+            origin: gpui::point(DevicePixels(30), DevicePixels(30)),
+            size: size(DevicePixels(28), DevicePixels(28)),
+        };
+        let cb = renderer
+            .render_frame_damaged(&scene_b, &target, viewport, Some(damage))
+            .unwrap();
+        cb.commit();
+        cb.waitUntilCompleted();
+
+        let partial = read_texture_to_image(&target, false).unwrap();
+        let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
+        assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn drawable_damage_tracks_older_drawables_and_resets_on_resize() {
+        let viewport = size(DevicePixels(200), DevicePixels(200));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let d1 = Bounds {
+            origin: gpui::point(DevicePixels(10), DevicePixels(10)),
+            size: size(DevicePixels(20), DevicePixels(20)),
+        };
+        let d2 = Bounds {
+            origin: gpui::point(DevicePixels(100), DevicePixels(120)),
+            size: size(DevicePixels(22), DevicePixels(22)),
+        };
+        assert_eq!(renderer.take_drawable_damage(1, viewport, Some(d1)), None);
+        assert_eq!(renderer.take_drawable_damage(2, viewport, Some(d2)), None);
+        assert_eq!(
+            renderer.take_drawable_damage(1, viewport, Some(d2)),
+            Some(d2)
+        );
+        let expected_d2 = union_device_bounds(d2, d2);
+        assert_eq!(
+            renderer.take_drawable_damage(2, viewport, Some(d1)),
+            Some(union_device_bounds(d2, d1))
+        );
+        assert_eq!(expected_d2, d2);
+        let resized = size(DevicePixels(240), DevicePixels(200));
+        assert_eq!(renderer.take_drawable_damage(1, resized, Some(d1)), None);
+    }
+
+    #[test]
+    fn clamp_and_union_damage_handle_edges() {
+        let viewport = size(DevicePixels(100), DevicePixels(80));
+        let off = Bounds {
+            origin: gpui::point(DevicePixels(120), DevicePixels(90)),
+            size: size(DevicePixels(10), DevicePixels(10)),
+        };
+        assert_eq!(clamp_scissor_bounds(off, viewport), None);
+        let partial = Bounds {
+            origin: gpui::point(DevicePixels(-5), DevicePixels(70)),
+            size: size(DevicePixels(20), DevicePixels(30)),
+        };
+        assert_eq!(
+            clamp_scissor_bounds(partial, viewport),
+            Some(Bounds {
+                origin: gpui::point(DevicePixels(0), DevicePixels(70)),
+                size: size(DevicePixels(15), DevicePixels(10)),
+            })
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn partial_redraw_spinner_gpu_bench() {
+        let viewport = size(DevicePixels(2160), DevicePixels(1600));
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))
+                .unwrap();
+        let target = make_shared_test_target(&renderer, viewport);
+        let mut base = vec![(0., 0., 2160., 1600., gpui::rgb(0x18222c).into())];
+        for i in 0..200 {
+            let x = ((i * 97) % 2000) as f32;
+            let y = ((i * 53) % 1500) as f32;
+            base.push((x, y, 120., 40., gpui::rgb(0x22303e + (i * 0x0101) as u32).into()));
+        }
+        let spinner_damage = Bounds {
+            origin: gpui::point(DevicePixels(2098), DevicePixels(18)),
+            size: size(DevicePixels(26), DevicePixels(26)),
+        };
+        let mut full_us = Vec::new();
+        let mut partial_us = Vec::new();
+
+        for frame in 0..140 {
+            let mut quads = base.clone();
+            let dx = (frame % 2) as f32;
+            quads.push((2100. + dx, 20., 22., 22., gpui::rgb(0x568fd6).into()));
+            let scene = make_quad_scene(&quads);
+            let cb = renderer
+                .render_frame_damaged(&scene, &target, viewport, None)
+                .unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if frame >= 20 {
+                full_us.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1_000_000.0);
+            }
+        }
+        for frame in 0..140 {
+            let mut quads = base.clone();
+            let dx = (frame % 2) as f32;
+            quads.push((2100. + dx, 20., 22., 22., gpui::rgb(0x568fd6).into()));
+            let scene = make_quad_scene(&quads);
+            let dmg = if frame == 0 { None } else { Some(spinner_damage) };
+            let cb = renderer
+                .render_frame_damaged(&scene, &target, viewport, dmg)
+                .unwrap();
+            cb.commit();
+            cb.waitUntilCompleted();
+            if frame >= 20 {
+                partial_us.push((cb.GPUEndTime() - cb.GPUStartTime()) * 1_000_000.0);
+            }
+        }
+        full_us.sort_by(f64::total_cmp);
+        partial_us.sort_by(f64::total_cmp);
+        println!(
+            "2160x1600 spinner GPU us: full p50={:.1} p95={:.1} | partial p50={:.1} p95={:.1}",
+            full_us[60], full_us[114], partial_us[60], partial_us[114]
         );
     }
 }

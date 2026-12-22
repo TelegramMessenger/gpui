@@ -1358,3 +1358,12 @@ bool has_border(Edges_ScaledPixels border_widths) {
 bool is_shaped(Quad quad) {
   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
 }
+
+vertex float4 clear_rect_vertex(uint vertex_id [[vertex_id]]) {
+  float2 position = float2((vertex_id & 1u) ? 1.0 : -1.0, (vertex_id & 2u) ? 1.0 : -1.0);
+  return float4(position, 0.0, 1.0);
+}
+
+fragment float4 clear_rect_fragment(constant float4 &color [[buffer(0)]]) {
+  return color;
+}
