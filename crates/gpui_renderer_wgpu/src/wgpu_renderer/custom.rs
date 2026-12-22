@@ -89,7 +89,12 @@ impl WgpuHeadlessRenderer {
     #[cfg(test)]
     pub fn depth_texture_bytes(&self) -> u64 {
         self.core.depth_texture.as_ref().map_or(0, |depth| {
-            u64::from(depth.texture.width()) * u64::from(depth.texture.height()) * 4
+            let bytes_per_pixel = match depth.texture.format() {
+                wgpu::TextureFormat::Depth16Unorm => 2,
+                wgpu::TextureFormat::Depth32Float => 4,
+                format => panic!("unexpected depth texture format: {format:?}"),
+            };
+            u64::from(depth.texture.width()) * u64::from(depth.texture.height()) * bytes_per_pixel
         })
     }
 
@@ -144,7 +149,7 @@ impl WgpuRendererCore {
                 }),
                 primitive: Default::default(),
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: DEPTH32_FORMAT,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
