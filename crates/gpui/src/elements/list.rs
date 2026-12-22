@@ -690,7 +690,8 @@ impl ListState {
             let mut cursor = state.items.cursor::<ListItemSummary>(());
             cursor.seek(&Count(ix), Bias::Right);
             let item_top = cursor.start().height;
-            let item_size = cursor.item().and_then(ListItem::size_hint);
+            // A size hint may be out of date, so an unmeasured item is revealed during layout.
+            let item_size = cursor.item().and_then(ListItem::size);
             let item_height = item_size.map_or(px(0.), |size| size.height);
             let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
 
@@ -4275,6 +4276,34 @@ mod test {
         state.scroll_to_reveal_item(3);
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(1, 5.));
+    }
+
+    #[gpui::test]
+    fn test_reveal_remeasured_item_uses_its_new_height(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let draw = |grown_height: f32, cx: &mut VisualTestContext| {
+            painted.borrow_mut().clear();
+            let painted = painted.clone();
+            draw_list(
+                &state,
+                100.,
+                move |ix| painted_item(ix, if ix == 3 { grown_height } else { 20. }, &painted),
+                cx,
+            );
+        };
+
+        draw(20., cx);
+        state.remeasure_items(3..4);
+        state.scroll_to_reveal_item(3);
+        draw(60., cx);
+
+        // Row 3 was at [60, 80) and grew to 60px, so it moves up to end at the bottom.
+        assert_eq!(
+            painted.borrow().iter().find(|(ix, ..)| *ix == 3),
+            Some(&(3, px(40.), px(100.))),
+        );
     }
 
     #[gpui::test]
