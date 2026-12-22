@@ -829,8 +829,9 @@ mod tests {
     use crate::{
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
-        Modifiers, NoAction, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
-        TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
+        Modifiers, NoAction, OperatingSystem, Pixels, PlatformInfo, PlatformInput, PlatformTarget,
+        PlatformWindow, Point, Render, Subscription, TestAppContext, UTF16Selection, Unbind,
+        VisualTestContext, Window, action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -2349,6 +2350,54 @@ mod tests {
             assert_eq!(test.action_count.get(), 0);
             assert_eq!(test.text.borrow().as_str(), "j");
         });
+    }
+
+    #[crate::test]
+    fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys(
+                ["alt-g k", "super-g k", "ctrl-. k", "ctrl-alt-a k"]
+                    .map(|keys| KeyBinding::new(keys, TestAction, Some("Terminal"))),
+            );
+        });
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let focus_handle = test.update(cx, |test, _| test.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.activate_window();
+        });
+
+        for (os, keystroke, typed) in [
+            (OperatingSystem::Linux, "alt-g->g", ""),
+            (OperatingSystem::Linux, "super-g->g", ""),
+            (OperatingSystem::Linux, "ctrl-.->.", ""),
+            (OperatingSystem::Windows, "alt-g->g", ""),
+            // AltGr arrives as Control and Alt.
+            (OperatingSystem::Windows, "ctrl-alt-a->ą", "ą"),
+            // Option types characters on macOS.
+            (OperatingSystem::Mac, "alt-g->©", "©"),
+        ] {
+            cx.set_platform_info(PlatformInfo {
+                os,
+                target: PlatformTarget::Native,
+            });
+
+            cx.simulate_keystrokes(keystroke);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            test.update(cx, |test, _| {
+                assert_eq!(test.text.take(), typed, "{os:?} {keystroke} timed out");
+            });
+
+            cx.simulate_keystrokes(&format!("{keystroke} x"));
+            test.update(cx, |test, _| {
+                assert_eq!(
+                    test.text.take(),
+                    format!("{typed}x"),
+                    "{os:?} {keystroke} then x"
+                );
+            });
+        }
     }
 
     #[crate::test]
