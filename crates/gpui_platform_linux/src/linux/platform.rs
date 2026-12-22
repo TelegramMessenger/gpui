@@ -1619,7 +1619,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_voiced_sound => Some("゙".to_owned()),
         Keysym::dead_semivoiced_sound => Some("゚".to_owned()),
         Keysym::dead_belowdot => Some("̣".to_owned()),
-        Keysym::dead_hook => Some("̡".to_owned()),
+        Keysym::dead_hook => Some("̉".to_owned()),
         Keysym::dead_horn => Some("̛".to_owned()),
         Keysym::dead_stroke => Some("̶".to_owned()),
         Keysym::dead_abovecomma => Some("̓".to_owned()),
@@ -1631,7 +1631,7 @@ pub(crate) fn keystroke_underlying_dead_key(keysym: Keysym) -> Option<String> {
         Keysym::dead_belowtilde => Some("̰".to_owned()),
         Keysym::dead_belowbreve => Some("̮".to_owned()),
         Keysym::dead_belowdiaeresis => Some("̤".to_owned()),
-        Keysym::dead_invertedbreve => Some("̯".to_owned()),
+        Keysym::dead_invertedbreve => Some("̑".to_owned()),
         Keysym::dead_belowcomma => Some("̦".to_owned()),
         Keysym::dead_currency => None,
         Keysym::dead_lowline => None,
@@ -1820,6 +1820,30 @@ mod tests {
         .map(keystroke_underlying_dead_key);
         let marks = ["\u{323}", "\u{336}", "\u{313}"].map(|mark| Some(mark.to_owned()));
         assert_eq!(shown, marks);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn dead_keys_show_the_mark_they_compose() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let mut compose =
+            compose_state_from_env(&context, |_| None).expect("a compose table should load");
+        for (dead_key, composed, mark) in [
+            // a with U+0309 COMBINING HOOK ABOVE
+            (Keysym::dead_hook, "\u{1ea3}", "\u{309}"),
+            // a with U+0311 COMBINING INVERTED BREVE
+            (Keysym::dead_invertedbreve, "\u{203}", "\u{311}"),
+        ] {
+            compose.reset();
+            compose.feed(dead_key);
+            compose.feed(Keysym::a);
+            assert_eq!(compose.utf8().as_deref(), Some(composed));
+            assert_eq!(
+                keystroke_underlying_dead_key(dead_key).as_deref(),
+                Some(mark),
+                "{dead_key:?}"
+            );
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
