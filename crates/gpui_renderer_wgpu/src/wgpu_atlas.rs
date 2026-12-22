@@ -63,6 +63,23 @@ struct PendingUpload {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgpuAtlasMemoryStats {
+    pub packed_bytes: usize,
+    pub dedicated_bytes: usize,
+    pub image_bytes: usize,
+    pub pending_upload_bytes: usize,
+    pub live_textures: usize,
+    pub peak_bytes: usize,
+    pub dropped_textures: u64,
+}
+
+impl WgpuAtlasMemoryStats {
+    pub fn total_bytes(&self) -> usize {
+        self.packed_bytes.saturating_add(self.dedicated_bytes)
+    }
+}
+
 struct WgpuAtlasTextures {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -70,6 +87,12 @@ struct WgpuAtlasTextures {
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     pending_uploads: FxHashMap<(AtlasTextureId, u32), PendingUpload>,
+    pending_upload_bytes: usize,
+    live_packed_bytes: usize,
+    live_dedicated_bytes: usize,
+    live_image_bytes: usize,
+    live_textures: usize,
+    peak_bytes: usize,
     next_texture_generation: u64,
     dropped_textures: bool,
     dropped_texture_count: u64,
@@ -97,6 +120,12 @@ impl WgpuAtlas {
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
             pending_uploads: FxHashMap::default(),
+            pending_upload_bytes: 0,
+            live_packed_bytes: 0,
+            live_dedicated_bytes: 0,
+            live_image_bytes: 0,
+            live_textures: 0,
+            peak_bytes: 0,
             next_texture_generation: 0,
             dropped_textures: false,
             dropped_texture_count: 0,
@@ -124,6 +153,19 @@ impl WgpuAtlas {
 
     pub fn take_dropped_textures(&self) -> bool {
         std::mem::take(&mut self.state.lock().backend.dropped_textures)
+    }
+
+    pub fn memory_stats(&self) -> WgpuAtlasMemoryStats {
+        let backend = &self.state.lock().backend;
+        WgpuAtlasMemoryStats {
+            packed_bytes: backend.live_packed_bytes,
+            dedicated_bytes: backend.live_dedicated_bytes,
+            image_bytes: backend.live_image_bytes,
+            pending_upload_bytes: backend.pending_upload_bytes,
+            live_textures: backend.live_textures,
+            peak_bytes: backend.peak_bytes,
+            dropped_textures: backend.dropped_texture_count,
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -249,6 +291,11 @@ impl WgpuAtlas {
             textures.dropped_textures |= textures.storage.has_live_textures();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.pending_upload_bytes = 0;
+            textures.live_packed_bytes = 0;
+            textures.live_dedicated_bytes = 0;
+            textures.live_image_bytes = 0;
+            textures.live_textures = 0;
         });
     }
 
@@ -261,6 +308,11 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.pending_upload_bytes = 0;
+            textures.live_packed_bytes = 0;
+            textures.live_dedicated_bytes = 0;
+            textures.live_image_bytes = 0;
+            textures.live_textures = 0;
             textures.dropped_textures = false;
             #[cfg(not(target_family = "wasm"))]
             {
@@ -363,10 +415,29 @@ impl AtlasBackend for WgpuAtlasTextures {
         };
 
         if let Some(mut texture) = texture_slot.take() {
-            self.pending_uploads.remove(&(id, tile.tile_id.0));
+            if let Some(removed) = self.pending_uploads.remove(&(id, tile.tile_id.0)) {
+                self.pending_upload_bytes = self
+                    .pending_upload_bytes
+                    .saturating_sub(removed.data.len());
+            }
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                if texture.dedicated {
+                    self.live_dedicated_bytes = self
+                        .live_dedicated_bytes
+                        .saturating_sub(texture.byte_size);
+                } else {
+                    self.live_packed_bytes = self
+                        .live_packed_bytes
+                        .saturating_sub(texture.byte_size);
+                }
+                if texture.is_image {
+                    self.live_image_bytes = self
+                        .live_image_bytes
+                        .saturating_sub(texture.byte_size);
+                }
+                self.live_textures = self.live_textures.saturating_sub(1);
                 self.dropped_textures = true;
                 self.dropped_texture_count = self.dropped_texture_count.wrapping_add(1);
                 self.storage[id.kind]
@@ -487,6 +558,20 @@ impl WgpuAtlasTextures {
             live_atlas_keys: 0,
         };
 
+        if dedicated {
+            self.live_dedicated_bytes = self.live_dedicated_bytes.saturating_add(byte_size);
+        } else {
+            self.live_packed_bytes = self.live_packed_bytes.saturating_add(byte_size);
+        }
+        if is_image {
+            self.live_image_bytes = self.live_image_bytes.saturating_add(byte_size);
+        }
+        self.live_textures = self.live_textures.saturating_add(1);
+        let total = self.live_packed_bytes.saturating_add(self.live_dedicated_bytes);
+        if total > self.peak_bytes {
+            self.peak_bytes = total;
+        }
+
         if let Some(ix) = index {
             texture_list.textures[ix] = Some(atlas_texture);
             texture_list
@@ -517,12 +602,34 @@ impl WgpuAtlasTextures {
             .map(|texture| swizzle_upload_data(bytes, texture.format).into_owned())
             .unwrap_or_else(|| bytes.to_vec());
 
-        self.pending_uploads
-            .insert((id, tile_id.0), PendingUpload { bounds, data });
+        let data_len = data.len();
+        if let Some(replaced) = self
+            .pending_uploads
+            .insert((id, tile_id.0), PendingUpload { bounds, data })
+        {
+            self.pending_upload_bytes = self
+                .pending_upload_bytes
+                .saturating_sub(replaced.data.len());
+        }
+        self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(data_len);
     }
 
     fn flush_uploads(&mut self) {
-        for ((id, _), upload) in self.pending_uploads.drain() {
+        if self.pending_uploads.is_empty() {
+            return;
+        }
+        let mut batch: Vec<_> = self.pending_uploads.drain().collect();
+        self.pending_upload_bytes = 0;
+        // Group uploads by texture and sort row-major for cache-friendly, deterministic writes.
+        batch.sort_unstable_by_key(|((id, _), upload)| {
+            (
+                id.kind as u8,
+                id.index,
+                upload.bounds.origin.y.0,
+                upload.bounds.origin.x.0,
+            )
+        });
+        for ((id, _), upload) in batch {
             let Some(texture) = self.storage.get(id) else {
                 continue;
             };
@@ -952,6 +1059,147 @@ mod tests {
         atlas.clear();
         assert!(atlas.take_glyphs_invalidated());
         assert!(!atlas.take_glyphs_invalidated());
+        Ok(())
+    }
+
+    #[test]
+    fn memory_stats_track_packed_dedicated_and_pending_uploads() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let small_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let large_key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(2),
+            frame_index: 0,
+        });
+        let small = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let large = Size {
+            width: DevicePixels(700),
+            height: DevicePixels(300),
+        };
+        let small_bytes = 64 * 64 * 4;
+        let large_bytes = 700 * 300 * 4;
+
+        atlas.get_or_insert_with(small_key.clone(), &mut || {
+            Ok(Some((small, Cow::Owned(vec![1u8; small_bytes]))))
+        })?;
+        atlas.get_or_insert_with(large_key.clone(), &mut || {
+            Ok(Some((large, Cow::Owned(vec![2u8; large_bytes]))))
+        })?;
+
+        let stats = atlas.memory_stats();
+        assert_eq!(stats.packed_bytes, 1024 * 1024 * 4);
+        assert_eq!(stats.dedicated_bytes, large_bytes);
+        assert_eq!(stats.image_bytes, stats.total_bytes());
+        assert_eq!(stats.pending_upload_bytes, small_bytes + large_bytes);
+        assert_eq!(stats.live_textures, 2);
+        assert_eq!(stats.peak_bytes, stats.total_bytes());
+
+        atlas.before_frame();
+        assert_eq!(atlas.memory_stats().pending_upload_bytes, 0);
+
+        atlas.remove(&small_key);
+        atlas.remove(&large_key);
+        let after = atlas.memory_stats();
+        assert_eq!(after.packed_bytes, 0);
+        assert_eq!(after.dedicated_bytes, 0);
+        assert_eq!(after.image_bytes, 0);
+        assert_eq!(after.live_textures, 0);
+        assert_eq!(after.dropped_textures, 2);
+        assert!(after.peak_bytes >= 1024 * 1024 * 4 + large_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn avatar_churn_10000_sprites_stays_bounded() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let sprite_size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let payload = vec![0x7Fu8; 64 * 64 * 4];
+        let window_size = 100usize;
+        let total_sprites = 10_000usize;
+        let passes = 5usize;
+        let mut live_keys = std::collections::VecDeque::with_capacity(window_size);
+        let mut max_resident_image_bytes = 0usize;
+
+        for pass in 0..passes {
+            for i in 0..(total_sprites / passes) {
+                let id = pass * (total_sprites / passes) + i;
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                });
+                atlas.get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((sprite_size, Cow::Borrowed(&payload))))
+                })?;
+                live_keys.push_back(key);
+                if live_keys.len() > window_size {
+                    if let Some(old) = live_keys.pop_front() {
+                        atlas.remove(&old);
+                    }
+                }
+                if i % window_size == 0 {
+                    atlas.before_frame();
+                    let s = atlas.memory_stats();
+                    if s.image_bytes > max_resident_image_bytes {
+                        max_resident_image_bytes = s.image_bytes;
+                    }
+                }
+            }
+        }
+
+        atlas.before_frame();
+        while let Some(old) = live_keys.pop_front() {
+            atlas.remove(&old);
+        }
+
+        let final_stats = atlas.memory_stats();
+        assert!(
+            max_resident_image_bytes <= 32 * 1024 * 1024,
+            "resident image bytes exceeded 32 MiB: {max_resident_image_bytes}"
+        );
+        assert_eq!(final_stats.image_bytes, 0);
+        assert_eq!(final_stats.packed_bytes, 0);
+        assert_eq!(final_stats.dedicated_bytes, 0);
+        assert_eq!(final_stats.pending_upload_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_resets_accounting_and_pending_upload_bytes() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(99),
+            frame_index: 0,
+        });
+        let size = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+        atlas.get_or_insert_with(key, &mut || {
+            Ok(Some((size, Cow::Owned(vec![3u8; 32 * 32 * 4]))))
+        })?;
+        assert!(atlas.memory_stats().total_bytes() > 0);
+        assert!(atlas.memory_stats().pending_upload_bytes > 0);
+
+        atlas.clear();
+        let stats = atlas.memory_stats();
+        assert_eq!(stats.total_bytes(), 0);
+        assert_eq!(stats.image_bytes, 0);
+        assert_eq!(stats.pending_upload_bytes, 0);
+        assert_eq!(stats.live_textures, 0);
         Ok(())
     }
 }
