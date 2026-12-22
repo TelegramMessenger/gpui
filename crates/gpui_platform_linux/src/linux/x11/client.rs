@@ -2613,7 +2613,7 @@ fn make_scroll_wheel_event(
     // When shift is held down, vertical scrolling turns into horizontal scrolling.
     let delta = if modifiers.shift {
         Point {
-            x: scroll_delta.y,
+            x: scroll_delta.x + scroll_delta.y,
             y: 0.0,
         }
     } else {

@@ -302,6 +302,8 @@ async fn check_pointer(
         ])
         .args(["mouseup", "1"])
         .args(["click", "4", "click", "5", "click", "6", "click", "7"])
+        .args(["keydown", "shift", "click", "4", "click", "6", "click", "7"])
+        .args(["keyup", "shift"])
         .status()
         .await
         .unwrap();
@@ -318,6 +320,10 @@ async fn check_pointer(
     for delta in [
         point(0., lines),
         point(0., -lines),
+        point(lines, 0.),
+        point(-lines, 0.),
+        // With Shift held.
+        point(lines, 0.),
         point(lines, 0.),
         point(-lines, 0.),
     ] {
