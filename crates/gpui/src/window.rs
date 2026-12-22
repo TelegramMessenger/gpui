@@ -1356,6 +1356,9 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// Buttons pressed while a drag was already active. Releasing one of them
+    /// leaves the drag running.
+    buttons_pressed_during_drag: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2524,6 +2527,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            buttons_pressed_during_drag: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -3847,6 +3851,10 @@ impl Window {
     /// Returns the hitbox that has captured the pointer, if any.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
         self.captured_hitbox
+    }
+
+    pub(crate) fn releases_drag(&self, button: MouseButton) -> bool {
+        !self.buttons_pressed_during_drag.contains(&button)
     }
 
     /// Captures the current long press for the given entity.
@@ -6917,6 +6925,14 @@ impl Window {
             return;
         }
 
+        if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
+            self.buttons_pressed_during_drag
+                .retain(|button| *button != mouse_down.button);
+            if cx.has_active_drag() {
+                self.buttons_pressed_during_drag.push(mouse_down.button);
+            }
+        }
+
         let root = self.rendered_frame.records.root();
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
@@ -6928,8 +6944,12 @@ impl Window {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
 
-        if event.is::<MouseUpEvent>() {
-            cx.finish_mouse_drag(self);
+        if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>() {
+            if self.releases_drag(mouse_up.button) {
+                cx.finish_mouse_drag(self);
+            }
+            self.buttons_pressed_during_drag
+                .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             self.refresh();
         }
@@ -11105,6 +11125,44 @@ mod tests {
                 .external_drag_files(),
             [(failed_path, true)]
         );
+    }
+
+    #[gpui::test]
+    fn drag_survives_a_click_of_another_button(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-second-button");
+        let drag = start_drag(cx, path.clone(), false);
+        let position = point(px(20.), px(20.));
+        let release = |button| {
+            MouseUpEvent {
+                position,
+                button,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input()
+        };
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Right,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(release(MouseButton::Right), cx);
+            assert_eq!(*drag.observed_drops.borrow(), Vec::<PathBuf>::new());
+            assert!(cx.has_active_drag());
+
+            window.dispatch_event(release(MouseButton::Left), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drag.observed_drops.borrow(), [path]);
     }
 
     #[gpui::test]

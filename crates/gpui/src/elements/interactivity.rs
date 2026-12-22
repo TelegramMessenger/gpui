@@ -2682,8 +2682,11 @@ impl Interactivity {
         if !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
             window.on_mouse_event({
-                move |_: &MouseUpEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble
+                        || !hitbox.is_hovered(window)
+                        || !window.releases_drag(event.button)
+                    {
                         return;
                     }
                     let Some(value) = cx.active_drag_value() else {
