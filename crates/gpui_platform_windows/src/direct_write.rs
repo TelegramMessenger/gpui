@@ -111,7 +111,7 @@ struct DirectWriteState {
     font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
-    tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
+    tab_intervals_em: FxHashMap<FontId, f32>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
@@ -168,7 +168,7 @@ impl DirectWriteTextSystem {
                 font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
-                tab_intervals: FxHashMap::default(),
+                tab_intervals_em: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
@@ -682,21 +682,21 @@ impl DirectWriteState {
         font_runs: &[FontRun],
     ) -> Result<LineLayout> {
         let tab_interval = if let Some(first_run) = font_runs.first() {
-            let key = (first_run.font_id, font_size);
-            let interval = match self.tab_intervals.get(&key).copied() {
+            let font_id = first_run.font_id;
+            let interval = match self.tab_intervals_em.get(&font_id).copied() {
                 Some(interval) => interval,
                 None => {
                     let space = self
-                        .glyph_for_char(first_run.font_id, ' ')
+                        .glyph_for_char(font_id, ' ')
                         .context("failed to find the initial font's space glyph")?;
-                    let advance = self.get_advance(first_run.font_id, space)?.width;
-                    let units_per_em = self.font_metrics(first_run.font_id).units_per_em;
-                    let interval = font_size * (4.0 * advance / units_per_em as f32);
-                    self.tab_intervals.insert(key, interval);
+                    let advance = self.get_advance(font_id, space)?.width;
+                    let units_per_em = self.font_metrics(font_id).units_per_em;
+                    let interval = 4.0 * advance / units_per_em as f32;
+                    self.tab_intervals_em.insert(font_id, interval);
                     interval
                 }
             };
-            Some(interval)
+            Some(font_size * interval)
         } else {
             None
         };
@@ -2595,24 +2595,40 @@ mod tests {
     }
 
     #[test]
-    fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
+    fn tab_interval_cache_does_not_grow_with_fractional_sizes() -> Result<()> {
         let fonts = DirectWriteTextSystem::new()?;
-        let mut entry_count = 0;
-        for family in ["Consolas", "Segoe UI"] {
-            let font_id = fonts.font_id(&Font {
+        let font_id = fonts.font_id(&Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        })?;
+        let runs = [FontRun { font_id, len: 3 }];
+        for step in 0..128 {
+            let font_size = px(12.0 + step as f32 / 64.0);
+            let layout = fonts.layout_line("abc", font_size, &runs);
+            assert!(layout.width > px(0.0));
+        }
+        let state = fonts.state.read();
+        assert_eq!(state.tab_intervals_em.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn tab_intervals_scale_with_the_initial_font_across_segments() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font = |family: &'static str| {
+            fonts.font_id(&Font {
                 family: family.into(),
                 ..Default::default()
-            })?;
-            for font_size in [px(12.0), px(24.0)] {
-                fonts.layout_line("abc", font_size, &[FontRun { font_id, len: 3 }]);
-                entry_count += 1;
-                let interval = {
-                    let state = fonts.state.read();
-                    assert_eq!(state.tab_intervals.len(), entry_count);
-                    state.tab_intervals.get(&(font_id, font_size)).copied()
-                };
-                assert!(interval.is_some());
-                for text in ["def", "\t", "a\tb"] {
+            })
+        };
+        let mono = font("Consolas")?;
+        let proportional = font("Segoe UI")?;
+        for (font_id, other) in [(mono, proportional), (proportional, mono)] {
+            let space = fonts.glyph_for_char(font_id, ' ').context("space glyph")?;
+            let advance = fonts.advance(font_id, space)?.width;
+            let interval = 4.0 * advance / fonts.font_metrics(font_id).units_per_em as f32;
+            for font_size in [px(12.0), px(24.0), px(13.375), px(12.0)] {
+                for text in ["abc", "def", "\t", "a\tb"] {
                     let layout = fonts.layout_line(
                         text,
                         font_size,
@@ -2621,16 +2637,27 @@ mod tests {
                             len: text.len(),
                         }],
                     );
-                    let state = fonts.state.read();
-                    assert_eq!(state.tab_intervals.len(), entry_count);
                     assert_eq!(
-                        state.tab_intervals.get(&(font_id, font_size)).copied(),
-                        interval
+                        fonts.state.read().tab_intervals_em.get(&font_id).copied(),
+                        Some(interval)
                     );
                     if text == "\t" {
-                        assert_eq!(Some(layout.width), interval);
+                        assert_eq!(layout.width, font_size * interval);
                     }
                 }
+                let text = "\t\u{2028}\t";
+                let layout = fonts.layout_line(
+                    text,
+                    font_size,
+                    &[
+                        FontRun { font_id, len: 1 },
+                        FontRun {
+                            font_id: other,
+                            len: text.len() - 1,
+                        },
+                    ],
+                );
+                assert_eq!(layout.width, font_size * interval * 2.0);
             }
         }
         Ok(())
