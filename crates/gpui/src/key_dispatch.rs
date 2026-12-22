@@ -829,7 +829,7 @@ mod tests {
     use crate::{
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
-        Modifiers, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
+        Modifiers, NoAction, Pixels, PlatformInput, PlatformWindow, Point, Render, Subscription,
         TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
     };
 
@@ -2380,6 +2380,56 @@ mod tests {
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert_eq!(action_count.get(), 0);
         assert_eq!(secondary_action_count.get(), 1);
+    }
+
+    #[crate::test]
+    fn test_pending_chords_are_disabled_by_context_depth(cx: &mut TestAppContext) {
+        struct NestedContextsView {
+            focus_handle: FocusHandle,
+            action_count: Rc<Cell<usize>>,
+        }
+
+        impl Render for NestedContextsView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, ParentElement as _};
+                let action_count = self.action_count.clone();
+                crate::div().key_context("Workspace").child(
+                    crate::div()
+                        .key_context("Terminal")
+                        .track_focus(&self.focus_handle)
+                        .on_action(move |_: &TestAction, _, _| {
+                            action_count.set(action_count.get() + 1);
+                        }),
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("ctrl-k a", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-k a", NoAction, Some("Workspace")),
+                KeyBinding::new("ctrl-x a", NoAction, Some("Terminal")),
+                KeyBinding::new("ctrl-x a", TestAction, Some("Workspace")),
+            ]);
+        });
+        let action_count = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| NestedContextsView {
+            focus_handle: cx.focus_handle(),
+            action_count: action_count.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+
+        // The outer `null` doesn't reach the inner binding.
+        cx.simulate_keystrokes("ctrl-k a");
+        assert_eq!(action_count.get(), 1);
+
+        // The inner `null` disables the outer binding, so there is nothing to wait for.
+        cx.simulate_keystrokes("ctrl-x");
+        cx.update(|window, _| assert!(window.pending_input().is_none()));
     }
 
     #[crate::test]
