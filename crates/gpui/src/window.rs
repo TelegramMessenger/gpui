@@ -7245,8 +7245,8 @@ impl Window {
             self.draw(cx).clear(cx);
         }
 
-        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut keystroke: Option<Keystroke> = None;
 
@@ -7329,15 +7329,38 @@ impl Window {
             currently_pending = PendingInput::default();
         }
 
-        let match_result = self.rendered_frame.dispatch_tree.dispatch_key(
+        let mut unreplayed = currently_pending.keystrokes.clone();
+        let mut match_result = self.rendered_frame.dispatch_tree.dispatch_key(
             currently_pending.keystrokes,
             keystroke.clone(),
             &dispatch_path,
         );
 
-        if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, &mut currently_pending.key_flags, cx);
+        while !match_result.to_replay.is_empty() {
+            let replayed: usize = match_result
+                .to_replay
+                .iter()
+                .map(|replay| replay.keystroke_count)
+                .sum();
+            unreplayed.drain(..replayed);
+            self.replay_pending_input(
+                mem::take(&mut match_result.to_replay),
+                &mut currently_pending.key_flags,
+                cx,
+            );
             cx.propagate();
+
+            // Replayed keys can move focus or change key contexts, so match the rest again.
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+                node_id = self.focus_node_id_in_rendered_frame(self.focus);
+                dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+                match_result = self.rendered_frame.dispatch_tree.dispatch_key(
+                    unreplayed.clone(),
+                    keystroke.clone(),
+                    &dispatch_path,
+                );
+            }
         }
 
         if !match_result.pending.is_empty() {
@@ -7683,13 +7706,16 @@ impl Window {
         key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
         cx: &mut App,
     ) {
-        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
         let mut consumed = 0;
         'replay: for replay in replays {
             consumed += replay.keystroke_count;
             let flags = &key_flags[consumed - 1];
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+            }
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
                 is_held: flags.is_held,
