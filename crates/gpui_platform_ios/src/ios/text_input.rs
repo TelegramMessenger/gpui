@@ -430,27 +430,90 @@ define_class!(
         fn selection_rects(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
             (|| {
             let Some(range) = self.validated_range(range) else { return NSArray::new(); };
-            let bounds = self.with_handler(|handler| {
+            let rects = self.with_handler(|handler| {
                 if !allowed_range(handler, &range) { return Vec::new(); }
-                handler.selection_bounds_for_range(range.clone())
+                let bounds = handler.selection_bounds_for_range(range.clone());
+                if bounds.is_empty() {
+                    return Vec::new();
+                }
+                let editable = document_range(handler);
+                let text_window = editable.as_ref().and_then(|editable| {
+                    const WINDOW_UTF16: usize = 4096;
+                    const MAX_SELECTION_WINDOW_UTF16: usize = WINDOW_UTF16 * 4;
+                    if range.start < editable.start || range.end > editable.end {
+                        return None;
+                    }
+                    let window = range.start.saturating_sub(WINDOW_UTF16).max(editable.start)
+                        ..range.end.saturating_add(WINDOW_UTF16).min(editable.end);
+                    if window.len() > MAX_SELECTION_WINDOW_UTF16 {
+                        return None;
+                    }
+                    let mut adjusted = None;
+                    let text = handler.text_for_range(window.clone(), &mut adjusted)?;
+                    if adjusted.is_some_and(|adjusted| adjusted != window) {
+                        return None;
+                    }
+                    Some((window, text))
+                });
+                let resolve_at = |handler: &mut PlatformInputHandler, offset: usize| {
+                    if let Some((ref window, ref text)) = text_window
+                        && let Some(local) = offset.checked_sub(window.start)
+                    {
+                        return super::bidi::run_direction(text, local);
+                    }
+                    const WINDOW_UTF16: usize = 4096;
+                    let Some(editable) = editable.as_ref() else {
+                        return super::bidi::BaseDirection::Natural;
+                    };
+                    if offset < editable.start || offset > editable.end {
+                        return super::bidi::BaseDirection::Natural;
+                    }
+                    let window = offset.saturating_sub(WINDOW_UTF16).max(editable.start)
+                        ..offset.saturating_add(WINDOW_UTF16).min(editable.end);
+                    let mut adjusted = None;
+                    let Some(text) = handler.text_for_range(window.clone(), &mut adjusted) else {
+                        return super::bidi::BaseDirection::Natural;
+                    };
+                    if adjusted.is_some_and(|adjusted| adjusted != window) {
+                        return super::bidi::BaseDirection::Natural;
+                    }
+                    super::bidi::run_direction(&text, offset - window.start)
+                };
+                let start_direction = resolve_at(handler, range.start);
+                let end_offset = if range.end > range.start {
+                    range.end.saturating_sub(1)
+                } else {
+                    range.start
+                };
+                let end_direction = resolve_at(handler, end_offset);
+                let count = bounds.len();
+                bounds
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bounds)| {
+                        let contains_start = index == 0;
+                        let contains_end = index + 1 == count;
+                        let direction = if contains_start {
+                            start_direction
+                        } else if contains_end {
+                            end_direction
+                        } else if let Some(offset) = handler.character_index_for_point(bounds.center()) {
+                            resolve_at(handler, offset.clamp(range.start, end_offset))
+                        } else {
+                            start_direction
+                        };
+                        (bounds, contains_start, contains_end, direction)
+                    })
+                    .collect::<Vec<_>>()
             }).unwrap_or_default();
-            if bounds.is_empty() {
+            if rects.is_empty() {
                 return NSArray::new();
             }
-            let start_direction = self.text_direction(range.start, super::bidi::run_direction);
-            let end_direction = if range.end == range.start {
-                start_direction
-            } else {
-                self.text_direction(range.end.saturating_sub(1), super::bidi::run_direction)
-            };
-            let count = bounds.len();
-            let rectangles = bounds.into_iter().enumerate().map(|(index, bounds)| {
-                    let contains_start = index == 0;
-                    let contains_end = index + 1 == count;
-                    let writing_direction = if contains_end && !contains_start {
-                        end_direction
-                    } else {
-                        start_direction
+            let rectangles = rects.into_iter().map(|(bounds, contains_start, contains_end, direction)| {
+                    let writing_direction = match direction {
+                        super::bidi::BaseDirection::LeftToRight => NSWritingDirection::LeftToRight,
+                        super::bidi::BaseDirection::RightToLeft => NSWritingDirection::RightToLeft,
+                        super::bidi::BaseDirection::Natural => NSWritingDirection::Natural,
                     };
                     let this = SelectionRect::alloc(self.mtm()).set_ivars(SelectionRectIvars {
                         rect: native_rect(bounds),
