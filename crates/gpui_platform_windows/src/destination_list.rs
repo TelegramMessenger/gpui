@@ -122,6 +122,10 @@ fn create_destination_list() -> anyhow::Result<(ICustomDestinationList, Vec<Smal
 }
 
 fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> anyhow::Result<()> {
+    // `AddUserTasks` rejects an empty collection.
+    if dock_menus.is_empty() {
+        return Ok(());
+    }
     unsafe {
         let tasks: IObjectCollection =
             CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
@@ -223,9 +227,18 @@ fn create_shell_link(
 mod tests {
     use std::path::PathBuf;
 
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
     use windows::core::HSTRING;
 
-    use super::recent_folder_arguments;
+    use super::{recent_folder_arguments, update_jump_list};
+    use crate::util::ComApartment;
+
+    #[test]
+    fn jump_list_without_dock_menu_is_committed() -> anyhow::Result<()> {
+        let _com = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        update_jump_list(&[], &[])?;
+        Ok(())
+    }
 
     #[test]
     fn recent_folder_arguments_keep_a_drive_root_intact() {

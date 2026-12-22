@@ -2252,6 +2252,7 @@ impl Interactivity {
                 drag.drag_listener.is_some()
                     || !drag.drop_listeners.is_empty()
                     || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
             })
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
@@ -4011,9 +4012,9 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, Div, GestureTuning, InputEvent, IntoElement,
-        Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId,
-        TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        AnyWindowHandle, AppContext as _, Context, Div, ExternalPaths, GestureTuning, InputEvent,
+        IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent,
+        TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -6511,5 +6512,40 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    #[gpui::test]
+    fn group_drag_over_alone_styles_the_element(cx: &mut TestAppContext) {
+        struct DropOverlay(Rc<Cell<usize>>);
+
+        impl Render for DropOverlay {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paints = self.0.clone();
+                div().group("dropzone").size(px(100.)).child(
+                    div()
+                        .invisible()
+                        .size_full()
+                        .group_drag_over::<ExternalPaths>("dropzone", |style| style.visible())
+                        .child(
+                            canvas(|_, _, _| {}, move |_, _, _, _| paints.set(paints.get() + 1))
+                                .size_full(),
+                        ),
+                )
+            }
+        }
+
+        let paints = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let paints = paints.clone();
+            |_, _| DropOverlay(paints)
+        });
+        cx.run_until_parked();
+        assert_eq!(paints.get(), 0);
+
+        cx.simulate_event(FileDropEvent::Entered {
+            position: point(px(50.), px(50.)),
+            paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
+        });
+        assert!(paints.get() > 0);
     }
 }

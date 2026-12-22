@@ -126,7 +126,13 @@ impl FocusHandle {
             .dispatch_tree
             .focusable_node_id(self.id)
         {
-            window.dispatch_action_on_node(Some(node_id), action, cx)
+            let was_propagating = cx.is_propagating();
+            window.dispatch_action_on_node(Some(node_id), action, cx);
+            if was_propagating {
+                cx.propagate();
+            } else {
+                cx.stop_propagation();
+            }
         }
     }
 }
@@ -326,5 +332,72 @@ impl Window {
                 .retain(|listener| listener(&event, self, cx));
         }
         focus_before_listeners
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Context, FocusHandle, IntoElement, Render, TestAppContext, Window, div, prelude::*,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    actions!(focus_dispatch_test, [Consume, PassOn, Unhandled, Handled]);
+
+    struct ForwardingView {
+        source: FocusHandle,
+        target: FocusHandle,
+        outer_consumes: Rc<Cell<usize>>,
+        outer_pass_ons: Rc<Cell<usize>>,
+    }
+
+    impl Render for ForwardingView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let outer_consumes = self.outer_consumes.clone();
+            let outer_pass_ons = self.outer_pass_ons.clone();
+            let consume_target = self.target.clone();
+            let pass_on_target = self.target.clone();
+            div()
+                .on_action(move |_: &Consume, _, _| outer_consumes.set(outer_consumes.get() + 1))
+                .on_action(move |_: &PassOn, _, _| outer_pass_ons.set(outer_pass_ons.get() + 1))
+                .child(
+                    div()
+                        .track_focus(&self.source)
+                        .on_action(move |_: &Consume, window, cx| {
+                            consume_target.dispatch_action(&Unhandled, window, cx);
+                        })
+                        .on_action(move |_: &PassOn, window, cx| {
+                            cx.propagate();
+                            pass_on_target.dispatch_action(&Handled, window, cx);
+                        }),
+                )
+                .child(
+                    div()
+                        .track_focus(&self.target)
+                        .on_action(|_: &Handled, _, _| {}),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn test_focus_handle_dispatch_keeps_the_callers_propagation(cx: &mut TestAppContext) {
+        let outer_consumes = Rc::new(Cell::new(0));
+        let outer_pass_ons = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let source = cx.focus_handle();
+            window.focus(&source, cx);
+            ForwardingView {
+                source,
+                target: cx.focus_handle(),
+                outer_consumes: outer_consumes.clone(),
+                outer_pass_ons: outer_pass_ons.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        cx.dispatch_action(Consume);
+        cx.dispatch_action(PassOn);
+
+        assert_eq!((outer_consumes.get(), outer_pass_ons.get()), (0, 1));
     }
 }

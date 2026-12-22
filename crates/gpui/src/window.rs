@@ -4368,7 +4368,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
                     );
                 }
             }
@@ -4380,7 +4380,8 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        tooltip_bounds.origin.y
+                            - (tooltip_bounds.bottom() - window_bounds.bottom()),
                     );
                 }
             }
@@ -4520,6 +4521,8 @@ impl Window {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
+                    self.text_style_stack
+                        .clone_from(&deferred_draw.text_style_stack);
                     (
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
@@ -4551,6 +4554,7 @@ impl Window {
                 deferred_draw.accessed_entities.extend(accessed_entities);
                 deferred_draw.paint_layouts = paint_layouts;
                 self.element_id_stack.clear();
+                self.text_style_stack.clear();
             } else {
                 let (mut prepaint_layouts, mut paint_layouts) = {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
@@ -7097,14 +7101,6 @@ impl Window {
             self,
         );
         if !cx.is_propagating() {
-            self.finish_dispatch_key_event(
-                event,
-                Some(&keystroke),
-                input_preference,
-                dispatch_path,
-                self.context_stack(),
-                cx,
-            );
             return;
         }
 
@@ -7140,7 +7136,10 @@ impl Window {
                 });
 
             let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
-            let needs_timeout = previous_timeout.is_some()
+            // A single pending keystroke starts a new chord, even if it broke off an earlier one.
+            let continues_timed_chord =
+                previous_timeout.is_some() && currently_pending.keystrokes.len() > 1;
+            let needs_timeout = continues_timed_chord
                 || match_result.pending_has_binding
                 || text_input_requires_timeout
                 || standalone_modifier;
@@ -13372,6 +13371,39 @@ mod tests {
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .w(px(500.))
+                                .h(px(400.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip"),
+            Some(Bounds::new(
+                point(px(300.), px(200.)),
+                size(px(500.), px(400.))
+            ))
         );
     }
 }

@@ -1206,7 +1206,7 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
-                if this.destroyed.get() {
+                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
                     return;
                 }
                 // SAFETY: The window is still alive and this task runs on its UI thread.
@@ -4177,6 +4177,33 @@ pub(crate) mod tests {
                 requested.to_device_pixels(scale)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn resize_is_ignored_while_fullscreen_or_maximized() -> anyhow::Result<()> {
+        let (fullscreen, maximized) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let requested = size(px(520.), px(360.));
+                let viewport = |cx: &mut gpui::AsyncWindowContext| {
+                    cx.update(|window, _| window.viewport_size()).unwrap()
+                };
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let before = viewport(cx);
+                update_and_wait(cx, |window| window.resize(requested)).await;
+                let fullscreen = (before, viewport(cx));
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+
+                maximize(hwnd);
+                let before = viewport(cx);
+                update_and_wait(cx, |window| window.resize(requested)).await;
+                (fullscreen, (before, viewport(cx)))
+            },
+        )?;
+        assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
+        assert_eq!(maximized.1, maximized.0, "maximized");
         Ok(())
     }
 

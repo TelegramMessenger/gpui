@@ -2716,7 +2716,8 @@ impl PlatformInputHandler {
         }
         let head = &head[skip..];
         let (start, end) = (head.len(), head.len() + selected.len());
-        let text = [head, &selected, &tail[..keep]].concat();
+        // Input methods take a C string. A space keeps the byte offsets valid.
+        let text = [head, &selected, &tail[..keep]].concat().replace('\0', " ");
         Some(if selection.reversed && !composing {
             (text, start, end)
         } else {

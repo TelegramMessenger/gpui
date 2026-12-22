@@ -86,6 +86,7 @@ impl KeyContext {
             source = skip_whitespace(&source[value.len()..]);
             context.set(key, value);
         } else {
+            anyhow::ensure!(!key.is_empty(), "unexpected character in {source:?}");
             context.add(key);
         }
 
@@ -200,7 +201,15 @@ impl fmt::Display for KeyBindingContextPredicate {
             Self::Identifier(name) => write!(f, "{name}"),
             Self::Equal(left, right) => write!(f, "{left} == {right}"),
             Self::NotEqual(left, right) => write!(f, "{left} != {right}"),
-            Self::Descendant(parent, child) => write!(f, "{parent} > {child}"),
+            Self::Descendant(parent, child) => match child.as_ref() {
+                Self::Descendant(..) => write!(f, "{parent} > ({child})"),
+                Self::Identifier(_)
+                | Self::Equal(..)
+                | Self::NotEqual(..)
+                | Self::Not(_)
+                | Self::And(..)
+                | Self::Or(..) => write!(f, "{parent} > {child}"),
+            },
             Self::Not(pred) => match pred.as_ref() {
                 Self::Identifier(name) => write!(f, "!{name}"),
                 Self::Equal(..)
@@ -211,10 +220,10 @@ impl fmt::Display for KeyBindingContextPredicate {
                 | Self::Or(..) => write!(f, "!({pred})"),
             },
             Self::And(..) => self.fmt_joined(f, " && ", LogicalOperator::And, |node| {
-                matches!(node, Self::Or(..))
+                matches!(node, Self::Or(..) | Self::Descendant(..))
             }),
             Self::Or(..) => self.fmt_joined(f, " || ", LogicalOperator::Or, |node| {
-                matches!(node, Self::And(..))
+                matches!(node, Self::And(..) | Self::Descendant(..))
             }),
         }
     }
@@ -552,6 +561,16 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_context_rejects_unexpected_characters() {
+        for source in ["Editor, Pane", "Editor && Pane", "(Editor)", "mode=full;"] {
+            assert!(
+                KeyContext::parse(source).is_err(),
+                "{source:?} should not parse"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_identifiers() {
         // Identifiers
         assert_eq!(
@@ -879,6 +898,22 @@ mod tests {
             (
                 or(or(ident("a"), and(ident("b"), ident("c"))), ident("d")),
                 "a || (b && c) || d",
+            ),
+            (
+                and(ident("a"), descendant(ident("b"), ident("c"))),
+                "a && (b > c)",
+            ),
+            (
+                or(descendant(ident("a"), ident("b")), ident("c")),
+                "(a > b) || c",
+            ),
+            (
+                descendant(ident("a"), descendant(ident("b"), ident("c"))),
+                "a > (b > c)",
+            ),
+            (
+                descendant(descendant(ident("a"), ident("b")), ident("c")),
+                "a > b > c",
             ),
         ];
 

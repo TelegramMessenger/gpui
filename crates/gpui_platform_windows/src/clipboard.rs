@@ -165,9 +165,14 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
     let mut formats = Vec::new();
     let mut paths = DropFiles::default();
     let mut file_index = None;
+    let mut text = joined_string(item);
     for entry in item.entries() {
         match entry {
-            ClipboardEntry::String(string) => prepare_string(string, &mut formats)?,
+            ClipboardEntry::String(_) => {
+                if let Some(text) = text.take() {
+                    prepare_string(&text, &mut formats)?;
+                }
+            }
             ClipboardEntry::Image(image) => {
                 formats.push((
                     image_format_id(&image.format)?,
@@ -194,6 +199,21 @@ fn prepare_formats(item: &ClipboardItem) -> Result<Vec<(u32, Owned<HGLOBAL>)>> {
         formats.push((*CLIPBOARD_PNG_FORMAT, global_bytes(&png)?));
     }
     Ok(formats)
+}
+
+/// The clipboard holds one `CF_UNICODETEXT`, so join the strings as macOS does.
+fn joined_string(item: &ClipboardItem) -> Option<ClipboardString> {
+    item.entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::String(string) => Some(string.clone()),
+            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_) => None,
+        })
+        .reduce(|mut joined, string| {
+            joined.text.push_str(&string.text);
+            joined.metadata = joined.metadata.or(string.metadata);
+            joined
+        })
 }
 
 pub(crate) fn read_from_clipboard(
@@ -552,6 +572,42 @@ mod tests {
         let mut names = Vec::new();
         with_file_names(HDROP(formats[3].1.0), |name| names.push(name));
         assert_eq!(names, [r"C:\Temp\雪.txt", r"C:\Temp\🦀 folder"]);
+    }
+
+    #[test]
+    fn clipboard_joins_string_entries_into_one_text() {
+        let item = ClipboardItem {
+            entries: vec![
+                ClipboardString::new("first\n".into()).into(),
+                files(&[r"C:\Temp\file.txt"]),
+                ClipboardString::new("second".into())
+                    .with_json_metadata(vec![5])
+                    .into(),
+            ],
+        };
+        let formats = prepare_formats(&item).unwrap();
+        assert_eq!(
+            formats.iter().map(|(id, _)| *id).collect_vec(),
+            [
+                CF_UNICODETEXT.0 as u32,
+                *CLIPBOARD_HASH_FORMAT,
+                *CLIPBOARD_METADATA_FORMAT,
+                CF_HDROP.0 as u32,
+            ]
+        );
+
+        let text = LockedGlobal::lock(*formats[0].1).unwrap();
+        let expected = "first\r\nsecond\0"
+            .encode_utf16()
+            .flat_map(u16::to_ne_bytes)
+            .collect_vec();
+        assert!(text.as_bytes().starts_with(&expected));
+        // The metadata is only read back if its hash matches the whole text.
+        let hash = LockedGlobal::lock(*formats[1].1).unwrap();
+        assert!(
+            hash.as_bytes()
+                .starts_with(&ClipboardString::text_hash("first\nsecond").to_ne_bytes())
+        );
     }
 
     #[test]
