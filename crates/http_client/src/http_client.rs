@@ -319,8 +319,14 @@ pub fn read_proxy_from_env() -> Option<Url> {
 
     ENV_VARS
         .iter()
-        .find_map(|var| std::env::var(var).ok())
-        .and_then(|env| env.parse().ok())
+        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()))
+        .and_then(|value| {
+            if value.contains("://") {
+                value.parse().ok()
+            } else {
+                format!("http://{value}").parse().ok()
+            }
+        })
 }
 
 pub fn read_no_proxy_from_env() -> Option<String> {
