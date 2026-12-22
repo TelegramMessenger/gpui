@@ -999,14 +999,67 @@ impl<'a> PlacedLine<'a> {
     }
 }
 
+/// Upper bound on the bytes of shaped text that the two frame caches retain.
+const CACHE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
+
+/// An `Arc` allocation: its two reference counts and the value.
+const fn arc_bytes<T>() -> usize {
+    2 * size_of::<usize>() + size_of::<T>()
+}
+
+impl CacheKey {
+    /// Bytes retained by this key and its map entry with a value of type `V`.
+    fn entry_bytes<V>(&self) -> usize {
+        let runs = if self.runs.spilled() {
+            self.runs.capacity() * size_of::<FontRun>()
+        } else {
+            0
+        };
+        arc_bytes::<Self>() + size_of::<(Arc<Self>, V)>() + self.text.len() + runs
+    }
+}
+
+/// Bytes retained by a cached line, including the wrap plan it may build later.
+fn line_bytes(key: &CacheKey, layout: &LineLayout) -> usize {
+    let glyphs = layout
+        .runs
+        .iter()
+        .map(|run| {
+            run.glyphs.glyphs.capacity() * size_of::<ShapedGlyph>()
+                + run.glyphs.len() * size_of::<Break>()
+        })
+        .sum::<usize>();
+    key.entry_bytes::<CachedLine>()
+        + arc_bytes::<LineLayout>()
+        + layout.runs.capacity() * size_of::<ShapedRun>()
+        + glyphs
+}
+
+/// Bytes retained by a cached wrapped line, not counting its unwrapped line.
+fn wrapped_line_bytes(key: &CacheKey, line: &WrappedLineLayout) -> usize {
+    let boundaries = if line.wrap_boundaries.spilled() {
+        line.wrap_boundaries.capacity() * size_of::<WrapBoundary>()
+    } else {
+        0
+    };
+    key.entry_bytes::<Arc<WrappedLineLayout>>() + arc_bytes::<WrappedLineLayout>() + boundaries
+}
+
 /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
 /// the rest. The two never share a key, so only the smaller map's entries are moved.
 fn keep_held_layouts<V>(
     cache: &mut FxHashMap<Arc<CacheKey>, V>,
     unused: &mut FxHashMap<Arc<CacheKey>, V>,
     held: impl Fn(&V) -> bool,
+    mut dropped: impl FnMut(&CacheKey, &V),
 ) {
-    unused.retain(|_, layout| held(layout));
+    unused.retain(|key, layout| {
+        let held = held(layout);
+        if !held {
+            dropped(key, layout);
+        }
+        held
+    });
     if unused.len() > cache.len() {
         std::mem::swap(cache, unused);
     }
@@ -1017,6 +1070,8 @@ pub(super) struct LineLayoutCache {
     state: RefCell<LineLayoutCacheState>,
     wrap_scratch: RefCell<WrapScratch>,
     platform_text_system: Arc<dyn PlatformTextSystem>,
+    /// Layouts that would take the cache past this size are returned uncached.
+    byte_budget: usize,
     /// Advances when [`TextSystem::add_fonts`] successfully changes the font database.
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
@@ -1034,6 +1089,19 @@ struct WrapScratch {
 struct LineLayoutCacheState {
     previous_frame: FrameCache,
     current_frame: FrameCache,
+    /// Size of the entries in the maps of both frames.
+    retained_bytes: usize,
+}
+
+impl LineLayoutCacheState {
+    /// Counts `bytes` against `budget`, returning false if they don't fit.
+    fn reserve(&mut self, bytes: usize, budget: usize) -> bool {
+        let fits = self.retained_bytes + bytes <= budget;
+        if fits {
+            self.retained_bytes += bytes;
+        }
+        fits
+    }
 }
 
 /// Width-independent break opportunity before each glyph in paint order.
@@ -1102,6 +1170,7 @@ impl LineLayoutCache {
             state: RefCell::default(),
             wrap_scratch: RefCell::default(),
             platform_text_system,
+            byte_budget: CACHE_BYTE_BUDGET,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
         }
@@ -1129,6 +1198,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
 
         for key in &previous_frame.used_lines[range.start.lines_index..range.end.lines_index] {
@@ -1166,6 +1236,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            retained_bytes,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
@@ -1174,11 +1245,13 @@ impl LineLayoutCache {
             &mut previous_frame.wrapped_lines,
             &mut current_frame.wrapped_lines,
             |layout| Arc::strong_count(layout) > 1,
+            |key, line| *retained_bytes -= wrapped_line_bytes(key, line),
         );
         keep_held_layouts(
             &mut previous_frame.lines,
             &mut current_frame.lines,
             |line| Arc::strong_count(&line.layout) > 1,
+            |key, line| *retained_bytes -= line_bytes(key, &line.layout),
         );
         current_frame.used_lines.clear();
         current_frame.used_wrapped_lines.clear();
@@ -1215,6 +1288,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             previous_frame,
             current_frame,
+            ..
         } = &mut *state;
         if let Some((key, layout)) = current_frame.wrapped_lines.get_key_value(key) {
             current_frame.used_wrapped_lines.push(key.clone());
@@ -1228,37 +1302,43 @@ impl LineLayoutCache {
             layout
         } else {
             let text = SharedString::from(text);
-            let layout = self.with_line::<&SharedString, _>(
+            let (layout, line_cached) = self.with_line::<&SharedString, _>(
                 &mut state,
                 &text,
                 font_size,
                 runs,
                 None,
-                |line| {
+                |line, line_cached| {
                     let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
                         line.wrap_boundaries(&text, width, max_lines, &self.wrap_scratch)
                     });
-                    Arc::new(WrappedLineLayout {
+                    let layout = Arc::new(WrappedLineLayout {
                         unwrapped_layout: line.layout.clone(),
                         wrap_boundaries,
                         wrap_width,
-                    })
+                    });
+                    (layout, line_cached)
                 },
             );
-            let key = Arc::new(CacheKey {
+            let key = CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
                 wrap_width,
                 max_lines,
                 force_width: None,
-            });
+            };
 
-            state
-                .current_frame
-                .wrapped_lines
-                .insert(key.clone(), layout.clone());
-            state.current_frame.used_wrapped_lines.push(key);
+            // A wrapped line keeps its unwrapped line alive, so it is only cached
+            // while that line is cached and therefore counted.
+            if line_cached && state.reserve(wrapped_line_bytes(&key, &layout), self.byte_budget) {
+                let key = Arc::new(key);
+                state
+                    .current_frame
+                    .wrapped_lines
+                    .insert(key.clone(), layout.clone());
+                state.current_frame.used_wrapped_lines.push(key);
+            }
 
             layout
         }
@@ -1282,7 +1362,7 @@ impl LineLayoutCache {
             font_size,
             runs,
             force_width,
-            |line| line.layout.clone(),
+            |line, _| line.layout.clone(),
         )
     }
 
@@ -1293,7 +1373,7 @@ impl LineLayoutCache {
         font_size: Pixels,
         runs: &[FontRun],
         force_width: Option<Pixels>,
-        f: impl FnOnce(&CachedLine) -> R,
+        f: impl FnOnce(&CachedLine, bool) -> R,
     ) -> R
     where
         Text: AsRef<str>,
@@ -1308,15 +1388,13 @@ impl LineLayoutCache {
             force_width,
         } as &dyn AsCacheKeyRef;
 
-        let LineLayoutCacheState {
-            previous_frame,
-            current_frame,
-        } = state;
-        if let Some((key, layout)) = current_frame.lines.get_key_value(key) {
-            current_frame.used_lines.push(key.clone());
-            return f(layout);
+        if let Some((key, layout)) = state.current_frame.lines.get_key_value(key) {
+            state.current_frame.used_lines.push(key.clone());
+            return f(layout, true);
         }
-        let (key, line) = previous_frame.lines.remove_entry(key).unwrap_or_else(|| {
+        let (key, line) = if let Some(entry) = state.previous_frame.lines.remove_entry(key) {
+            entry
+        } else {
             let text = SharedString::from(text);
             let mut layout = self
                 .platform_text_system
@@ -1326,25 +1404,27 @@ impl LineLayoutCache {
                 apply_force_width_to_layout(&mut layout, force_width);
             }
 
-            let key = Arc::new(CacheKey {
+            let key = CacheKey {
                 text,
                 font_size,
                 runs: SmallVec::from(runs),
                 wrap_width: None,
                 max_lines: None,
                 force_width,
-            });
-            (
-                key,
-                CachedLine {
-                    layout: Arc::new(layout),
-                    plan: Default::default(),
-                },
-            )
-        });
-        let result = f(&line);
-        current_frame.lines.insert(key.clone(), line);
-        current_frame.used_lines.push(key);
+            };
+            let bytes = line_bytes(&key, &layout);
+            let line = CachedLine {
+                layout: Arc::new(layout),
+                plan: Default::default(),
+            };
+            if !state.reserve(bytes, self.byte_budget) {
+                return f(&line, false);
+            }
+            (Arc::new(key), line)
+        };
+        let result = f(&line, true);
+        state.current_frame.lines.insert(key.clone(), line);
+        state.current_frame.used_lines.push(key);
         result
     }
 
@@ -2454,5 +2534,124 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    fn shape_numbered(cache: &LineLayoutCache, number: usize) -> Arc<WrappedLineLayout> {
+        let text = format!("{number} one two three four five six seven");
+        let runs = [FontRun {
+            len: text.len(),
+            font_id: FontId(1),
+        }];
+        cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None)
+    }
+
+    /// Recomputes the size of the cache from its maps.
+    fn measured_bytes(cache: &LineLayoutCache) -> usize {
+        let state = cache.state.borrow();
+        let frames = [&state.previous_frame, &state.current_frame];
+        frames
+            .iter()
+            .flat_map(|frame| &frame.lines)
+            .map(|(key, line)| line_bytes(key, &line.layout))
+            .chain(
+                frames
+                    .iter()
+                    .flat_map(|frame| &frame.wrapped_lines)
+                    .map(|(key, line)| wrapped_line_bytes(key, line)),
+            )
+            .sum()
+    }
+
+    /// Every cached wrapped line must share a line that is cached, or the budget
+    /// would miss that line.
+    fn assert_wrapped_lines_are_counted(cache: &LineLayoutCache) {
+        let state = cache.state.borrow();
+        let frames = [&state.previous_frame, &state.current_frame];
+        for wrapped in frames.iter().flat_map(|frame| frame.wrapped_lines.values()) {
+            assert!(
+                frames
+                    .iter()
+                    .flat_map(|frame| frame.lines.values())
+                    .any(|line| Arc::ptr_eq(&line.layout, &wrapped.unwrapped_layout))
+            );
+        }
+    }
+
+    fn cache_with_budget(byte_budget: usize, font_generation: Arc<AtomicUsize>) -> LineLayoutCache {
+        let mut cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), font_generation);
+        cache.byte_budget = byte_budget;
+        cache
+    }
+
+    #[test]
+    fn a_full_cache_returns_uncached_layouts() {
+        let uncached = cache_with_budget(0, Arc::default());
+        assert!(!Arc::ptr_eq(
+            &shape_numbered(&uncached, 0),
+            &shape_numbered(&uncached, 0)
+        ));
+        assert_eq!(measured_bytes(&uncached), 0);
+
+        // A wrapped line is smaller than its unwrapped one, so some budgets have
+        // room for the first and not for the second.
+        for budget in (0..4096).step_by(16) {
+            let cache = cache_with_budget(budget, Arc::default());
+            shape_numbered(&cache, 0);
+            assert_wrapped_lines_are_counted(&cache);
+        }
+
+        let budget = 16 * 1024;
+        let cache = cache_with_budget(budget, Arc::default());
+        let unbounded = cache_with_budget(usize::MAX, Arc::default());
+        let lines = (0..100)
+            .map(|number| shape_numbered(&cache, number))
+            .collect::<Vec<_>>();
+        for (number, line) in lines.iter().enumerate() {
+            let expected = shape_numbered(&unbounded, number);
+            assert_eq!(line.wrap_boundaries, expected.wrap_boundaries);
+            assert_eq!(line.len(), expected.len());
+        }
+        let retained = cache.state.borrow().retained_bytes;
+        assert_eq!(retained, measured_bytes(&cache));
+        assert!(retained <= budget && retained > budget / 2, "{retained}");
+        assert_wrapped_lines_are_counted(&cache);
+        assert!(Arc::ptr_eq(&shape_numbered(&cache, 0), &lines[0]));
+        assert!(!Arc::ptr_eq(&shape_numbered(&cache, 99), &lines[99]));
+    }
+
+    #[test]
+    fn churn_and_font_replacement_stay_within_the_byte_budget() {
+        let budget = 16 * 1024;
+        let font_generation = Arc::new(AtomicUsize::new(0));
+        let cache = cache_with_budget(budget, font_generation.clone());
+        let held = shape_numbered(&cache, 0);
+        for frame in 1..40 {
+            if frame % 10 == 0 {
+                font_generation.fetch_add(1, Ordering::Release);
+                cache.layout_index();
+                assert_eq!(cache.state.borrow().retained_bytes, 0);
+            }
+            let start = cache.layout_index();
+            // More new lines than fit, so entries are refused and evicted.
+            for number in 0..30 {
+                shape_numbered(&cache, frame * 100 + number);
+                let retained = cache.state.borrow().retained_bytes;
+                assert!(retained <= budget, "{retained}");
+                assert_eq!(retained, measured_bytes(&cache));
+            }
+            assert_wrapped_lines_are_counted(&cache);
+            let end = cache.layout_index();
+            cache.finish_frame();
+            cache.reuse_layouts(start..end);
+            assert_eq!(cache.state.borrow().retained_bytes, measured_bytes(&cache));
+            cache.finish_frame();
+        }
+        // Once nothing uses them, all entries are evicted and new ones fit again.
+        cache.finish_frame();
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
+        let line = shape_numbered(&cache, 1);
+        assert!(Arc::ptr_eq(&shape_numbered(&cache, 1), &line));
+        assert!(!Arc::ptr_eq(&shape_numbered(&cache, 0), &held));
     }
 }
