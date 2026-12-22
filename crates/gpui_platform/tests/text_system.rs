@@ -706,6 +706,31 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
     Ok(())
 }
 
+/// The first letter of a right-to-left line ends at its right edge, and kerning moves the next
+/// letter towards it.
+#[test]
+fn kerning_moves_right_to_left_letters_towards_each_other() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let layout =
+        |text: &str| layout_with_script_fallbacks(&*text_system, text, &["Noto Sans Hebrew"]);
+    let (yod, bet, pair) = (layout("י")?.width, layout("ב")?.width, layout("יב")?);
+    assert!(pair.width < yod + bet, "the letters aren't kerned");
+    let first = pair
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .find(|glyph| glyph.index == 0)
+        .unwrap();
+    assert!(
+        (first.position.x + yod - pair.width).abs() < px(0.01),
+        "the first letter is {yod:?} wide at {:?} in a line {:?} wide",
+        first.position.x,
+        pair.width
+    );
+    Ok(())
+}
+
 /// The wrapped paragraph from the text_scripts visual scene.
 #[test]
 fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {

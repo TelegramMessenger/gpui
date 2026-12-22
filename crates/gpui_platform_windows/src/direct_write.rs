@@ -1746,6 +1746,13 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             );
             // At odd bidi levels the glyphs extend leftwards from the baseline origin.
             let is_rtl = glyphrun.bidiLevel % 2 == 1;
+            // DirectWrite then puts each glyph's right edge at the pen, so a glyph starts its own
+            // advance to the left. Kerning and marks only change how far the pen moves on.
+            let design_advances = if is_rtl {
+                design_advances(font_face, glyph_ids, glyphrun.fontEmSize)?
+            } else {
+                Vec::new()
+            };
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
@@ -1753,7 +1760,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 let glyph_advance = glyph_advances[glyph_idx];
                 let offset = glyph_offsets[glyph_idx];
                 let x = if is_rtl {
-                    baselineoriginx - advance - glyph_advance - offset.advanceOffset
+                    baselineoriginx - advance - design_advances[glyph_idx] - offset.advanceOffset
                 } else {
                     baselineoriginx + advance + offset.advanceOffset
                 };
@@ -1770,14 +1777,16 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 }
             });
             let glyphs = if is_rtl {
-                let mut glyphs: Vec<_> = glyphs.collect();
-                glyphs.sort_by(|a, b| {
-                    a.position
-                        .x
-                        .partial_cmp(&b.position.x)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                ShapedGlyphs::from_vec(glyphs)
+                // Reversed, the glyphs go from left to right. A letter still comes before its marks,
+                // because GPUI takes the edge of a cluster from its first glyph.
+                let mut glyphs: Vec<_> = glyphs.zip(glyph_advances).collect();
+                glyphs.reverse();
+                for letter in glyphs.chunk_by_mut(|(glyph, advance), (next, _)| {
+                    **advance == 0.0 && glyph.index == next.index
+                }) {
+                    letter.reverse();
+                }
+                glyphs.into_iter().map(|(glyph, _)| glyph).collect()
             } else {
                 glyphs.collect()
             };
@@ -1835,6 +1844,31 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             "DrawInlineObject unimplemented",
         ))
     }
+}
+
+/// The advances the font gives `glyphs`, in DIPs, before kerning and mark positioning.
+fn design_advances(
+    font_face: &IDWriteFontFace3,
+    glyphs: &[u16],
+    em_size: f32,
+) -> windows::core::Result<Vec<f32>> {
+    let mut metrics = DWRITE_FONT_METRICS1::default();
+    let mut advances = vec![0; glyphs.len()];
+    // SAFETY: `glyphs` and `advances` have the same length, and all the buffers outlive the calls.
+    unsafe {
+        font_face.GetMetrics(&mut metrics);
+        font_face.GetDesignGlyphAdvances(
+            glyphs.len() as u32,
+            glyphs.as_ptr(),
+            advances.as_mut_ptr(),
+            false,
+        )?;
+    }
+    let scale = em_size / f32::from(metrics.Base.designUnitsPerEm);
+    Ok(advances
+        .into_iter()
+        .map(|advance| advance as f32 * scale)
+        .collect())
 }
 
 /// Interprets an optional DirectWrite array pointer as a slice, treating a
@@ -2730,7 +2764,7 @@ mod tests {
     }
 
     #[test]
-    fn current_arabic_combining_mark_offset() -> Result<()> {
+    fn arabic_combining_marks_sit_where_directwrite_draws_them() -> Result<()> {
         let system = DirectWriteTextSystem::new()?;
         let font_id = system.font_id(&Font {
             family: "Times New Roman".into(),
@@ -2768,12 +2802,89 @@ mod tests {
         assert_eq!(base.id, base_id);
         assert_ne!(mark.id, base_id);
         let offset = mark.position.x - base.position.x;
-        // This records the current, incorrect placement. Once fixed, expect
-        // 1.0625 DIPs, the offset DirectWrite's ComputeGlyphOrigins reports.
+        // The offset DirectWrite's ComputeGlyphOrigins reports.
         assert!(
-            (offset - px(4.375)).abs() < px(0.1),
+            (offset - px(1.0625)).abs() < px(0.1),
             "mark offset: {offset:?}"
         );
+        Ok(())
+    }
+
+    /// A zero-width non-joiner is a rounding error or a kerning distance away from the letter
+    /// before it, on either side.
+    #[test]
+    fn zero_width_non_joiners_stay_in_visual_order() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+        ))])?;
+        let words = ["می\u{200c}خواهم", "نمی\u{200c}دانم", "گفتگو\u{200c}ها"];
+        for family in ["Noto Sans Arabic", "Segoe UI"] {
+            let font_id = system.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })?;
+            for text in words {
+                let runs = [FontRun {
+                    len: text.len(),
+                    font_id,
+                }];
+                for size in 9..=40 {
+                    let layout = system.layout_line(text, px(size as f32), &runs);
+                    let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+                    let indices: Vec<_> = glyphs.map(|glyph| glyph.index).collect();
+                    assert!(
+                        indices.is_sorted_by(|a, b| a >= b),
+                        "{text:?} in {family} at {size} px: {indices:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rtl_clusters_start_at_their_left_edge() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let shape = |family: &'static str, text: &str| -> Result<gpui::LineLayout> {
+            let font_id = system.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })?;
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            Ok(system.layout_line(text, px(16.), &runs))
+        };
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        let hands = "\u{1f469}\u{1f3fb}\u{200d}\u{1f91d}\u{200d}\u{1f468}\u{1f3ff}";
+        for (font, cluster) in [
+            // A letter whose mark is drawn to its left.
+            ("Courier New", "\u{05e2}\u{05b2}"),
+            // Emoji drawn from several glyphs, on top of each other or side by side.
+            ("Segoe UI", family),
+            ("Segoe UI", hands),
+        ] {
+            let edge = shape(font, &format!("א{cluster}ב"))?.x_for_index("א".len());
+            let expected = shape(font, "ב")?.width;
+            assert!(
+                (edge - expected).abs() < px(0.01),
+                "{cluster:?} starts at {edge:?}, expected {expected:?}"
+            );
+        }
+
+        // The boy stands in front of the woman.
+        let ids = |text: &str| -> Result<Vec<GlyphId>> {
+            let layout = shape("Segoe UI", text)?;
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            Ok(glyphs.map(|glyph| glyph.id).collect())
+        };
+        let (people, rtl) = (ids(family)?, ids(&format!("א{family}ב"))?);
+        if let [_man, woman, _girl, boy] = people[..] {
+            let place = |id| rtl.iter().position(|glyph| *glyph == id);
+            assert!(place(woman) < place(boy), "{people:?} became {rtl:?}");
+        }
         Ok(())
     }
 
