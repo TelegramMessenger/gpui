@@ -78,6 +78,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         for target in ["text/plain;charset=utf-8", "text/plain;charset=UTF-8"] {
             assert_eq!(paste(compositor, target).await, TEXT.as_bytes());
         }
+        #[cfg(feature = "x11")]
+        check_oversized_paste(cx).await;
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
@@ -193,6 +195,26 @@ async fn paste(compositor: &str, target: &str) -> Vec<u8> {
         String::from_utf8_lossy(&output.stderr)
     );
     output.stdout
+}
+
+#[cfg(feature = "x11")]
+async fn check_oversized_paste(cx: &mut AsyncApp) {
+    use x11rb::connection::RequestConnection as _;
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    // Too long to be sent to another client in one request.
+    let oversized = "a".repeat(connection.maximum_request_bytes());
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(oversized)));
+    let output = Command::new("xclip")
+        .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
+    assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
 }
 
 #[derive(Debug, PartialEq)]

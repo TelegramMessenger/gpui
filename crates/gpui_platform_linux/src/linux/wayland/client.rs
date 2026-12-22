@@ -334,14 +334,73 @@ struct InProgressOutput {
     scale: Option<i32>,
     position: Option<Point<DevicePixels>>,
     size: Option<Size<DevicePixels>>,
+    /// Whether the output is turned by 90 or 270 degrees.
+    on_its_side: bool,
     subpixel: Option<wl_output::Subpixel>,
     refresh_interval: Option<Duration>,
 }
 
 impl InProgressOutput {
+    /// Records a property of the output. Returns the output when `done` ends an update.
+    fn handle_event(&mut self, event: wl_output::Event) -> Option<Output> {
+        match event {
+            wl_output::Event::Name { name } => {
+                self.name = Some(name);
+            }
+            wl_output::Event::Scale { factor } => {
+                self.scale = Some(factor);
+            }
+            wl_output::Event::Geometry {
+                x,
+                y,
+                subpixel,
+                transform,
+                ..
+            } => {
+                self.position = Some(point(DevicePixels(x), DevicePixels(y)));
+                self.on_its_side = matches!(
+                    transform,
+                    WEnum::Value(
+                        wl_output::Transform::_90
+                            | wl_output::Transform::_270
+                            | wl_output::Transform::Flipped90
+                            | wl_output::Transform::Flipped270
+                    )
+                );
+                if let WEnum::Value(subpixel) = subpixel {
+                    self.subpixel = Some(subpixel);
+                }
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                refresh,
+            } => {
+                // Compositors before wl_output v4 may also list modes the
+                // output isn't using.
+                if let WEnum::Value(flags) = flags
+                    && flags.contains(wl_output::Mode::Current)
+                {
+                    self.size = Some(size(DevicePixels(width), DevicePixels(height)));
+                    self.refresh_interval = refresh_interval_from_millihertz(refresh);
+                }
+            }
+            wl_output::Event::Done => return self.complete(),
+            _ => {}
+        }
+        None
+    }
+
     fn complete(&self) -> Option<Output> {
-        if let Some((position, size)) = self.position.zip(self.size) {
+        if let Some((position, mode_size)) = self.position.zip(self.size) {
             let scale = self.scale.unwrap_or(1);
+            // The mode is in the panel's own orientation, before the output transform.
+            let size = if self.on_its_side {
+                size(mode_size.height, mode_size.width)
+            } else {
+                mode_size
+            };
             Some(Output {
                 name: self.name.clone(),
                 scale,
@@ -1887,49 +1946,17 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             return;
         };
 
-        match event {
-            wl_output::Event::Name { name } => {
-                in_progress_output.name = Some(name);
-            }
-            wl_output::Event::Scale { factor } => {
-                in_progress_output.scale = Some(factor);
-            }
-            wl_output::Event::Geometry { x, y, subpixel, .. } => {
-                in_progress_output.position = Some(point(DevicePixels(x), DevicePixels(y)));
-                if let WEnum::Value(subpixel) = subpixel {
-                    in_progress_output.subpixel = Some(subpixel);
-                }
-            }
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                refresh,
-            } => {
-                // Compositors before wl_output v4 may also list modes the
-                // output isn't using.
-                if let WEnum::Value(flags) = flags
-                    && flags.contains(wl_output::Mode::Current)
-                {
-                    in_progress_output.size = Some(size(DevicePixels(width), DevicePixels(height)));
-                    in_progress_output.refresh_interval = refresh_interval_from_millihertz(refresh);
-                }
-            }
-            wl_output::Event::Done => {
-                let Some(complete) = in_progress_output.complete() else {
-                    return;
-                };
-                let id = output.id();
-                state.outputs.insert(id.clone(), complete.clone());
-                let windows = state.windows.values().cloned().collect::<Vec<_>>();
-                drop(state);
-                for window in windows {
-                    window.handle_output_changed(&id, &complete);
-                }
-                this.report_displays_changed();
-            }
-            _ => {}
+        let Some(complete) = in_progress_output.handle_event(event) else {
+            return;
+        };
+        let id = output.id();
+        state.outputs.insert(id.clone(), complete.clone());
+        let windows = state.windows.values().cloned().collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            window.handle_output_changed(&id, &complete);
         }
+        this.report_displays_changed();
     }
 }
 
@@ -3521,6 +3548,51 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn rotated_outputs_report_the_mode_on_its_side() {
+        use wl_output::Transform;
+
+        let mut output = InProgressOutput::default();
+        let mut size_with_transform = |transform| {
+            output.handle_event(wl_output::Event::Geometry {
+                x: 0,
+                y: 0,
+                physical_width: 600,
+                physical_height: 340,
+                subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                make: String::new(),
+                model: String::new(),
+                transform: WEnum::Value(transform),
+            });
+            output.handle_event(wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 2560,
+                height: 1440,
+                refresh: 60_000,
+            });
+            output
+                .handle_event(wl_output::Event::Done)
+                .expect("a complete output")
+                .bounds
+                .size
+        };
+        let upright = size(DevicePixels(2560), DevicePixels(1440));
+        let on_its_side = size(DevicePixels(1440), DevicePixels(2560));
+
+        for (transform, expected) in [
+            (Transform::Normal, upright),
+            (Transform::_90, on_its_side),
+            (Transform::_180, upright),
+            (Transform::_270, on_its_side),
+            (Transform::Flipped, upright),
+            (Transform::Flipped90, on_its_side),
+            (Transform::Flipped180, upright),
+            (Transform::Flipped270, on_its_side),
+        ] {
+            assert_eq!(size_with_transform(transform), expected, "{transform:?}");
+        }
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! infinitely triggering new frames).
 
 use crate::{
-    BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Pixels, Quad, ScaledPixels, Scene,
-    Size, point, rgba, size, transparent_black,
+    BorderStyle, Bounds, ContentMask, CornerCurve, Corners, Edges, Hsla, Pixels, Quad,
+    ScaledPixels, Scene, Size, point, rgba, size, transparent_black,
 };
 use std::{collections::VecDeque, time::Duration};
 
@@ -219,6 +219,7 @@ fn solid_quad(
     Quad {
         order: 0,
         border_style: BorderStyle::Solid,
+        corner_curve: CornerCurve::Circular,
         bounds,
         content_mask: *content_mask,
         background: color.into(),

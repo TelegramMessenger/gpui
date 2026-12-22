@@ -3486,6 +3486,7 @@ mod tests {
         Quad {
             order: 0,
             border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
             bounds,
             content_mask: ContentMask { bounds },
             background: color.into(),
@@ -3628,6 +3629,7 @@ mod tests {
                 let mut scene = Scene::default();
                 scene.insert_primitive(PolychromeSprite {
                     order: 0,
+                    corner_curve: Default::default(),
                     pad: 0,
                     tile,
                     grayscale: false.into(),
@@ -3720,6 +3722,7 @@ mod tests {
             },
         };
         Quad {
+            corner_curve: Default::default(),
             order: 0,
             border_style: BorderStyle::Solid,
             bounds,
@@ -4088,6 +4091,7 @@ mod tests {
         let quad = Quad {
             order: 41,
             border_style: BorderStyle::Dashed,
+            corner_curve: gpui::CornerCurve::Continuous,
             bounds: Bounds {
                 origin: Point {
                     x: 1.0.into(),
@@ -4158,7 +4162,7 @@ mod tests {
             words,
             &[
                 41,
-                1,
+                BorderStyle::Dashed as u32 | (gpui::CornerCurve::Continuous as u32) << 16,
                 1.0_f32.to_bits(),
                 2.0_f32.to_bits(),
                 3.0_f32.to_bits(),
@@ -4322,6 +4326,79 @@ mod tests {
         assert_eq!(partial, full);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn continuous_corners_match_core_animation() {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        // The top row of a white box of 120 by 120 pixels whose corners have a radius of 20, as
+        // Core Animation draws it.
+        const TOP_ROW: [u8; 30] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 62, 96, 127, 153, 172, 189, 201, 212,
+            219, 226, 231, 237, 242, 247, 251,
+        ];
+        let bounds = gpui::Bounds {
+            origin: Default::default(),
+            size: gpui::size(gpui::ScaledPixels(120.), gpui::ScaledPixels(120.)),
+        };
+        let content_mask = gpui::ContentMask { bounds };
+        let quad = gpui::Quad {
+            bounds,
+            content_mask,
+            corner_radii: gpui::Corners::all(gpui::ScaledPixels(20.)),
+            corner_curve: gpui::CornerCurve::Continuous,
+            ..Default::default()
+        };
+        let fill = gpui::Quad {
+            background: gpui::white().into(),
+            ..quad
+        };
+        let border = gpui::Quad {
+            border_color: gpui::white(),
+            border_widths: gpui::Edges::all(gpui::ScaledPixels(2.)),
+            ..quad
+        };
+        let shadow = gpui::Shadow {
+            order: 0,
+            blur_radius: Default::default(),
+            bounds,
+            corner_radii: Default::default(),
+            content_mask,
+            color: gpui::white(),
+            shape_bounds: bounds,
+            shape_corner_radii: quad.corner_radii,
+            inset: Default::default(),
+            corner_curve: quad.corner_curve,
+            pad: 0,
+        };
+
+        let viewport = gpui::size(DevicePixels(120), DevicePixels(120));
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        for primitive in [
+            gpui::Primitive::from(fill),
+            gpui::Primitive::from(border),
+            gpui::Primitive::from(shadow),
+        ] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask,
+                background: gpui::black().into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(primitive);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport).unwrap();
+            for (column, &expected) in TOP_ROW.iter().enumerate() {
+                let [actual, ..] = image.pixels()[column];
+                assert!(
+                    actual.abs_diff(expected) <= 8,
+                    "column {column} was {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn wgpu_visible_runs_split_and_respect_content_mask() {
         let mk_quad = |x: f32, y: f32, w: f32, h: f32, mask_x: f32| gpui::Quad {
@@ -4413,6 +4490,7 @@ mod tests {
                         shape_corner_radii: Default::default(),
                         inset: Default::default(),
                         order: Default::default(),
+                        corner_curve: Default::default(),
                         pad: 0,
                     });
                 }
@@ -4511,6 +4589,7 @@ mod tests {
                 corner_radii: Corners::default(),
                 shape_corner_radii: Corners::default(),
                 inset: Default::default(),
+                corner_curve: Default::default(),
                 pad: 0,
             });
         }

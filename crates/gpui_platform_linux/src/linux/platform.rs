@@ -1245,8 +1245,21 @@ fn validate_xkb_context(context: xkb::Context) -> anyhow::Result<xkb::Context> {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn get_xkb_compose_state(cx: &xkb::Context) -> Option<xkb::compose::State> {
+    compose_state_from_env(cx, |name| env::var_os(name))
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn compose_state_from_env(
+    cx: &xkb::Context,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Option<xkb::compose::State> {
     let mut locales = Vec::default();
-    if let Some(locale) = env::var_os("LC_CTYPE") {
+    // POSIX precedence for the character type locale. An empty variable counts as unset.
+    if let Some(locale) = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|locale| !locale.is_empty())
+    {
         locales.push(locale);
     }
     locales.push(OsString::from("C"));
@@ -1767,6 +1780,35 @@ mod tests {
             error.to_string(),
             "libxkbcommon failed to create an XKB context"
         );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn compose_table_follows_the_character_type_locale() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        // Brazilian Portuguese composes dead_acute and c differently from English.
+        let brazil = "pt_BR.UTF-8";
+        let english = "en_US.UTF-8";
+        let cases: [(&[(&str, &str)], &str); 7] = [
+            (&[("LANG", brazil)], "ç"),
+            (&[("LC_ALL", brazil), ("LC_CTYPE", english)], "ç"),
+            (&[("LC_CTYPE", brazil), ("LANG", english)], "ç"),
+            (&[("LC_ALL", ""), ("LC_CTYPE", ""), ("LANG", brazil)], "ç"),
+            (&[("LC_ALL", english), ("LANG", brazil)], "ć"),
+            (&[("LANG", "xx_XX.UTF-8")], "ć"),
+            (&[], "ć"),
+        ];
+        for (vars, expected) in cases {
+            let mut state = compose_state_from_env(&context, |name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| OsString::from(value))
+            })
+            .expect("a compose table should load");
+            state.feed(Keysym::dead_acute);
+            state.feed(Keysym::c);
+            assert_eq!(state.utf8().as_deref(), Some(expected), "{vars:?}");
+        }
     }
 
     #[test]

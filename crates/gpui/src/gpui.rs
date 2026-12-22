@@ -304,8 +304,8 @@ pub use profiler::{
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
 pub use scene::{
-    BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CustomPass,
-    DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom,
+    BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CornerCurve,
+    CustomPass, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom,
     PaintNativeView, PaintSurface, PaintedFrame, PaintedPath, PathPaint, PolychromeSprite,
     Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline,
     quad_depth, quad_depth_scale,

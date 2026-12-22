@@ -898,12 +898,7 @@ impl StateInner {
         scroll_top.item_ix..(cursor.start().count + 1).min(items.summary().count)
     }
 
-    fn scroll(
-        &mut self,
-        scroll_top: &mut ListOffset,
-        height: Pixels,
-        delta: Pixels,
-    ) -> Option<ListScrollEvent> {
+    fn scroll(&mut self, height: Pixels, delta: Pixels) -> Option<ListScrollEvent> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
         if self.reset || delta == px(0.) {
@@ -913,13 +908,28 @@ impl StateInner {
         let padding = self.last_padding.unwrap_or_default();
         let scroll_max =
             (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
-        let new_scroll_top = (self.scroll_top(scroll_top) - delta).clamp(px(0.), scroll_max);
-        *scroll_top = self.list_offset_at_y(new_scroll_top);
+        // `scroll_to` or `splice` may have moved the list since it was painted.
+        let current_scroll_top = match (self.scroll_anchor, self.alignment) {
+            (Some(anchor), _) => {
+                let (_, _, item) =
+                    self.items
+                        .find::<Count, _>((), &Count(anchor.position.item_ix), Bias::Right);
+                // As after a reset, there is no height to scroll through until the next layout.
+                if item.is_none_or(|item| item.size_hint().is_none()) {
+                    return None;
+                }
+                self.scroll_top(&anchor.position)
+            }
+            (None, ListAlignment::Top) => px(0.),
+            (None, ListAlignment::Bottom) => scroll_max,
+        };
+        let new_scroll_top = (current_scroll_top - delta).clamp(px(0.), scroll_max);
+        let scroll_top = self.list_offset_at_y(new_scroll_top);
 
         if self.alignment == ListAlignment::Bottom && new_scroll_top == scroll_max {
             self.set_scroll_anchor(None);
         } else {
-            self.set_scroll_anchor(Some(*scroll_top));
+            self.set_scroll_anchor(Some(scroll_top));
         }
 
         if delta > px(0.) {
@@ -927,7 +937,7 @@ impl StateInner {
         }
 
         Some(ListScrollEvent {
-            visible_range: Self::visible_range(&self.items, height, scroll_top),
+            visible_range: Self::visible_range(&self.items, height, &scroll_top),
             count: self.items.summary().count,
             is_scrolled: self.scroll_anchor.is_some(),
             is_following_tail: matches!(
@@ -1677,17 +1687,11 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
-        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
-                let Some(scroll_event) =
-                    list_state
-                        .0
-                        .borrow_mut()
-                        .scroll(&mut scroll_top, height, delta)
-                else {
+                let Some(scroll_event) = list_state.0.borrow_mut().scroll(height, delta) else {
                     return;
                 };
 
@@ -2302,6 +2306,43 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 4);
         assert_eq!(offset.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_event_applies_to_position_changed_since_paint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let row = |_| div().h(px(20.)).into_any();
+        let scroll = |dy: f32, cx: &mut VisualTestContext| {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                ..Default::default()
+            });
+        };
+        let state = ListState::new(100, crate::ListAlignment::Top, px(100.));
+
+        draw_list(&state, 100., row, cx);
+        state.scroll_to(list_offset(2, 0.));
+        scroll(-5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(2, 5.));
+
+        draw_list(&state, 100., row, cx);
+        state.splice(0..0, 2);
+        scroll(-5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(4, 10.));
+
+        // Row 50 has not been laid out, so there is no height to scroll through yet.
+        draw_list(&state, 100., row, cx);
+        state.scroll_to(list_offset(50, 0.));
+        scroll(-5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(50, 0.));
+
+        // A bottom-aligned list resting at its end stays anchored to the end.
+        let state = ListState::new(10, crate::ListAlignment::Bottom, px(0.)).measure_all();
+        draw_list(&state, 100., row, cx);
+        state.splice(0..0, 2);
+        scroll(5., cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(6, 15.));
     }
 
     #[gpui::test]

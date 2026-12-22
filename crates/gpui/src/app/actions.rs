@@ -54,11 +54,22 @@ impl App {
     /// See [`crate::Action`] for more information on how actions work.
     pub fn dispatch_action(&mut self, action: &dyn Action) {
         if let Some(active_window) = self.active_window() {
-            active_window
-                .update(self, |_, window, cx| {
-                    window.dispatch_action(action.boxed_clone(), cx)
-                })
-                .log_err();
+            let action = action.boxed_clone();
+            let dispatch = move |cx: &mut App| {
+                active_window
+                    .update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                    .log_err();
+            };
+            // A window is taken out of `windows` while it is updated, as in its event listeners.
+            if self
+                .windows
+                .get(active_window.window_id())
+                .is_some_and(Option::is_none)
+            {
+                self.defer(dispatch);
+            } else {
+                dispatch(self);
+            }
             return;
         }
 
@@ -102,5 +113,59 @@ impl App {
             listeners.extend(registered_during_dispatch);
         }
         self.global_action_listeners.insert(action_type, listeners);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        self as gpui, Context, FocusHandle, InteractiveElement as _, IntoElement, Modifiers,
+        MouseButton, ParentElement as _, Render, Styled as _, TestAppContext, Window, div, point,
+        px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    actions!(app_actions_test, [Ping]);
+
+    #[gpui::test]
+    fn dispatch_action_from_a_window_listener_reaches_the_window(cx: &mut TestAppContext) {
+        struct View {
+            focus_handle: FocusHandle,
+            pings: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pings = self.pings.clone();
+                div()
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .on_action(move |_: &Ping, _, _| pings.set(pings.get() + 1))
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.dispatch_action(&Ping)),
+                    )
+            }
+        }
+
+        let pings = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            View {
+                focus_handle,
+                pings: pings.clone(),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+
+        assert_eq!(pings.get(), 1);
     }
 }

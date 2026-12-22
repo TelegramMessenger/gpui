@@ -34,6 +34,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
     connection::Connection,
+    errors::ConnectionError,
     protocol::{
         Event,
         xproto::{
@@ -741,20 +742,27 @@ impl Inner {
                     event.target
                 };
                 success = match data_list.iter().find(|d| d.format == format) {
-                    Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
-                    }
+                    Some(data) => match self.server.conn.change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        event.property,
+                        event.target,
+                        &data.bytes,
+                    ) {
+                        Ok(_) => {
+                            self.server.conn.flush().map_err(into_unknown)?;
+                            true
+                        }
+                        // The connection stays usable, so only this conversion fails.
+                        Err(ConnectionError::MaximumRequestLengthExceeded) => {
+                            log::warn!(
+                                "Clipboard contents of {} bytes are too large to send.",
+                                data.bytes.len()
+                            );
+                            false
+                        }
+                        Err(error) => return Err(into_unknown(error)),
+                    },
                     None => false,
                 };
             } else {

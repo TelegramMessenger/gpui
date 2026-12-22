@@ -557,6 +557,7 @@ mod tests {
             content_mask: clip,
             background: color.into(),
             border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
             border_color: Hsla::default(),
             corner_radii: Default::default(),
             border_widths: Edges::default(),

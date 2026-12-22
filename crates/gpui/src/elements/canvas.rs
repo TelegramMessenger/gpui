@@ -2,7 +2,7 @@ use refineable::Refineable as _;
 
 use crate::{
     App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, Pixels, Style,
-    StyleRefinement, Styled, Window,
+    StyleRefinement, Styled, Visibility, Window,
     element::{ElementBox, element_box},
 };
 
@@ -74,11 +74,13 @@ impl<T: 'static> Element for Canvas<T> {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
-        _request_layout: &mut Style,
+        style: &mut Style,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<T> {
-        Some(self.callbacks.prepaint(bounds, window, cx))
+        Some(window.with_element_opacity(style.opacity, |window| {
+            self.callbacks.prepaint(bounds, window, cx)
+        }))
     }
 
     fn paint(
@@ -92,14 +94,70 @@ impl<T: 'static> Element for Canvas<T> {
         cx: &mut App,
     ) {
         let prepaint = prepaint.take().unwrap();
-        style.paint(bounds, window, cx, |window, cx| {
-            self.callbacks.paint(bounds, prepaint, window, cx)
-        });
+        match style.visibility {
+            Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
+                style.paint(bounds, window, cx, |window, cx| {
+                    self.callbacks.paint(bounds, prepaint, window, cx)
+                });
+            }),
+            Visibility::Hidden => {}
+        }
     }
 }
 
 impl<T> Styled for Canvas<T> {
     fn style(&mut self) -> &mut crate::StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TestAppContext, black, fill, point, px, size};
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn invisible_canvas_is_not_painted(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let painted = Rc::new(Cell::new(false));
+
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let painted = painted.clone();
+            canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))
+                .size(px(10.))
+                .bg(black())
+                .invisible()
+        });
+
+        assert!(!painted.get());
+        window.update(|window, _| assert!(window.rendered_frame.scene.quads.is_empty()));
+    }
+
+    #[gpui::test]
+    fn canvas_applies_its_opacity_to_both_callbacks(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let prepaint_opacity = Rc::new(Cell::new(None));
+
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let prepaint_opacity = prepaint_opacity.clone();
+            canvas(
+                move |_, window, _| prepaint_opacity.set(Some(window.element_opacity())),
+                |bounds, _, window, _| window.paint_quad(fill(bounds, black())),
+            )
+            .size(px(10.))
+            .opacity(0.5)
+        });
+
+        assert_eq!(prepaint_opacity.get(), Some(0.5));
+        window.update(|window, _| {
+            let quad = window
+                .rendered_frame
+                .scene
+                .quads
+                .last()
+                .expect("the canvas should paint its quad");
+            assert_eq!(quad.background.solid.a, 0.5);
+        });
     }
 }

@@ -1519,6 +1519,7 @@ impl PrimitiveBatch {
 pub struct Quad {
     pub order: DrawOrder,
     pub border_style: BorderStyle,
+    pub corner_curve: CornerCurve,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub background: Background,
@@ -1568,7 +1569,8 @@ pub struct Shadow {
     pub shape_bounds: Bounds<ScaledPixels>,
     pub shape_corner_radii: Corners<ScaledPixels>,
     pub inset: PaddedBool32,
-    pub pad: u32, // align to 8 bytes
+    pub corner_curve: CornerCurve,
+    pub pad: u16, // align to 8 bytes
 }
 
 impl From<Shadow> for Primitive {
@@ -1579,13 +1581,25 @@ impl From<Shadow> for Primitive {
 
 /// The style of a border.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[repr(C)]
+#[repr(u16)]
 pub enum BorderStyle {
     /// A solid border.
     #[default]
     Solid = 0,
     /// A dashed border.
     Dashed = 1,
+}
+
+/// The curve that rounded corners follow.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum CornerCurve {
+    /// A quarter of a circle.
+    #[default]
+    Circular = 0,
+    /// The curve that Core Animation draws for `kCACornerCurveContinuous`. It leaves the edges
+    /// up to about 1.53 radii before the corner, or halfway along a side shorter than that.
+    Continuous = 1,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Hash)]
@@ -1677,7 +1691,8 @@ impl From<SubpixelSprite> for Primitive {
 #[expect(missing_docs)]
 pub struct PolychromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub corner_curve: CornerCurve,
+    pub pad: u16,
     pub tile: AtlasTile,
     pub grayscale: PaddedBool32,
     pub opacity: f32,
@@ -1690,6 +1705,7 @@ impl Hash for PolychromeSprite {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let Self {
             order,
+            corner_curve,
             pad,
             tile,
             grayscale,
@@ -1699,6 +1715,7 @@ impl Hash for PolychromeSprite {
             corner_radii,
         } = self;
         order.hash(state);
+        corner_curve.hash(state);
         pad.hash(state);
         tile.hash(state);
         grayscale.hash(state);
@@ -2537,6 +2554,7 @@ mod tests {
             scene.insert_primitive(Quad {
                 order: 0,
                 border_style: BorderStyle::Solid,
+                corner_curve: Default::default(),
                 bounds: bounds.scale(1.),
                 content_mask: content_mask.scale(1.),
                 background: Hsla::default().into(),
@@ -2551,6 +2569,7 @@ mod tests {
                 reference.insert_primitive(Quad {
                     order: 0,
                     border_style: BorderStyle::Solid,
+                    corner_curve: Default::default(),
                     bounds: bounds.scale(1.),
                     content_mask: content_mask.scale(1.),
                     background: Hsla::default().into(),
@@ -2658,6 +2677,36 @@ mod tests {
 
         assert_eq!(scene.culled_primitives(), 0);
         assert_eq!(scene.quads.len(), 4);
+    }
+
+    #[test]
+    fn quads_with_a_continuous_corner_do_not_occlude() {
+        let culled = |radii: [f32; 4]| {
+            let mut scene = Scene::default();
+            for (x, y) in [(22., 22.), (128., 22.), (128., 128.), (22., 128.)] {
+                scene.insert_primitive(test_quad(x, y, 10., 10., 1.0));
+            }
+            let [top_left, top_right, bottom_right, bottom_left] = radii.map(ScaledPixels);
+            scene.insert_primitive(Quad {
+                corner_radii: Corners {
+                    top_left,
+                    top_right,
+                    bottom_right,
+                    bottom_left,
+                },
+                corner_curve: CornerCurve::Continuous,
+                ..test_quad(20., 20., 120., 120., 1.0)
+            });
+            scene.finish();
+            scene.culled_primitives()
+        };
+        assert_eq!(culled([0.; 4]), 4);
+        assert_eq!(culled([40.; 4]), 0);
+        for corner in 0..4 {
+            let mut radii = [0.; 4];
+            radii[corner] = 40.;
+            assert_eq!(culled(radii), 0);
+        }
     }
 
     #[test]
@@ -2952,6 +3001,7 @@ mod tests {
         }); // culled by A
         scene.insert_primitive(PolychromeSprite {
             order: 0,
+            corner_curve: CornerCurve::Circular,
             pad: 0,
             tile: make_tile(0, crate::AtlasTextureKind::Polychrome),
             bounds: make_rect(120., 120., 20., 20.),
@@ -2977,6 +3027,7 @@ mod tests {
             shape_bounds: make_rect(420., 120., 40., 40.),
             shape_corner_radii: Corners::default(),
             inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
             pad: 0,
         });
         // Occluder B covers [280..580, 100..300], overlapping A so this layer gets a strictly higher order.
@@ -3004,6 +3055,7 @@ mod tests {
             shape_bounds: make_rect(430., 130., 30., 30.),
             shape_corner_radii: Corners::default(),
             inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
             pad: 0,
         });
         scene.insert_primitive(make_path(430., 130., 30., 30.));
@@ -3061,6 +3113,7 @@ mod tests {
             shape_bounds: square(0.),
             shape_corner_radii: Corners::default(),
             inset: PaddedBool32(0),
+            corner_curve: CornerCurve::Circular,
             pad: 0,
         });
         scene.insert_primitive(quad(0.));

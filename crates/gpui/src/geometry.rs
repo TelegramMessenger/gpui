@@ -1472,8 +1472,8 @@ where
     /// Checks if this bounds is completely contained within another bounds.
     ///
     /// This method determines whether the current bounds is entirely enclosed by the given bounds.
-    /// A bounds is considered to be contained within another if its origin (top-left corner) and
-    /// its bottom-right corner are both contained within the other bounds.
+    /// A bounds is considered to be contained within another if none of its edges lie outside the
+    /// other bounds. Edges may coincide, so every bounds is contained within itself.
     ///
     /// # Arguments
     ///
@@ -1504,7 +1504,12 @@ where
     /// assert!(!overlapping_bounds.is_contained_within(&outer_bounds));
     /// ```
     pub fn is_contained_within(&self, other: &Self) -> bool {
-        other.contains(&self.origin) && other.contains(&self.bottom_right())
+        let bottom_right = self.bottom_right();
+        let other_bottom_right = other.bottom_right();
+        self.origin.x >= other.origin.x
+            && self.origin.y >= other.origin.y
+            && bottom_right.x <= other_bottom_right.x
+            && bottom_right.y <= other_bottom_right.y
     }
 
     /// Applies a function to the origin and size of the bounds, producing a new `Bounds<U>`.
@@ -4218,5 +4223,21 @@ mod tests {
 
         // Test Case 3: Bounds intersecting with themselves
         assert!(bounds1.intersects(&bounds1));
+    }
+
+    #[test]
+    fn test_bounds_contained_within_shared_edges() {
+        let outer = Bounds::new(point(0, 0), size(20, 20));
+        assert!(outer.is_contained_within(&outer));
+
+        for origin in [point(0, 0), point(10, 0), point(0, 10), point(10, 10)] {
+            let inner = Bounds::new(origin, size(10, 10));
+            assert!(inner.is_contained_within(&outer), "{inner:?}");
+        }
+
+        for origin in [point(-1, 0), point(0, -1), point(11, 10), point(10, 11)] {
+            let inner = Bounds::new(origin, size(10, 10));
+            assert!(!inner.is_contained_within(&outer), "{inner:?}");
+        }
     }
 }
