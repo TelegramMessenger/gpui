@@ -492,7 +492,7 @@ pub(crate) type KeystrokeObserver =
 type QuitHandler = Box<dyn FnOnce(&mut App) -> LocalBoxFuture<'static, ()> + 'static>;
 type WindowClosedHandler = Box<dyn FnMut(&mut App, WindowId)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
-type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
+type NewEntityListener = Box<dyn FnMut(&AnyEntity, Option<&mut Window>, &mut App) + 'static>;
 
 struct MissingGlyphCallbackEntry {
     registration: Rc<()>,
@@ -2482,12 +2482,8 @@ impl App {
                     Effect::Defer { callback } => {
                         self.apply_defer_effect(callback);
                     }
-                    Effect::EntityCreated {
-                        entity,
-                        tid,
-                        window,
-                    } => {
-                        self.apply_entity_created_effect(entity, tid, window);
+                    Effect::EntityCreated { entity, window } => {
+                        self.apply_entity_created_effect(entity, window);
                     }
                 }
             } else {
@@ -2611,12 +2607,7 @@ impl App {
         callback(self);
     }
 
-    fn apply_entity_created_effect(
-        &mut self,
-        entity: AnyEntity,
-        tid: TypeId,
-        window: Option<WindowId>,
-    ) {
+    fn apply_entity_created_effect(&mut self, entity: AnyEntity, window: Option<WindowId>) {
         // Seed the entity's current window from its creation context so
         // `with_window` resolves correctly before the entity has ever been
         // rendered.
@@ -2624,12 +2615,13 @@ impl App {
             self.current_window_by_entity.insert(entity.entity_id(), id);
         }
 
-        self.new_entity_observers.clone().retain(&tid, |observer| {
-            self.with_creation_window(window, |mut window, cx| {
-                observer(entity.clone(), &mut window, cx)
+        // The queued effect keeps the entity alive for the whole batch.
+        self.new_entity_observers
+            .clone()
+            .retain(&entity.entity_type(), |observer| {
+                self.with_creation_window(window, |window, cx| observer(&entity, window, cx));
+                true
             });
-            true
-        });
     }
 
     fn with_creation_window<R>(
@@ -2966,16 +2958,15 @@ impl App {
     ) -> Subscription {
         self.new_entity_observer(
             TypeId::of::<T>(),
-            Box::new(
-                move |any_entity: AnyEntity, window: &mut Option<&mut Window>, cx: &mut App| {
-                    any_entity
-                        .downcast::<T>()
-                        .unwrap()
-                        .update(cx, |entity_state, cx| {
-                            on_new(entity_state, window.as_deref_mut(), cx)
-                        })
-                },
-            ),
+            Box::new(move |handle, mut window, cx| {
+                cx.update_entity_erased(handle, type_name::<T>(), &mut |entity, cx| {
+                    on_new(
+                        entity.downcast_mut::<T>().unwrap(),
+                        window.take(),
+                        &mut Context::new_context(cx, handle.downgrade_as::<T>()),
+                    )
+                })
+            }),
         )
     }
 
@@ -3564,7 +3555,6 @@ impl AppContext for App {
 
             cx.push_effect(Effect::EntityCreated {
                 entity: handle.into_any(),
-                tid: TypeId::of::<T>(),
                 window: cx.window_update_stack.last().map(|state| state.window_id),
             });
 
@@ -3681,7 +3671,6 @@ pub(crate) enum Effect {
     },
     EntityCreated {
         entity: AnyEntity,
-        tid: TypeId,
         window: Option<WindowId>,
     },
 }
@@ -3865,6 +3854,25 @@ mod test {
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
+
+    #[gpui::test]
+    fn creation_observers_share_the_entity_until_delivery_ends(cx: &mut TestAppContext) {
+        struct Created(usize);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _first = cx.read(|app| app.observe_new::<Created>(|value, _, _| value.0 += 1));
+        let _second = cx.read(|app| {
+            let observed = observed.clone();
+            app.observe_new::<Created>(move |value, _, cx| {
+                observed
+                    .borrow_mut()
+                    .push((cx.entity().entity_id(), value.0));
+            })
+        });
+
+        let weak = cx.update(|cx| cx.new(|_| Created(41)).downgrade());
+        assert_eq!(observed.take(), [(weak.entity_id(), 42)]);
+        weak.assert_released();
+    }
 
     #[gpui::test]
     fn entities_created_in_the_first_draw_use_the_drawn_window(cx: &mut TestAppContext) {

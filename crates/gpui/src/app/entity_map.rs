@@ -395,6 +395,14 @@ impl AnyEntity {
         }
     }
 
+    pub(super) fn downgrade_as<T: 'static>(&self) -> WeakEntity<T> {
+        assert_eq!(self.entity_type, TypeId::of::<T>());
+        WeakEntity {
+            any_entity: self.downgrade(),
+            entity_type: PhantomData,
+        }
+    }
+
     /// Converts this entity handle into a strongly-typed entity handle of the given type.
     /// If this entity handle is not of the specified type, returns itself as an error variant.
     pub fn downcast<T: 'static>(self) -> Result<Entity<T>, AnyEntity> {
