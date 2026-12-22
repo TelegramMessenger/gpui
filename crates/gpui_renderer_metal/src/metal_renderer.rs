@@ -2817,6 +2817,15 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 vertex_count: 3,
             };
             renderer.paint_custom(&mut frame, pass, Some(&*second))?;
+            let other_library = gpui::CustomPass {
+                source: BACKDROP_SHADER,
+                ..pass
+            };
+            assert!(
+                renderer
+                    .paint_custom(&mut frame, other_library, Some(&*second))
+                    .is_err()
+            );
             frame.finish();
             let image = renderer.render_scene_to_image(&frame, extent)?;
             assert!(renderer.offscreen.is_none());

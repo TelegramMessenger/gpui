@@ -1,7 +1,10 @@
 use super::*;
 use gpui::{AtlasTile, CustomPass, PaintCustom};
 use objc2_metal::{MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLScissorRect};
-use std::{collections::HashMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 type Sampler = Retained<ProtocolObject<dyn MTLSamplerState>>;
@@ -11,7 +14,7 @@ type Source = &'static str;
 #[derive(Default)]
 pub(super) struct Cache {
     libraries: HashMap<Source, Retained<ProtocolObject<dyn MTLLibrary>>>,
-    pipelines: HashMap<(Source, Source, Source), Pipeline>,
+    pipelines: BTreeMap<(Source, Source, Source), Pipeline>,
     sampler: Option<Sampler>,
     blur: [Option<BlurPipelines>; 2],
     pub(super) blur_targets: Vec<BlurTarget>,
@@ -170,7 +173,8 @@ impl MetalRenderer {
             "invalid inline data"
         );
         let cache = &mut self.custom;
-        let key = (pass.source, pass.vertex, pass.fragment);
+        // Compare the short entry point names first instead of hashing the entire shader on every draw.
+        let key = (pass.vertex, pass.fragment, pass.source);
         let pipeline = match cache.pipelines.get(&key) {
             Some(pipeline) => pipeline.clone(),
             None => {
