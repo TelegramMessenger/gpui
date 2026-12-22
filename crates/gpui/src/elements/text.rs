@@ -758,6 +758,21 @@ impl TextMeasure {
                     &runs,
                     truncate_from,
                 )
+            } else if text_style.line_clamp.is_none()
+                && text.contains('\n')
+                && let Some(lines) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .log_err()
+            {
+                line_wrapper.truncate_hard_lines(
+                    text,
+                    &lines,
+                    truncate_width,
+                    &truncation_affix,
+                    &runs,
+                    truncate_from,
+                )
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -1525,6 +1540,56 @@ mod tests {
                     .iter()
                     .all(|line| line.wrap_boundaries.is_empty())
             );
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_truncates_each_hard_line_on_its_own(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (text, expected) in [
+            ("abc\ndefghijkl", "abc\ndefgh…"),
+            ("abcdefghijkl\nxy", "abcde…\nxy"),
+            ("abcdefghij\nk\nlmnopqrstu", "abcde…\nk\nlmnop…"),
+        ] {
+            let text = StyledText::new(text);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                div().w_full().text_size(px(20.)).truncate().child(text)
+            });
+            assert_eq!(layout.text(), expected);
+            assert_eq!(layout.len(), expected.len());
+        }
+
+        let (red, blue) = (crate::red(), crate::blue());
+        for (overflow, expected) in [
+            (TextOverflow::Truncate("…".into()), "abcde…\nmnopq…"),
+            (TextOverflow::TruncateStart("…".into()), "…hijkl\n…tuvwx"),
+            (TextOverflow::TruncateMiddle("…".into()), "abc…l\nmno…x"),
+        ] {
+            let mut first = TextStyle::default().to_run("abcdefghijkl\n".len());
+            first.color = red;
+            let mut second = TextStyle::default().to_run("mnopqrstuvwx".len());
+            second.color = blue;
+            let text = StyledText::new("abcdefghijkl\nmnopqrstuvwx").with_runs(vec![first, second]);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_overflow(overflow)
+                    .child(text)
+            });
+
+            assert_eq!(layout.text(), expected);
+            let inner = layout.0.borrow();
+            let lines = &inner.as_ref().unwrap().lines;
+            for (line, color) in lines.iter().zip([red, blue]) {
+                assert!(line.decoration_runs.iter().all(|run| run.color == color));
+                let styled: u32 = line.decoration_runs.iter().map(|run| run.len).sum();
+                assert_eq!(styled as usize, line.text.len());
+            }
         }
     }
 

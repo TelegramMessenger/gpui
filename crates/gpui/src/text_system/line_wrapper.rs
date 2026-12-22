@@ -1,4 +1,4 @@
-use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, px};
+use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WrappedLine, px};
 use gpui_util::collections::FxHashMap;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
@@ -374,6 +374,45 @@ impl LineWrapper {
         } else {
             (line, Cow::Borrowed(runs))
         }
+    }
+
+    /// Truncates each hard line of `text` that is wider than `truncate_width` on its own.
+    /// `lines` are the shaped hard lines of `text`.
+    pub(crate) fn truncate_hard_lines<'a>(
+        &mut self,
+        text: &str,
+        lines: &[WrappedLine],
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        let mut result = String::from(text);
+        let mut runs = Cow::Borrowed(runs);
+        let mut line_end = text.len();
+        // Go backwards so that the offsets of the earlier lines stay valid.
+        for line in lines.iter().rev() {
+            let line_start = line_end - line.text.len();
+            if line.width() > truncate_width
+                && let Some(removed) = self.truncation_range(
+                    &line.text,
+                    truncate_width,
+                    truncation_affix,
+                    truncate_from,
+                )
+            {
+                let removed = line_start + removed.start..line_start + removed.end;
+                result.replace_range(removed.clone(), truncation_affix);
+                runs = Cow::Owned(truncate_runs(
+                    &runs,
+                    removed,
+                    truncation_affix,
+                    truncate_from,
+                ));
+            }
+            line_end = line_start.saturating_sub(1);
+        }
+        (result.into(), runs)
     }
 
     /// Truncate text to fit within a given number of wrapped lines.
