@@ -481,24 +481,37 @@ impl StyledText {
     }
 
     fn apply_font_family_overrides(
-        runs: &mut [TextRun],
+        runs: &mut Vec<TextRun>,
         overrides: &[(Range<usize>, SharedString)],
     ) {
-        let mut byte_offset = 0;
-        let mut override_idx = 0;
-        for run in runs.iter_mut() {
-            let run_end = byte_offset + run.len;
-            while override_idx < overrides.len() && overrides[override_idx].0.end <= byte_offset {
-                override_idx += 1;
-            }
-            if override_idx < overrides.len() {
-                let (ref range, ref family) = overrides[override_idx];
-                if byte_offset >= range.start && run_end <= range.end {
-                    run.font.family = family.clone();
+        let mut overrides = overrides.iter().peekable();
+        let mut split_runs = Vec::with_capacity(runs.len());
+        let mut offset = 0;
+        for run in runs.drain(..) {
+            let run_end = offset + run.len;
+            loop {
+                let (piece_end, family) = match overrides.peek() {
+                    Some((range, _)) if range.end <= offset => {
+                        overrides.next();
+                        continue;
+                    }
+                    Some((range, family)) if range.start <= offset => (range.end, Some(family)),
+                    Some((range, _)) => (range.start, None),
+                    None => (run_end, None),
+                };
+                let mut piece = run.clone();
+                piece.len = piece_end.min(run_end) - offset;
+                if let Some(family) = family {
+                    piece.font.family = family.clone();
+                }
+                offset += piece.len;
+                split_runs.push(piece);
+                if offset == run_end {
+                    break;
                 }
             }
-            byte_offset = run_end;
         }
+        *runs = split_runs;
     }
 
     /// Set the text runs for this piece of text.
@@ -1420,7 +1433,9 @@ impl Element for InteractiveText {
 mod tests {
     use super::*;
     use crate::{
-        InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, InputEvent, LineLayout,
+        NoopTextSystem, ParentElement as _, PlatformTextSystem, Render, RenderGlyphParams,
+        Styled as _, TestAppContext, TextRenderingMode, div, point, px, size,
     };
 
     #[crate::test]
@@ -1552,6 +1567,112 @@ mod tests {
         assert_eq!(lines[1].decoration_runs[0].color, red);
         assert_eq!(lines[1].decoration_runs[1].len as usize, "…".len());
         assert_eq!(lines[1].decoration_runs[1].color, blue);
+    }
+
+    /// Gives the "Override" family its own font and records the runs sent to shaping.
+    #[derive(Default)]
+    struct FontRunRecorder(parking_lot::Mutex<Vec<(usize, FontId)>>);
+
+    impl PlatformTextSystem for FontRunRecorder {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn font_id(&self, font: &Font) -> anyhow::Result<FontId> {
+            Ok(FontId(if font.family == "Override" { 2 } else { 1 }))
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            NoopTextSystem.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.0
+                .lock()
+                .extend(runs.iter().map(|run| (run.len, run.font_id)));
+            NoopTextSystem.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[crate::test]
+    fn font_family_overrides_apply_to_parts_of_runs(cx: &mut TestAppContext) {
+        let recorder = Arc::new(FontRunRecorder::default());
+        let mut cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, recorder.clone());
+        let window = cx.add_empty_window();
+        let mut shaped_runs = |text: StyledText| {
+            window.draw(point(px(0.), px(0.)), size(px(800.), px(100.)), |_, _| text);
+            mem::take(&mut *recorder.0.lock())
+        };
+        let family = SharedString::from("Override");
+        let (base, overridden) = (FontId(1), FontId(2));
+
+        let inside_one_run =
+            StyledText::new("abcdefghijklm").with_font_family_overrides([(4..9, family.clone())]);
+        assert_eq!(
+            shaped_runs(inside_one_run),
+            [(4, base), (5, overridden), (4, base)]
+        );
+
+        let twice_in_one_run = StyledText::new("abcdefghijklm")
+            .with_font_family_overrides([(0..2, family.clone()), (4..9, family.clone())]);
+        assert_eq!(
+            shaped_runs(twice_in_one_run),
+            [(2, overridden), (2, base), (5, overridden), (4, base)]
+        );
+
+        let across_highlights = StyledText::new("abcdefghijklm")
+            .with_highlights([(0..6, HighlightStyle::color(crate::red()))])
+            .with_font_family_overrides([(4..9, family)]);
+        assert_eq!(
+            shaped_runs(across_highlights),
+            [(4, base), (2, overridden), (3, overridden), (4, base)]
+        );
+
+        cx.quit();
     }
 
     #[crate::test]
