@@ -309,6 +309,8 @@ impl Window {
         event: KeyDownEvent,
         cx: &mut App,
     ) -> bool {
+        // A key the view keeps is never dispatched, but still ends a modifier tap.
+        self.pending_modifier.saw_other_input = true;
         let Some(view) = self
             .native_views
             .iter()
@@ -509,6 +511,42 @@ mod tests {
             .update(cx, |view, window, cx| window.focus(&view.other_focus, cx))
             .unwrap();
         assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-r")));
+    }
+
+    #[gpui::test]
+    fn typing_in_a_native_view_is_not_a_modifier_tap(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("shift", Ordinary, None)]));
+        let window = open_window(cx);
+        let platform_window = cx.platform().expect_window(window.into());
+        window
+            .update(cx, |view, window, cx| {
+                window.activate_window();
+                window.focus(&view.native_view.focus_handle(cx), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let actions = |cx: &mut VisualTestContext| {
+            window
+                .update(cx, |view, _, _| std::mem::take(&mut view.actions))
+                .unwrap()
+        };
+
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(actions(&mut cx), ["ordinary"]);
+
+        // The view keeps the key, so GPUI only hears of the modifiers around it.
+        cx.simulate_modifiers_change(Modifiers::shift());
+        assert!(
+            !platform_window.simulate_key_down_before_native_view(KeyDownEvent {
+                keystroke: Keystroke::parse("shift-a").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            })
+        );
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(actions(&mut cx), [] as [&str; 0]);
     }
 
     #[gpui::test]

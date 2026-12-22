@@ -3,7 +3,7 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Display, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
+    Display, Edges, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
     FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
     InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
     KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
@@ -2302,6 +2302,7 @@ impl Interactivity {
                     // What the handle remembers is from the last frame, and is
                     // empty the first time the element is drawn.
                     scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.border = window.element_border();
                     scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
                 }
                 scroll_handle.scroll_to_active_item();
@@ -2723,10 +2724,11 @@ impl Interactivity {
                         for (_, listener) in listeners {
                             listener(value, window, cx);
                         }
-                        window.refresh();
                         cx.stop_propagation();
                     })
                     .expect("checked for an active drag of this type above");
+                    // Even a rejected drop consumes the drag and must clear its preview.
+                    window.refresh();
                 }
             });
         }
@@ -2830,6 +2832,10 @@ impl Interactivity {
                                 let is_activation_key = (stroke.key.eq("enter")
                                     || stroke.key.eq("space"))
                                     && !stroke.modifiers.modified();
+                                // A repeat belongs to the original press, even if focus moved.
+                                if is_activation_key && event.is_held {
+                                    return;
+                                }
                                 *pending_keyboard_down.borrow_mut() =
                                     is_activation_key.then_some(window.focus_generation());
                             }
@@ -3717,6 +3723,7 @@ struct ScrollHandleState {
     offset: Rc<RefCell<Point<PrecisePixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
+    border: Edges<Pixels>,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -3824,13 +3831,22 @@ impl ChildBounds {
 }
 
 impl ScrollHandleState {
+    /// The bounds without the border, which covers the children under it.
+    fn inner_bounds(&self) -> Bounds<Pixels> {
+        Bounds::from_corners(
+            self.bounds.origin + point(self.border.left, self.border.top),
+            self.bounds.bottom_right() - point(self.border.right, self.border.bottom),
+        )
+    }
+
     fn logical_position(&self, edge: ViewportEdge) -> (usize, Pixels) {
         let viewport = edge.position(&self.bounds);
         let offset = self.offset.borrow().y;
         match &self.child_bounds {
             ChildBounds::Explicit(children) => {
-                let top = ViewportEdge::Top.position(&self.bounds) - offset;
-                let bottom = ViewportEdge::Bottom.position(&self.bounds) - offset;
+                let inner = self.inner_bounds();
+                let top = ViewportEdge::Top.position(&inner) - offset;
+                let bottom = ViewportEdge::Bottom.position(&inner) - offset;
                 let start =
                     children.partition_point(|child| ViewportEdge::Bottom.position(child) <= top);
                 let end =
@@ -3981,7 +3997,7 @@ impl ScrollHandle {
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
                 let mut scroll_offset = state.offset.borrow_mut();
-                let viewport = state.bounds.map(PrecisePixels::from);
+                let viewport = state.inner_bounds().map(PrecisePixels::from);
 
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
@@ -4348,6 +4364,59 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn drag_preview_disappears_after_accepted_and_rejected_drops(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(20.))
+                    .bg(crate::rgb(0xff0000))
+                    .debug_selector(|| "preview".into())
+            }
+        }
+
+        struct Slot {
+            accepts: bool,
+            dropped: Rc<Cell<Option<u32>>>,
+        }
+
+        impl Render for Slot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let accepts = self.accepts;
+                let dropped = self.dropped.clone();
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| Preview))
+                    .can_drop(move |_, _, _| accepts)
+                    .on_drop(move |value: &u32, _, _| dropped.set(Some(*value)))
+            }
+        }
+
+        for accepts in [true, false] {
+            let dropped = Rc::new(Cell::new(None));
+            let (_, cx) = cx.add_window_view(|_, _| Slot {
+                accepts,
+                dropped: dropped.clone(),
+            });
+            let target = point(px(30.), px(30.));
+            cx.simulate_mouse_down(
+                point(px(10.), px(10.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+            assert!(cx.debug_bounds("preview").is_some());
+
+            cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(dropped.get(), accepts.then_some(7));
+            assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
+        }
     }
 
     #[gpui::test]
@@ -4940,8 +5009,8 @@ mod tests {
             }
             let visible = |row: &Bounds<Pixels>| {
                 row.size.height > px(0.)
-                    && row.bottom() > self.origin.y
-                    && row.top() < self.origin.y + self.height
+                    && row.bottom() > self.origin.y + self.border
+                    && row.top() < self.origin.y + self.height - self.border
             };
             if let Some(first) = rows.iter().position(visible) {
                 let last = rows.iter().rposition(visible).unwrap();
@@ -5092,6 +5161,50 @@ mod tests {
         assert_eq!(column.handle.logical_scroll_bottom(), (1, px(-6.)));
         column.handle.scroll_to_bottom();
         column.draw(cx, &rows);
+    }
+
+    #[gpui::test]
+    fn scrolling_to_an_item_keeps_it_inside_the_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            border: px(10.),
+            ..Default::default()
+        };
+        let handle = &column.handle;
+        let rows = [px(40.); 5];
+        column.draw(cx, &rows);
+
+        handle.scroll_to_item(4);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-120.));
+
+        handle.scroll_to_item(1);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-40.));
+        assert_eq!((handle.top_item(), handle.bottom_item()), (1, 2));
+
+        handle.scroll_to_top_of_item(2);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-80.));
+        assert_eq!(handle.top_item(), 2);
+
+        let strip = ScrollHandle::new();
+        for (item, offset) in [(4, px(-120.)), (1, px(-40.))] {
+            strip.scroll_to_item(item);
+            cx.draw(Point::default(), size(px(100.), px(40.)), |_, cx| {
+                let items = div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .border(px(10.))
+                    .overflow_x_scroll()
+                    .track_scroll(&strip)
+                    .children((0..5).map(|_| div().flex_none().w(px(40.))));
+                ScrollView::wrap(items, cx)
+            });
+            assert_eq!(strip.offset().x, offset);
+        }
     }
 
     #[gpui::test]
@@ -6115,6 +6228,47 @@ mod tests {
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
+    #[test]
+    fn keyboard_activation_repeats_do_not_start_a_new_click() {
+        for key in ["enter", "space"] {
+            let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_test();
+            let repeat = |cx: &mut TestAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.dispatch_event(
+                        KeyDownEvent {
+                            keystroke: Keystroke::parse(key).unwrap(),
+                            is_held: true,
+                            prefer_character_input: false,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                })
+                .unwrap();
+            };
+
+            focus_and_draw(&mut cx, window, &focus_a);
+            key_down(&mut cx, window, key);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert_eq!(*clicks.borrow(), ["a"], "holding {key} on a");
+            clicks.borrow_mut().clear();
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} moved from a to b");
+
+            key_down(&mut cx, window, key);
+            focus_and_draw(&mut cx, window, &focus_a);
+            focus_and_draw(&mut cx, window, &focus_b);
+            repeat(&mut cx);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key} returned to b");
+        }
+    }
+
     /// A keydown whose flag is left pending because focus moved away before
     /// the keyup must not fire a click when focus later *returns* to the same
     /// element (the menu trigger reopening case). The stamped focus generation
@@ -6552,6 +6706,46 @@ mod tests {
         assert_eq!(
             list.0.borrow().base_handle.max_offset(),
             point(px(120.), px(120.))
+        );
+    }
+
+    #[gpui::test]
+    fn scrolling_to_the_end_reveals_content_pushed_by_the_first_child_margin(
+        cx: &mut TestAppContext,
+    ) {
+        struct Viewport;
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("viewport")
+                    .size(px(100.))
+                    .border(px(5.))
+                    .p(px(5.))
+                    .overflow_scroll()
+                    .child(
+                        div()
+                            .mt(px(20.))
+                            .ml(px(30.))
+                            .size(px(200.))
+                            .debug_selector(|| "content".into()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Viewport);
+        for delta in [point(px(-500.), px(0.)), point(px(0.), px(-500.))] {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+        }
+
+        // The border and padding leave the content ending 10px inside the box.
+        assert_eq!(
+            cx.debug_bounds("content").unwrap().bottom_right(),
+            point(px(90.), px(90.))
         );
     }
 
