@@ -204,7 +204,12 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
-        if inner.draw_phase == DrawPhase::None {
+        // The frame is complete when focus listeners run, so they need another one.
+        let needs_frame = match inner.draw_phase {
+            DrawPhase::None | DrawPhase::Focus => true,
+            DrawPhase::Prepaint | DrawPhase::Paint => false,
+        };
+        if needs_frame {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
             let became_dirty = !inner.dirty;
@@ -4077,11 +4082,12 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        debug_assert!(self.rendered_entity_stack.is_empty());
+        // Focus listeners may notify views that this frame drew for the first time.
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
-        debug_assert!(self.rendered_entity_stack.is_empty());
-        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
