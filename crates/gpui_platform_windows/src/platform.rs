@@ -397,7 +397,7 @@ impl WindowsPlatform {
             .dedicated()
             .name("VSyncProvider")
             .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
+                let mut vsync_provider = VSyncProvider::new();
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);

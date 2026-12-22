@@ -20,11 +20,14 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
     frequency as u64
 });
 
-const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
-const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+use crate::vsync_cadence::{
+    DEFAULT_VSYNC_INTERVAL, VSYNC_INTERVAL_THRESHOLD, VSyncCadence, WaitDecision,
+    duration_from_qpc,
+};
 
 pub(crate) struct VSyncProvider {
-    interval: Duration,
+    epoch: Instant,
+    cadence: VSyncCadence,
     f: Box<dyn Fn() -> bool>,
 }
 
@@ -35,27 +38,34 @@ impl VSyncProvider {
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
-        Self { interval, f }
+        Self {
+            epoch: Instant::now(),
+            cadence: VSyncCadence::new(interval),
+            f,
+        }
     }
 
-    pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
+    pub(crate) fn wait_for_vsync(&mut self) -> FrameRequestSource {
         let vsync_start = Instant::now();
         let wait_succeeded = (self.f)();
         let elapsed = vsync_start.elapsed();
-        // DwmFlush and DCompositionWaitForCompositorClock returns very early
-        // instead of waiting until vblank when the monitor goes to sleep or is
-        // unplugged (nothing to present due to desktop occlusion). We use 1ms as
-        // a threshold for the duration of the wait functions and fallback to
-        // Sleep() if it returns before that. This could happen during normal
-        // operation for the first call after the vsync thread becomes non-idle,
-        // but it shouldn't happen often.
-        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
-            log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
-            std::thread::sleep(self.interval);
-            FrameRequestSource::LocalSchedule
-        } else {
-            FrameRequestSource::NativeCallback
+        let now = vsync_start.saturating_duration_since(self.epoch) + elapsed;
+        match self.cadence.on_wait_finished(now, wait_succeeded, elapsed) {
+            WaitDecision::NativeCallback => FrameRequestSource::NativeCallback,
+            WaitDecision::FallbackSleep(sleep) => {
+                log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
+                if !sleep.is_zero() {
+                    std::thread::sleep(sleep);
+                }
+                FrameRequestSource::LocalSchedule
+            }
+            WaitDecision::Suspended => FrameRequestSource::LocalSchedule,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_interval(&mut self, interval: Duration) {
+        self.cadence.set_interval(interval);
     }
 }
 
@@ -80,8 +90,7 @@ fn get_dwm_interval() -> Result<Duration> {
 
 #[inline]
 fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
-    let ticks_per_microsecond = ticks_per_second / 1_000_000;
-    Duration::from_micros(counts / ticks_per_microsecond)
+    duration_from_qpc(counts, ticks_per_second).unwrap_or(DEFAULT_VSYNC_INTERVAL)
 }
 
 #[cfg(test)]
@@ -90,8 +99,9 @@ mod tests {
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {
-        let provider = VSyncProvider {
-            interval: Duration::ZERO,
+        let mut provider = VSyncProvider {
+            epoch: Instant::now(),
+            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 true
@@ -106,8 +116,9 @@ mod tests {
 
     #[test]
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
-        let provider = VSyncProvider {
-            interval: Duration::ZERO,
+        let mut provider = VSyncProvider {
+            epoch: Instant::now(),
+            cadence: VSyncCadence::new(DEFAULT_VSYNC_INTERVAL),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 false
