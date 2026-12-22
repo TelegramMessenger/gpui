@@ -419,6 +419,65 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn cached_mixed_script_layouts_match_uncached_ones() -> Result<()> {
+    // CJK and emoji come from system fallback. Both sides of each comparison
+    // run on the same machine, so the result doesn't depend on which fonts it has.
+    const LINES: &[&str] = &[
+        "the quick brown fox jumps over the lazy dog",
+        "مرحبا بالعالم، هذه رسالة طويلة بما يكفي للالتفاف",
+        "春眠不覺曉處處聞啼鳥夜來風雨聲花落知多少",
+        "👩‍👩‍👧 🇮🇹 👍🏽 emoji 🎉🎉🎉 between words 🚀",
+        "mixed שלום and مرحبا with 中文 and 🎉",
+    ];
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    system.add_fonts(vec![
+        Cow::Borrowed(IBM_PLEX),
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(NOTO_ARABIC),
+        Cow::Borrowed(NOTO_HEBREW),
+    ])?;
+    let describe = |window: &WindowTextSystem, text: &str, family, size, width| -> Result<String> {
+        let runs = [TextRun {
+            len: text.len(),
+            font: font(family),
+            ..Default::default()
+        }];
+        let lines = window.shape_text(
+            SharedString::new(text),
+            px(size),
+            &runs,
+            Some(px(width)),
+            None,
+        )?;
+        // `Debug` covers glyph IDs, order, positions, byte indices, metrics and breaks.
+        Ok(lines
+            .iter()
+            .map(|line| format!("{:?}{:?}", line.unwrapped_layout, line.wrap_boundaries()))
+            .collect())
+    };
+
+    let cached = WindowTextSystem::new(system.clone());
+    // Each pass revisits keys that differ from earlier ones in one field only.
+    for _ in 0..2 {
+        for &text in LINES {
+            for family in ["IBM Plex Sans", "Lilex"] {
+                for size in [12., 17.] {
+                    for width in [90., 180., 360.] {
+                        let fresh = WindowTextSystem::new(system.clone());
+                        assert_eq!(
+                            describe(&cached, text, family, size, width)?,
+                            describe(&fresh, text, family, size, width)?,
+                            "{text:?} {family} {size}px at {width}px"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 // Wrapping walks the first glyph of each cluster from left to right. Marks
 // within a cluster can have their own offsets and need not be in x order.
 fn assert_visual_cluster_order(layout: &LineLayout) {

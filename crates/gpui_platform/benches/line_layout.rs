@@ -1,4 +1,4 @@
-//! Text layout cache hits, paragraph reflow, warm text frames and coordinate queries.
+//! Text layout cache hits, paragraph reflow, mixed-script lines, warm text frames and coordinate queries.
 use gpui::{
     BenchAppContext, Context, IntoElement, Render, SharedString, Styled, TextAlign, TextRun,
     UnderlineStyle, Window, WindowTextSystem, WrappedLine, canvas, font, point, px, rgb, size,
@@ -91,6 +91,45 @@ fn reflow(case: &&str, cx: &mut BenchAppContext) {
     };
     batch();
     cx.bench_iter(|_| batch());
+}
+
+/// 10,000 distinct chat lines in four scripts, each shaped at three widths. `cold`
+/// starts from an empty cache; `warm` repeats lines the cache already holds.
+#[gpui::bench(inputs = ["cold", "warm"], input_name = "mixed_scripts", group = "LineLayout")]
+fn mixed_scripts(case: &&str, cx: &mut BenchAppContext) {
+    const SCRIPTS: [&str; 4] = [
+        "the quick brown fox jumps over the lazy dog",
+        "مرحبا بالعالم هذه رسالة طويلة للالتفاف",
+        "春眠不覺曉處處聞啼鳥夜來風雨聲花落知多少",
+        "👩‍👩‍👧 🇮🇹 👍🏽 🎉 emoji between words 🚀",
+    ];
+    let system = cx.read(|app| app.text_system().clone());
+    let lines = (0..10_000)
+        .map(|i| SharedString::from(format!("{i} {}", SCRIPTS[i % SCRIPTS.len()])))
+        .collect::<Vec<_>>();
+    let shape = |window: &WindowTextSystem| {
+        for text in &lines {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font("Menlo"),
+                ..Default::default()
+            }];
+            for width in [120., 240., 480.] {
+                black_box(
+                    window
+                        .shape_text(text.clone(), px(12.), &runs, Some(px(width)), None)
+                        .unwrap(),
+                );
+            }
+        }
+    };
+    if *case == "cold" {
+        cx.bench_iter(|_| shape(&WindowTextSystem::new(system.clone())));
+    } else {
+        let window = WindowTextSystem::new(system.clone());
+        shape(&window);
+        cx.bench_iter(|_| shape(&window));
+    }
 }
 
 fn shape(window: &Window, len: usize, decorated: bool) -> WrappedLine {
@@ -284,5 +323,5 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
-gpui::bench_group!(benches, cache_hits, reflow, paint, query);
+gpui::bench_group!(benches, cache_hits, reflow, mixed_scripts, paint, query);
 gpui::bench_main!(benches);
