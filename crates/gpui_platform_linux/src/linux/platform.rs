@@ -668,7 +668,12 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Stop from inside the loop: `run` clears a stop requested before the loop starts, such
+        // as by the launch callback.
+        let signal = self.with_common(|common| common.signal.clone());
+        self.foreground_executor()
+            .spawn(async move { signal.stop() })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -1807,6 +1812,36 @@ mod tests {
             [(PowerMode::LowPower, false), (PowerMode::Balanced, true)]
         );
         Ok(())
+    }
+
+    #[test]
+    fn quit_during_launch_stops_the_run_loop() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        let quit_ignored = Rc::new(std::cell::Cell::new(false));
+        platform.run(Box::new({
+            let platform = platform.clone();
+            let quit_ignored = quit_ignored.clone();
+            move || {
+                platform.quit();
+                // A task spawned by a task runs in a later turn of the loop. It stops a loop
+                // that `quit` didn't, so that the test fails instead of hanging.
+                let signal = platform.common.borrow().signal.clone();
+                let executor = platform.foreground_executor();
+                executor
+                    .clone()
+                    .spawn(async move {
+                        executor
+                            .spawn(async move {
+                                quit_ignored.set(true);
+                                signal.stop();
+                            })
+                            .detach();
+                    })
+                    .detach();
+            }
+        }));
+        assert!(!quit_ignored.get());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
