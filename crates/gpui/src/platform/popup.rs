@@ -48,7 +48,7 @@ pub struct PopupOptions {
     ///
     /// Automatic dismissal only covers input aimed at other applications. A click elsewhere in
     /// your own application still reaches it as usual, so closing the popup in that case is up
-    /// to you. Nested grabbing popups must be closed in the reverse order they were opened.
+    /// to you. Closing a popup also closes the popups anchored to it.
     pub grab: bool,
 }
 

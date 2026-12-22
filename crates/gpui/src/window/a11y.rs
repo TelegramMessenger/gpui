@@ -104,7 +104,7 @@ pub(crate) mod debug;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
-use crate::{App, Bounds, ContentMask, FocusId, Pixels, SharedString, Window};
+use crate::{App, Bounds, ContentMask, FocusId, HitboxId, Pixels, SharedString, Window};
 #[cfg(doc)]
 use crate::{Drawable, Element, GlobalElementId, Interactivity, StatefulInteractiveElement, div};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -156,6 +156,8 @@ pub(crate) struct A11y {
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     /// The content mask each node in [`Self::node_bounds`] was prepainted under.
     pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
+    /// The hitbox of each node whose element has one.
+    pub(crate) node_hitboxes: FxHashMap<NodeId, HitboxId>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
@@ -204,6 +206,7 @@ impl A11y {
             undo_log: Vec::new(),
             node_bounds: FxHashMap::default(),
             node_content_masks: FxHashMap::default(),
+            node_hitboxes: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             window_title,
             last_focus_without_node: None,
@@ -229,8 +232,13 @@ impl A11y {
         }
     }
 
-    pub(crate) fn set_window_title(&mut self, title: impl Into<SharedString>) {
-        self.window_title = Some(title.into());
+    /// Returns whether the title changed.
+    pub(crate) fn set_window_title(&mut self, title: &str) -> bool {
+        if self.window_title.as_deref() == Some(title) {
+            return false;
+        }
+        self.window_title = Some(SharedString::new(title));
+        true
     }
 
     /// Ensures that [`Self::is_active`] returns up to date information.
@@ -264,6 +272,13 @@ impl A11y {
         self.node_bounds.insert(id, bounds);
         self.node_content_masks.insert(id, content_mask);
         true
+    }
+
+    /// Records the hitbox of the element being prepainted if it has a node.
+    pub(crate) fn set_hitbox_if_current(&mut self, node_id: NodeId, hitbox_id: HitboxId) {
+        if self.nodes.ids_stack.last() == Some(&node_id) {
+            self.node_hitboxes.insert(node_id, hitbox_id);
+        }
     }
 
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
@@ -314,6 +329,7 @@ impl A11y {
             nodes.seen_ids.remove(&id);
             self.node_bounds.remove(&id);
             self.node_content_masks.remove(&id);
+            self.node_hitboxes.remove(&id);
             #[cfg(debug_assertions)]
             nodes.node_info.remove(&id);
         }
@@ -410,13 +426,19 @@ impl A11y {
         self.focus_ids.clear();
         self.node_bounds.clear();
         self.node_content_masks.clear();
+        self.node_hitboxes.clear();
         self.action_listeners.clear();
-        self.nodes
-            .begin_frame(self.window_title.as_ref(), root_bounds);
+        self.nodes.begin_frame(root_bounds);
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(super) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        // A view may set the title while it renders, after the root node was pushed.
+        if let Some(title) = &self.window_title
+            && let Some(root_node) = self.nodes.nodes_stack.first_mut()
+        {
+            root_node.set_label(title.to_string());
+        }
         let update = self.nodes.finalize();
         self.debug.capture(
             &update,
@@ -629,7 +651,7 @@ impl A11yNodeBuilder {
     }
 
     /// Push the root node to start a new frame.
-    fn begin_frame(&mut self, window_title: Option<&SharedString>, root_bounds: accesskit::Rect) {
+    fn begin_frame(&mut self, root_bounds: accesskit::Rect) {
         self.all_nodes.clear();
         self.ids_stack.clear();
         self.nodes_stack.clear();
@@ -638,9 +660,6 @@ impl A11yNodeBuilder {
         self.node_info.clear();
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
         root_node.set_bounds(root_bounds);
-        if let Some(title) = window_title {
-            root_node.set_label(title.to_string());
-        }
 
         self.ids_stack.push(ROOT_NODE_ID);
         self.nodes_stack.push(root_node);
@@ -817,7 +836,7 @@ mod tests {
 
     fn new_builder() -> A11yNodeBuilder {
         let mut builder = A11yNodeBuilder::new();
-        builder.begin_frame(None, accesskit::Rect::ZERO);
+        builder.begin_frame(accesskit::Rect::ZERO);
         builder
     }
 
@@ -825,6 +844,22 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
+    }
+
+    #[test]
+    fn captured_tree_matches_each_update_as_children_change() {
+        let mut a11y = new_a11y();
+        for ids in [&[1, 2][..], &[3], &[2, 1, 3]] {
+            a11y.begin_frame(accesskit::Rect::ZERO);
+            for &id in ids {
+                let mut node = test_node();
+                node.set_label(format!("Item {id}"));
+                assert!(a11y.nodes.push_leaf(NodeId(id), node));
+            }
+            a11y.nodes.set_focus(NodeId(ids[0]));
+            let update = a11y.end_frame(Default::default());
+            assert_eq!(a11y.debug.last_tree_update.as_ref(), Some(&update));
+        }
     }
 
     #[test]

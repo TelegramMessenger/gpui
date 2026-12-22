@@ -189,6 +189,13 @@ mod image_tests {
     }
 
     #[test]
+    fn test_rgb8_decodes_to_opaque_bgra() {
+        let bytes = b"P6\n2 1\n255\n\x01\x02\x03\xfe\x80\x00";
+        let image = decode(bytes, 8, 0).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), [3, 2, 1, 255, 0, 128, 254, 255]);
+    }
+
+    #[test]
     fn test_static_image_over_limit_is_rejected() {
         // 16x32 grayscale, so the RGBA copy needs 2048 bytes.
         let bytes = include_bytes!("../../examples/image/exif-orientation-rotate-180.jpg");
@@ -221,6 +228,24 @@ mod image_tests {
         let image = decode(&bytes, 16, 0).expect("image at the limit should decode");
         assert_eq!(image.frame_count(), 1);
         assert_too_large(decode(&bytes, 15, u64::MAX));
+    }
+
+    #[test]
+    fn test_webp_with_truncated_exif_still_decodes() {
+        let pixels =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 1, image::Rgba([10, 20, 30, 255])));
+        let simple = encode_image(pixels, image::ImageFormat::WebP);
+        let mut bytes = simple[..12].to_vec();
+        // Extended header of a 2x1 canvas with an EXIF chunk, before the image data.
+        bytes.extend_from_slice(b"VP8X\x0a\0\0\0\x08\0\0\0\x01\0\0\0\0\0");
+        bytes.extend_from_slice(&simple[12..]);
+        // The EXIF chunk declares 64 bytes, but the file ends after four.
+        bytes.extend_from_slice(b"EXIF\x40\0\0\0II*\0");
+        let riff_size = bytes.len() as u32 - 8 + 60;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let image = decode(&bytes, 8, 0).expect("the pixels are intact");
+        assert_eq!(image.as_bytes(0).unwrap(), [30, 20, 10, 255].repeat(2));
     }
 
     #[test]
@@ -259,6 +284,12 @@ mod image_tests {
         let image = decode(&bytes, 0, 36).expect("frame at the limit should decode");
         assert_eq!(image.frame_count(), 1);
         assert_too_large(decode(&bytes, 0, 35));
+    }
+
+    #[test]
+    fn test_gif_frame_without_a_delay_lasts_100ms() {
+        let image = decode(&gif_with_canvas(1, 1), 0, 4).expect("GIF should decode");
+        assert_eq!(image.frame_duration(0), Duration::from_millis(100));
     }
 
     #[test]

@@ -1407,6 +1407,10 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn zoom(&self) {
+        // A window maximized while fullscreen stays maximized after leaving fullscreen.
+        if self.state.is_fullscreen() {
+            return;
+        }
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
@@ -3958,6 +3962,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn returning_from_the_title_bar_dispatches_a_client_move() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE, WM_NCMOUSEMOVE},
+        };
+
+        let moves = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let moves = Rc::new(Cell::new(0));
+            let count = moves.clone();
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                if matches!(event, PlatformInput::MouseMove(_)) {
+                    count.set(count.get() + 1);
+                }
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            })));
+            let client = LPARAM(0x0040_0010);
+            // SAFETY: The messages target the live test window and carry only coordinates and a hit code.
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(client));
+                SendMessageW(
+                    hwnd,
+                    WM_NCMOUSEMOVE,
+                    Some(WPARAM(HTCAPTION as usize)),
+                    Some(LPARAM(0x0010_0010)),
+                );
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(client));
+            }
+            moves.get()
+        })?;
+        assert_eq!(moves, 3);
+        Ok(())
+    }
+
+    #[test]
     fn synthetic_mouse_move_keeps_the_cursor_hidden() -> anyhow::Result<()> {
         use gpui::Platform;
         use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
@@ -4265,6 +4309,25 @@ pub(crate) mod tests {
         )?;
         assert_eq!(fullscreen.1, fullscreen.0, "fullscreen");
         assert_eq!(maximized.1, maximized.0, "maximized");
+        Ok(())
+    }
+
+    #[test]
+    fn zoom_is_ignored_while_fullscreen() -> anyhow::Result<()> {
+        let (before, restored) = inspect_window(
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let before = visible_frame(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                update_and_wait(cx, |window| window.zoom_window()).await;
+                // Deliver the asynchronous show that a maximize would send.
+                minimized_after_pending_shows(hwnd);
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                (before, visible_frame(hwnd))
+            },
+        )?;
+        assert_eq!(restored, before);
         Ok(())
     }
 
@@ -5047,6 +5110,26 @@ pub(crate) mod tests {
         let only_invalid = FileDragPaths::new([(PathBuf::from("C:\\bad\0name"), false)]);
         assert!(drop_files_global(&only_invalid).is_err());
         assert!(drop_files_global(&FileDragPaths::default()).is_err());
+    }
+
+    #[test]
+    fn test_drop_files_global_writes_paths_the_shell_can_open() {
+        let paths = FileDragPaths::new([
+            (PathBuf::from(r"\\?\C:\Temp\file.txt"), false),
+            (PathBuf::from(r"\\?\UNC\server\share\file.txt"), false),
+            (PathBuf::from("C:/Temp/folder"), true),
+        ]);
+        let global = drop_files_global(&paths).unwrap();
+        let mut names = Vec::new();
+        crate::clipboard::with_file_names(HDROP(global.0), |name| names.push(name));
+        assert_eq!(
+            names,
+            [
+                r"C:\Temp\file.txt",
+                r"\\server\share\file.txt",
+                r"C:\Temp\folder",
+            ]
+        );
     }
 
     #[test]

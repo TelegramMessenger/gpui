@@ -315,16 +315,14 @@ impl PlatformTextSystem for AppleTextSystem {
     ) -> Option<FontId> {
         let lock = self.state.upgradable_read();
         let font = lock.fonts.get(font_id.0)?.font.native_font();
-        let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
+        // A face can have several IDs for different feature and fallback settings.
+        let excluded_names = std::iter::once(&font_id)
+            .chain(excluded)
+            .filter_map(|id| lock.fonts.get(id.0)?.font.postscript_name())
+            .collect::<SmallVec<[_; 4]>>();
         let (fallback, fallback_name) = find_fallback(&font, character, |candidate| {
             let candidate = candidate.get_string_by_name_key(CTFontNameSpecifier::PostScript)?;
-            if name.as_deref() == Some(&candidate)
-                || candidate == LAST_RESORT_POSTSCRIPT_NAME
-                || lock
-                    .font_ids_by_postscript_name
-                    .get(&candidate)
-                    .is_some_and(|id| *id == font_id || excluded.contains(id))
-            {
+            if candidate == LAST_RESORT_POSTSCRIPT_NAME || excluded_names.contains(&candidate) {
                 return None;
             }
             Some(candidate)
@@ -426,8 +424,10 @@ fn font_smoothing_allowed_by_user() -> bool {
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
+        let mut families = FxHashSet::default();
         for bytes in fonts {
             for (handle, added_face) in fonts_in_data(bytes)? {
+                families.insert(added_face.family.clone());
                 handles.push(handle);
                 self.added_faces.push(added_face);
             }
@@ -437,9 +437,10 @@ impl AppleTextSystemState {
         }
         self.memory_source.add_fonts(handles.into_iter())?;
         self.font_selections
-            .retain(|font, _| font.fallbacks.is_none());
-        self.font_ids_by_font_key
-            .retain(|key, _| key.font_fallbacks.is_none());
+            .retain(|font, _| font.fallbacks.is_none() && !families.contains(font.family.as_str()));
+        self.font_ids_by_font_key.retain(|key, _| {
+            key.font_fallbacks.is_none() && !families.contains(key.font_family.as_str())
+        });
         Ok(())
     }
 
@@ -980,7 +981,7 @@ impl AppleTextSystemState {
                 }
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
-                    position: point(position.x as f32, position.y as f32).map(px),
+                    position: point(position.x as f32, -position.y as f32).map(px),
                     index: utf8_ix,
                     is_emoji: self.is_color_glyph(font_id, GlyphId(glyph_id.into())),
                 });
@@ -1231,6 +1232,34 @@ mod tests {
             reopened.get_string_by_name_key(CTFontNameSpecifier::PostScript),
             native.get_string_by_name_key(CTFontNameSpecifier::PostScript),
         );
+    }
+
+    #[test]
+    fn fallback_skips_an_excluded_face_after_its_features_change() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![
+                Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+                )),
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Bold.ttf"
+                )),
+            ])
+            .unwrap();
+        let mut primary = font("GpuiTestColor");
+        primary.fallbacks = Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()]));
+        let primary = fonts.font_id(&primary).unwrap();
+        let mut fallback = font("GpuiTestFallback");
+        let regular = fonts.font_id(&fallback).unwrap();
+        assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
+
+        fallback.features = gpui::FontFeatures::disable_ligatures();
+        assert_ne!(fonts.font_id(&fallback).unwrap(), regular);
+        fallback.weight = FontWeight::BOLD;
+        let bold = fonts.font_id(&fallback).unwrap();
+        assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
     }
 
     #[test]

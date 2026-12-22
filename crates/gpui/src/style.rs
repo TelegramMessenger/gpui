@@ -38,7 +38,14 @@ impl ObjectFit {
         bounds: Bounds<Pixels>,
         image_size: Size<DevicePixels>,
     ) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
+        self.fit(
+            bounds,
+            image_size.map(|dimension| Pixels::from(u32::from(dimension))),
+        )
+    }
+
+    /// Get the bounds of an image whose original display size is `image_size`.
+    pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
 
@@ -633,6 +640,16 @@ impl Style {
         bounds: Bounds<Pixels>,
         rem_size: Pixels,
     ) -> Option<ContentMask<Pixels>> {
+        self.overflow_mask_within_border(bounds, || self.border_widths.to_pixels(rem_size))
+    }
+
+    /// Like [`Self::overflow_mask`], but with the border widths as they are painted, which
+    /// are rounded to device pixels.
+    pub(crate) fn overflow_mask_within_border(
+        &self,
+        bounds: Bounds<Pixels>,
+        border_widths: impl FnOnce() -> Edges<Pixels>,
+    ) -> Option<ContentMask<Pixels>> {
         match self.overflow {
             Point {
                 x: Overflow::Visible,
@@ -646,10 +663,11 @@ impl Style {
                     .border_color
                     .is_some_and(|color| !color.is_transparent())
                 {
-                    min.x += self.border_widths.left.to_pixels(rem_size);
-                    max.x -= self.border_widths.right.to_pixels(rem_size);
-                    min.y += self.border_widths.top.to_pixels(rem_size);
-                    max.y -= self.border_widths.bottom.to_pixels(rem_size);
+                    let border_widths = border_widths();
+                    min.x += border_widths.left;
+                    max.x -= border_widths.right;
+                    min.y += border_widths.top;
+                    max.y -= border_widths.bottom;
                 }
 
                 Some(ContentMask {

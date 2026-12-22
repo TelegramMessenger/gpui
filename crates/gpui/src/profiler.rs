@@ -402,8 +402,9 @@ impl ProfilingCollector {
             let buffer_len = thread.timings.len() as u64;
             let buffer_start = thread.total_pushed.saturating_sub(buffer_len);
 
-            let slice = if prev_cursor < buffer_start {
-                // Cursor fell behind the buffer — some entries were evicted.
+            let slice = if prev_cursor < buffer_start || prev_cursor > thread.total_pushed {
+                // The cursor fell behind the buffer because entries were evicted,
+                // or it is ahead because the buffer was cleared.
                 // Return everything still in the buffer.
                 thread.timings.as_slice()
             } else {
@@ -435,6 +436,28 @@ impl ProfilingCollector {
     }
 }
 
+#[cfg(test)]
+mod collector_tests {
+    use super::*;
+
+    #[test]
+    fn collect_unseen_returns_timings_recorded_after_the_buffers_were_cleared() {
+        let thread = |count: u64| ThreadTaskTimings {
+            thread_name: None,
+            thread_id: std::thread::current().id(),
+            timings: (0..count).map(|_| TaskTiming::placeholder()).collect(),
+            stats: TaskStatistics::default(),
+            total_pushed: count,
+        };
+        let mut collector = ProfilingCollector::new(Instant::now());
+        collector.collect_unseen(vec![thread(5)]);
+
+        // Disabling tracing clears the buffers and restarts `total_pushed`.
+        let deltas = collector.collect_unseen(vec![thread(2)]);
+        assert_eq!(deltas.first().map(|delta| delta.new_timings.len()), Some(2));
+    }
+}
+
 // Allow 16MiB of task timing entries.
 // VecDeque grows by doubling its capacity when full, so keep this a power of 2 to avoid wasting
 // memory.
@@ -446,6 +469,28 @@ pub(crate) type TaskTimings = VecDeque<TaskTiming>;
 
 #[doc(hidden)]
 pub type GuardedTaskTimings = spin::Mutex<ThreadTimings>;
+
+#[cfg(test)]
+mod statistics_display_tests {
+    use super::*;
+
+    #[test]
+    fn task_statistics_name_the_spawn_line() {
+        let location = std::panic::Location::caller();
+        let line = line!() - 1;
+        let timing = TaskTiming {
+            location,
+            ..TaskTiming::placeholder()
+        };
+        let stats = TaskStatistics {
+            longest_poll_times: [timing; 5],
+            longest_runtimes: [timing; 5],
+            ..Default::default()
+        };
+        let report = stats.to_string();
+        assert!(report.contains(&format!("{}:{line}", file!())), "{report}");
+    }
+}
 
 #[doc(hidden)]
 pub struct GlobalThreadTimings {
@@ -470,7 +515,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.poll_duration()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         f.write_str("Tasks that ran the longest\n")?;
@@ -479,7 +524,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.since_spawn()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         Ok(())
@@ -517,14 +562,14 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -859,19 +904,19 @@ pub fn trace_enabled() -> bool {
     TRACE_STATE.load(Ordering::Relaxed) != 0
 }
 
+/// Drops the collected events but keeps counting them in `total_pushed`, which
+/// the cursors of existing collectors refer to.
 fn clear_trace_buffers() {
     for (_, timings) in upgraded_thread_timings() {
         let mut timings = timings.lock();
         timings.timings.clear();
         timings.timings.shrink_to_fit();
-        timings.total_pushed = 0;
     }
     #[cfg(feature = "profiler")]
     {
         let mut frames = FRAME_TIMINGS.lock();
         frames.timings.clear();
         frames.timings.shrink_to_fit();
-        frames.total_pushed = 0;
     }
 }
 
@@ -1801,6 +1846,36 @@ impl FrameTimingCollector {
     }
 }
 
+#[cfg(test)]
+mod statistics_tests {
+    use super::*;
+
+    #[test]
+    fn longest_poll_times_are_ranked_by_poll_duration() {
+        let spawned = Instant::now();
+        let timing = |waited, polled| {
+            let start = spawned + Duration::from_millis(waited);
+            TaskTiming {
+                location: std::panic::Location::caller(),
+                spawned: SpawnTime(spawned),
+                start,
+                end: YieldTime(start + Duration::from_millis(polled)),
+            }
+        };
+        let mut stats = TaskStatistics::default();
+        for _ in 0..5 {
+            stats.record(timing(10_000, 1), TaskKind::Cooperative);
+        }
+        stats.record(timing(0, 500), TaskKind::Cooperative);
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .any(|task| task.poll_duration() == Duration::from_millis(500))
+        );
+    }
+}
+
 #[cfg(all(test, feature = "bench-support"))]
 pub(crate) use tests::TraceTestGuard;
 
@@ -1869,6 +1944,35 @@ mod tests {
     }
 
     #[test]
+    fn longest_polls_are_ranked_by_poll_duration() {
+        let id = std::thread::current().id();
+        let mut timings = ThreadTimings::new(None, id);
+        let start = Instant::now();
+        let mut poll = |age: Duration, duration: Duration| {
+            timings.update_running_task(
+                SpawnTime(start),
+                std::panic::Location::caller(),
+                start + age,
+            );
+            timings.save_task_timing(YieldTime(start + age + duration));
+        };
+        // Short polls of tasks that were spawned long ago.
+        for _ in 0..5 {
+            poll(Duration::from_secs(60), Duration::from_millis(1));
+        }
+        // A task that blocks the thread as soon as it is spawned.
+        poll(Duration::ZERO, Duration::from_secs(2));
+
+        let longest = timings
+            .stats
+            .longest_poll_times
+            .iter()
+            .map(|timing| timing.poll_duration())
+            .max();
+        assert_eq!(longest, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
     fn nested_foreground_dispatch_restores_the_outer_poll() {
         let _guard = TraceTestGuard::new();
         let _trace = trace_scope();
@@ -1876,6 +1980,8 @@ mod tests {
         let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
         let nested = dispatcher.clone();
         let foreground_inside = foreground.clone();
+        let pushed_before =
+            get_current_thread_task_timings(TasksIncluded::OnlyCompleted).total_pushed;
         foreground
             .spawn(async move {
                 let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
@@ -1892,7 +1998,7 @@ mod tests {
         let [inner, outer] = snapshot.timings.as_slice() else {
             panic!("expected two polls, got {:?}", snapshot.timings);
         };
-        assert_eq!(snapshot.total_pushed, 2);
+        assert_eq!(snapshot.total_pushed - pushed_before, 2);
         assert_ne!(inner.location, outer.location);
     }
 
@@ -2318,6 +2424,43 @@ mod tests {
                 .iter()
                 .all(|event| !event_matches_window(*event, window_id))
         );
+    }
+
+    #[test]
+    fn collectors_return_events_recorded_after_tracing_restarts() {
+        let _trace_test_guard = TraceTestGuard::new();
+        let window_id = WindowId::from(0x4E57);
+        let mut window_profiler =
+            WindowProfiler::new(window_id).expect("window profiler should initialize");
+        let mut frames = FrameTimingCollector::new();
+        let mut tasks = ProfilingCollector::new(Instant::now());
+        let thread_timings = || vec![get_current_thread_timings(TasksIncluded::OnlyCompleted)];
+        let mut record_and_collect = |draws: usize| {
+            for _ in 0..draws {
+                update_running_task(SpawnTime(Instant::now()), std::panic::Location::caller());
+                save_task_timing();
+                window_profiler.begin_draw();
+                window_profiler.end_draw(None, 0);
+            }
+            let frames = frames
+                .collect_unseen()
+                .into_iter()
+                .filter(|event| event_matches_window(*event, window_id))
+                .count();
+            let tasks: usize = tasks
+                .collect_unseen(thread_timings())
+                .iter()
+                .map(|delta| delta.new_timings.len())
+                .sum();
+            (frames, tasks)
+        };
+
+        set_trace_enabled(true);
+        assert_eq!(record_and_collect(3), (3, 3));
+        set_trace_enabled(false);
+        set_trace_enabled(true);
+        assert_eq!(record_and_collect(2), (2, 2));
+        assert_eq!(record_and_collect(0), (0, 0));
     }
 
     #[cfg(feature = "profiler")]

@@ -435,7 +435,21 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
 }
 
 fn convert_to_bgra(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    let (blocks, tail) = pixels.as_chunks_mut::<8>();
+    for block in blocks {
+        // Flat fills and transparent margins repeat the same pixel.
+        if block[1..] == block[..7] {
+            let mut pixel = block[0];
+            swap_rgba_pa_to_bgra(&mut pixel);
+            block.fill(pixel);
+        } else {
+            for pixel in block {
+                swap_rgba_pa_to_bgra(pixel);
+            }
+        }
+    }
+    for pixel in tail {
         swap_rgba_pa_to_bgra(pixel);
     }
 }
@@ -468,8 +482,8 @@ fn rasterize_tree(
             let width = i32::from(size.width);
             let height =
                 f64::from(width) * f64::from(svg_size.height()) / f64::from(svg_size.width());
-            // A subpixel height still needs one raster row for the full SVG.
-            (width as f32, height.max(1.0) as f32)
+            // Keep a partial last row, like the bounds the mask is painted in.
+            (width as f32, height.ceil() as f32)
         }
         SvgSize::ExactSize(size) => (i32::from(size.width) as f32, i32::from(size.height) as f32),
         SvgSize::ScaleFactor(scale) => (svg_size.width() * scale, svg_size.height() * scale),
@@ -729,6 +743,19 @@ mod tests {
     }
 
     #[test]
+    fn svg_bgra_matches_per_pixel_conversion() {
+        let mut pixels = [[13, 79, 101, 127]; 19];
+        pixels[15] = [13, 79, 101, 255];
+        pixels[16] = [0; 4];
+        let mut expected = pixels;
+        for pixel in &mut expected {
+            swap_rgba_pa_to_bgra(pixel);
+        }
+        convert_to_bgra(pixels.as_flattened_mut());
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
     fn svg_raster_averages_colors_by_coverage() -> Result<()> {
         // Red and blue each cover a quarter of the one pixel; the rest is transparent.
         let image = test_renderer().render_single_frame(
@@ -890,6 +917,28 @@ mod tests {
                 let mask = svg.render_alpha_mask(size, MAX_SIZE)?;
                 assert_eq!(mask.size, size, "a {intrinsic}px square icon");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn width_constrained_raster_keeps_a_partial_last_row() -> Result<()> {
+        let renderer = test_renderer();
+        for (intrinsic, width, height) in [((24, 10), 32, 14), ((24, 16), 14, 10)] {
+            let svg = renderer.parse_svg(
+                format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {} {}"/>"#,
+                    intrinsic.0, intrinsic.1
+                )
+                .as_bytes(),
+            )?;
+            let requested = Size::new(DevicePixels(width), DevicePixels(width));
+            let mask = svg.render_alpha_mask(requested, MAX_SIZE)?;
+            assert_eq!(
+                mask.size,
+                Size::new(DevicePixels(width), DevicePixels(height)),
+                "a {intrinsic:?} icon"
+            );
         }
         Ok(())
     }

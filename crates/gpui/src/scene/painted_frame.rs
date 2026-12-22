@@ -26,16 +26,14 @@ impl PaintedFrame {
         if has_outside_content(scene) {
             return false;
         }
-        self.shadows.clone_from(&scene.shadows);
-        self.quads.clone_from(&scene.quads);
-        self.paths.clone_from(&scene.paths);
-        self.underlines.clone_from(&scene.underlines);
-        self.monochrome_sprites
-            .clone_from(&scene.monochrome_sprites);
-        self.subpixel_sprites.clone_from(&scene.subpixel_sprites);
-        self.polychrome_sprites
-            .clone_from(&scene.polychrome_sprites);
-        self.groups.clone_from(&scene.composite.groups);
+        record_slice(&mut self.shadows, &scene.shadows);
+        record_slice(&mut self.quads, &scene.quads);
+        record_slice(&mut self.paths, &scene.paths);
+        record_slice(&mut self.underlines, &scene.underlines);
+        record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
+        record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
+        record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
+        record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
         true
     }
@@ -45,6 +43,14 @@ impl PaintedFrame {
     pub fn matches(&self, scene: &Scene) -> bool {
         !has_outside_content(scene)
             && self.root_opacity == scene.composite.root_opacity
+            // A changed count can rule out a match before walking any of the slices.
+            && self.shadows.len() == scene.shadows.len()
+            && self.quads.len() == scene.quads.len()
+            && self.paths.len() == scene.paths.len()
+            && self.underlines.len() == scene.underlines.len()
+            && self.monochrome_sprites.len() == scene.monochrome_sprites.len()
+            && self.subpixel_sprites.len() == scene.subpixel_sprites.len()
+            && self.polychrome_sprites.len() == scene.polychrome_sprites.len()
             && self.groups == scene.composite.groups
             && self.quads == scene.quads
             && self.monochrome_sprites == scene.monochrome_sprites
@@ -53,6 +59,16 @@ impl PaintedFrame {
             && self.shadows == scene.shadows
             && self.underlines == scene.underlines
             && self.paths == scene.paths
+    }
+}
+
+fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
+    // Keep room for alternating frames, but not for a long-gone peak.
+    let recent = previous.len().max(current.len());
+    if previous.capacity() > 1024.max(recent * 4) {
+        *previous = current.to_vec();
+    } else {
+        current.clone_into(previous);
     }
 }
 
@@ -102,6 +118,23 @@ mod tests {
 
         assert!(painted.record(&scene(&[quad(0.)])));
         assert!(painted.matches(&scene(&[quad(0.)])));
+    }
+
+    #[test]
+    fn releases_a_large_buffer_after_two_small_frames() {
+        let mut painted = PaintedFrame::default();
+        let mut large = Scene::default();
+        large.quads.resize(2048, quad(0.));
+        let small = scene(&[quad(1.)]);
+        assert!(painted.record(&large));
+        let peak = painted.quads.capacity();
+
+        assert!(painted.record(&small));
+        assert_eq!(painted.quads.capacity(), peak);
+        assert!(painted.record(&scene(&[quad(2.)])));
+        assert!(painted.quads.capacity() < peak);
+        assert!(!painted.matches(&small));
+        assert!(painted.matches(&scene(&[quad(2.)])));
     }
 
     #[test]

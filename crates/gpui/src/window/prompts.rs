@@ -57,6 +57,8 @@ impl PromptHandle {
                         .take_if(|active| Rc::ptr_eq(&active.view, &response_view))
                     {
                         prompt.sender.send(response.0).ok();
+                        // Restoring the focus only redraws if it moves.
+                        window.refresh();
                         if let Some(previous_focus) = prompt.previous_focus {
                             window.focus(&previous_focus, cx);
                         }
@@ -240,7 +242,8 @@ impl Deref for PromptBuilder {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, InteractiveElement as _, IntoElement, Modifiers, PromptLevel, Render,
+        App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
+        InteractiveElement as _, IntoElement, Modifiers, PromptLevel, PromptResponse, Render,
         StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div,
         fallback_prompt_renderer, point, px,
     };
@@ -273,5 +276,46 @@ mod tests {
         });
         cx.simulate_click(corner, Modifiers::default());
         assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn answering_a_prompt_removes_it_when_nothing_was_focused(cx: &mut TestAppContext) {
+        struct KeyboardPrompt(FocusHandle);
+
+        impl EventEmitter<PromptResponse> for KeyboardPrompt {}
+
+        impl Focusable for KeyboardPrompt {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for KeyboardPrompt {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.0)
+                    .debug_selector(|| "prompt".into())
+                    .size_full()
+                    .on_key_down(cx.listener(|_, _, _, cx| cx.emit(PromptResponse(0))))
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| KeyboardPrompt(cx.focus_handle()));
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        let mut answer = cx.update(|window, cx| {
+            assert_eq!(window.focused(cx), None);
+            window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("prompt").is_some());
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answer.try_recv(), Ok(Some(0)));
+        assert!(cx.debug_bounds("prompt").is_none());
     }
 }

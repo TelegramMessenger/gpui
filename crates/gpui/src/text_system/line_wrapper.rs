@@ -1,5 +1,6 @@
 use crate::{FontId, Pixels, SharedString, TextRun, TextSystem, WrappedLine, px};
 use gpui_util::collections::FxHashMap;
+use smallvec::SmallVec;
 use std::{borrow::Cow, iter, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -181,7 +182,12 @@ impl LineWrapper {
                         }
                         let next_indent = match indent_adjustment {
                             IndentAdjustment::NoIndent => 0,
-                            IndentAdjustment::SameIndent => base_indent.unwrap_or(0),
+                            IndentAdjustment::SameIndent => base_indent
+                                .filter(|&indent| {
+                                    // Leave at least two columns for a full-width character.
+                                    width_for_char(' ') * (indent + 2) as f32 <= wrap_width
+                                })
+                                .unwrap_or(0),
                             IndentAdjustment::ExtraColumns(extra) => {
                                 if let Some(base_indent) = base_indent {
                                     let candidate = base_indent.saturating_add(extra);
@@ -288,7 +294,7 @@ impl LineWrapper {
 
                     width += self.width_for_grapheme(grapheme);
 
-                    if width.floor() > truncate_width {
+                    if width > truncate_width {
                         return Some(0..truncate_ix);
                     }
                 }
@@ -301,7 +307,7 @@ impl LineWrapper {
 
                     width += self.width_for_grapheme(grapheme);
 
-                    if width.floor() > truncate_width {
+                    if width > truncate_width {
                         return Some(trim_truncation_end(&line[..truncate_ix]).len()..line.len());
                     }
                 }
@@ -365,6 +371,24 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
+        let (text, runs, _) = self.truncate_line_with_end_cut(
+            line,
+            truncate_width,
+            truncation_affix,
+            runs,
+            truncate_from,
+        );
+        (text, runs)
+    }
+
+    pub(crate) fn truncate_line_with_end_cut<'a>(
+        &mut self,
+        line: SharedString,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>, Option<usize>) {
         if let Some(removed) =
             self.truncation_range(&line, truncate_width, truncation_affix, truncate_from)
         {
@@ -373,15 +397,17 @@ impl LineWrapper {
                 &line[..removed.start],
                 &line[removed.end..],
             ));
+            let end_cut = (truncate_from == TruncateFrom::End && !truncation_affix.is_empty())
+                .then_some(removed.start);
             let runs = truncate_runs(runs, removed, truncation_affix, truncate_from);
-            (result, Cow::Owned(runs))
+            (result, Cow::Owned(runs), end_cut)
         } else {
-            (line, Cow::Borrowed(runs))
+            (line, Cow::Borrowed(runs), None)
         }
     }
 
-    /// Truncates each hard line of `text` that is wider than `truncate_width` on its own.
-    /// `lines` are the shaped hard lines of `text`.
+    /// Обрезает каждую строку из `lines`, ширина которой превышает `truncate_width`.
+    /// Возвращает также диапазоны обрезки с конца, в порядке от конца `text` к началу.
     pub(crate) fn truncate_hard_lines<'a>(
         &mut self,
         text: &str,
@@ -390,9 +416,14 @@ impl LineWrapper {
         truncation_affix: &str,
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
-    ) -> (SharedString, Cow<'a, [TextRun]>) {
+    ) -> (
+        SharedString,
+        Cow<'a, [TextRun]>,
+        SmallVec<[Range<usize>; 1]>,
+    ) {
         let mut result = String::from(text);
         let mut runs = Cow::Borrowed(runs);
+        let mut end_cuts = SmallVec::new();
         let mut line_end = text.len();
         // Go backwards so that the offsets of the earlier lines stay valid.
         for line in lines.iter().rev() {
@@ -406,6 +437,9 @@ impl LineWrapper {
                 )
             {
                 let removed = line_start + removed.start..line_start + removed.end;
+                if truncate_from == TruncateFrom::End {
+                    end_cuts.push(removed.clone());
+                }
                 result.replace_range(removed.clone(), truncation_affix);
                 runs = Cow::Owned(truncate_runs(
                     &runs,
@@ -416,7 +450,7 @@ impl LineWrapper {
             }
             line_end = line_start.saturating_sub(1);
         }
-        (result.into(), runs)
+        (result.into(), runs, end_cuts)
     }
 
     /// Truncate text to fit within a given number of wrapped lines.
@@ -437,22 +471,49 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> (SharedString, Cow<'a, [TextRun]>) {
+        let (text, runs, _) = self.truncate_wrapped_line_with_end_cut(
+            text,
+            wrap_width,
+            max_lines,
+            truncation_affix,
+            runs,
+            truncate_from,
+        );
+        (text, runs)
+    }
+
+    pub(crate) fn truncate_wrapped_line_with_end_cut<'a>(
+        &mut self,
+        text: SharedString,
+        wrap_width: Pixels,
+        max_lines: usize,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>, Option<usize>) {
         if max_lines == 0 {
-            return (SharedString::default(), Cow::Borrowed(&[]));
+            return (SharedString::default(), Cow::Borrowed(&[]), None);
         }
         match truncate_from {
             TruncateFrom::Start => {
-                return self.truncate_wrapped_line_start(
+                let (text, runs) = self.truncate_wrapped_line_start(
                     text,
                     wrap_width,
                     max_lines,
                     truncation_affix,
                     runs,
                 );
+                return (text, runs, None);
             }
             TruncateFrom::End => {}
             TruncateFrom::Middle => {
-                return self.truncate_line(text, wrap_width, truncation_affix, runs, truncate_from);
+                return self.truncate_line_with_end_cut(
+                    text,
+                    wrap_width,
+                    truncation_affix,
+                    runs,
+                    truncate_from,
+                );
             }
         }
 
@@ -478,7 +539,7 @@ impl LineWrapper {
                 if line == max_lines - 1 {
                     if text[ix + grapheme.len()..].trim().is_empty() {
                         let runs = truncate_runs(runs, ix..text.len(), "", TruncateFrom::End);
-                        return (SharedString::new(&text[..ix]), Cow::Owned(runs));
+                        return (SharedString::new(&text[..ix]), Cow::Owned(runs), None);
                     }
                     needs_truncation = true;
                     break;
@@ -547,9 +608,10 @@ impl LineWrapper {
                 truncation_affix,
                 TruncateFrom::End,
             );
-            (result, Cow::Owned(runs))
+            let end_cut = (!truncation_affix.is_empty()).then_some(truncated.len());
+            (result, Cow::Owned(runs), end_cut)
         } else {
-            (text, Cow::Borrowed(runs))
+            (text, Cow::Borrowed(runs), None)
         }
     }
 
@@ -1508,6 +1570,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[Boundary::new(12, 0),], // special chars above take up 3, 2 and 3 bytes, so boundary ends up at 12
         );
+    }
+
+    #[test]
+    fn same_indent_leaves_room_for_text() {
+        let (mut wrapper, _) = fixed_width_system();
+        // Ten columns fit in a row.
+        for (indent, expected) in [
+            (8, vec![Boundary::new(10, 8), Boundary::new(12, 8)]),
+            (9, vec![Boundary::new(10, 0)]),
+            (10, vec![Boundary::new(10, 0)]),
+        ] {
+            let text = format!("{}abcdef", " ".repeat(indent));
+            let actual = wrapper
+                .wrap_line(
+                    &[LineFragment::text(&text)],
+                    px(60.),
+                    IndentAdjustment::SameIndent,
+                )
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{indent} spaces");
+        }
     }
 
     #[test]

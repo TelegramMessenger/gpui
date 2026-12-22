@@ -21,6 +21,11 @@ const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(1024),
 };
 
+const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
+    width: DevicePixels(512),
+    height: DevicePixels(512),
+};
+
 const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {
     width: DevicePixels(16384),
     height: DevicePixels(16384),
@@ -288,6 +293,39 @@ impl DirectXAtlasTextures {
         texture.allocate(size)
     }
 
+    fn packed_page_size(
+        &self,
+        kind: AtlasTextureKind,
+        is_image: bool,
+        tile_width: DevicePixels,
+    ) -> Size<DevicePixels> {
+        let textures = match kind {
+            AtlasTextureKind::Monochrome => &self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &self.subpixel_textures,
+        };
+        let mut pages = textures
+            .textures
+            .iter()
+            .flatten()
+            .filter(|texture| !texture.dedicated && texture.is_image == is_image);
+        if !is_image && pages.next().is_none() {
+            return INITIAL_NON_IMAGE_ATLAS_SIZE;
+        }
+        let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
+        if is_image
+            && tile_width.0 >= 16
+            && half_width % tile_width.0 == 0
+            && pages.nth(1).is_none()
+        {
+            return Size {
+                width: DevicePixels(half_width),
+                ..DEFAULT_ATLAS_SIZE
+            };
+        }
+        DEFAULT_ATLAS_SIZE
+    }
+
     fn push_texture(
         &mut self,
         min_size: Size<DevicePixels>,
@@ -298,7 +336,8 @@ impl DirectXAtlasTextures {
         let size = if dedicated {
             min_size.min(&MAX_ATLAS_SIZE)
         } else {
-            DEFAULT_ATLAS_SIZE
+            self.packed_page_size(kind, is_image, min_size.width)
+                .min(&MAX_ATLAS_SIZE)
         };
         let pixel_format;
         let bind_flag;
@@ -553,5 +592,190 @@ mod tests {
         atlas.remove(&wide_key);
         assert!(atlas.get_texture_view(wide_tile.texture_id).is_none());
         assert!(atlas.get_texture_view(small_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_non_image_pages_start_at_512_grow_to_1024_and_reset_after_eviction() {
+        use gpui::{FontId, GlyphId, Pixels, RenderGlyphParams, RenderSvgParams, SharedString};
+
+        let atlas = create_atlas();
+
+        let subpixel_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: Pixels::from(14.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        });
+        let emoji_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(2),
+            font_size: Pixels::from(18.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let svg_key = |index: usize| {
+            AtlasKey::Svg(RenderSvgParams {
+                path: SharedString::from(format!("svg-{index}")),
+                size: Size {
+                    width: DevicePixels(256),
+                    height: DevicePixels(256),
+                },
+            })
+        };
+
+        let subpixel_tile = insert_tile(
+            &atlas,
+            subpixel_key,
+            Size {
+                width: DevicePixels(12),
+                height: DevicePixels(18),
+            },
+        );
+        let emoji_tile = insert_tile(
+            &atlas,
+            emoji_key,
+            Size {
+                width: DevicePixels(24),
+                height: DevicePixels(24),
+            },
+        );
+        let first_svg_tile = atlas
+            .get_or_insert_with(svg_key(0), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![1u8; 256 * 256]),
+                )))
+            })
+            .expect("allocation should succeed")
+            .expect("callback returns Some");
+
+        assert_eq!(atlas.texture_bytes(subpixel_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(emoji_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 512 * 512);
+
+        for index in 1..4 {
+            let tile = atlas
+                .get_or_insert_with(svg_key(index), &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(256),
+                            height: DevicePixels(256),
+                        },
+                        Cow::Owned(vec![1u8; 256 * 256]),
+                    )))
+                })
+                .expect("allocation should succeed")
+                .expect("callback returns Some");
+            assert_eq!(tile.texture_id, first_svg_tile.texture_id);
+        }
+
+        let grown_svg_tile = atlas
+            .get_or_insert_with(svg_key(4), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(256),
+                        height: DevicePixels(256),
+                    },
+                    Cow::Owned(vec![1u8; 256 * 256]),
+                )))
+            })
+            .expect("allocation should succeed")
+            .expect("callback returns Some");
+        assert_ne!(grown_svg_tile.texture_id, first_svg_tile.texture_id);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 1024 * 1024);
+
+        atlas.remove_where(&mut |key| matches!(key, AtlasKey::Svg(_)));
+        assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 0);
+        assert_eq!(atlas.texture_bytes(grown_svg_tile.texture_id), 0);
+
+        let reset_svg_tile = atlas
+            .get_or_insert_with(svg_key(99), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(24),
+                        height: DevicePixels(24),
+                    },
+                    Cow::Owned(vec![1u8; 24 * 24]),
+                )))
+            })
+            .expect("allocation should succeed")
+            .expect("callback returns Some");
+        assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
+    }
+
+    #[test]
+    fn test_aligned_image_pages_start_at_half_width_and_grow_after_two_pages() {
+        let atlas = create_atlas();
+
+        // Dedicated textures should not count toward the packed image page limit.
+        let dedicated = insert_tile(
+            &atlas,
+            make_image_key(0),
+            Size {
+                width: DevicePixels(600),
+                height: DevicePixels(64),
+            },
+        );
+        assert_eq!(atlas.texture_bytes(dedicated.texture_id), 600 * 64 * 4);
+
+        let tile_size = Size {
+            width: DevicePixels(256),
+            height: DevicePixels(256),
+        };
+        let first_page = insert_tile(&atlas, make_image_key(1), tile_size).texture_id;
+        assert_eq!(atlas.texture_bytes(first_page), 512 * 1024 * 4);
+        for id in 2..=8 {
+            let tile = insert_tile(&atlas, make_image_key(id), tile_size);
+            assert_eq!(tile.texture_id, first_page);
+        }
+
+        let second_page = insert_tile(&atlas, make_image_key(9), tile_size).texture_id;
+        assert_ne!(second_page, first_page);
+        assert_eq!(atlas.texture_bytes(second_page), 512 * 1024 * 4);
+        for id in 10..=16 {
+            let tile = insert_tile(&atlas, make_image_key(id), tile_size);
+            assert_eq!(tile.texture_id, second_page);
+        }
+
+        let third_page = insert_tile(&atlas, make_image_key(17), tile_size).texture_id;
+        assert_ne!(third_page, first_page);
+        assert_ne!(third_page, second_page);
+        assert_eq!(atlas.texture_bytes(third_page), 1024 * 1024 * 4);
+
+        // Unaligned widths and widths below 16 pixels still allocate full-width pages.
+        let unaligned_atlas = create_atlas();
+        let unaligned = insert_tile(
+            &unaligned_atlas,
+            make_image_key(1),
+            Size {
+                width: DevicePixels(100),
+                height: DevicePixels(100),
+            },
+        );
+        assert_eq!(
+            unaligned_atlas.texture_bytes(unaligned.texture_id),
+            1024 * 1024 * 4
+        );
+
+        let tiny_atlas = create_atlas();
+        let tiny = insert_tile(
+            &tiny_atlas,
+            make_image_key(1),
+            Size {
+                width: DevicePixels(8),
+                height: DevicePixels(8),
+            },
+        );
+        assert_eq!(tiny_atlas.texture_bytes(tiny.texture_id), 1024 * 1024 * 4);
     }
 }

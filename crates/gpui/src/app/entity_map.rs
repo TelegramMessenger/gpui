@@ -55,7 +55,8 @@ impl Display for EntityId {
 }
 
 pub(crate) struct EntityMap {
-    entities: SecondaryMap<EntityId, Box<dyn Any>>,
+    // A lease takes the box without removing the slot or its generation.
+    entities: SecondaryMap<EntityId, Option<Box<dyn Any>>>,
     accessed_entities: RefCell<AccessedEntities>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
@@ -157,7 +158,8 @@ impl EntityMap {
             .insert(slot.entity_id);
 
         let handle = slot.0;
-        self.entities.insert(handle.entity_id, Box::new(entity));
+        self.entities
+            .insert(handle.entity_id, Some(Box::new(entity)));
         handle
     }
 
@@ -187,15 +189,22 @@ impl EntityMap {
     #[track_caller]
     pub(super) fn lease_erased(&mut self, pointer: &AnyEntity, entity_type: &str) -> LeaseInner {
         self.assert_valid_context(pointer);
-        let entity = Some(
-            self.lease_inner(pointer.entity_id)
-                .unwrap_or_else(|| double_lease_panic("update", entity_type)),
-        );
-        LeaseInner { entity }
+        self.accessed_entities
+            .get_mut()
+            .innermost()
+            .insert(pointer.entity_id);
+        let entity = self
+            .entities
+            .get_mut(pointer.entity_id)
+            .and_then(Option::take)
+            .unwrap_or_else(|| double_lease_panic("update", entity_type));
+        LeaseInner {
+            entity: Some(entity),
+        }
     }
 
     pub(super) fn end_lease_erased(&mut self, entity_id: EntityId, mut lease: LeaseInner) {
-        self.end_lease_inner(entity_id, lease.entity.take().unwrap());
+        self.entities[entity_id] = lease.entity.take();
     }
 
     fn assert_valid_context(&self, entity: &AnyEntity) {
@@ -278,7 +287,7 @@ impl EntityMap {
                 }
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
-                Some((entity_id, self.entities.remove(entity_id)?))
+                Some((entity_id, self.entities.remove(entity_id)??))
             })
             .collect()
     }
@@ -289,21 +298,7 @@ impl EntityMap {
             .borrow_mut()
             .innermost()
             .insert(entity_id);
-        self.entities.get(entity_id).map(Box::as_ref)
-    }
-
-    #[inline(never)]
-    fn lease_inner(&mut self, entity_id: EntityId) -> Option<Box<dyn Any>> {
-        self.accessed_entities
-            .get_mut()
-            .innermost()
-            .insert(entity_id);
-        self.entities.remove(entity_id)
-    }
-
-    #[inline(never)]
-    fn end_lease_inner(&mut self, entity_id: EntityId, entity: Box<dyn Any>) {
-        self.entities.insert(entity_id, entity);
+        self.entities.get(entity_id)?.as_deref()
     }
 }
 
@@ -392,6 +387,14 @@ impl AnyEntity {
             entity_id: self.entity_id,
             entity_type: self.entity_type,
             entity_ref_counts: self.entity_map.clone(),
+        }
+    }
+
+    pub(super) fn downgrade_as<T: 'static>(&self) -> WeakEntity<T> {
+        assert_eq!(self.entity_type, TypeId::of::<T>());
+        WeakEntity {
+            any_entity: self.downgrade(),
+            entity_type: PhantomData,
         }
     }
 
@@ -1323,6 +1326,26 @@ mod test {
             FxHashSet::from_iter([first.entity_id()]),
             "a released entity shouldn't be recorded again"
         );
+    }
+
+    #[test]
+    fn test_entity_lease_during_nested_update() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut map = EntityMap::new();
+        let first = map.insert(map.reserve(), TestEntity { i: 1 });
+        let mut outer = map.lease(&first);
+        let handle = first.downgrade().upgrade().unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| map.read(&handle))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| map.lease(&handle))).is_err());
+
+        let second = map.insert(map.reserve(), TestEntity { i: 2 });
+        let inner = map.lease(&second);
+        outer.i += inner.i;
+        map.end_lease(inner);
+        map.end_lease(outer);
+        assert_eq!(map.read(&handle).i, 3);
+        assert_eq!(map.read(&second).i, 2);
     }
 
     #[test]

@@ -400,12 +400,18 @@ impl Element for UniformList {
             height: Pixels::from(content_height),
         };
 
-        let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let unscrolled = RefCell::default();
+        let shared_scroll_offset = self.interactivity.scroll_offset.clone();
+        let shared_scroll_offset = shared_scroll_offset.as_deref().unwrap_or(&unscrolled);
         let y_flipped = if let Some(handle) = self.scroll_handle.as_ref() {
             handle.y_flipped()
         } else {
             let y_flipped = self.y_flipped.unwrap_or_default();
-            if let Some(global_id) = global_id {
+            if self.interactivity.scroll_offset.is_none() {
+                if y_flipped {
+                    unscrolled.borrow_mut().y = -max_scroll_offset;
+                }
+            } else if let Some(global_id) = global_id {
                 window.with_element_state(
                     global_id,
                     |previous: Option<UntrackedListScrollState>, _| {
@@ -438,7 +444,7 @@ impl Element for UniformList {
             ),
             self.item_count,
             padding.top,
-            padded_bounds.size.height,
+            padded_bounds.size.height + padding.bottom,
             y_flipped,
         );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
@@ -854,7 +860,32 @@ mod test {
         assert_eq!(base.logical_scroll_top(), (1, px(-16.)));
         assert_eq!(base.logical_scroll_bottom(), (6, px(4.)));
         base.set_offset(point(px(0.), px(-36.)));
-        assert_eq!(base.logical_scroll_bottom(), (5, px(-6.)));
+        assert_eq!(base.logical_scroll_bottom(), (6, px(14.)));
+    }
+
+    #[gpui::test]
+    fn rows_are_rendered_behind_both_paddings(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let base = handle.0.borrow().base_handle.clone();
+        // The 20px paddings leave room for three rows, and show one more on each side.
+        for (offset, visible) in [(0., 0..4), (-20., 0..5), (-100., 4..9)] {
+            base.set_offset(point(px(0.), px(offset)));
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| TestList {
+                    handle: handle.clone(),
+                    count: 100,
+                    row: px(20.),
+                    padding: px(20.),
+                    flipped: false,
+                    rows: rows.clone(),
+                })
+                .into_any_element()
+            });
+            let rows: Vec<_> = rows.take().into_iter().map(|(index, _)| index).collect();
+            assert_eq!(rows, visible.collect::<Vec<_>>());
+        }
     }
 
     #[gpui::test]
@@ -1346,6 +1377,79 @@ mod test {
             touch_phase: crate::TouchPhase::Moved,
             ..Default::default()
         });
+    }
+
+    #[gpui::test]
+    fn hidden_overflow_uses_only_programmatic_scrolling(cx: &mut TestAppContext) {
+        struct ClippedList {
+            handle: Option<UniformListScrollHandle>,
+            flipped: bool,
+            rows: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Render for ClippedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                let list = uniform_list("entries", 100, move |range, _, _| {
+                    range
+                        .map(|index| {
+                            let rows = rows.clone();
+                            canvas(
+                                move |_, _, _| rows.borrow_mut().push(index),
+                                |_, _, _, _| {},
+                            )
+                            .h(px(20.))
+                            .w_full()
+                        })
+                        .collect()
+                })
+                .overflow_hidden()
+                .y_flipped(self.flipped)
+                .w_full()
+                .h(px(60.));
+                match &self.handle {
+                    Some(handle) => list.track_scroll(handle),
+                    None => list,
+                }
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let draw = |cx: &mut VisualTestContext, handle: Option<&UniformListScrollHandle>| {
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
+                cx.new(|_| ClippedList {
+                    handle: handle.cloned(),
+                    flipped: false,
+                    rows: rows.clone(),
+                })
+                .into_any_element()
+            });
+            rows.take()
+        };
+
+        assert_eq!(draw(cx, None), [0, 1, 2]);
+        wheel(cx, px(-20.));
+        assert_eq!(draw(cx, None), [0, 1, 2]);
+
+        let handle = UniformListScrollHandle::new();
+        handle.scroll_to_item_strict(7, ScrollStrategy::Top);
+        assert_eq!(draw(cx, Some(&handle)), [7, 8, 9]);
+        wheel(cx, px(-20.));
+        assert_eq!(draw(cx, Some(&handle)), [7, 8, 9]);
+
+        let rows = Rc::new(RefCell::new(Vec::new()));
+        let flipped = cx.new(|_| ClippedList {
+            handle: None,
+            flipped: true,
+            rows: rows.clone(),
+        });
+        for _ in 0..2 {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, _| {
+                flipped.clone().into_any_element()
+            });
+            assert_eq!(rows.take(), [2, 1, 0]);
+        }
     }
 
     #[gpui::test]

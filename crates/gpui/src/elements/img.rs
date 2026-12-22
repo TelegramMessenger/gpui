@@ -1,8 +1,8 @@
 use crate::{
     AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
-    GlobalElementId, Hitbox, ImageCache, ImageSource, InspectorElementId, InteractiveElement,
-    Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful, StatefulInteractiveElement,
-    StyleRefinement, Styled, Task, Window, element::ElementBox, px,
+    GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
+    InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, element::ElementBox, px,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -153,9 +153,11 @@ impl DerefMut for Stateful<Img> {
 /// The image state between frames
 #[derive(Default)]
 struct ImgState {
+    /// The image that `frame_index` and `last_frame_time` belong to.
+    image_id: Option<ImageId>,
     frame_index: usize,
     last_frame_time: Option<Instant>,
-    started_loading: Option<(Instant, Task<()>)>,
+    started_loading: Option<(Instant, Option<Task<()>>)>,
 }
 
 /// The image layout state between frames
@@ -221,10 +223,13 @@ impl Element for Img {
                     match self.source.use_data(cache, window, cx) {
                         Some(Ok(data)) => {
                             let frame_count = data.frame_count();
-                            let max_frame_index = frame_count.saturating_sub(1);
 
                             if let Some(state) = &mut state {
-                                state.frame_index = state.frame_index.min(max_frame_index);
+                                if state.image_id != Some(data.id) {
+                                    state.image_id = Some(data.id);
+                                    state.frame_index = 0;
+                                    state.last_frame_time = None;
+                                }
                                 if frame_count > 1 && !cx.reduce_motion() {
                                     if window.is_window_active() {
                                         let current_time = cx.background_executor().now();
@@ -323,29 +328,28 @@ impl Element for Img {
                         }
                         None => {
                             if let Some(state) = &mut state {
-                                if let Some((started_loading, _)) = state.started_loading {
-                                    if cx
-                                        .background_executor()
-                                        .now()
-                                        .saturating_duration_since(started_loading)
-                                        >= LOADING_DELAY
-                                        && let Some(loading) = self.style.loading.as_ref()
-                                    {
+                                let now = cx.background_executor().now();
+                                let (started_at, wake) =
+                                    state.started_loading.get_or_insert((now, None));
+                                let elapsed = now.saturating_duration_since(*started_at);
+                                match self.style.loading.as_ref() {
+                                    Some(loading) if elapsed >= LOADING_DELAY => {
+                                        *wake = None;
                                         let mut element = loading();
                                         replacement_id = Some(element.request_layout(window, cx));
                                         layout_state.replacement = Some(element);
                                     }
-                                } else {
-                                    let current_view = window.current_view();
-                                    let started_at = cx.background_executor().now();
-                                    let task = window.spawn(cx, async move |cx| {
-                                        cx.background_executor().timer(LOADING_DELAY).await;
-                                        cx.update(move |_, cx| {
-                                            cx.notify(current_view);
-                                        })
-                                        .ok();
-                                    });
-                                    state.started_loading = Some((started_at, task));
+                                    Some(_) if wake.is_none() => {
+                                        let current_view = window.current_view();
+                                        let timer =
+                                            cx.background_executor().timer(LOADING_DELAY - elapsed);
+                                        *wake = Some(window.spawn(cx, async move |cx| {
+                                            timer.await;
+                                            cx.update(move |_, cx| cx.notify(current_view)).ok();
+                                        }));
+                                    }
+                                    Some(_) => {}
+                                    None => *wake = None,
                                 }
                             }
                         }
@@ -416,7 +420,7 @@ impl Element for Img {
                     let new_bounds = self
                         .style
                         .object_fit
-                        .get_bounds(bounds, data.size(frame_index));
+                        .fit(bounds, data.render_size(frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
                         .paint_image(
@@ -789,6 +793,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn svg_image_keeps_its_display_size_when_not_scaled(cx: &mut TestAppContext) {
+        // The SVG is 24x24, and its raster has twice as many pixels along each axis.
+        let image = test_svg_image(cx);
+        let window = cx.add_empty_window();
+        for (object_fit, origin) in [
+            (ObjectFit::None, point(px(0.), px(0.))),
+            (ObjectFit::ScaleDown, point(px(38.), px(38.))),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .size_full()
+                    .object_fit(object_fit)
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("SVG image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds,
+                    Bounds::new(origin, size(px(24.), px(24.))).scale(window.scale_factor()),
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn image_crop_narrower_than_half_a_texel_keeps_one_texel(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(2.), px(32.)), |_, _| {
@@ -1057,6 +1091,43 @@ mod tests {
         window.update(|window, _| assert!(window.has_image_frame_atlas_entry(still.id, 0)));
     }
 
+    #[gpui::test]
+    fn replaced_animation_starts_at_its_first_frame(cx: &mut TestAppContext) {
+        struct View(Arc<RenderImage>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                img(ImageSource::Render(self.0.clone())).id(TEST_IMG_ID)
+            }
+        }
+
+        let delay = Duration::from_millis(100);
+        let animation = || {
+            Arc::new(RenderImage::from_frames([0, 1, 2].map(|shade| {
+                crate::ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], delay).expect("frame")
+            })))
+        };
+        let (first, second) = (animation(), animation());
+        let (view, window) = cx.add_window_view(|_, _| View(first.clone()));
+        window.update(|window, _| window.activate_window());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window.background_executor.advance_clock(delay);
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_frame_atlas_entry(first.id, 1));
+        });
+
+        view.update(window, |view, cx| {
+            view.0 = second.clone();
+            cx.notify();
+        });
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.has_image_frame_atlas_entry(second.id, 0));
+            assert!(!window.has_image_frame_atlas_entry(second.id, 1));
+        });
+    }
+
     fn record_frame_index(observed: Arc<std::sync::atomic::AtomicUsize>) -> impl IntoElement {
         canvas(
             |_, _, _| (),
@@ -1070,6 +1141,92 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[gpui::test]
+    fn pending_images_redraw_at_the_loading_delay_only_for_a_placeholder(cx: &mut TestAppContext) {
+        struct SlowImage;
+
+        impl crate::Asset for SlowImage {
+            type Source = (bool, bool);
+            type Output = Arc<RenderImage>;
+
+            fn load(
+                _: Self::Source,
+                cx: &mut App,
+            ) -> impl Future<Output = Self::Output> + Send + 'static {
+                let timer = cx.background_executor().timer(LOADING_DELAY * 2);
+                async move {
+                    timer.await;
+                    test_image_with_size(16, 16)
+                }
+            }
+        }
+
+        struct View {
+            source: (bool, bool),
+            placeholder: bool,
+            renders: usize,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let source = self.source;
+                let image = img(move |window: &mut Window, cx: &mut App| {
+                    window.use_asset::<SlowImage>(&source, cx).map(Ok)
+                })
+                .id(TEST_IMG_ID)
+                .size(px(16.));
+                if self.placeholder {
+                    image.with_loading(|| div().size_full().bg(crate::black()).into_any_element())
+                } else {
+                    image
+                }
+            }
+        }
+
+        for (initial, pending) in [(false, false), (true, true), (true, false), (false, true)] {
+            let window = cx.open_window(size(px(100.), px(100.)), |_, _| View {
+                source: (initial, pending),
+                placeholder: initial,
+                renders: 0,
+            });
+            let snapshot = |cx: &mut TestAppContext| {
+                cx.run_until_parked();
+                window
+                    .update(cx, |view, window, _| {
+                        let scene = &window.rendered_frame.scene;
+                        (
+                            view.renders,
+                            scene.quads.len(),
+                            scene.polychrome_sprites.len(),
+                        )
+                    })
+                    .unwrap()
+            };
+            assert_eq!(snapshot(cx), (1, 0, 0));
+            cx.executor().advance_clock(LOADING_DELAY / 2);
+            if initial != pending {
+                window
+                    .update(cx, |view, _, cx| {
+                        view.placeholder = pending;
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            let before = 1 + usize::from(initial != pending);
+            assert_eq!(snapshot(cx), (before, 0, 0));
+            cx.executor().advance_clock(LOADING_DELAY / 2);
+            let after = before + usize::from(pending);
+            assert_eq!(
+                snapshot(cx),
+                (after, usize::from(pending), 0),
+                "{initial} -> {pending}"
+            );
+            cx.executor().advance_clock(LOADING_DELAY);
+            assert_eq!(snapshot(cx), (after + 1, 0, 1));
+        }
     }
 
     #[gpui::test]

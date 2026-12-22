@@ -1,4 +1,7 @@
-use crate::{Bounds, ScaledPixels, scene::PrimitiveKind};
+use crate::{
+    Bounds, ScaledPixels,
+    scene::{BufferRetention, PrimitiveKind, shrink_vec},
+};
 use gpui_util::canonical_float_bits;
 use std::cmp::{self, Ordering};
 
@@ -86,12 +89,18 @@ pub(super) struct BoundsTree {
     insert_path: Vec<PathStep>,
     /// Internal pages with intersecting children still to visit.
     search_stack: Vec<(usize, u8)>,
+    frame_peak_insert_path: usize,
+    frame_peak_search_stack: usize,
+    insert_path_retention: BufferRetention,
+    search_stack_retention: BufferRetention,
 }
 
 #[derive(Debug, Default)]
 struct PageTree {
     leaf_pages: Vec<LeafPage>,
     internal_pages: Vec<InternalPage>,
+    leaf_retention: BufferRetention,
+    internal_retention: BufferRetention,
     root: Option<NodeId>,
     /// The union of every bounds in this tree, valid when `root` is set.
     root_bounds: NodeBounds,
@@ -558,9 +567,23 @@ struct Split {
 
 impl PageTree {
     fn clear(&mut self) {
+        let leaf_used = self.leaf_pages.len();
+        let internal_used = self.internal_pages.len();
         self.leaf_pages.clear();
         self.internal_pages.clear();
         self.root = None;
+        shrink_vec(&mut self.leaf_pages, &mut self.leaf_retention, leaf_used);
+        shrink_vec(
+            &mut self.internal_pages,
+            &mut self.internal_retention,
+            internal_used,
+        );
+    }
+
+    #[cfg(test)]
+    fn allocated_bytes(&self) -> usize {
+        self.leaf_pages.capacity() * size_of::<LeafPage>()
+            + self.internal_pages.capacity() * size_of::<InternalPage>()
     }
 
     fn search(
@@ -569,6 +592,7 @@ impl PageTree {
         query: &NodeBounds,
         best: &mut SearchResult,
         search_stack: &mut Vec<(usize, u8)>,
+        peak_search_stack: &mut usize,
     ) {
         let Some(root) = self.root else {
             return;
@@ -600,6 +624,7 @@ impl PageTree {
                         // A single matching child needs no stack traffic.
                         if mask != 0 {
                             search_stack.push((page_index, mask));
+                            *peak_search_stack = (*peak_search_stack).max(search_stack.len());
                         }
                         page_index = index;
                         mask = self.internal_pages[index].intersection_mask(query);
@@ -735,8 +760,32 @@ impl BoundsTree {
         }
         self.scene_bounds = None;
         self.max_leaf = None;
+        let insert_path_used = self.frame_peak_insert_path.max(self.insert_path.len());
+        let search_stack_used = self.frame_peak_search_stack.max(self.search_stack.len());
+        self.frame_peak_insert_path = 0;
+        self.frame_peak_search_stack = 0;
         self.insert_path.clear();
+        shrink_vec(
+            &mut self.insert_path,
+            &mut self.insert_path_retention,
+            insert_path_used,
+        );
         self.search_stack.clear();
+        shrink_vec(
+            &mut self.search_stack,
+            &mut self.search_stack_retention,
+            search_stack_used,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn allocated_bytes(&self) -> usize {
+        self.tiers
+            .iter()
+            .map(PageTree::allocated_bytes)
+            .sum::<usize>()
+            + self.insert_path.capacity() * size_of::<PathStep>()
+            + self.search_stack.capacity() * size_of::<(usize, u8)>()
     }
 
     /// Inserts bounds of the given kind into the tree and returns its assigned
@@ -788,6 +837,7 @@ impl BoundsTree {
         self.scene_bounds = Some(scene_bounds);
         let tier = Self::tier_for(&new_bounds, &scene_bounds);
         self.tiers[tier].insert(new_bounds, key, &mut self.insert_path);
+        self.frame_peak_insert_path = self.frame_peak_insert_path.max(self.insert_path.len());
 
         ordering
     }
@@ -834,7 +884,13 @@ impl BoundsTree {
             location: None,
         };
         for (tier_index, tier) in self.tiers.iter().enumerate() {
-            tier.search(tier_index, query, &mut best, &mut self.search_stack);
+            tier.search(
+                tier_index,
+                query,
+                &mut best,
+                &mut self.search_stack,
+                &mut self.frame_peak_search_stack,
+            );
             if best.key == global_max_key {
                 break;
             }
@@ -1568,5 +1624,89 @@ mod tests {
                 &format!("scaled pixels edge values {mode:?}"),
             );
         }
+    }
+
+    #[test]
+    fn test_shrinks_pages_after_sustained_low_usage() {
+        let mut tree = BoundsTree::default();
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+
+        // Populate enough disjoint bounds to grow page storage well past 16 KiB.
+        for i in 0..2_000 {
+            let x = (i % 50) as f32 * 20.0;
+            let y = (i / 50) as f32 * 20.0;
+            tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
+        }
+        let peak_bytes = tree.allocated_bytes();
+        assert!(peak_bytes > crate::scene::MAX_IDLE_SCENE_BUFFER_BYTES * 2);
+
+        // First clear records the spike frame and must keep capacity intact.
+        tree.clear();
+        assert_eq!(tree.allocated_bytes(), peak_bytes);
+
+        // Sustained low usage must wait for the full hysteresis window.
+        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+            for i in 0..4 {
+                tree.insert(bounds(i as f32 * 20.0, 0.0, 10.0, 10.0), quad, shadow);
+            }
+            tree.clear();
+        }
+        assert_eq!(tree.allocated_bytes(), peak_bytes);
+
+        // One more low-usage frame crosses the threshold and shrinks page storage.
+        for i in 0..4 {
+            tree.insert(bounds(i as f32 * 20.0, 0.0, 10.0, 10.0), quad, shadow);
+        }
+        tree.clear();
+        assert!(
+            tree.allocated_bytes() < peak_bytes / 4,
+            "expected bounds tree capacity to shrink from {peak_bytes}, got {}",
+            tree.allocated_bytes()
+        );
+
+        // Tree remains correct after shrinking.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let items = with_kinds(&random_scenario(&mut rng), KindMode::AllKinds, &mut rng);
+        assert_matches_oracle(&mut tree, &items, "after shrink");
+    }
+
+    #[test]
+    fn test_hysteresis_resets_when_usage_recovers() {
+        let mut tree = BoundsTree::default();
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+
+        for i in 0..2_000 {
+            let x = (i % 50) as f32 * 20.0;
+            let y = (i / 50) as f32 * 20.0;
+            tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
+        }
+        let peak_bytes = tree.allocated_bytes();
+        tree.clear();
+
+        // Almost exhaust the shrink window.
+        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+            tree.insert(bounds(0.0, 0.0, 10.0, 10.0), quad, shadow);
+            tree.clear();
+        }
+        assert_eq!(tree.allocated_bytes(), peak_bytes);
+
+        // A recovery frame resets the counter so another full window is required.
+        for i in 0..1_200 {
+            let x = (i % 50) as f32 * 20.0;
+            let y = (i / 50) as f32 * 20.0;
+            tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
+        }
+        tree.clear();
+        assert_eq!(tree.allocated_bytes(), peak_bytes);
+
+        for _ in 0..(crate::scene::SCENE_BUFFER_SHRINK_FRAMES - 1) {
+            tree.insert(bounds(0.0, 0.0, 10.0, 10.0), quad, shadow);
+            tree.clear();
+        }
+        assert_eq!(tree.allocated_bytes(), peak_bytes);
+
+        tree.insert(bounds(0.0, 0.0, 10.0, 10.0), quad, shadow);
+        tree.clear();
+        assert!(tree.allocated_bytes() < peak_bytes / 4);
     }
 }

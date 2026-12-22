@@ -9,23 +9,23 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
-    Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
+    AbsoluteLength, Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
     BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
     FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
     InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
-    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimationId,
-    StrikethroughStyle, Style, SubpixelSprite, Subscription, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, OperatingSystem, PaintedPath, Path,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render,
+    RenderGlyphParams, RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -204,7 +204,12 @@ impl WindowInvalidator {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         inner.dirty_views.insert(entity);
-        if inner.draw_phase == DrawPhase::None {
+        // The frame is complete when focus listeners run, so they need another one.
+        let needs_frame = match inner.draw_phase {
+            DrawPhase::None | DrawPhase::Focus => true,
+            DrawPhase::Prepaint | DrawPhase::Paint => false,
+        };
+        if needs_frame {
             #[cfg(feature = "profiler")]
             let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
             let became_dirty = !inner.dirty;
@@ -627,6 +632,9 @@ impl HitboxId {
     }
 
     fn hit_test(self, window: &Window) -> bool {
+        if window.pointer_left {
+            return false;
+        }
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -842,13 +850,12 @@ pub(crate) struct DeferredDraw {
     a11y_focus_inherited: bool,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    image_cache_stack: Vec<AnyImageCache>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     record: Option<FrameRecordId>,
-    prepaint_layouts: (u64, Range<LineLayoutIndex>),
-    paint_layouts: (u64, Range<LineLayoutIndex>),
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
@@ -1281,6 +1288,8 @@ pub struct Window {
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
     can_use_subpixel_rendering: bool,
+    /// The application's text rendering mode at the start of the last frame.
+    drawn_text_rendering_mode: TextRenderingMode,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -1320,6 +1329,8 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
+    pub(crate) pointer_left: bool,
     /// Buttons whose press this window has received and whose release it has not.
     pub(crate) pressed_buttons: FxHashSet<MouseButton>,
     modifiers: Modifiers,
@@ -1627,11 +1638,33 @@ impl PendingInputTimeout {
     }
 }
 
+#[derive(Debug)]
+struct PendingKeyFlags {
+    is_held: bool,
+    prefer_character_input: bool,
+}
+
 #[derive(Default, Debug)]
 struct PendingInput {
     keystrokes: SmallVec<[Keystroke; 1]>,
+    // Preserve the original platform flags, even if focus or the input handler changes.
+    key_flags: SmallVec<[PendingKeyFlags; 4]>,
     focus: Option<FocusId>,
     timeout: Option<PendingInputTimeout>,
+}
+
+/// Whether pressing a key with these modifiers types its `key_char` into the focused input.
+fn types_key_char(modifiers: Modifiers, os: OperatingSystem) -> bool {
+    match os {
+        // These platforms leave `key_char` empty for shortcuts and type with Option.
+        OperatingSystem::Mac | OperatingSystem::Ios => true,
+        // AltGr arrives as Control and Alt, while either one alone makes a shortcut.
+        OperatingSystem::Windows
+        | OperatingSystem::Linux
+        | OperatingSystem::FreeBsd
+        | OperatingSystem::Android
+        | OperatingSystem::Unknown => !modifiers.platform && modifiers.control == modifiers.alt,
+    }
 }
 
 pub(crate) struct ElementStateBox {
@@ -2158,7 +2191,6 @@ impl Window {
                                     window.refresh();
                                 }
                                 let arena_clear_needed = window.draw(cx);
-                                window.advance_scene_animations(cx);
                                 draw_outcome = Some(window.present(should_present || force_render));
                                 arena_clear_needed.clear(cx);
                             })
@@ -2470,6 +2502,7 @@ impl Window {
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             can_use_subpixel_rendering,
+            drawn_text_rendering_mode: cx.text_rendering_mode.get(),
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
@@ -2501,6 +2534,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            pointer_left: false,
             pressed_buttons: FxHashSet::default(),
             modifiers,
             capslock,
@@ -3424,7 +3458,11 @@ impl Window {
     /// Updates the window's title at the platform level.
     pub fn set_window_title(&mut self, title: &str) {
         self.platform_window.set_title(title);
-        self.a11y.set_window_title(title.to_string());
+        if self.a11y.set_window_title(title) && self.a11y.is_active() {
+            // Assistive technology reads the title from the root node, which only a new frame
+            // updates.
+            self.refresh();
+        }
     }
 
     /// Sets the position of the macOS traffic light buttons.
@@ -3766,6 +3804,14 @@ impl Window {
         edges.map(|e| self.snap_stroke(*e))
     }
 
+    /// The border widths of an element in logical pixels, after rounding them to the device
+    /// pixels they are laid out and painted with.
+    pub(crate) fn snapped_border_widths(&self, widths: &Edges<AbsoluteLength>) -> Edges<Pixels> {
+        let scale_factor = self.scale_factor();
+        self.snap_border_widths(widths.to_pixels(self.rem_size()))
+            .map(|width| px(width.0 / scale_factor))
+    }
+
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.
     #[inline]
     fn cover_bounds(&self, bounds: Bounds<Pixels>) -> Bounds<ScaledPixels> {
@@ -3935,7 +3981,16 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
-        self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
+        let can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
+        let text_rendering_mode = self.text_rendering_mode.get();
+        if self.can_use_subpixel_rendering != can_use_subpixel_rendering
+            || self.drawn_text_rendering_mode != text_rendering_mode
+        {
+            // Cached views hold glyphs that were painted for the previous mode.
+            self.refresh();
+        }
+        self.can_use_subpixel_rendering = can_use_subpixel_rendering;
+        self.drawn_text_rendering_mode = text_rendering_mode;
         self.invalidate_entities();
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -4038,6 +4093,7 @@ impl Window {
                 );
             }
             self.rendered_frame.scene.finish();
+            self.advance_scene_animations(cx);
         } else {
             self.rendered_frame.scene.clear();
             self.rendered_frame.tab_stops.clear();
@@ -4077,11 +4133,12 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        debug_assert!(self.rendered_entity_stack.is_empty());
+        // Focus listeners may notify views that this frame drew for the first time.
+        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         let focus_before_listeners =
             self.dispatch_focus_events(previous_focus_path, previous_window_active, cx);
 
-        debug_assert!(self.rendered_entity_stack.is_empty());
-        cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
@@ -4148,6 +4205,21 @@ impl Window {
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
+    }
+
+    /// Whether `view_id` or a view inside it was notified since it was last drawn, including
+    /// by views that rendered earlier in this frame.
+    fn is_view_dirty(&mut self, view_id: EntityId) -> bool {
+        if self.dirty_views.contains(&view_id) {
+            return true;
+        }
+        // Keep the notifications for the next frame, as these views may already be drawn.
+        let views = self.invalidator.take_views();
+        for &entity in &views {
+            self.mark_view_dirty(entity);
+        }
+        self.invalidator.replace_views(views);
+        self.dirty_views.contains(&view_id)
     }
 
     /// Presents the current scene. Unless `required`, the platform may leave the screen as
@@ -4411,15 +4483,16 @@ impl Window {
             let window_bounds = Bounds {
                 origin: Point::default(),
                 size: self.viewport_size(),
-            };
+            }
+            .inset(self.client_inset.unwrap_or(px(0.)));
 
             if tooltip_bounds.right() > window_bounds.right() {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
+                if new_x >= window_bounds.left() {
                     tooltip_bounds.origin.x = new_x;
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
-                        Pixels::ZERO,
+                        window_bounds.left(),
                         tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
                     );
                 }
@@ -4427,11 +4500,11 @@ impl Window {
 
             if tooltip_bounds.bottom() > window_bounds.bottom() {
                 let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
-                if new_y >= Pixels::ZERO {
+                if new_y >= window_bounds.top() {
                     tooltip_bounds.origin.y = new_y;
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
-                        Pixels::ZERO,
+                        window_bounds.top(),
                         tooltip_bounds.origin.y
                             - (tooltip_bounds.bottom() - window_bounds.bottom()),
                     );
@@ -4494,6 +4567,8 @@ impl Window {
                         self.text_style_stack
                             .clone_from(&deferred_draw.text_style_stack);
                         self.a11y.nodes.focus_inherited = deferred_draw.a11y_focus_inherited;
+                        self.image_cache_stack
+                            .clone_from(&deferred_draw.image_cache_stack);
                         (
                             deferred_draw.parent_node,
                             deferred_draw.current_view,
@@ -4519,18 +4594,18 @@ impl Window {
                         });
                     });
                     self.rendered_frame.records.end_record();
-                    let prepaint_layouts = (
-                        self.rendered_frame.records.generation(),
+                    self.rendered_frame.records.push_line_layouts(
+                        record_id,
                         layout_start..self.text_system.layout_index(),
                     );
                     let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                     deferred_draw.record = Some(record_id);
-                    deferred_draw.prepaint_layouts = prepaint_layouts;
                     deferred_draw.accessed_entities = accessed_entities;
                     deferred_draw.element = Some(element);
                     self.a11y.nodes.focus_inherited = false;
                     self.element_id_stack.clear();
                     self.text_style_stack.clear();
+                    self.image_cache_stack.clear();
                 } else {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     let record_id = deferred_draw
@@ -4572,7 +4647,9 @@ impl Window {
 
             if let Some(mut element) = element {
                 let (parent_node, current_view, content_mask, rem_size) = {
-                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
+                    let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
+                    // Taken, not cloned, so the frame doesn't keep the caches alive.
+                    self.image_cache_stack = mem::take(&mut deferred_draw.image_cache_stack);
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
                     self.text_style_stack
@@ -4587,7 +4664,6 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .set_active_node(parent_node);
-                let layout_start = self.text_system.layout_index();
                 let accessed_entities = self.record_paint(record_id, |window| {
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         window.with_rendered_view(current_view, |window| {
@@ -4600,27 +4676,13 @@ impl Window {
                     });
                     accessed_entities
                 });
-                let paint_layouts = (
-                    self.rendered_frame.records.generation(),
-                    layout_start..self.text_system.layout_index(),
-                );
                 let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
                 deferred_draw.accessed_entities.extend(accessed_entities);
-                deferred_draw.paint_layouts = paint_layouts;
                 self.element_id_stack.clear();
                 self.text_style_stack.clear();
+                self.image_cache_stack.clear();
             } else {
-                let (mut prepaint_layouts, mut paint_layouts) = {
-                    let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
-                    (
-                        deferred_draw.prepaint_layouts.clone(),
-                        deferred_draw.paint_layouts.clone(),
-                    )
-                };
-                self.reuse_paint_record(record_id, &mut prepaint_layouts, &mut paint_layouts);
-                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                deferred_draw.prepaint_layouts = prepaint_layouts;
-                deferred_draw.paint_layouts = paint_layouts;
+                self.reuse_paint_record(record_id);
             }
         }
     }
@@ -4630,9 +4692,13 @@ impl Window {
         &mut self,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (FrameRecordId, R) {
+        let layout_start = self.text_system.layout_index();
         let id = self.rendered_frame.records.begin_prepaint();
         let result = f(self);
         self.rendered_frame.records.end_record();
+        self.rendered_frame
+            .records
+            .push_line_layouts(id, layout_start..self.text_system.layout_index());
         (id, result)
     }
 
@@ -4642,9 +4708,13 @@ impl Window {
         id: FrameRecordId,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        let layout_start = self.text_system.layout_index();
         self.rendered_frame.records.begin_paint(id);
         let result = f(self);
         self.rendered_frame.records.end_record();
+        self.rendered_frame
+            .records
+            .push_line_layouts(id, layout_start..self.text_system.layout_index());
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
                 .records
@@ -4732,29 +4802,21 @@ impl Window {
         }
     }
 
-    pub(super) fn reuse_paint_record(
-        &mut self,
-        id: FrameRecordId,
-        prepaint_layouts: &mut (u64, Range<LineLayoutIndex>),
-        paint_layouts: &mut (u64, Range<LineLayoutIndex>),
-    ) {
+    pub(super) fn reuse_paint_record(&mut self, id: FrameRecordId) {
         self.rendered_frame.records.reuse_paint(id);
         if self.rendered_frame.records.is_at_root() {
             self.rendered_frame
                 .records
                 .flatten_record(id, &mut self.rendered_frame.scene);
         }
-        self.reuse_line_layouts(prepaint_layouts);
-        self.reuse_line_layouts(paint_layouts);
-    }
-
-    fn reuse_line_layouts(&mut self, layouts: &mut (u64, Range<LineLayoutIndex>)) {
-        let current_gen = self.rendered_frame.records.generation();
-        let prev_gen = current_gen.saturating_sub(1);
-        if layouts.0 != 0 && layouts.0 == prev_gen {
+        for previous in self.rendered_frame.records.previous_line_layouts(id) {
             let start = self.text_system.layout_index();
-            self.text_system.reuse_layouts(layouts.1.clone());
-            *layouts = (current_gen, start..self.text_system.layout_index());
+            self.text_system.reuse_layouts(previous.clone());
+            self.rendered_frame.records.move_line_layouts(
+                id,
+                &previous,
+                &(start..self.text_system.layout_index()),
+            );
         }
     }
 
@@ -5209,14 +5271,13 @@ impl Window {
             a11y_focus_inherited: self.a11y.nodes.focus_contains_current(),
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            image_cache_stack: self.image_cache_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
             absolute_offset,
             record: None,
-            prepaint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
-            paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
             accessed_entities: FxHashSet::default(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
@@ -5308,13 +5369,17 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
-        let element_bounds = self.cover_bounds(bounds);
-        let element_corner_radii = corner_radii.scale(scale_factor);
+        // The shadow is clipped to the element, so it snaps like the element's background.
+        let element_bounds = self.snap_bounds(bounds);
+        let element_corner_radii =
+            self.snap_corner_radii(corner_radii, bounds.size, element_bounds.size);
+        // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
+        let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
         for shadow in shadows {
             if !shadow.inset {
                 continue;
             }
-            let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+            let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);
             let hole_corner_radii = Self::spread_corner_radii(corner_radii, -shadow.spread_radius);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
@@ -5522,10 +5587,10 @@ impl Window {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask();
+        let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         let color: Background = color.into();
-        self.rendered_frame.insert_primitive(PaintedPath::new(
+        self.rendered_frame.insert_primitive(PaintedPath::scaled(
             path,
             scale_factor,
             content_mask,
@@ -5660,11 +5725,13 @@ impl Window {
             round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
                 / SUBPIXEL_VARIANTS_Y as f32,
         );
+        // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
+        let integer_origin = quantized_origin.map(f32::floor);
+        let fraction = quantized_origin - integer_origin;
         let subpixel_variant = Point::new(
-            (quantized_origin.x.fract() * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
+            (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
-        let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
         let params = RenderGlyphParams {
             font_id: state.font_id,
             glyph_id,
@@ -5678,7 +5745,7 @@ impl Window {
 
         if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
             params,
-            integer_origin,
+            integer_origin.map(ScaledPixels),
             state.content_mask.bounds,
             &self.text_system,
             self.sprite_atlas.as_ref(),
@@ -5737,6 +5804,16 @@ impl Window {
         glyph_id: GlyphId,
         font_size: Pixels,
     ) -> Result<()> {
+        // A prepared text run already includes the element opacity. Direct calls have no run.
+        let opacity = if state.raw_color.is_some() {
+            state.color.a
+        } else {
+            self.element_opacity
+        };
+        if opacity == 0. {
+            return Ok(());
+        }
+
         let scale_factor = self.scale_factor;
         let glyph_origin = origin.scale(scale_factor);
         let integer_origin = glyph_origin.map(|c| ScaledPixels(round_half_toward_zero(c.0)));
@@ -5767,7 +5844,7 @@ impl Window {
                 corner_radii: Default::default(),
                 content_mask: state.content_mask,
                 tile,
-                opacity: self.element_opacity,
+                opacity,
             });
         }
         Ok(())
@@ -6969,6 +7046,9 @@ impl Window {
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        if mem::take(&mut self.pointer_left) {
+            self.refresh();
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -6981,7 +7061,8 @@ impl Window {
         if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_down.button);
-            if cx.has_active_drag() {
+            // Drags use the left button, so pressing it again means that its release was lost.
+            if cx.has_active_drag() && mouse_down.button != MouseButton::Left {
                 self.secondary_drag_buttons.push(mouse_down.button);
             }
         }
@@ -7004,6 +7085,12 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
+        }
+
+        // Runs after the listeners, which check whether they were hovered.
+        if event.is::<crate::MouseExitEvent>() {
+            self.pointer_left = true;
             self.refresh();
         }
 
@@ -7105,10 +7192,7 @@ impl Window {
 
     // If modifiers are not excessive (e.g. AltGr), and the input handler is accepting text input,
     // we prefer the text input over bindings.
-    fn input_preference(&mut self, event: &dyn Any, cx: &mut App) -> InputPreference {
-        let prefer_character_input = event
-            .downcast_ref::<KeyDownEvent>()
-            .is_some_and(|key_down_event| key_down_event.prefer_character_input);
+    fn input_preference(&mut self, prefer_character_input: bool, cx: &mut App) -> InputPreference {
         if !prefer_character_input {
             return InputPreference::KeyBindings;
         }
@@ -7193,7 +7277,9 @@ impl Window {
             return;
         };
 
-        let input_preference = self.input_preference(event, cx);
+        let key_down = event.downcast_ref::<KeyDownEvent>();
+        let prefer_character_input = key_down.is_some_and(|event| event.prefer_character_input);
+        let input_preference = self.input_preference(prefer_character_input, cx);
 
         cx.propagate();
         cx.dispatch_keystroke_interceptors(
@@ -7218,13 +7304,17 @@ impl Window {
         );
 
         if !match_result.to_replay.is_empty() {
-            self.replay_pending_input(match_result.to_replay, cx);
+            self.replay_pending_input(match_result.to_replay, &mut currently_pending.key_flags, cx);
             cx.propagate();
         }
 
         if !match_result.pending.is_empty() {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
+            currently_pending.key_flags.push(PendingKeyFlags {
+                is_held: key_down.is_some_and(|event| event.is_held),
+                prefer_character_input,
+            });
             currently_pending.focus = self.focus;
 
             let text_input_requires_timeout = event
@@ -7261,16 +7351,21 @@ impl Window {
             };
             self.pending_input = Some(currently_pending);
             self.pending_input_changed(cx);
+            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
             cx.stop_propagation();
             return;
         }
 
         // Interceptors or replayed actions may have changed whether the input handler accepts text.
-        let input_preference = self.input_preference(event, cx);
+        let input_preference = self.input_preference(prefer_character_input, cx);
         if input_preference == InputPreference::KeyBindings {
             for binding in match_result.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
                 if !cx.is_propagating() {
+                    // The action handled the tap, but listeners still track which modifiers are held.
+                    cx.propagate();
+                    self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+                    cx.stop_propagation();
                     cx.dispatch_keystroke_observers(
                         &keystroke,
                         input_preference,
@@ -7323,7 +7418,7 @@ impl Window {
     /// Ends a pending multi-key binding as its timeout does, dispatching what
     /// the keys pressed so far are bound to on their own.
     fn flush_pending_input(&mut self, cx: &mut App) {
-        let Some(currently_pending) = self
+        let Some(mut currently_pending) = self
             .pending_input
             .take()
             .filter(|pending| pending.focus == self.focus)
@@ -7340,7 +7435,7 @@ impl Window {
             .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
 
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, cx)
+        self.replay_pending_input(to_replay, &mut currently_pending.key_flags, cx)
     }
 
     fn finish_dispatch_key_event(
@@ -7550,29 +7645,40 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes())
     }
 
-    fn replay_pending_input(&mut self, replays: SmallVec<[Replay; 1]>, cx: &mut App) {
+    fn replay_pending_input(
+        &mut self,
+        replays: SmallVec<[Replay; 1]>,
+        key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
+        cx: &mut App,
+    ) {
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
+        let mut consumed = 0;
         'replay: for replay in replays {
+            consumed += replay.keystroke_count;
+            let flags = &key_flags[consumed - 1];
             let event = KeyDownEvent {
                 keystroke: replay.keystroke.clone(),
-                is_held: false,
-                prefer_character_input: true,
+                is_held: flags.is_held,
+                prefer_character_input: flags.prefer_character_input,
             };
 
             cx.propagate();
-            for binding in replay.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.is_propagating() {
-                    cx.dispatch_keystroke_observers(
-                        &replay.keystroke,
-                        InputPreference::KeyBindings,
-                        Some(binding.action.as_ref()),
-                        Vec::default(),
-                        self,
-                    );
-                    continue 'replay;
+            let input_preference = self.input_preference(event.prefer_character_input, cx);
+            if input_preference == InputPreference::KeyBindings {
+                for binding in replay.bindings {
+                    self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
+                    if !cx.is_propagating() {
+                        cx.dispatch_keystroke_observers(
+                            &replay.keystroke,
+                            input_preference,
+                            Some(binding.action.as_ref()),
+                            Vec::default(),
+                            self,
+                        );
+                        continue 'replay;
+                    }
                 }
             }
 
@@ -7582,18 +7688,20 @@ impl Window {
             }
             cx.dispatch_keystroke_observers(
                 &replay.keystroke,
-                InputPreference::KeyBindings,
+                input_preference,
                 None,
                 self.context_stack(),
                 self,
             );
             if let Some(input) = replay.keystroke.key_char.as_ref().cloned()
+                && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
                 && let Some(mut input_handler) = self.platform_window.take_input_handler()
             {
                 input_handler.dispatch_input(&input, self, cx);
                 self.platform_window.set_input_handler(input_handler)
             }
         }
+        key_flags.drain(..consumed);
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> Option<DispatchNodeId> {
@@ -8061,6 +8169,14 @@ impl Window {
                     .filter(|bounds| !bounds.is_empty());
                 if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
+                    // Something in front of the node, such as the backdrop of a dialog, would
+                    // receive the click in its place.
+                    if let Some(hitbox_id) = self.a11y.node_hitboxes.get(&request.target_node) {
+                        let hit_test = self.rendered_frame.hit_test(center);
+                        if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
+                            return;
+                        }
+                    }
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
                         position: center,
@@ -10116,6 +10232,41 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn negative_glyph_origins_reuse_the_matching_subpixel_variant(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::Arc;
+
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(CountingTextSystem::new(1)),
+        );
+        test_paint_at_scales(&mut cx, |window| {
+            let scale = window.scale_factor();
+            for x in [-0.25, 0.75, 0.] {
+                window
+                    .paint_glyph(
+                        point(px(x / scale), px(12.)),
+                        FontId(1),
+                        GlyphId(42),
+                        px(14.),
+                        crate::black(),
+                    )
+                    .unwrap();
+            }
+            let sprites = &window.flatten_painted_scene().monochrome_sprites;
+            assert_eq!(sprites.len(), 3);
+            assert_eq!(sprites[0].tile, sprites[1].tile);
+            assert_ne!(sprites[0].tile, sprites[2].tile);
+            assert_eq!(
+                sprites[1].bounds.left() - sprites[0].bounds.left(),
+                ScaledPixels(1.)
+            );
+        });
+        cx.quit();
+    }
+
     #[test]
     fn glyph_cache_reuses_tiles_until_cleared() {
         use crate::{
@@ -11058,6 +11209,50 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn a11y_root_node_follows_the_window_title(cx: &mut TestAppContext) {
+        struct TitledView {
+            title: &'static str,
+        }
+
+        impl Render for TitledView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if !self.title.is_empty() {
+                    window.set_window_title(self.title);
+                }
+                Empty
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| TitledView { title: "" });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+
+        let root_label = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let update = window.last_a11y_tree_update().unwrap();
+                let (_, root) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == super::a11y::ROOT_NODE_ID)
+                    .unwrap();
+                root.label().map(str::to_string)
+            })
+        };
+
+        // Nothing else redraws the window after this change.
+        cx.update(|window, _| window.set_window_title("Inbox"));
+        cx.run_until_parked();
+        assert_eq!(root_label(cx).as_deref(), Some("Inbox"));
+
+        view.update(cx, |view, cx| {
+            view.title = "Drafts";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(root_label(cx).as_deref(), Some("Drafts"));
+    }
+
     struct ClippedButtonView {
         clicked: Rc<RefCell<Vec<&'static str>>>,
     }
@@ -11112,6 +11307,73 @@ mod tests {
             ("scrolled out", vec![]),
             ("underneath", vec!["underneath"]),
         ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
+        }
+    }
+
+    struct CoveredButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for CoveredButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .on_click(move |_, _, _| clicked.borrow_mut().push(name))
+            };
+            let dismissed = self.clicked.clone();
+
+            div()
+                .size_full()
+                .child(button("covered").size(px(40.)))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            dismissed.borrow_mut().push("backdrop")
+                        })
+                        .child(button("in dialog").mt(px(100.)).size(px(40.)).occlude()),
+                )
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_does_not_reach_what_covers_a_node(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| CoveredButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [("covered", vec![]), ("in dialog", vec!["in dialog"])] {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let update = window.last_a11y_tree_update().unwrap();
@@ -11568,6 +11830,79 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
+        let unrelated = cx.add_window(|_, _| Empty);
+        let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, target) = cx.add_window_view(|_, _| FileDragView {
+            path: std::env::temp_dir().join("target"),
+            observed_drag_moves: moves.clone(),
+            observed_drops: drops.clone(),
+        });
+
+        unrelated
+            .update(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+
+        target
+            .update_window(drag.window, |_, window, _| window.remove_window())
+            .unwrap();
+        let still_dragging = target.update(|_, cx| cx.has_active_drag());
+        let position = point(px(20.), px(20.));
+        target.simulate_mouse_move(position, MouseButton::Left, Default::default());
+        target.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
+        assert!(moves.borrow().is_empty());
+        assert!(!still_dragging);
+    }
+
+    #[gpui::test]
+    fn closing_the_drag_source_in_can_drop_does_not_restore_the_drag(cx: &mut TestAppContext) {
+        struct Target {
+            source: AnyWindowHandle,
+            dropped: Rc<RefCell<Option<PathBuf>>>,
+        }
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let source = self.source;
+                let dropped = self.dropped.clone();
+                div()
+                    .size_full()
+                    .can_drop(move |_, _, cx| {
+                        if cx.windows().contains(&source) {
+                            source
+                                .update(cx, |_, window, _| window.remove_window())
+                                .unwrap();
+                        }
+                        true
+                    })
+                    .on_drop(move |path: &PathBuf, _, _| *dropped.borrow_mut() = Some(path.clone()))
+            }
+        }
+
+        let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
+        let dropped = Rc::new(RefCell::new(None));
+        let (_, target) = cx.add_window_view(|_, _| Target {
+            source: drag.window,
+            dropped: dropped.clone(),
+        });
+        let still_dragging = target.update(|_, cx| {
+            assert!(!cx.windows().contains(&drag.window));
+            cx.has_active_drag()
+        });
+        target.simulate_mouse_up(
+            point(px(20.), px(20.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(*dropped.borrow(), None);
+        assert!(!still_dragging);
+    }
+
+    #[gpui::test]
     fn drag_survives_a_click_of_another_button(cx: &mut TestAppContext) {
         let path = std::env::temp_dir().join("drag-with-second-button");
         let drag = start_drag(cx, path.clone(), false);
@@ -11599,6 +11934,51 @@ mod tests {
             assert!(cx.has_active_drag());
 
             window.dispatch_event(release(MouseButton::Left), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn click_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-lost-release");
+        let drag = start_drag(cx, path.clone(), false);
+        let position = point(px(20.), px(20.));
+
+        // The left button is released where the window can't see it, for example while the
+        // compositor shows its overview, and is then clicked over the window.
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
             assert!(!cx.has_active_drag());
         })
         .unwrap();
@@ -12409,6 +12789,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_paths_and_quads_share_a_fractional_content_mask(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let square = Bounds::new(point(px(20.), px(20.)), size(px(40.), px(40.)));
+            let mask = Bounds::new(point(px(30.3), px(30.3)), size(px(10.1), px(10.1)));
+            window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+                let mut path = crate::PathBuilder::fill();
+                path.add_polygon(
+                    &[
+                        square.origin,
+                        square.top_right(),
+                        square.bottom_right(),
+                        square.bottom_left(),
+                    ],
+                    true,
+                );
+                window.paint_quad(crate::fill(square, crate::red()));
+                window.paint_path(path.build().unwrap(), crate::red());
+            });
+            let scene = window.flatten_painted_scene();
+            assert_eq!(
+                scene.paths.last().unwrap().content_mask(),
+                &scene.quads.last().unwrap().content_mask,
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_content_masks_ignore_float_error_at_fractional_scales(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(1.5));
@@ -12543,6 +12950,42 @@ mod tests {
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_inset_shadow_stays_inside_its_background(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.6), px(20.6)), size(px(17.1), px(17.1)));
+            let corner_radii = Corners::all(px(8.55));
+            let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red())
+                .spread_radius(px(1.))
+                .inset();
+            window.clear_painted_scene();
+            window.paint_quad(crate::fill(bounds, crate::blue()).corner_radii(corner_radii));
+            window.paint_inset_shadows(bounds, corner_radii, &[shadow]);
+
+            let scale = window.scale_factor();
+            let scene = window.flatten_painted_scene();
+            let background = scene.quads.last().unwrap();
+            let shadow = &scene.shadows[0];
+            assert_eq!(shadow.bounds, background.bounds, "scale={scale}");
+            assert_eq!(
+                shadow.corner_radii, background.corner_radii,
+                "scale={scale}"
+            );
+
+            let ring_widths = [
+                shadow.shape_bounds.left() - shadow.bounds.left(),
+                shadow.shape_bounds.top() - shadow.bounds.top(),
+                shadow.bounds.right() - shadow.shape_bounds.right(),
+                shadow.bounds.bottom() - shadow.shape_bounds.bottom(),
+            ];
+            assert_eq!(
+                ring_widths,
+                [ScaledPixels(scale.floor()); 4],
+                "scale={scale}"
+            );
         });
     }
 
@@ -13319,6 +13762,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_follows_the_text_rendering_mode(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div().size_full().child("text").into_any_element()
+                });
+                FnView(Box::new(move |_, _| cached_box(&child, 40.)))
+            }
+        });
+        let handle = cx.update(|window, _| window.window_handle());
+        cx.platform()
+            .expect_window(handle)
+            .simulate_subpixel_rendering_support(true);
+        // Notifies the root, so the child is drawn again only if it can't be reused.
+        let draw = |cx: &mut crate::VisualTestContext| {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            renders.get()
+        };
+        let initial = draw(cx);
+        assert_eq!(draw(cx), initial);
+
+        cx.update(|window, _| {
+            window.set_background_appearance(crate::WindowBackgroundAppearance::Transparent);
+        });
+        assert_eq!(draw(cx), initial + 1);
+        assert_eq!(draw(cx), initial + 1);
+
+        cx.update(|_, cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
+        assert_eq!(draw(cx), initial + 2);
+        assert_eq!(draw(cx), initial + 2);
+    }
+
+    #[gpui::test]
     fn test_drag_cursor_applies_before_next_paint(cx: &mut TestAppContext) {
         struct ResizeHandle;
 
@@ -13602,6 +14082,62 @@ mod tests {
             cx.run_until_parked();
         }
         assert!(cx.update(|window, _| window.layout_node_count()) < initial_nodes);
+    }
+
+    #[gpui::test]
+    fn nested_cached_view_keeps_line_layouts_after_its_parent_was_reused(cx: &mut TestAppContext) {
+        fn shape(text: &'static str, window: &Window) {
+            let run = window.text_style().to_run(text.len());
+            window
+                .text_system()
+                .shape_line(text.into(), px(16.), &[run], None);
+        }
+
+        let text_system = std::sync::Arc::new(
+            crate::text_system::font_resolution_tests::CountingTextSystem::new(1),
+        );
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let views: Rc<RefCell<Vec<crate::Entity<FnView>>>> = Rc::default();
+        let (root, window_cx) = cx.add_window_view({
+            let views = views.clone();
+            move |_, cx| {
+                let child = fn_view(cx, |_, _| {
+                    canvas(
+                        |_, window, _| shape("prepaint", window),
+                        |_, _, window, _| shape("paint", window),
+                    )
+                    .size_full()
+                    .into_any_element()
+                });
+                let parent = fn_view(cx, {
+                    let child = child.clone();
+                    move |_, _| cached_box(&child, 20.)
+                });
+                *views.borrow_mut() = vec![parent.clone(), child];
+                FnView(Box::new(move |_, _| cached_box(&parent, 40.)))
+            }
+        });
+        window_cx.run_until_parked();
+        let shaped_lines = || {
+            text_system
+                .layout_line_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let initial = shaped_lines();
+        assert_eq!(initial, 2);
+
+        // Reuse the parent, then only the child, then draw the child again.
+        let views = views.take();
+        for view in [&root, &views[0], &views[1]] {
+            view.update(window_cx, |_, cx| cx.notify());
+            window_cx.run_until_parked();
+        }
+        assert_eq!(shaped_lines(), initial);
+        cx.quit();
     }
 
     #[gpui::test]
@@ -13896,6 +14432,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_notified_while_an_ancestor_renders_is_redrawn(cx: &mut TestAppContext) {
+        struct Badge {
+            color: crate::Hsla,
+        }
+
+        impl Render for Badge {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(self.color)
+            }
+        }
+
+        let color = Rc::new(Cell::new(crate::blue()));
+        let panel_renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let (color, panel_renders) = (color.clone(), panel_renders.clone());
+            move |_, cx| {
+                let badge = cx.new(|_| Badge { color: color.get() });
+                let panel = fn_view(cx, {
+                    let badge = badge.clone();
+                    move |_, _| {
+                        panel_renders.set(panel_renders.get() + 1);
+                        div().child(cached_box(&badge, 20.)).into_any_element()
+                    }
+                });
+                FnView(Box::new(move |_, cx| {
+                    badge.update(cx, |badge, cx| {
+                        if badge.color != color.get() {
+                            badge.color = color.get();
+                            cx.notify();
+                        }
+                    });
+                    cached_box(&panel, 30.)
+                }))
+            }
+        });
+        let badge_color = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background)
+        };
+        cx.run_until_parked();
+        assert_eq!(badge_color(cx), crate::blue().into());
+
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(panel_renders.get(), 1, "an unchanged badge stays cached");
+
+        color.set(crate::red());
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(badge_color(cx), crate::red().into());
+    }
+
+    #[gpui::test]
     fn removing_duplicate_view_mount_preserves_cached_invalidation(cx: &mut TestAppContext) {
         let color = Rc::new(Cell::new(crate::blue()));
         let show_second = Rc::new(Cell::new(true));
@@ -13938,6 +14526,45 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
             crate::red().into()
         );
+    }
+
+    #[gpui::test]
+    fn reused_view_keeps_the_focus_target_it_shares_with_its_container(cx: &mut TestAppContext) {
+        crate::actions!(shared_focus_test, [Ping]);
+        let pings = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let pings = pings.clone();
+            move |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                let child = fn_view(cx, {
+                    let focus = focus.clone();
+                    move |_, _| {
+                        let pings = pings.clone();
+                        div()
+                            .size(px(20.))
+                            .track_focus(&focus)
+                            .on_action(move |_: &Ping, _, _| pings.set(pings.get() + 1))
+                            .into_any_element()
+                    }
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .track_focus(&focus)
+                        .child(cached_box(&child, 20.))
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(Ping);
+        assert_eq!(pings.get(), 1);
+
+        // The container registers the handle again, while the reused child does not.
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.dispatch_action(Ping);
+        assert_eq!(pings.get(), 2);
     }
 
     #[gpui::test]
@@ -14107,6 +14734,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tooltip_stays_out_of_the_client_inset(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .w(px(500.))
+                                .h(px(400.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.update(|window, _| window.set_client_inset(px(10.)));
+        cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip"),
+            Some(Bounds::new(
+                point(px(290.), px(190.)),
+                size(px(500.), px(400.))
+            ))
+        );
+    }
+
+    #[gpui::test]
     fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
@@ -14246,6 +14907,34 @@ mod inspector_tests {
                 .expect("close inspector");
             assert_closed_inspector(windows[0].into(), cx);
         }
+    }
+
+    #[gpui::test]
+    fn picking_an_element_removes_its_highlight(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
+            child: cx.new(|_| InspectorTestView::default()),
+        });
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+        let highlighted = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| {
+                let highlight = crate::Background::from(crate::rgba(0x61afef4d));
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background == highlight)
+            })
+        };
+
+        let position = point(px(5.), px(5.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        assert!(highlighted(cx), "hovering highlights the element");
+
+        cx.simulate_click(position, Modifiers::default());
+        cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
+        assert!(!highlighted(cx), "the picked element is not highlighted");
     }
 
     struct InspectorTestRoot {

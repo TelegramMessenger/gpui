@@ -668,7 +668,12 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Stop from inside the loop: `run` clears a stop requested before the loop starts, such
+        // as by the launch callback.
+        let signal = self.with_common(|common| common.signal.clone());
+        self.foreground_executor()
+            .spawn(async move { signal.stop() })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -1610,6 +1615,32 @@ pub(super) fn keystroke_from_xkb(
     }
 }
 
+/// Updates the keystroke of the key press that finished a compose sequence.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn apply_composed_text(
+    keystroke: &mut gpui::Keystroke,
+    compose_state: &xkb::compose::State,
+) {
+    let text = compose_state.utf8();
+    let mut characters = text.iter().flat_map(|text| text.chars());
+    match (characters.next(), characters.next()) {
+        // Keys are named after the character they type, except for blank ones.
+        (Some(character), None) if !character.is_whitespace() && !character.is_control() => {
+            keystroke.key = character.to_lowercase().collect();
+            // As in `keystroke_from_xkb`, shift is only kept for keys that have a case.
+            if keystroke.key.to_lowercase() == keystroke.key.to_uppercase() {
+                keystroke.modifiers.shift = false;
+            }
+        }
+        _ => {
+            if let Some(keysym) = compose_state.keysym() {
+                keystroke.key = xkb::keysym_get_name(keysym);
+            }
+        }
+    }
+    keystroke.key_char = text;
+}
+
 /**
  * Returns which symbol the dead key represents
  * <https://developer.mozilla.org/en-US/docs/Web/API/UI_Events/Keyboard_event_key_values#dead_keycodes_for_linux>
@@ -1866,6 +1897,36 @@ mod tests {
         })?;
         std::fs::remove_dir_all(directory)?;
         Ok(())
+    }
+
+    #[test]
+    fn quit_during_launch_stops_the_run_loop() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        let quit_ignored = Rc::new(std::cell::Cell::new(false));
+        platform.run(Box::new({
+            let platform = platform.clone();
+            let quit_ignored = quit_ignored.clone();
+            move || {
+                platform.quit();
+                // A task spawned by a task runs in a later turn of the loop. It stops a loop
+                // that `quit` didn't, so that the test fails instead of hanging.
+                let signal = platform.common.borrow().signal.clone();
+                let executor = platform.foreground_executor();
+                executor
+                    .clone()
+                    .spawn(async move {
+                        executor
+                            .spawn(async move {
+                                quit_ignored.set(true);
+                                signal.stop();
+                            })
+                            .detach();
+                    })
+                    .detach();
+            }
+        }));
+        assert!(!quit_ignored.get());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
