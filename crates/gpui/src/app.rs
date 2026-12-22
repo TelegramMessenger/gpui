@@ -238,8 +238,7 @@ impl ApplicationHandle {
     /// is already inside an update; the app state is a `RefCell` and will panic on a
     /// double borrow.
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
-        let cx = &mut *self.app.borrow_mut();
-        f(cx)
+        self.app.borrow_mut().update(f)
     }
 
     /// An [`AsyncApp`] for use across await points. It holds the app weakly; keeping the
@@ -404,7 +403,7 @@ impl Application {
         let this = Rc::downgrade(&self.0);
         self.0.borrow_mut().platform.on_reopen(Box::new(move || {
             if let Some(app) = this.upgrade() {
-                callback(&mut app.borrow_mut());
+                app.borrow_mut().update(&mut callback);
             }
         }));
         self
@@ -1242,12 +1241,13 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.keyboard_layout = cx.platform.keyboard_layout();
-                    cx.keyboard_mapper = cx.keyboard_layout.mapper();
-                    cx.keyboard_layout_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.keyboard_layout = cx.platform.keyboard_layout();
+                        cx.keyboard_mapper = cx.keyboard_layout.mapper();
+                        cx.keyboard_layout_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1256,10 +1256,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.text_scale_factor_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.text_scale_factor_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1268,10 +1269,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.thermal_state_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.thermal_state_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1280,7 +1282,7 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    app.borrow_mut().displays_changed();
+                    app.borrow_mut().update(App::displays_changed);
                 }
             }
         }));
@@ -1289,10 +1291,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_sleep_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.system_sleep_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -1301,10 +1304,11 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.system_wake_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    app.borrow_mut().update(|cx| {
+                        cx.system_wake_observers
+                            .clone()
+                            .retain(|callback| callback(cx));
+                    });
                 }
             }
         }));
@@ -2281,7 +2285,7 @@ impl App {
         self.platform
             .on_system_notification_response(Box::new(move |response| {
                 if let Some(app) = this.upgrade() {
-                    callback(response, &mut app.borrow_mut());
+                    app.borrow_mut().update(|cx| callback(response, cx));
                 }
             }));
     }
@@ -3873,8 +3877,8 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, Empty, FallbackFontClass, IntoElement, MissingGlyph, Render,
-        TestAppContext, Window, WindowOptions,
+        AppContext, Context, DisplayId, Empty, FallbackFontClass, IntoElement, MissingGlyph,
+        Render, SystemNotificationResponse, TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4219,6 +4223,59 @@ mod test {
         let render_count_before_refresh = render_count.get();
 
         cx.to_async().refresh();
+
+        assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn display_observers_flush_refresh_effect(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        let _window = cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        let _subscription = cx.read(|cx| cx.observe_displays(|_, cx| cx.refresh_windows()));
+        cx.run_until_parked();
+        let render_count_before_change = render_count.get();
+
+        cx.simulate_display_added(DisplayId(2), None);
+
+        assert_eq!(render_count.get(), render_count_before_change + 1);
+    }
+
+    #[gpui::test]
+    fn system_notification_response_flushes_refresh_effect(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        let _window = cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        cx.read(|cx| cx.on_system_notification_response(|_, cx| cx.refresh_windows()));
+        cx.run_until_parked();
+        let render_count_before_response = render_count.get();
+
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: "thread-1".into(),
+            action_id: None,
+        });
+
+        assert_eq!(render_count.get(), render_count_before_response + 1);
+    }
+
+    #[gpui::test]
+    fn application_handle_update_flushes_refresh_effect(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        let _window = cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        cx.run_until_parked();
+        let render_count_before_refresh = render_count.get();
+
+        let handle = super::ApplicationHandle {
+            app: cx.app.clone(),
+        };
+        handle.update(|cx| cx.refresh_windows());
 
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
     }
