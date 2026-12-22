@@ -219,6 +219,8 @@ struct ItemLayout {
     index: usize,
     element: AnyElement,
     size: Size<Pixels>,
+    /// Rendered outside the viewport to keep its focused element working.
+    offscreen_focused: bool,
 }
 
 /// Frame state used by the [List] element after layout.
@@ -1143,6 +1145,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        offscreen_focused: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1191,6 +1194,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size: element_size,
+                        offscreen_focused: false,
                     });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
@@ -1278,6 +1282,7 @@ impl StateInner {
                         index: item_index,
                         element,
                         size,
+                        offscreen_focused: true,
                     });
                     break;
                 }
@@ -1340,6 +1345,10 @@ impl StateInner {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout.scroll_top.offset_in_item;
                 for item in &mut layout.item_layouts {
+                    if item.offscreen_focused {
+                        // The last visible row can end above the bottom padding.
+                        item_origin.y = item_origin.y.max(bounds.bottom());
+                    }
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
@@ -4075,6 +4084,59 @@ mod test {
 
         assert_eq!(state.bounds_for_item(0).unwrap().size.height, px(40.));
         assert_eq!(*colors.borrow(), [crate::red(), crate::red()]);
+    }
+
+    #[gpui::test]
+    fn test_offscreen_focused_item_stays_out_of_bottom_padding(cx: &mut TestAppContext) {
+        struct FocusedRowList {
+            state: ListState,
+            focus_handle: FocusHandle,
+            painted: Rc<RefCell<Vec<(usize, Pixels, Pixels)>>>,
+        }
+        impl Render for FocusedRowList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let focus_handle = self.focus_handle.clone();
+                let painted = self.painted.clone();
+                list(self.state.clone(), move |index, _, _| {
+                    let row = div().child(painted_item(index, 20., &painted));
+                    if index == 0 {
+                        row.track_focus(&focus_handle).into_any()
+                    } else {
+                        row.into_any()
+                    }
+                })
+                .pb(px(10.))
+                .w(px(100.))
+                .h(px(100.))
+            }
+        }
+
+        let focus_handle = cx.update(|cx| cx.focus_handle());
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        state.splice_focusable(
+            0..0,
+            (0..10).map(|index| (index == 0).then(|| focus_handle.clone())),
+        );
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| FocusedRowList {
+            state: state.clone(),
+            focus_handle: focus_handle.clone(),
+            painted: painted.clone(),
+        });
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            window.draw(cx).clear(cx);
+        });
+
+        state.scroll_to_end();
+        painted.borrow_mut().clear();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Row 0 is still rendered for keyboard input, but below the 100px viewport.
+        assert_eq!(
+            painted.borrow().iter().find(|(index, ..)| *index == 0),
+            Some(&(0, px(100.), px(120.))),
+        );
     }
 
     #[gpui::test]
