@@ -1571,6 +1571,7 @@ impl WgpuRendererCore {
             .filter(|&(x, y, w, h)| {
                 x > 0 || y > 0 || w < size.width.0 as u32 || h < size.height.0 as u32
             });
+        let damage_rect = scissor.map(DamageRect::from_scissor);
 
         {
             let color_load = if scissor.is_some() {
@@ -1617,12 +1618,40 @@ impl WgpuRendererCore {
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
-            self.draw_instances(
-                &instance_bindings.quads,
-                &self.resources().pipelines.opaque_quads,
-                instance_range(0..scene.quads.len()),
-                &mut pass,
-            );
+            let quad_count = scene.quads.len();
+            if quad_count > 0 {
+                let mut bound_opaque = false;
+                let mut emit_opaque_run = |run: Range<usize>| {
+                    if !bound_opaque {
+                        pass.set_pipeline(&self.resources().pipelines.opaque_quads);
+                        pass.set_bind_group(1, &instance_bindings.quads.bind_group, &[]);
+                        bound_opaque = true;
+                    }
+                    let range = instance_range(run);
+                    pass.draw(
+                        0..4,
+                        instance_bindings.quads.first_instance + range.start
+                            ..instance_bindings.quads.first_instance + range.end,
+                    );
+                };
+                if let Some(rect) = damage_rect {
+                    let mut run_start: Option<usize> = None;
+                    for instance_id in 0..quad_count {
+                        // `vs_opaque_quad` indexes quads in reverse order for front-to-back early-Z.
+                        let quad = &scene.quads[quad_count - 1 - instance_id];
+                        if rect.intersects_clipped(quad.bounds, &quad.content_mask) {
+                            run_start.get_or_insert(instance_id);
+                        } else if let Some(start) = run_start.take() {
+                            emit_opaque_run(start..instance_id);
+                        }
+                    }
+                    if let Some(start) = run_start {
+                        emit_opaque_run(start..quad_count);
+                    }
+                } else {
+                    emit_opaque_run(0..quad_count);
+                }
+            }
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -1653,50 +1682,104 @@ impl WgpuRendererCore {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         quad_cursor += range.len() as u32;
-                        self.draw_instances(
+                        self.draw_instances_visible(
                             &instance_bindings.quads,
                             &self.resources().pipelines.quads,
-                            instance_range(range),
+                            &scene.quads,
+                            range,
+                            damage_rect,
+                            |quad| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    quad.bounds,
+                                    &quad.content_mask,
+                                )
+                            },
                             &mut pass,
-                        )
+                        );
                     }
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
+                    PrimitiveBatch::Shadows(range) => self.draw_instances_visible(
                         &instance_bindings.shadows,
                         &self.resources().pipelines.shadows,
-                        instance_range(range),
+                        &scene.shadows,
+                        range,
+                        damage_rect,
+                        |shadow| {
+                            damage_intersects_clipped(
+                                damage_rect,
+                                shadow.bounds,
+                                &shadow.content_mask,
+                            )
+                        },
                         &mut pass,
                     ),
                     PrimitiveBatch::Paths(range) => {
                         let tiles_start = path_tile_cursor;
-                        path_tile_cursor += scene.paths[range]
+                        path_tile_cursor += scene.paths[range.clone()]
                             .iter()
                             .map(PaintedPath::tile_count)
                             .sum::<usize>();
-                        self.draw_instances(
-                            &instance_bindings.path_tiles.tiles,
-                            &self.resources().pipelines.path_tiles,
-                            instance_range(tiles_start..path_tile_cursor),
-                            &mut pass,
-                        )
+                        let mut bound = false;
+                        for_each_visible_path_tile_run(
+                            &scene.paths[range],
+                            tiles_start,
+                            damage_rect,
+                            |run| {
+                                if !bound {
+                                    pass.set_pipeline(&self.resources().pipelines.path_tiles);
+                                    pass.set_bind_group(
+                                        1,
+                                        &instance_bindings.path_tiles.tiles.bind_group,
+                                        &[],
+                                    );
+                                    bound = true;
+                                }
+                                let range = instance_range(run);
+                                pass.draw(
+                                    0..4,
+                                    instance_bindings.path_tiles.tiles.first_instance + range.start
+                                        ..instance_bindings.path_tiles.tiles.first_instance
+                                            + range.end,
+                                );
+                            },
+                        );
                     }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances(
+                    PrimitiveBatch::Underlines(range) => self.draw_instances_visible(
                         &instance_bindings.underlines,
                         &self.resources().pipelines.underlines,
-                        instance_range(range),
+                        &scene.underlines,
+                        range,
+                        damage_rect,
+                        |underline| {
+                            damage_intersects_clipped(
+                                damage_rect,
+                                underline.bounds,
+                                &underline.content_mask,
+                            )
+                        },
                         &mut pass,
                     ),
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_sprites(
+                        self.draw_sprites_visible(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
                             &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
+                            &scene.monochrome_sprites,
+                            range,
+                            damage_rect,
+                            |sprite| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    sprite.transformation.transform_bounds(sprite.bounds),
+                                    &sprite.content_mask,
+                                )
+                            },
                             &mut pass,
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
                         let resources = self.resources();
-                        self.draw_sprites(
+                        self.draw_sprites_visible(
                             &instance_bindings.subpixel_sprites,
                             texture_id,
                             resources
@@ -1704,16 +1787,34 @@ impl WgpuRendererCore {
                                 .subpixel_sprites
                                 .as_ref()
                                 .unwrap_or(&resources.pipelines.mono_sprites),
-                            instance_range(range),
+                            &scene.subpixel_sprites,
+                            range,
+                            damage_rect,
+                            |sprite| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    sprite.transformation.transform_bounds(sprite.bounds),
+                                    &sprite.content_mask,
+                                )
+                            },
                             &mut pass,
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        self.draw_sprites(
+                        self.draw_sprites_visible(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
                             &self.resources().pipelines.poly_sprites,
-                            instance_range(range),
+                            &scene.polychrome_sprites,
+                            range,
+                            damage_rect,
+                            |sprite| {
+                                damage_intersects_clipped(
+                                    damage_rect,
+                                    sprite.bounds,
+                                    &sprite.content_mask,
+                                )
+                            },
                             &mut pass,
                         )?;
                     }
@@ -1889,49 +1990,63 @@ impl WgpuRendererCore {
         }
     }
 
-    fn draw_instances(
+    fn draw_instances_visible<T>(
         &self,
         instances: &InstanceBinding,
         pipeline: &wgpu::RenderPipeline,
-        range: Range<u32>,
+        items: &[T],
+        range: Range<usize>,
+        damage: Option<DamageRect>,
+        is_visible: impl FnMut(&T) -> bool,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
-        if range.is_empty() {
-            return;
-        }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.draw(
-            0..4,
-            instances.first_instance + range.start..instances.first_instance + range.end,
-        );
+        let mut bound = false;
+        for_each_visible_run(items, range, damage, is_visible, |run| {
+            if !bound {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &instances.bind_group, &[]);
+                bound = true;
+            }
+            let range = instance_range(run);
+            pass.draw(
+                0..4,
+                instances.first_instance + range.start..instances.first_instance + range.end,
+            );
+        });
     }
 
-    fn draw_sprites(
+    fn draw_sprites_visible<T>(
         &self,
         sprite_instances: &InstanceBinding,
         texture_id: AtlasTextureId,
         pipeline: &wgpu::RenderPipeline,
-        range: Range<u32>,
+        items: &[T],
+        range: Range<usize>,
+        damage: Option<DamageRect>,
+        is_visible: impl FnMut(&T) -> bool,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<()> {
-        if range.is_empty() {
-            return Ok(());
-        }
         let resources = self.resources();
         // The atlas has released this texture; the batch belongs to a stale
         // paint that will be replaced once its view re-renders.
         let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
             return Ok(());
         };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture.bind_group, &[]);
-        pass.draw(
-            0..4,
-            sprite_instances.first_instance + range.start
-                ..sprite_instances.first_instance + range.end,
-        );
+        let mut bound = false;
+        for_each_visible_run(items, range, damage, is_visible, |run| {
+            if !bound {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
+                pass.set_bind_group(2, &texture.bind_group, &[]);
+                bound = true;
+            }
+            let range = instance_range(run);
+            pass.draw(
+                0..4,
+                sprite_instances.first_instance + range.start
+                    ..sprite_instances.first_instance + range.end,
+            );
+        });
         Ok(())
     }
 
@@ -3569,6 +3684,251 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn wgpu_visible_runs_split_and_respect_content_mask() {
+        let mk_quad = |x: f32, y: f32, w: f32, h: f32, mask_x: f32| gpui::Quad {
+            bounds: gpui::Bounds {
+                origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
+                size: gpui::size(gpui::ScaledPixels(w), gpui::ScaledPixels(h)),
+            },
+            content_mask: gpui::ContentMask {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(mask_x), gpui::ScaledPixels(0.)),
+                    size: gpui::size(gpui::ScaledPixels(40.), gpui::ScaledPixels(40.)),
+                },
+            },
+            ..Default::default()
+        };
+        let quads = [
+            mk_quad(10., 10., 10., 10., 0.),
+            mk_quad(100., 10., 10., 10., 0.),
+            mk_quad(12., 12., 10., 10., 100.),
+            mk_quad(14., 14., 10., 10., 0.),
+            mk_quad(16., 16., 10., 10., 0.),
+        ];
+        let damage = DamageRect::from_scissor((8, 8, 16, 16));
+        let mut runs = Vec::new();
+        for_each_visible_run(
+            &quads,
+            0..quads.len(),
+            Some(damage),
+            |q| damage_intersects_clipped(Some(damage), q.bounds, &q.content_mask),
+            |run| runs.push(run),
+        );
+        assert_eq!(runs, vec![0..1, 3..5]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_partial_redraw_matches_full_redraw_with_mixed_culled_batches() {
+        use gpui::PlatformHeadlessRenderer as _;
+
+        let viewport = gpui::size(DevicePixels(256), DevicePixels(256));
+        let mut renderer = WgpuHeadlessRenderer::new().unwrap();
+        let full_mask = gpui::ContentMask {
+            bounds: gpui::Bounds {
+                origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                size: gpui::size(gpui::ScaledPixels(256.), gpui::ScaledPixels(256.)),
+            },
+        };
+        let make = |spinner_x: f32, spinner_y: f32| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(0.), gpui::ScaledPixels(0.)),
+                    size: gpui::size(gpui::ScaledPixels(256.), gpui::ScaledPixels(256.)),
+                },
+                content_mask: full_mask,
+                background: gpui::rgb(0x18222c).into(),
+                ..Default::default()
+            });
+            for i in 0..80 {
+                let x = ((i * 29) % 210) as f32;
+                let y = ((i * 37) % 210) as f32;
+                scene.insert_primitive(gpui::Quad {
+                    bounds: gpui::Bounds {
+                        origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
+                        size: gpui::size(gpui::ScaledPixels(24.), gpui::ScaledPixels(16.)),
+                    },
+                    content_mask: full_mask,
+                    background: gpui::hsla(0.55, 0.4, 0.4, if i % 2 == 0 { 1.0 } else { 0.5 }).into(),
+                    ..Default::default()
+                });
+                if i % 4 == 0 {
+                    scene.insert_primitive(gpui::Shadow {
+                        blur_radius: gpui::ScaledPixels(6.),
+                        bounds: gpui::Bounds {
+                            origin: gpui::point(gpui::ScaledPixels(x - 6.), gpui::ScaledPixels(y - 6.)),
+                            size: gpui::size(gpui::ScaledPixels(36.), gpui::ScaledPixels(28.)),
+                        },
+                        shape_bounds: gpui::Bounds {
+                            origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y)),
+                            size: gpui::size(gpui::ScaledPixels(24.), gpui::ScaledPixels(16.)),
+                        },
+                        content_mask: full_mask,
+                        color: gpui::hsla(0.0, 0.0, 0.0, 0.35),
+                        corner_radii: Default::default(),
+                        shape_corner_radii: Default::default(),
+                        inset: Default::default(),
+                        order: Default::default(),
+                        pad: 0,
+                    });
+                }
+                if i % 3 == 0 {
+                    scene.insert_primitive(gpui::Underline {
+                        order: Default::default(),
+                        wave_thickness: gpui::ScaledPixels(2.),
+                        bounds: gpui::Bounds {
+                            origin: gpui::point(gpui::ScaledPixels(x), gpui::ScaledPixels(y + 12.)),
+                            size: gpui::size(gpui::ScaledPixels(20.), gpui::ScaledPixels(2.)),
+                        },
+                        content_mask: full_mask,
+                        color: gpui::hsla(0.1, 0.8, 0.6, 0.9),
+                        thickness: gpui::ScaledPixels(2.),
+                        wavy: Default::default(),
+                    });
+                }
+            }
+            scene.insert_primitive(gpui::Quad {
+                bounds: gpui::Bounds {
+                    origin: gpui::point(gpui::ScaledPixels(spinner_x), gpui::ScaledPixels(spinner_y)),
+                    size: gpui::size(gpui::ScaledPixels(22.), gpui::ScaledPixels(22.)),
+                },
+                content_mask: full_mask,
+                background: gpui::rgb(0x568fd6).into(),
+                ..Default::default()
+            });
+            scene.finish();
+            scene
+        };
+        let scene_a = make(110., 110.);
+        let scene_b = make(114., 112.);
+        renderer.render_scene(&scene_a, viewport).unwrap();
+        let damage = gpui::Bounds {
+            origin: gpui::point(DevicePixels(108), DevicePixels(108)),
+            size: gpui::size(DevicePixels(30), DevicePixels(28)),
+        };
+        renderer
+            .render_scene_damaged(&scene_b, viewport, Some(damage))
+            .unwrap();
+        let partial = renderer.read_image().unwrap();
+        let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
+        assert_eq!(partial, full);
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct DamageRect {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl DamageRect {
+    fn from_scissor((x, y, w, h): (u32, u32, u32, u32)) -> Self {
+        Self {
+            left: x as f32 - 1.0,
+            top: y as f32 - 1.0,
+            right: (x.saturating_add(w)) as f32 + 1.0,
+            bottom: (y.saturating_add(h)) as f32 + 1.0,
+        }
+    }
+
+    #[inline]
+    fn intersects_clipped(
+        self,
+        bounds: gpui::Bounds<gpui::ScaledPixels>,
+        content_mask: &gpui::ContentMask<gpui::ScaledPixels>,
+    ) -> bool {
+        let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
+        let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
+        let right = (bounds.origin.x.0 + bounds.size.width.0)
+            .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
+        let bottom = (bounds.origin.y.0 + bounds.size.height.0)
+            .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
+        right > left
+            && bottom > top
+            && right > self.left
+            && left < self.right
+            && bottom > self.top
+            && top < self.bottom
+    }
+}
+
+#[inline]
+fn damage_intersects_clipped(
+    damage: Option<DamageRect>,
+    bounds: gpui::Bounds<gpui::ScaledPixels>,
+    content_mask: &gpui::ContentMask<gpui::ScaledPixels>,
+) -> bool {
+    match damage {
+        Some(rect) => rect.intersects_clipped(bounds, content_mask),
+        None => true,
+    }
+}
+
+fn for_each_visible_run<T>(
+    items: &[T],
+    range: Range<usize>,
+    damage: Option<DamageRect>,
+    mut is_visible: impl FnMut(&T) -> bool,
+    mut draw: impl FnMut(Range<usize>),
+) {
+    if range.is_empty() {
+        return;
+    }
+    if damage.is_none() {
+        draw(range);
+        return;
+    }
+    let mut run_start: Option<usize> = None;
+    for index in range.clone() {
+        if is_visible(&items[index]) {
+            run_start.get_or_insert(index);
+        } else if let Some(start) = run_start.take() {
+            draw(start..index);
+        }
+    }
+    if let Some(start) = run_start {
+        draw(start..range.end);
+    }
+}
+
+fn for_each_visible_path_tile_run(
+    paths: &[PaintedPath],
+    tiles_start: usize,
+    damage: Option<DamageRect>,
+    mut draw: impl FnMut(Range<usize>),
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(rect) = damage else {
+        let total: usize = paths.iter().map(PaintedPath::tile_count).sum();
+        if total > 0 {
+            draw(tiles_start..tiles_start + total);
+        }
+        return;
+    };
+    let mut cursor = tiles_start;
+    let mut run_start: Option<usize> = None;
+    for path in paths {
+        let count = path.tile_count();
+        if count == 0 {
+            continue;
+        }
+        if rect.intersects_clipped(path.bounds(), path.content_mask()) {
+            run_start.get_or_insert(cursor);
+        } else if let Some(start) = run_start.take() {
+            draw(start..cursor);
+        }
+        cursor += count;
+    }
+    if let Some(start) = run_start {
+        draw(start..cursor);
     }
 }
 

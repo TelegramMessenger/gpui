@@ -1445,6 +1445,14 @@ impl PaintedPath {
         }
     }
 
+    pub fn bounds(&self) -> Bounds<ScaledPixels> {
+        self.bounds
+    }
+
+    pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
+        &self.paint.content_mask
+    }
+
     pub fn tile_count(&self) -> usize {
         self.tiles.tiles().len()
     }
