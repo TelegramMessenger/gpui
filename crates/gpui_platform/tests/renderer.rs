@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
+    CornerCurve, Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    ScaledPixels, Scene, Shadow, SharedString, Size, TransformationMatrix, linear_color_stop,
     linear_gradient,
 };
 
@@ -163,6 +163,202 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
     assert_pixel(&image, 56, 16, BLUE);
+    Ok(())
+}
+
+/// The first rows of a white box of 120 by 120 pixels whose corners have a radius of 20, as
+/// `CARenderer` draws a `CALayer` with `kCACornerCurveContinuous`. Later columns are opaque.
+const CONTINUOUS_CORNER: [[u8; 30]; 5] = [
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17, 62, 96, 127, 153, 172, 189, 201, 212, 219,
+        226, 231, 237, 242, 247, 251,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 107, 168, 226, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 47, 135, 216, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 2, 106, 205, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 25, 143, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255,
+    ],
+];
+
+/// The same box with a border of 2 pixels and no fill.
+const CONTINUOUS_BORDER: [[u8; 30]; 5] = [
+    CONTINUOUS_CORNER[0],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 40, 107, 168, 226, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 254,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 47, 135, 217, 255, 255, 244, 194, 157, 124, 97, 77, 59, 48, 37,
+        30, 24, 18, 13, 8, 3, 1,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 0, 2, 106, 205, 255, 243, 170, 102, 38, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ],
+    [
+        0, 0, 0, 0, 0, 0, 25, 143, 255, 255, 165, 75, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
+    ],
+];
+
+/// The first row of a box of 44 by 44 pixels with the same radius, which leaves no room for the
+/// whole curve.
+const SHORTENED_CONTINUOUS_CORNER: [u8; 22] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 62, 113, 156, 189, 219, 232, 242, 244,
+];
+
+/// The largest difference that Core Animation's own derivatives make from exact ones.
+const CORNER_TOLERANCE: u8 = 8;
+
+fn continuous_quad(side: f32) -> Quad {
+    Quad {
+        corner_curve: CornerCurve::Continuous,
+        corner_radii: Corners::all(ScaledPixels(20.)),
+        ..solid_quad(0., 0., side, side, gpui::white())
+    }
+}
+
+/// Draws the primitive in the top left corner of a black square.
+fn render_on_black(primitive: impl Into<gpui::Primitive>, side: i32) -> Result<BgraImage> {
+    render_on_black_with(&mut *headless_renderer()?, primitive, side)
+}
+
+fn render_on_black_with(
+    renderer: &mut dyn PlatformHeadlessRenderer,
+    primitive: impl Into<gpui::Primitive>,
+    side: i32,
+) -> Result<BgraImage> {
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., side as f32, side as f32, gpui::black()));
+    scene.insert_primitive(primitive);
+    scene.finish();
+    renderer.render_scene_to_image(&scene, device_size(side, side))
+}
+
+/// Checks each corner of the image, mirrored into the top left one.
+#[track_caller]
+fn assert_corners<const COLUMNS: usize>(image: &BgraImage, rows: &[[u8; COLUMNS]]) {
+    let last = usize::from(image.size().width) - 1;
+    for (y, row) in rows.iter().enumerate() {
+        for (x, &expected) in row.iter().enumerate() {
+            for (x, y) in [
+                (x, y),
+                (y, x),
+                (last - x, y),
+                (last - y, x),
+                (x, last - y),
+                (last - x, last - y),
+            ] {
+                let [actual, ..] = rgba_pixel(image, x, y);
+                assert!(
+                    actual.abs_diff(expected) <= CORNER_TOLERANCE,
+                    "pixel ({x}, {y}) was {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn continuous_corners_match_core_animation() -> Result<()> {
+    assert_corners(
+        &render_on_black(continuous_quad(120.), 120)?,
+        &CONTINUOUS_CORNER,
+    );
+    assert_corners(
+        &render_on_black(continuous_quad(44.), 44)?,
+        &[SHORTENED_CONTINUOUS_CORNER],
+    );
+    Ok(())
+}
+
+#[test]
+fn continuous_borders_match_core_animation() -> Result<()> {
+    let border = Quad {
+        background: gpui::transparent_black().into(),
+        border_widths: Edges::all(ScaledPixels(2.)),
+        ..continuous_quad(120.)
+    };
+    assert_corners(&render_on_black(border, 120)?, &CONTINUOUS_BORDER);
+    Ok(())
+}
+
+#[test]
+fn continuous_corners_shape_images_and_shadows() -> Result<()> {
+    let quad = continuous_quad(120.);
+    let mut renderer = headless_renderer()?;
+    let tile = insert_image(
+        &*renderer.sprite_atlas(),
+        1,
+        device_size(120, 120),
+        &bgra(WHITE).repeat(120 * 120),
+    )?;
+    let image = PolychromeSprite {
+        order: 0,
+        corner_curve: CornerCurve::Continuous,
+        pad: 0,
+        tile,
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds: quad.bounds,
+        content_mask: quad.content_mask,
+        corner_radii: quad.corner_radii,
+    };
+    assert_corners(
+        &render_on_black_with(&mut *renderer, image, 120)?,
+        &CONTINUOUS_CORNER,
+    );
+
+    let shadow = Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(0.),
+        bounds: quad.bounds,
+        corner_radii: Corners::default(),
+        content_mask: quad.content_mask,
+        color: gpui::white(),
+        shape_bounds: quad.bounds,
+        shape_corner_radii: quad.corner_radii,
+        inset: false.into(),
+        corner_curve: CornerCurve::Continuous,
+        pad: 0,
+    };
+    assert_corners(&render_on_black(shadow, 120)?, &CONTINUOUS_CORNER);
+    Ok(())
+}
+
+#[test]
+fn each_continuous_corner_has_its_own_radius() -> Result<()> {
+    let image = render_on_black(
+        Quad {
+            corner_radii: Corners {
+                top_left: ScaledPixels(20.),
+                top_right: ScaledPixels(0.),
+                bottom_right: ScaledPixels(8.),
+                bottom_left: ScaledPixels(0.),
+            },
+            ..continuous_quad(120.)
+        },
+        120,
+    )?;
+    for (x, &expected) in CONTINUOUS_CORNER[0].iter().enumerate() {
+        let [actual, ..] = rgba_pixel(&image, x, 0);
+        assert!(actual.abs_diff(expected) <= CORNER_TOLERANCE);
+    }
+    assert_pixel(&image, 119, 0, WHITE);
+    assert_pixel(&image, 0, 119, WHITE);
+    assert_pixel(&image, 119, 119, BLACK);
+    assert_pixel(&image, 112, 112, WHITE);
     Ok(())
 }
 
@@ -448,6 +644,7 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
     Quad {
         order: 0,
         border_style: BorderStyle::Solid,
+        corner_curve: Default::default(),
         bounds,
         content_mask: ContentMask { bounds },
         background: color.into(),
@@ -469,6 +666,7 @@ fn sprite_scene(tile: AtlasTile, side: f32) -> Scene {
     let mut scene = Scene::default();
     scene.insert_primitive(PolychromeSprite {
         order: 0,
+        corner_curve: Default::default(),
         pad: 0,
         tile,
         grayscale: false.into(),

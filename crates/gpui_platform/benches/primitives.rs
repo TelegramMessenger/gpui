@@ -428,6 +428,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
             Kind::Quad => scene.insert_primitive(gpui::Quad {
                 order: 0,
                 border_style: Default::default(),
+                corner_curve: Default::default(),
                 bounds,
                 content_mask,
                 background: rectangle.background,
@@ -445,6 +446,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
                 shape_bounds: bounds,
                 shape_corner_radii: Corners::all(gpui::ScaledPixels(4.)),
                 inset: false.into(),
+                corner_curve: Default::default(),
                 pad: 0,
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
