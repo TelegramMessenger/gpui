@@ -6981,7 +6981,8 @@ impl Window {
         if let Some(mouse_down) = event.downcast_ref::<crate::MouseDownEvent>() {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_down.button);
-            if cx.has_active_drag() {
+            // Drags use the left button, so pressing it again means that its release was lost.
+            if cx.has_active_drag() && mouse_down.button != MouseButton::Left {
                 self.secondary_drag_buttons.push(mouse_down.button);
             }
         }
@@ -11599,6 +11600,51 @@ mod tests {
             assert!(cx.has_active_drag());
 
             window.dispatch_event(release(MouseButton::Left), cx);
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+        assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn click_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-with-lost-release");
+        let drag = start_drag(cx, path.clone(), false);
+        let position = point(px(20.), px(20.));
+
+        // The left button is released where the window can't see it, for example while the
+        // compositor shows its overview, and is then clicked over the window.
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Default::default(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
             assert!(!cx.has_active_drag());
         })
         .unwrap();
