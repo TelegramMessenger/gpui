@@ -219,8 +219,17 @@ impl Element for Img {
                                             if elapsed >= frame_duration {
                                                 state.frame_index =
                                                     (state.frame_index + 1) % frame_count;
+                                                // Carry a late redraw into the next frame, but
+                                                // don't replay the time lost in a stall.
+                                                let late = elapsed - frame_duration;
+                                                let next_duration =
+                                                    data.frame_duration(state.frame_index);
                                                 state.last_frame_time =
-                                                    Some(current_time - (elapsed - frame_duration));
+                                                    Some(if late < next_duration {
+                                                        current_time - late
+                                                    } else {
+                                                        current_time
+                                                    });
                                             }
                                         } else {
                                             state.last_frame_time = Some(current_time);
@@ -1121,5 +1130,50 @@ mod tests {
         window.background_executor.advance_clock(delay);
         window.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(observed.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    fn animated_img_does_not_replay_frames_after_a_stall(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct View {
+            image: Arc<RenderImage>,
+            observed: Arc<AtomicUsize>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(img(ImageSource::Render(self.image.clone())).id(TEST_IMG_ID))
+                    .child(record_frame_index(self.observed.clone()))
+            }
+        }
+
+        let frames = [0, 1, 2].map(|shade| {
+            crate::ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(100))
+                .expect("frame")
+        });
+        let image = Arc::new(RenderImage::from_frames(frames));
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let (_, window) = cx.add_window_view(|_, _| View {
+            image,
+            observed: observed.clone(),
+        });
+        window.update(|window, _| window.activate_window());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+
+        let mut frame_after = |millis| {
+            window
+                .background_executor
+                .advance_clock(Duration::from_millis(millis));
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            observed.load(Ordering::SeqCst)
+        };
+        assert_eq!(frame_after(1000), 1, "a stall advances a single frame");
+        assert_eq!(frame_after(16), 1, "the lost time should not be replayed");
+        assert_eq!(frame_after(84), 2);
+        assert_eq!(frame_after(130), 0);
+        assert_eq!(frame_after(70), 1, "a late redraw keeps the frame timing");
     }
 }
