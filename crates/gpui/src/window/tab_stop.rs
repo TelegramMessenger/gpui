@@ -38,7 +38,11 @@ impl TabStopOperation {
 type TabIndex = isize;
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Ord, PartialOrd)]
-struct TabStopPath(smallvec::SmallVec<[TabIndex; 6]>);
+struct TabStopPath(smallvec::SmallVec<[TabStopPathSegment; 3]>);
+
+/// A tab index, then the position in `insertion_history` that keeps siblings with
+/// equal tab indices apart and in insertion order.
+type TabStopPathSegment = (TabIndex, usize);
 
 #[derive(Clone, Debug, Default)]
 struct TabStopNode {
@@ -82,7 +86,8 @@ impl PartialOrd for TabStopNode {
 impl TabStopMap {
     pub(super) fn insert(&mut self, focus_handle: FocusHandle) {
         let mut path = self.current_path.clone();
-        path.0.push(focus_handle.tab_index);
+        path.0
+            .push((focus_handle.tab_index, self.insertion_history.len()));
         self.by_id.insert(focus_handle.id, self.nodes.len());
         self.sorted = false;
         self.nodes.push(TabStopNode {
@@ -95,9 +100,11 @@ impl TabStopMap {
     }
 
     pub(super) fn begin_group(&mut self, tab_index: isize) {
+        self.current_path
+            .0
+            .push((tab_index, self.insertion_history.len()));
         self.insertion_history
             .push(TabStopOperation::Group(tab_index));
-        self.current_path.0.push(tab_index);
     }
 
     pub(super) fn end_group(&mut self) {
@@ -420,7 +427,7 @@ mod tests {
     #[test]
     fn test_node_equality_agrees_with_ordering() {
         let tab_stop = super::TabStopNode {
-            path: super::TabStopPath(smallvec::smallvec![0]),
+            path: super::TabStopPath(smallvec::smallvec![(0, 0)]),
             node_insertion_index: 0,
             tab_stop: true,
         };
@@ -492,6 +499,15 @@ mod tests {
             .tab_group(6, |test| test.tab_stop(0, 6).tab_stop(1, 7))
             .tab_stop(7, 8)
             .tab_stop(8, 9)
+            .assert();
+    }
+
+    #[test]
+    fn test_equal_tab_indices_keep_insertion_order() {
+        TabStopMapTest::new()
+            .tab_group(0, |t| t.tab_stop(0, 0).tab_stop(1, 1))
+            .tab_group(0, |t| t.tab_stop(0, 2).tab_stop(1, 3))
+            .tab_stop(0, 4)
             .assert();
     }
 
