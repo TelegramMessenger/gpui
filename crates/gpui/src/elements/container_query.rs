@@ -7,7 +7,9 @@ use refineable::Refineable as _;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Visibility, Window, relative,
+    Visibility, Window,
+    element::{ElementBox, element_box},
+    relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -40,17 +42,22 @@ where
     base_style.size.width = Some(relative(1.).into());
     base_style.size.height = Some(relative(1.).into());
 
+    let mut render = Some(render);
+    let render = move |size, window: &mut Window, cx: &mut App| {
+        let render = render.take()?;
+        Some(render(size, window, cx).into_any_element())
+    };
     ContainerQuery {
-        render: Some(Box::new(|size, window, cx| {
-            render(size, window, cx).into_any_element()
-        })),
+        render: element_box!(render, QueryRender),
         style: base_style,
     }
 }
 
+type QueryRender = dyn FnMut(Size<Pixels>, &mut Window, &mut App) -> Option<AnyElement>;
+
 /// A container query element, created with [`container_query`].
 pub struct ContainerQuery {
-    render: Option<Box<dyn FnOnce(Size<Pixels>, &mut Window, &mut App) -> AnyElement>>,
+    render: ElementBox<QueryRender>,
     style: StyleRefinement,
 }
 
@@ -91,8 +98,7 @@ impl Element for ContainerQuery {
         if self.style.display == Some(Display::None) {
             return None;
         }
-        let render = self.render.take()?;
-        let mut child = render(bounds.size, window, cx);
+        let mut child = (self.render)(bounds.size, window, cx)?;
         child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
         child.prepaint_at(bounds.origin, window, cx);
         Some(child)
@@ -125,9 +131,29 @@ impl Styled for ContainerQuery {
 
 #[cfg(test)]
 mod tests {
-    use super::ContainerQuery;
+    use super::{ContainerQuery, ElementBox};
     use crate::{TestAppContext, canvas, container_query, point, prelude::*, px, size};
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn query_callbacks_use_the_draw_arena(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let make_query = || {
+            let text = String::from("row");
+            container_query(move |_, _, _| text)
+        };
+        let outside = make_query();
+        assert!(matches!(outside.render, ElementBox::Heap(_)));
+
+        let origin = point(px(0.), px(0.));
+        let space = size(px(100.), px(100.));
+        window.draw(origin, space, |_, _| {
+            let query = make_query();
+            assert!(matches!(query.render, ElementBox::Arena(_)));
+            query
+        });
+        window.draw(origin, space, |_, _| outside);
+    }
 
     #[gpui::test]
     fn hidden_and_invisible_queries_paint_nothing(cx: &mut TestAppContext) {
