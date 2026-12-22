@@ -86,6 +86,7 @@ impl KeyContext {
             source = skip_whitespace(&source[value.len()..]);
             context.set(key, value);
         } else {
+            anyhow::ensure!(!key.is_empty(), "unexpected character in {source:?}");
             context.add(key);
         }
 
@@ -549,6 +550,16 @@ mod tests {
             expected
         );
         assert_eq!(KeyContext::parse(" baz foo = bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn test_parse_context_rejects_unexpected_characters() {
+        for source in ["Editor, Pane", "Editor && Pane", "(Editor)", "mode=full;"] {
+            assert!(
+                KeyContext::parse(source).is_err(),
+                "{source:?} should not parse"
+            );
+        }
     }
 
     #[test]
