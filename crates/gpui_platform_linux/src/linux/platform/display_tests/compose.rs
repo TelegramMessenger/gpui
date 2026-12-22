@@ -164,6 +164,10 @@ pub(super) async fn check(cx: &mut AsyncApp) {
             .unwrap()
     );
 
+    // A shortcut on a dead key doesn't put its accent on the next letter.
+    press_keys(handle, &["ctrl+dead_acute", "e"], cx).await;
+    assert_eq!(edits.next().await, Some(Edit::Commit(None, "e".into())));
+
     if cx.update(|cx| cx.compositor_name() == "X11") {
         let id = super::x11_window(handle, cx);
         let status = async_process::Command::new("xdotool")

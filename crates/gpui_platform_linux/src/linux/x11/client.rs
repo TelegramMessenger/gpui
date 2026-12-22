@@ -1403,7 +1403,10 @@ impl X11Client {
                         return Some(());
                     }
 
-                    if let Some(mut compose_state) = state.compose_state.take() {
+                    // Keys with other modifiers insert no text, so they don't compose it either.
+                    if modifiers.is_subset_of(&Modifiers::shift())
+                        && let Some(mut compose_state) = state.compose_state.take()
+                    {
                         let ime_inputs = compose_key_press(
                             &mut compose_state,
                             &mut state.pre_edit_text,

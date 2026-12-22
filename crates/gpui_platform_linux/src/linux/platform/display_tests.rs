@@ -729,6 +729,7 @@ fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut Async
         .unwrap()
 }
 
+// `keys` are keysym names, with an optional `ctrl+` in front.
 async fn press_keys<V: gpui::Render + 'static>(
     handle: WindowHandle<V>,
     keys: &[&str],
@@ -740,7 +741,10 @@ async fn press_keys<V: gpui::Render + 'static>(
         // send keys only once the compositor has focused our window.
         let mut keyboard = Command::new("wtype")
             .arg("-")
-            .args(keys.iter().flat_map(|key| ["-k", *key]))
+            .args(keys.iter().flat_map(|key| match key.strip_prefix("ctrl+") {
+                Some(key) => vec!["-M", "ctrl", "-k", key, "-m", "ctrl"],
+                None => vec!["-k", key],
+            }))
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
