@@ -1537,12 +1537,27 @@ fn compute_run_spans(
     let mut span_start = run_offset;
     let mut span_slot: Option<usize> = None;
     let mut span_font_id = primary;
-    for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
-        let abs = run_offset + grapheme_idx;
-        let ch = grapheme.chars().next().unwrap_or('\0');
-        let next_slot = pick_covering_slot(ch, span_slot, primary, fallback_chain, covers);
+    let mut ascii_checked = 0u128;
+    let mut ascii_primary = 0u128;
+    let mut visit = |abs: usize, ch: char| {
+        let next_slot = if ch.is_ascii() {
+            let bit = 1u128 << (ch as u8);
+            if ascii_checked & bit == 0 {
+                ascii_checked |= bit;
+                if covers(primary, ch) {
+                    ascii_primary |= bit;
+                }
+            }
+            if ascii_primary & bit != 0 {
+                None
+            } else {
+                pick_fallback_slot(ch, span_slot, fallback_chain, covers)
+            }
+        } else {
+            pick_covering_slot(ch, span_slot, primary, fallback_chain, covers)
+        };
         if next_slot == span_slot {
-            continue;
+            return;
         }
         if abs > span_start {
             spans.push(RunSpan {
@@ -1555,6 +1570,24 @@ fn compute_run_spans(
         span_start = abs;
         span_slot = next_slot;
         span_font_id = slot_font_id(next_slot, primary, fallback_chain);
+    };
+    if run_text.is_ascii() {
+        let bytes = run_text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            visit(run_offset + i, b as char);
+            if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
+            let ch = grapheme.chars().next().unwrap_or('\0');
+            visit(run_offset + grapheme_idx, ch);
+        }
     }
     if span_start < run_end {
         spans.push(RunSpan {
@@ -1578,6 +1611,23 @@ fn slot_font_id(
     }
 }
 
+fn pick_fallback_slot(
+    ch: char,
+    current: Option<usize>,
+    fallback_chain: &[(FontId, SharedString)],
+    covers: &impl Fn(FontId, char) -> bool,
+) -> Option<usize> {
+    if let Some(ix) = current
+        && covers(fallback_chain[ix].0, ch)
+    {
+        return Some(ix);
+    }
+
+    fallback_chain
+        .iter()
+        .position(|(fb_id, _)| covers(*fb_id, ch))
+}
+
 fn pick_covering_slot(
     ch: char,
     current: Option<usize>,
@@ -1588,14 +1638,7 @@ fn pick_covering_slot(
     if covers(primary, ch) {
         return None;
     }
-    let current_id = slot_font_id(current, primary, fallback_chain);
-    if covers(current_id, ch) {
-        return current;
-    }
-
-    fallback_chain
-        .iter()
-        .position(|(fb_id, _)| covers(*fb_id, ch))
+    pick_fallback_slot(ch, current, fallback_chain, covers)
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -2346,6 +2389,29 @@ mod tests {
         let text = "hello";
         let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+    }
+
+    #[test]
+    fn run_spans_ascii_caches_primary_coverage_and_handles_crlf() {
+        use std::cell::Cell;
+        let primary = fid(0);
+        let fb = chain(&[1]);
+        let calls = Cell::new(0usize);
+        let text = "aaa\r\nbbb!!!";
+        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &|font, ch| {
+            if font == primary {
+                calls.set(calls.get() + 1);
+                ch != '!'
+            } else {
+                true
+            }
+        });
+        // Distinct ASCII heads: 'a', '\r', 'b', '!' -> cached in u128; '!' misses primary and calls fallback lookup once per '!'.
+        assert_eq!(calls.get(), 4);
+        assert_eq!(
+            spans.as_slice(),
+            &[span(0, 8, None, primary), span(8, 11, Some(0), fid(1))]
+        );
     }
 
     #[test]
