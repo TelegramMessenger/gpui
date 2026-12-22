@@ -517,14 +517,14 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -1866,6 +1866,35 @@ mod tests {
             }
             assert_eq!(timings.lock().timings.len(), 1);
         }
+    }
+
+    #[test]
+    fn longest_polls_are_ranked_by_poll_duration() {
+        let id = std::thread::current().id();
+        let mut timings = ThreadTimings::new(None, id);
+        let start = Instant::now();
+        let mut poll = |age: Duration, duration: Duration| {
+            timings.update_running_task(
+                SpawnTime(start),
+                std::panic::Location::caller(),
+                start + age,
+            );
+            timings.save_task_timing(YieldTime(start + age + duration));
+        };
+        // Short polls of tasks that were spawned long ago.
+        for _ in 0..5 {
+            poll(Duration::from_secs(60), Duration::from_millis(1));
+        }
+        // A task that blocks the thread as soon as it is spawned.
+        poll(Duration::ZERO, Duration::from_secs(2));
+
+        let longest = timings
+            .stats
+            .longest_poll_times
+            .iter()
+            .map(|timing| timing.poll_duration())
+            .max();
+        assert_eq!(longest, Some(Duration::from_secs(2)));
     }
 
     #[test]
