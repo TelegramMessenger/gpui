@@ -4368,7 +4368,7 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
                     );
                 }
             }
@@ -4380,7 +4380,8 @@ impl Window {
                 } else {
                     tooltip_bounds.origin.y = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+                        tooltip_bounds.origin.y
+                            - (tooltip_bounds.bottom() - window_bounds.bottom()),
                     );
                 }
             }
@@ -13372,6 +13373,39 @@ mod tests {
         assert_eq!(
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .w(px(500.))
+                                .h(px(400.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip"),
+            Some(Bounds::new(
+                point(px(300.), px(200.)),
+                size(px(500.), px(400.))
+            ))
         );
     }
 }
