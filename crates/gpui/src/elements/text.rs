@@ -748,13 +748,31 @@ impl TextMeasure {
             (SharedString::default(), Cow::Borrowed(&[][..]))
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
-            let (text, runs) = line_wrapper.truncate_at_hard_break(
-                text,
-                hard_line_end,
-                truncate_width,
-                &truncation_affix,
-                runs,
-            );
+            // As with wrapped text, blank lines past the clamp are dropped without an
+            // affix, unless the last visible row overflows.
+            let fitting = text[hard_line_end..]
+                .trim()
+                .is_empty()
+                .then(|| line_wrapper.truncate_at_hard_break(text, hard_line_end, None, "", runs))
+                .filter(|(visible, runs)| {
+                    truncate_width.is_none_or(|truncate_width| {
+                        window
+                            .text_system()
+                            .shape_text(visible.clone(), font_size, runs, None, None)
+                            .log_err()
+                            .and_then(|lines| lines.last().map(|line| line.width()))
+                            .is_some_and(|width| width <= truncate_width)
+                    })
+                });
+            let (text, runs) = fitting.unwrap_or_else(|| {
+                line_wrapper.truncate_at_hard_break(
+                    text,
+                    hard_line_end,
+                    truncate_width,
+                    &truncation_affix,
+                    runs,
+                )
+            });
             (text, Cow::Owned(runs))
         } else if truncate_width.is_some()
             && let Some(max_lines) = text_style.line_clamp
@@ -1607,6 +1625,9 @@ mod tests {
             ("a\n\nc", 2, 160., "a\n…"),
             ("long first row\nbbbb\nc", 2, 25., "long first row\nb…"),
             ("a\nbbbb\nc", 2, 13., "a\n…"),
+            ("a\n", 1, 160., "a"),
+            ("a\nb\r\n \n", 2, 160., "a\nb"),
+            ("a\nbbbb\n", 2, 25., "a\nb…"),
         ] {
             let text = StyledText::new(text);
             let layout = text.layout().clone();
