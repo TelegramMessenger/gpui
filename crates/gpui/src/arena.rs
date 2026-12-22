@@ -78,6 +78,9 @@ impl Chunk {
     }
 }
 
+// Keep burst capacity across alternating windows and brief dips in frame size.
+const CLEARS_BEFORE_SHRINK: u8 = 64;
+
 pub(crate) struct Arena {
     chunks: Vec<Chunk>,
     elements: Vec<ArenaElement>,
@@ -85,6 +88,7 @@ pub(crate) struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    underused_clears: u8,
 }
 
 impl Drop for Arena {
@@ -103,6 +107,7 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            underused_clears: 0,
         }
     }
 
@@ -143,7 +148,19 @@ impl Arena {
     /// deferred: the outer draw's own clear will drop both draws' allocations.
     pub(crate) fn clear(&mut self) {
         if self.scope_depth == 0 {
+            let used = self.current_chunk_index + 1;
             self.force_clear();
+            // Only release unused chunks after the last live value has been
+            // dropped. Halving leaves at least twice the recent working set.
+            if used <= self.chunks.len() / 4 {
+                self.underused_clears += 1;
+                if self.underused_clears == CLEARS_BEFORE_SHRINK {
+                    self.chunks.truncate(self.chunks.len() / 2);
+                    self.underused_clears = 0;
+                }
+            } else {
+                self.underused_clears = 0;
+            }
         } else {
             log::debug!(
                 "deferring arena clear; {} enclosing scope(s) still active",
@@ -266,6 +283,60 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn arena_releases_surplus_chunks_after_sustained_light_use() {
+        let mut arena = Arena::new(64);
+        let burst = |arena: &mut Arena| {
+            for _ in 0..16 {
+                arena.alloc(|| [0u8; 64]);
+            }
+            arena.clear();
+        };
+        burst(&mut arena);
+        let peak = arena.capacity();
+        for _ in 0..4 {
+            for _ in 1..CLEARS_BEFORE_SHRINK {
+                arena.alloc(|| 1u8);
+                arena.clear();
+            }
+            assert_eq!(arena.capacity(), peak);
+            burst(&mut arena);
+        }
+
+        arena.begin_scope();
+        let live = arena.alloc(|| 42u8);
+        for _ in 0..CLEARS_BEFORE_SHRINK {
+            arena.clear();
+        }
+        assert_eq!(*live, 42);
+        assert_eq!(arena.capacity(), peak);
+        arena.end_scope();
+        for _ in 0..3 * usize::from(CLEARS_BEFORE_SHRINK) {
+            arena.clear();
+        }
+        assert!(arena.capacity() <= 2 * 64);
+        burst(&mut arena);
+        assert_eq!(arena.capacity(), peak);
+    }
+
+    #[gpui::test]
+    fn element_arena_after_large_view(cx: &mut crate::App) {
+        use crate::{IntoElement, div, window::ElementArenaScope};
+        let draw = |cx: &mut crate::App, count| {
+            let scope = ElementArenaScope::enter(&cx.element_arena);
+            for _ in 0..count {
+                std::hint::black_box(div().into_any_element());
+            }
+            scope.exit(&cx.element_arena).clear(cx);
+        };
+        draw(cx, 16_384);
+        let peak = cx.element_arena.borrow().capacity();
+        for _ in 0..512 {
+            draw(cx, 32);
+        }
+        assert!(cx.element_arena.borrow().capacity() < peak);
+    }
 
     #[test]
     fn test_arena() {
