@@ -1,4 +1,4 @@
-use crate::canvas_fallback::classify_canvas_fallback;
+use crate::canvas_fallback::classify_canvas_fallback_grapheme;
 use gpui::{FontId, FontRun, LineLayout, Pixels, Point, ShapedGlyph, ShapedGlyphs, ShapedRun};
 use smallvec::SmallVec;
 use std::ops::Range;
@@ -47,7 +47,10 @@ pub(crate) fn collect_candidates(
         if end > run_end {
             continue;
         }
-        let Some(fallback) = classify_canvas_fallback(grapheme) else {
+        if grapheme.is_ascii() {
+            continue;
+        }
+        let Some(fallback) = classify_canvas_fallback_grapheme(grapheme) else {
             continue;
         };
         candidates.push(Candidate {
