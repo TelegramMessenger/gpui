@@ -898,6 +898,29 @@ impl<'a> PlacedLine<'a> {
         self.origin.y + self.line_height * ix
     }
 
+    #[inline]
+    fn placed_row(self, ix: usize) -> Option<PlacedRow<'a>> {
+        if ix > self.boundaries.len() {
+            return None;
+        }
+        let row = VisualRow {
+            layout: self.layout,
+            start: ix.checked_sub(1).map(|previous| self.boundaries[previous]),
+            end: self.boundaries.get(ix).copied(),
+        };
+        let start_x = row.start_x();
+        let x = match self.align {
+            TextAlign::Left => self.origin.x,
+            TextAlign::Center => self.origin.x + (self.available_width - row.width()) / 2.,
+            TextAlign::Right => self.origin.x + (self.available_width - row.width()),
+        };
+        Some(PlacedRow {
+            row,
+            origin: point(x, self.row_y(ix)),
+            start_x,
+        })
+    }
+
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
         VisualRow::rows(self.layout, self.boundaries)
             .enumerate()
@@ -948,7 +971,7 @@ impl<'a> PlacedLine<'a> {
             } else if position.y >= self.row_y(ix + 1) {
                 ix += 1;
             }
-            self.rows().nth(ix).ok_or(self.layout.len)?
+            self.placed_row(ix).ok_or(self.layout.len)?
         };
         if position.x < placed.origin.x {
             return Err(placed
@@ -986,7 +1009,7 @@ impl<'a> PlacedLine<'a> {
                 WrapAffinity::Downstream => boundary <= at,
             })
         });
-        let placed = self.rows().nth(ix)?;
+        let placed = self.placed_row(ix)?;
         let x = match at {
             Some(at) if Some(at) != placed.row.end => placed.glyph_x(self.layout.glyph(at)),
             Some(_) | None => placed.end_x(),
