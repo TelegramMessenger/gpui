@@ -411,7 +411,7 @@ pub(crate) struct WaylandClientState {
     scroll_event_received: bool,
     finger_scroll_stopped: bool,
     enter_token: Option<()>,
-    button_pressed: Option<MouseButton>,
+    held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
@@ -556,6 +556,34 @@ fn file_uri_list(paths: &FileDragPaths) -> String {
             list.push_str("\r\n");
             list
         })
+}
+
+/// The mouse buttons held down, in the order they were pressed.
+#[derive(Default)]
+struct HeldButtons(SmallVec<[MouseButton; 2]>);
+
+impl HeldButtons {
+    fn press(&mut self, button: MouseButton) {
+        self.0.push(button);
+    }
+
+    fn release(&mut self, button: MouseButton) {
+        self.0.retain(|held| *held != button);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The button that pointer events report. The left button wins, as on X11 and Windows,
+    /// so that clicking another button does not interrupt a drag.
+    fn pressed_button(&self) -> Option<MouseButton> {
+        self.0
+            .iter()
+            .find(|held| **held == MouseButton::Left)
+            .or(self.0.last())
+            .copied()
+    }
 }
 
 struct ClickState {
@@ -1198,7 +1226,7 @@ impl WaylandConnection {
             discrete_scroll_delta: None,
             vertical_modifier: -1.0,
             horizontal_modifier: -1.0,
-            button_pressed: None,
+            held_buttons: HeldButtons::default(),
             mouse_focused_window: None,
             keyboard_focused_window: None,
             loop_handle: handle.clone(),
@@ -2568,7 +2596,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let position = point(px(surface_x as f32), px(surface_y as f32));
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
-                state.button_pressed = None;
+                state.held_buttons.clear();
 
                 if let Some(window) = get_window(&mut state, &surface.id()) {
                     state.mouse_focused_window = Some(window.clone());
@@ -2604,12 +2632,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
                     let input = PlatformInput::MouseExited(MouseExitEvent {
                         position: state.mouse_location.unwrap(),
-                        pressed_button: state.button_pressed,
+                        pressed_button: state.held_buttons.pressed_button(),
                         modifiers: state.modifiers,
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
-                    state.button_pressed = None;
+                    state.held_buttons.clear();
                     state.cursor_hidden_window = None;
 
                     drop(state);
@@ -2663,7 +2691,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     }
                     let input = PlatformInput::MouseMove(MouseMoveEvent {
                         position: state.mouse_location.unwrap(),
-                        pressed_button: state.button_pressed,
+                        pressed_button: state.held_buttons.pressed_button(),
                         modifiers: state.modifiers,
                     });
                     drop(state);
@@ -2734,7 +2762,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.click.last_mouse_button = Some(button);
                         state.click.last_location = state.mouse_location.unwrap();
 
-                        state.button_pressed = Some(button);
+                        state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -2749,7 +2777,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         }
                     }
                     wl_pointer::ButtonState::Released => {
-                        state.button_pressed = None;
+                        state.held_buttons.release(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseUp(MouseUpEvent {
@@ -3575,6 +3603,31 @@ mod tests {
         if let Some((window, PlatformInput::FileDrop(FileDropEvent::Entered { .. }))) = input {
             entered_windows.push(window);
         }
+    }
+
+    #[test]
+    fn another_button_does_not_interrupt_a_left_drag() {
+        let mut held = HeldButtons::default();
+        held.press(MouseButton::Left);
+        held.press(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
+        held.release(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
+        held.release(MouseButton::Left);
+        assert_eq!(held.pressed_button(), None);
+    }
+
+    #[test]
+    fn releasing_one_button_keeps_the_others_held() {
+        let mut held = HeldButtons::default();
+        held.press(MouseButton::Right);
+        held.press(MouseButton::Middle);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Middle));
+        held.release(MouseButton::Middle);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Right));
+        held.press(MouseButton::Left);
+        held.release(MouseButton::Right);
+        assert_eq!(held.pressed_button(), Some(MouseButton::Left));
     }
 
     #[test]
