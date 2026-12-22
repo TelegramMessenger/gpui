@@ -1377,7 +1377,8 @@ pub struct RenderGlyphParams {
 }
 
 impl RenderGlyphParams {
-    fn key(&self) -> impl Eq + Hash {
+    #[inline]
+    fn key(&self) -> (usize, u64, u64) {
         let Self {
             font_id,
             glyph_id,
@@ -1387,17 +1388,16 @@ impl RenderGlyphParams {
             is_emoji,
             subpixel_rendering,
             dilation,
-        } = self;
-        (
-            font_id,
-            glyph_id,
-            font_size,
-            subpixel_variant,
-            canonical_float_bits(*scale_factor),
-            is_emoji,
-            subpixel_rendering,
-            dilation,
-        )
+        } = *self;
+        let flags = u64::from(subpixel_variant.x)
+            | (u64::from(subpixel_variant.y) << 8)
+            | (u64::from(dilation) << 16)
+            | (u64::from(is_emoji) << 24)
+            | (u64::from(subpixel_rendering) << 25)
+            | (u64::from(glyph_id.0) << 32);
+        let sizes = (u64::from(canonical_float_bits(font_size.0)) << 32)
+            | u64::from(canonical_float_bits(scale_factor));
+        (font_id.0, flags, sizes)
     }
 }
 
