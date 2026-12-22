@@ -680,6 +680,14 @@ impl From<Rgba> for Hsla {
         let g = color.g;
         let b = color.b;
 
+        // Hsla compares signed zeros separately. Only shortcut positive zero.
+        if r.to_bits() | g.to_bits() | b.to_bits() == 0 {
+            return Hsla {
+                a: color.a,
+                ..Default::default()
+            };
+        }
+
         let max = r.max(g.max(b));
         let min = r.min(g.min(b));
         let delta = max - min;
@@ -1032,6 +1040,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_black_to_hsla_preserves_alpha_and_signed_zero() {
+        for channel in [0.0, -0.0] {
+            let color = Rgba {
+                r: channel,
+                g: channel,
+                b: channel,
+                a: 0.25,
+            };
+            assert_eq!(Hsla::from(color), hsla(0.0, 0.0, channel, color.a));
+        }
+    }
 
     #[test]
     fn test_deserialize_three_value_hex_to_rgba() {
