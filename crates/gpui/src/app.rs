@@ -2553,6 +2553,13 @@ impl App {
                 }
 
                 if self.pending_effects.is_empty() {
+                    // An event can own the last handle to an entity, which must be released
+                    // in this cycle rather than in the next, unrelated one.
+                    if !self.event_arena.is_empty() {
+                        self.event_arena.clear();
+                        continue;
+                    }
+
                     for window in self.windows.values_mut().flatten() {
                         window.reap_dropped_images();
                         if window.invalidator.is_dirty()
@@ -3923,8 +3930,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, DisplayId, Empty, FallbackFontClass, IntoElement, MissingGlyph,
-        QuitMode, Render, SystemNotificationResponse, TestAppContext, Window, WindowOptions,
+        AppContext, Context, DisplayId, Empty, Entity, EventEmitter, FallbackFontClass,
+        IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse, TestAppContext,
+        Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4097,6 +4105,27 @@ mod test {
         cx.run_until_parked();
         assert_eq!(quit_requests(cx), 1);
         assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn entity_dropped_with_an_emitted_event_is_released(cx: &mut TestAppContext) {
+        struct Emitter;
+        struct Moved(#[expect(dead_code)] Entity<()>);
+        impl EventEmitter<Moved> for Emitter {}
+
+        let released = Rc::new(Cell::new(false));
+        cx.update(|cx| {
+            let payload = cx.new(|_| ());
+            cx.observe_release(&payload, {
+                let released = released.clone();
+                move |_, _| released.set(true)
+            })
+            .detach();
+            cx.new(|_| Emitter)
+                .update(cx, |_, cx| cx.emit(Moved(payload)));
+        });
+
+        assert!(released.get());
     }
 
     #[gpui::test]
