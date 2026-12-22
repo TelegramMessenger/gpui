@@ -2723,10 +2723,11 @@ impl Interactivity {
                         for (_, listener) in listeners {
                             listener(value, window, cx);
                         }
-                        window.refresh();
                         cx.stop_propagation();
                     })
                     .expect("checked for an active drag of this type above");
+                    // Even a rejected drop consumes the drag and must clear its preview.
+                    window.refresh();
                 }
             });
         }
@@ -4348,6 +4349,59 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn drag_preview_disappears_after_accepted_and_rejected_drops(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(20.))
+                    .bg(crate::rgb(0xff0000))
+                    .debug_selector(|| "preview".into())
+            }
+        }
+
+        struct Slot {
+            accepts: bool,
+            dropped: Rc<Cell<Option<u32>>>,
+        }
+
+        impl Render for Slot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let accepts = self.accepts;
+                let dropped = self.dropped.clone();
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| Preview))
+                    .can_drop(move |_, _, _| accepts)
+                    .on_drop(move |value: &u32, _, _| dropped.set(Some(*value)))
+            }
+        }
+
+        for accepts in [true, false] {
+            let dropped = Rc::new(Cell::new(None));
+            let (_, cx) = cx.add_window_view(|_, _| Slot {
+                accepts,
+                dropped: dropped.clone(),
+            });
+            let target = point(px(30.), px(30.));
+            cx.simulate_mouse_down(
+                point(px(10.), px(10.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::none());
+            assert!(cx.debug_bounds("preview").is_some());
+
+            cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(dropped.get(), accepts.then_some(7));
+            assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
+        }
     }
 
     #[gpui::test]
