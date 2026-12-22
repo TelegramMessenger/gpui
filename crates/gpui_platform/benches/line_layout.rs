@@ -292,6 +292,39 @@ fn paint(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
+#[gpui::bench(inputs = ["label", "paragraph", "wrapped", "rtl", "mixed"], input_name = "selection", group = "LineLayout")]
+fn selection(case: &&str, cx: &mut BenchAppContext) {
+    let (text, width) = match *case {
+        "label" => ("abcd".repeat(4), None),
+        "paragraph" => ("abcdefgh".repeat(512), None),
+        "wrapped" => ("abcdefgh".repeat(512), Some(px(480.))),
+        "rtl" => ("אבגדהוזח".repeat(512), None),
+        "mixed" => ("abc אבג 456 xyz مرحبا 123 end".repeat(128), None),
+        _ => unreachable!(),
+    };
+    let range = text.len() / 4..3 * text.len() / 4;
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let system = cx.read(|app| app.text_system().clone());
+    let line = WindowTextSystem::new(system)
+        .shape_text(text.into(), px(14.), &runs, width, None)
+        .unwrap()
+        .remove(0);
+    let bounds = line.selection_bounds_for_range(range.clone(), px(18.));
+    assert!(bounds.iter().any(|rect| rect.size.width > px(0.)));
+    if width.is_some() {
+        assert!(bounds.len() > 1);
+    } else if *case != "mixed" {
+        assert_eq!(bounds.len(), 1);
+    }
+    cx.bench_iter(|_| {
+        black_box(line.selection_bounds_for_range(black_box(range.clone()), px(18.)));
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Query {
     Position,
@@ -434,6 +467,7 @@ gpui::bench_group!(
     reflow,
     mixed_scripts,
     paint,
+    selection,
     query,
     glyph_bounds
 );

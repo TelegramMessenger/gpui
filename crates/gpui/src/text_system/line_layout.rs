@@ -2,7 +2,7 @@ use crate::{
     Bounds, FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign,
     point, px, size,
 };
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
@@ -1294,31 +1294,41 @@ impl<'a> PlacedRow<'a> {
         self.row.end_index()
     }
 
-    fn paint_clusters(self) -> Vec<PaintCluster> {
-        let mut clusters = Vec::new();
-        for (_, glyphs) in self.row.runs() {
-            for glyph in glyphs {
-                if clusters
-                    .iter()
-                    .any(|cluster: &PaintCluster| cluster.index == glyph.index)
-                {
-                    continue;
+    fn paint_clusters(self) -> impl Iterator<Item = PaintCluster> + 'a {
+        let glyphs = move || self.row.runs().flat_map(|(_, glyphs)| glyphs);
+        let mut previous = None;
+        let mut order = GlyphIndexOrder::Constant;
+        let mut seen = FxHashSet::default();
+        let mut starts = glyphs()
+            .enumerate()
+            .filter_map(move |(offset, glyph)| {
+                let index = glyph.index;
+                if previous == Some(index) {
+                    return None;
                 }
-                clusters.push(PaintCluster {
-                    index: glyph.index,
-                    left: self.glyph_x(glyph),
-                    right: self.glyph_x(glyph),
-                });
-            }
-        }
-        for ix in 0..clusters.len() {
-            let right = clusters
-                .get(ix + 1)
-                .map(|next| next.left)
+                if let Some(last) = previous.replace(index)
+                    && order != GlyphIndexOrder::Unordered
+                {
+                    order = order.combine(GlyphIndexOrder::between(last, index));
+                    if order == GlyphIndexOrder::Unordered {
+                        seen.reserve(self.row.runs().map(|(_, run)| run.len()).sum());
+                        seen.extend(glyphs().take(offset).map(|glyph| glyph.index));
+                    }
+                }
+                if order == GlyphIndexOrder::Unordered && !seen.insert(index) {
+                    return None;
+                }
+                Some((index, self.glyph_x(glyph)))
+            })
+            .peekable();
+        std::iter::from_fn(move || {
+            let (index, left) = starts.next()?;
+            let right = starts
+                .peek()
+                .map(|&(_, x)| x)
                 .unwrap_or_else(|| self.end_x());
-            clusters[ix].right = right;
-        }
-        clusters
+            Some(PaintCluster { index, left, right })
+        })
     }
 }
 
@@ -1782,7 +1792,6 @@ impl<'a> PlacedLine<'a> {
         let placed = self.placed_row(ix)?;
         let cluster = placed
             .paint_clusters()
-            .into_iter()
             .find(|cluster| cluster.index == last_index)?;
         let x = match self.layout.run_direction_for_index(last_index) {
             Some(WritingDirection::RightToLeft) => cluster.left.min(cluster.right),
@@ -1807,9 +1816,8 @@ impl<'a> PlacedLine<'a> {
         let range_end = range.end.min(self.layout.len);
         let mut fragments = Vec::new();
         for placed in self.rows() {
-            let clusters = placed.paint_clusters();
             let mut span: Option<(Pixels, Pixels, usize)> = None;
-            for cluster in clusters {
+            for cluster in placed.paint_clusters() {
                 let selected = cluster.index >= range.start && cluster.index < range_end;
                 if selected {
                     span = Some(match span {
@@ -3575,6 +3583,57 @@ mod tests {
         assert!(start.origin.x <= fragments[0].right());
         assert!(end.origin.x >= fragments[1].left());
         assert!(end.origin.x <= fragments[1].right());
+    }
+
+    #[test]
+    fn wrapped_selection_keeps_first_cluster_positions_across_runs() {
+        let mut layout = make_layout(vec![glyph_at(0., 2), glyph_at(10., 1)]);
+        layout.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs: ShapedGlyphs::from_vec(vec![
+                glyph_at(20., 1),
+                glyph_at(30., 0),
+                glyph_at(40., 3),
+                glyph_at(50., 5),
+            ]),
+        });
+        layout.runs.push(ShapedRun {
+            font_id: FontId(2),
+            glyphs: ShapedGlyphs::from_vec(vec![
+                glyph_at(60., 5),
+                glyph_at(70., 4),
+                glyph_at(80., 3),
+                glyph_at(90., 6),
+                glyph_at(100., 5),
+            ]),
+        });
+        layout.len = 7;
+        layout.width = px(110.);
+        let boundaries = [WrapBoundary {
+            run_ix: 1,
+            glyph_ix: 2,
+        }];
+        let line = PlacedLine::new(&layout, &boundaries, px(16.), TextAlign::Left, px(70.));
+        for (index, left, top, width) in [
+            (2, 0., 0., 10.),
+            (1, 10., 0., 20.),
+            (0, 30., 0., 10.),
+            (3, 0., 16., 10.),
+            (5, 10., 16., 20.),
+            (4, 30., 16., 20.),
+            (6, 50., 16., 20.),
+        ] {
+            let expected = Bounds::new(point(px(left), px(top)), size(px(width), px(16.)));
+            assert_eq!(
+                line.selection_bounds(index..index + 1),
+                [expected],
+                "index {index}"
+            );
+        }
+        assert_eq!(
+            line.position_for_index(7, WrapAffinity::Upstream),
+            Some(point(px(70.), px(16.)))
+        );
     }
 
     #[test]
