@@ -967,7 +967,7 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .background_executor()
             .spawn_blocking(move || {
-                let Some(path) = std::path::absolute(path).log_err() else {
+                let Some(path) = shell_path(&path).log_err() else {
                     return;
                 };
                 let path = HSTRING::from(path.as_os_str());
@@ -2528,6 +2528,36 @@ mod tests {
             })
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
+        Ok(())
+    }
+
+    #[test]
+    fn recent_documents_accept_canonicalized_paths() -> anyhow::Result<()> {
+        use gpui::Platform as _;
+        use std::{
+            path::PathBuf,
+            time::{Duration, Instant},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let name = format!("gpui-recent-{}.txt", std::process::id());
+        let document = std::env::temp_dir().join(&name);
+        std::fs::write(&document, "")?;
+        platform.add_recent_document(&document.canonicalize()?);
+
+        // The shell writes the shortcut on its own time and doesn't report when it's done.
+        let recent = PathBuf::from(std::env::var("APPDATA")?).join(r"Microsoft\Windows\Recent");
+        let shortcuts =
+            [format!("{name}.lnk"), name.replace("txt", "lnk")].map(|name| recent.join(name));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !shortcuts.iter().any(|path| path.exists()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let added = shortcuts
+            .iter()
+            .any(|path| std::fs::remove_file(path).is_ok());
+        std::fs::remove_file(document)?;
+        assert!(added, "the document is not in the recent items");
         Ok(())
     }
 
