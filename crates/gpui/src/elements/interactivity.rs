@@ -2034,13 +2034,18 @@ impl Interactivity {
         window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
             |mut element_state, window| {
-                if let Some(element_state) = element_state.as_ref()
-                    && cx.has_active_drag()
-                {
+                if let Some(element_state) = element_state.as_ref() {
+                    let has_active_drag = cx.has_active_drag();
+                    // The listeners that end a press aren't painted while the element is hidden or
+                    // disabled, so they can miss the release.
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
-                        *pending_mouse_down.borrow_mut() = None;
+                        pending_mouse_down.borrow_mut().take_if(|mouse_down| {
+                            has_active_drag || !window.pressed_buttons.contains(&mouse_down.button)
+                        });
                     }
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref() {
+                    if let Some(clicked_state) = element_state.clicked_state.as_ref()
+                        && (has_active_drag || window.pressed_buttons.is_empty())
+                    {
                         *clicked_state.borrow_mut() = ElementClickedState::default();
                     }
                 }
@@ -4273,6 +4278,98 @@ mod tests {
         }
         cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
         assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_release_missed_by_the_element_ends_the_press(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy, Debug)]
+        enum While {
+            Hidden,
+            Disabled,
+        }
+
+        #[derive(Clone)]
+        struct Row {
+            release: While,
+            enabled: Rc<Cell<bool>>,
+            painted_active: Rc<Cell<bool>>,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_active = self.painted_active.clone();
+                let clicks = self.clicks.clone();
+                div().group("row").size(px(50.)).child(
+                    div()
+                        .id("button")
+                        .size_full()
+                        .map(|button| match self.release {
+                            While::Hidden => button
+                                .invisible()
+                                .group_hover("row", |style| style.visible()),
+                            While::Disabled => button.when(self.enabled.get(), |button| {
+                                button.on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+                            }),
+                        })
+                        .when(self.enabled.get(), |button| {
+                            button
+                                .active(|style| style.text_color(crate::red()))
+                                .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                        })
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                painted_active.set(window.text_style().color == crate::red())
+                            },
+                        )),
+                )
+            }
+        }
+
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+        for release in [While::Hidden, While::Disabled] {
+            let row = Row {
+                release,
+                enabled: Rc::new(Cell::new(true)),
+                painted_active: Rc::default(),
+                clicks: Rc::default(),
+            };
+            let (view, cx) = cx.add_window_view({
+                let row = row.clone();
+                |_, _| row
+            });
+            let set_enabled = |enabled, cx: &mut VisualTestContext| {
+                row.enabled.set(enabled);
+                view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            };
+            let left = MouseButton::Left;
+
+            cx.simulate_mouse_move(inside, None, Modifiers::none());
+            cx.simulate_mouse_down(inside, left, Modifiers::none());
+            assert!(row.painted_active.get(), "{release:?}");
+            match release {
+                While::Hidden => {
+                    cx.simulate_mouse_move(outside, Some(left), Modifiers::none());
+                }
+                While::Disabled => set_enabled(false, cx),
+            }
+            cx.simulate_mouse_up(outside, left, Modifiers::none());
+            set_enabled(true, cx);
+
+            // The button is neither pressed nor dragged by a pointer without a press, and a press
+            // that began elsewhere doesn't click it.
+            cx.simulate_mouse_move(inside, None, Modifiers::none());
+            assert!(!row.painted_active.get(), "{release:?}");
+            cx.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::none());
+            assert!(!cx.update(|_, cx| cx.has_active_drag()), "{release:?}");
+            cx.simulate_mouse_down(outside, left, Modifiers::none());
+            cx.simulate_mouse_move(inside, Some(left), Modifiers::none());
+            cx.simulate_mouse_up(inside, left, Modifiers::none());
+            assert_eq!(row.clicks.get(), 0, "{release:?}");
+        }
     }
 
     // macOS reports a release as the right button when Control is down, whatever was pressed.
