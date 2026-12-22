@@ -9,7 +9,7 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::{LeafMeasurement, TaffyLayoutEngine};
 use crate::{
-    Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
+    AbsoluteLength, Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
     BoxShadow, Capslock, ContentMask, Context, CornerCurve, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent,
@@ -3764,6 +3764,14 @@ impl Window {
     #[inline]
     fn snap_border_widths(&self, edges: Edges<Pixels>) -> Edges<ScaledPixels> {
         edges.map(|e| self.snap_stroke(*e))
+    }
+
+    /// The border widths of an element in logical pixels, after rounding them to the device
+    /// pixels they are laid out and painted with.
+    pub(crate) fn snapped_border_widths(&self, widths: &Edges<AbsoluteLength>) -> Edges<Pixels> {
+        let scale_factor = self.scale_factor();
+        self.snap_border_widths(widths.to_pixels(self.rem_size()))
+            .map(|width| px(width.0 / scale_factor))
     }
 
     /// Floors the near edge and ceils the far edge, producing a strict superset of the raw region.

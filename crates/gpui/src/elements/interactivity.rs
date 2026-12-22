@@ -2191,7 +2191,9 @@ impl Interactivity {
 
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
+                        style.overflow_mask_within_border(bounds, || {
+                            window.snapped_border_widths(&style.border_widths)
+                        }),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
                                 Some(window.insert_hitbox(bounds, self.hitbox_behavior))
@@ -2395,7 +2397,9 @@ impl Interactivity {
                     style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                         window.with_text_style(style.text_style().cloned(), |window| {
                             window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
+                                style.overflow_mask_within_border(bounds, || {
+                                    window.snapped_border_widths(&style.border_widths)
+                                }),
                                 |window| {
                                     let focus_handle = self
                                         .tracked_focus_handle
@@ -4053,8 +4057,9 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, Axis, Context, Div, ExternalPaths, GestureTuning,
-        InputEvent, IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScrollDelta, TestAppContext,
-        TouchEvent, TouchId, TouchPhase, UniformListScrollHandle, VisualTestContext, canvas, div,
+        InputEvent, IntoElement, Keystroke, Modifiers, MouseMoveEvent, ScaledPixels, ScrollDelta,
+        TestAppContext, TouchEvent, TouchId, TouchPhase, UniformListScrollHandle,
+        VisualTestContext, canvas, div,
         elements::interactivity::tooltip::DEFAULT_TOOLTIP_SHOW_DELAY, px, uniform_list,
         util::FluentBuilder as _,
     };
@@ -4244,6 +4249,46 @@ mod tests {
             }
             window.simulate_click(point(px(50.), px(50.)), Modifiers::default());
             assert_eq!(clicks.get(), 1);
+        }
+    }
+
+    #[gpui::test]
+    fn overflow_is_clipped_inside_borders_rounded_to_device_pixels(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (scale_factor, border, painted_border) in
+            [(1.75, 1., 2.), (1.25, 3., 4.), (1.5, 1., 1.), (1., 0.4, 1.)]
+        {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            cx.draw(Point::default(), size(px(200.), px(200.)), |_, _| {
+                div()
+                    .size(px(100.))
+                    .border(px(border))
+                    .border_color(crate::red())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-10.))
+                            .left(px(-10.))
+                            .size(px(200.))
+                            .bg(crate::blue()),
+                    )
+            });
+            let child_mask = cx.update(|window, _| {
+                let blue = crate::Background::from(crate::blue());
+                let mut quads = window.rendered_frame.scene.quads.iter();
+                let child = quads.find(|quad| quad.background == blue).unwrap();
+                child.content_mask.bounds
+            });
+            let far = 100. * scale_factor - painted_border;
+            assert_eq!(
+                child_mask,
+                Bounds::from_corners(
+                    point(ScaledPixels(painted_border), ScaledPixels(painted_border)),
+                    point(ScaledPixels(far), ScaledPixels(far)),
+                ),
+                "border of {border} at scale factor {scale_factor}"
+            );
         }
     }
 
