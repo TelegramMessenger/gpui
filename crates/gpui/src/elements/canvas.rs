@@ -83,7 +83,9 @@ impl<T: 'static> Element for Canvas<T> {
         }
 
         Some(window.with_element_opacity(style.opacity, |window| {
-            self.callbacks.prepaint(bounds, window, cx)
+            window.with_content_mask(style.overflow_mask(bounds, window.rem_size()), |window| {
+                self.callbacks.prepaint(bounds, window, cx)
+            })
         }))
     }
 
@@ -103,7 +105,10 @@ impl<T: 'static> Element for Canvas<T> {
         match style.visibility {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
-                    self.callbacks.paint(bounds, prepaint, window, cx)
+                    window.with_content_mask(
+                        style.overflow_mask(bounds, window.rem_size()),
+                        |window| self.callbacks.paint(bounds, prepaint, window, cx),
+                    )
                 });
             }),
             Visibility::Hidden => {}
@@ -178,6 +183,39 @@ mod tests {
                 "Скрытый Canvas должен пропускать обе фазы и не добавлять quad в сцену",
             );
         });
+    }
+
+    #[gpui::test]
+    fn canvas_overflow_clips_paint_and_hit_testing_together(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for clipped in [false, true] {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let canvas = canvas(
+                    |bounds, window, _| {
+                        let content = Bounds::new(bounds.origin, size(px(20.), px(20.)));
+                        window.insert_hitbox(content, crate::HitboxBehavior::Normal)
+                    },
+                    |_, hitbox, window, _| window.paint_quad(fill(hitbox.bounds, black())),
+                )
+                .size(px(10.));
+                if clipped {
+                    canvas.overflow_hidden()
+                } else {
+                    canvas
+                }
+            });
+
+            window.update(|window, _| {
+                let frame = &window.rendered_frame;
+                let quad = &frame.scene.quads[0];
+                let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+                let hits = |x| !frame.hit_test(point(px(x), px(5.))).ids.is_empty();
+                let edge = px(if clipped { 10. } else { 20. });
+                assert_eq!(visible.size, size(edge, edge).scale(window.scale_factor()));
+                assert!(hits(5.));
+                assert_eq!(hits(15.), !clipped);
+            });
+        }
     }
 
     #[gpui::test]
