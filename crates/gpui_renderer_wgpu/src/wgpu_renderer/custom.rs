@@ -123,7 +123,11 @@ impl WgpuRendererCore {
         let device = &self.resources.device;
         let format = self.target_format;
         let key = (pass.source, pass.vertex, pass.fragment, format);
-        let pipeline = self.custom.entry(key).or_insert_with(|| {
+        // wgpu reports a bad shader or binding later, which would fail every frame. The web
+        // can't wait for the report here.
+        #[cfg(not(target_family = "wasm"))]
+        let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = self.custom.get(&key).cloned().unwrap_or_else(|| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(pass.fragment),
                 source: wgpu::ShaderSource::Wgsl(pass.source.into()),
@@ -201,8 +205,13 @@ impl WgpuRendererCore {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(error) = gpui::block_on(error_scope.pop()) {
+            anyhow::bail!("invalid custom pass: {error}");
+        }
+        self.custom.insert(key, pipeline.clone());
         let data = Rc::new(Draw {
-            pipeline: pipeline.clone(),
+            pipeline,
             group,
             count: pass.vertex_count,
         });

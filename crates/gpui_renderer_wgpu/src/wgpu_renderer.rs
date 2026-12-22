@@ -4463,6 +4463,31 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn a_custom_pass_with_a_bad_shader_is_an_error() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        let result = renderer.paint_custom(
+            &mut scene,
+            gpui::CustomPass {
+                bounds: Default::default(),
+                content_mask: Default::default(),
+                source: "not a shader",
+                vertex: "vertex",
+                fragment: "fragment",
+                uniforms: &[0.],
+                vertices: &[],
+                vertex_count: 3,
+            },
+            None,
+        );
+        assert!(result.is_err());
+        scene.finish();
+        renderer.render_scene_to_image(&scene, device_size(8, 8))?;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn continuous_corners_match_core_animation() {
         use gpui::PlatformHeadlessRenderer as _;
 
