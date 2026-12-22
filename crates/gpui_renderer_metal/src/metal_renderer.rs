@@ -2435,7 +2435,6 @@ impl MetalHeadlessRenderer {
 }
 
 /// Fails unless Metal can create a render target of `size`.
-#[cfg(any(test, feature = "headless-renderer"))]
 fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
     use crate::metal_atlas::MAX_TEXTURE_SIZE;
 
