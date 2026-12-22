@@ -2618,12 +2618,13 @@ impl Interactivity {
             window.on_element_mouse_event(hitbox, listener);
         }
 
-        if self.hover_style.is_some()
-            && let Some(hover_state) = element_state
+        if self.hover_style.is_some() {
+            let hover_state = element_state
                 .as_ref()
-                .and_then(|state| state.hover_state.clone())
-        {
+                .and_then(|state| state.hover_state.clone());
             let hitbox_id = hitbox.id;
+            // Without an element id there is no state, so compare with what this frame painted.
+            let painted_hovered = hitbox_id.is_hovered(window);
             let current_view = window.current_view();
 
             window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
@@ -2631,8 +2632,11 @@ impl Interactivity {
                     return;
                 }
                 let hovered = hitbox_id.is_hovered(window);
-                if hovered != hover_state.borrow().element {
-                    hover_state.borrow_mut().element = hovered;
+                let was_hovered = match &hover_state {
+                    Some(state) => mem::replace(&mut state.borrow_mut().element, hovered),
+                    None => painted_hovered,
+                };
+                if hovered != was_hovered {
                     cx.notify(current_view);
                 }
             });
@@ -4298,6 +4302,52 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn hover_style_follows_the_pointer_without_an_element_id(cx: &mut TestAppContext) {
+        struct View(Rc<Cell<bool>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.0.clone();
+                div().size_full().child(
+                    div()
+                        .ml(px(20.))
+                        .mt(px(20.))
+                        .size(px(10.))
+                        .hover(|style| style.text_color(crate::red()))
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| {
+                                painted_red.set(window.text_style().color == crate::red())
+                            },
+                        )),
+                )
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let painted_red = painted_red.clone();
+            move |_, _| View(painted_red)
+        });
+        let window = AnyWindowHandle::from(window);
+        let move_mouse = |cx: &mut TestAppContext, position| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_mouse_move(position, cx)
+            })
+            .unwrap();
+        };
+        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert!(!painted_red.get());
+
+        move_mouse(cx, point(px(25.), px(25.)));
+        assert!(painted_red.get(), "not redrawn when the pointer entered");
+
+        move_mouse(cx, point(px(5.), px(5.)));
+        assert!(!painted_red.get(), "not redrawn when the pointer left");
     }
 
     struct HoverListenerLayoutTestView {
