@@ -570,10 +570,28 @@ fn paint_line(
                         active = range;
 
                         if let Some(style_run) = style_run {
+                            // Decorations without a color take the text color, so resolve
+                            // it before comparing with the decoration being built.
+                            let run_underline =
+                                style_run
+                                    .underline
+                                    .as_ref()
+                                    .map(|underline| UnderlineStyle {
+                                        color: Some(underline.color.unwrap_or(style_run.color)),
+                                        thickness: underline.thickness,
+                                        wavy: underline.wavy,
+                                    });
+                            let run_strikethrough =
+                                style_run.strikethrough.as_ref().map(|strikethrough| {
+                                    StrikethroughStyle {
+                                        color: Some(strikethrough.color.unwrap_or(style_run.color)),
+                                        thickness: strikethrough.thickness,
+                                    }
+                                });
                             if let Some((_, underline_style, underline_range)) =
                                 &mut current_underline
                             {
-                                if style_run.underline.as_ref() != Some(underline_style)
+                                if run_underline.as_ref() != Some(underline_style)
                                     || active.start > underline_range.end
                                     || active.end < underline_range.start
                                 {
@@ -583,32 +601,20 @@ fn paint_line(
                                     underline_range.end = underline_range.end.max(active.end);
                                 }
                             }
-                            if let Some(run_underline) = style_run.underline.as_ref() {
+                            if let Some(run_underline) = run_underline {
                                 current_underline.get_or_insert((
                                     glyph_x,
-                                    UnderlineStyle {
-                                        color: Some(run_underline.color.unwrap_or(style_run.color)),
-                                        thickness: run_underline.thickness,
-                                        wavy: run_underline.wavy,
-                                    },
+                                    run_underline,
                                     active.clone(),
                                 ));
                             }
                             if let Some((_, strikethrough_style)) = &mut current_strikethrough
-                                && style_run.strikethrough.as_ref() != Some(strikethrough_style)
+                                && run_strikethrough.as_ref() != Some(strikethrough_style)
                             {
                                 finished_strikethrough = current_strikethrough.take();
                             }
-                            if let Some(run_strikethrough) = style_run.strikethrough.as_ref() {
-                                current_strikethrough.get_or_insert((
-                                    glyph_x,
-                                    StrikethroughStyle {
-                                        color: Some(
-                                            run_strikethrough.color.unwrap_or(style_run.color),
-                                        ),
-                                        thickness: run_strikethrough.thickness,
-                                    },
-                                ));
+                            if let Some(run_strikethrough) = run_strikethrough {
+                                current_strikethrough.get_or_insert((glyph_x, run_strikethrough));
                             }
 
                             color = style_run.color;
@@ -1308,6 +1314,73 @@ mod tests {
             .unwrap();
             assert_eq!(segments, [(0..2, px(14.), px(10.))]);
             assert_eq!(window.flatten_painted_scene().quads.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn default_color_decorations_continue_while_the_text_color_stays(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let red = hsla(0., 1., 0.5, 1.);
+            let plain = DecorationRun {
+                len: 2,
+                color: black(),
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: true,
+                }),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: None,
+                }),
+            };
+            let highlighted = DecorationRun {
+                background_color: Some(hsla(0.5, 1., 0.5, 1.)),
+                ..plain
+            };
+            let recolored = DecorationRun {
+                color: red,
+                ..plain
+            };
+            let line =
+                underline_test_line("abcdef", &[plain, highlighted, recolored], false, window);
+            window.clear_painted_scene();
+            line.paint(
+                point(px(8.), px(8.)),
+                px(20.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+            let mut strokes: Vec<_> = window
+                .flatten_painted_scene()
+                .underlines
+                .iter()
+                .map(|stroke| {
+                    (
+                        stroke.wavy.as_bool(),
+                        stroke.bounds.left(),
+                        stroke.bounds.right(),
+                        stroke.color,
+                    )
+                })
+                .collect();
+            strokes.sort_by_key(|&(wavy, left, _, _)| (wavy, left));
+            let x = |x: f32| px(x).scale(window.scale_factor());
+            let black = black().opacity(window.element_opacity());
+            let red = red.opacity(window.element_opacity());
+            assert_eq!(
+                strokes,
+                [
+                    (false, x(8.), x(40.), black),
+                    (false, x(40.), x(56.), red),
+                    (true, x(8.), x(40.), black),
+                    (true, x(40.), x(56.), red),
+                ]
+            );
         });
     }
 
