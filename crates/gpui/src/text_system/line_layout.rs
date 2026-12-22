@@ -45,11 +45,31 @@ pub struct ShapedRun {
     pub glyphs: ShapedGlyphs,
 }
 
-/// Glyphs in paint order, with the order of their source byte indices recorded.
+/// Glyphs in paint order, with the order of their source byte indices and x positions recorded.
 #[derive(Clone, Debug, Default)]
 pub struct ShapedGlyphs {
     glyphs: Vec<ShapedGlyph>,
     order: GlyphIndexOrder,
+    position_order: GlyphPositionOrder,
+}
+
+/// Whether glyph x positions are finite and non-decreasing in paint order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GlyphPositionOrder {
+    /// Every glyph has a finite x position and positions never decrease.
+    #[default]
+    NonDecreasing,
+    /// At least one position is non-finite or decreases in paint order.
+    Unordered,
+}
+
+impl GlyphPositionOrder {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NonDecreasing, Self::NonDecreasing) => Self::NonDecreasing,
+            (Self::Unordered, _) | (_, Self::Unordered) => Self::Unordered,
+        }
+    }
 }
 
 /// Order of source byte indices when visiting glyphs in paint order.
@@ -89,6 +109,25 @@ impl GlyphIndexOrder {
 }
 
 impl ShapedGlyphs {
+    fn classify_positions(glyphs: &[ShapedGlyph]) -> GlyphPositionOrder {
+        if let Some(first) = glyphs.first()
+            && !first.position.x.0.is_finite()
+        {
+            return GlyphPositionOrder::Unordered;
+        }
+        if glyphs.windows(2).any(|pair| {
+            !pair[1].position.x.0.is_finite() || pair[0].position.x.0 > pair[1].position.x.0
+        }) {
+            GlyphPositionOrder::Unordered
+        } else {
+            GlyphPositionOrder::NonDecreasing
+        }
+    }
+
+    fn refresh_position_order(&mut self) {
+        self.position_order = Self::classify_positions(&self.glyphs);
+    }
+
     /// Reuse a glyph buffer, scanning its indices in paint order to classify their order.
     pub fn from_vec(glyphs: Vec<ShapedGlyph>) -> Self {
         let mut order = GlyphIndexOrder::Constant;
@@ -98,7 +137,12 @@ impl ShapedGlyphs {
                 break;
             }
         }
-        Self { glyphs, order }
+        let position_order = Self::classify_positions(&glyphs);
+        Self {
+            glyphs,
+            order,
+            position_order,
+        }
     }
 
     /// Create an empty sequence with room for at least `capacity` glyphs.
@@ -106,6 +150,7 @@ impl ShapedGlyphs {
         Self {
             glyphs: Vec::with_capacity(capacity),
             order: GlyphIndexOrder::Constant,
+            position_order: GlyphPositionOrder::NonDecreasing,
         }
     }
 
@@ -115,27 +160,39 @@ impl ShapedGlyphs {
     }
 
     pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
+        self.position_order = GlyphPositionOrder::Unordered;
         self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
     }
 
     /// Append a glyph in paint order.
     pub fn push(&mut self, glyph: ShapedGlyph) {
-        if let Some(last) = self.last() {
+        if let Some(last) = self.glyphs.last() {
             self.order = self
                 .order
                 .combine(GlyphIndexOrder::between(last.index, glyph.index));
+            if !glyph.position.x.0.is_finite() || last.position.x.0 > glyph.position.x.0 {
+                self.position_order = GlyphPositionOrder::Unordered;
+            }
+        } else if !glyph.position.x.0.is_finite() {
+            self.position_order = GlyphPositionOrder::Unordered;
         }
         self.glyphs.push(glyph);
     }
 
     /// Move another sequence of glyphs onto the end of this one.
     pub fn append(&mut self, other: &mut Self) {
-        if let (Some(last), Some(first)) = (self.last(), other.first()) {
+        if let (Some(last), Some(first)) = (self.glyphs.last(), other.glyphs.first()) {
             self.order = self
                 .order
                 .combine(GlyphIndexOrder::between(last.index, first.index));
+            if last.position.x.0 > first.position.x.0 {
+                self.position_order = GlyphPositionOrder::Unordered;
+            }
         }
         self.order = self.order.combine(std::mem::take(&mut other.order));
+        self.position_order = self
+            .position_order
+            .combine(std::mem::take(&mut other.position_order));
         self.glyphs.append(&mut other.glyphs);
     }
 
@@ -144,6 +201,19 @@ impl ShapedGlyphs {
         for glyph in &mut self.glyphs {
             glyph.index += text_offset;
             glyph.position.x += x_offset;
+        }
+        if self.position_order == GlyphPositionOrder::NonDecreasing
+            && (!x_offset.0.is_finite()
+                || self
+                    .glyphs
+                    .first()
+                    .is_some_and(|glyph| !glyph.position.x.0.is_finite())
+                || self
+                    .glyphs
+                    .last()
+                    .is_some_and(|glyph| !glyph.position.x.0.is_finite()))
+        {
+            self.position_order = GlyphPositionOrder::Unordered;
         }
     }
 
@@ -182,14 +252,40 @@ impl ShapedGlyphs {
                 self.order
             }
         };
+        let left_position_order = match self.position_order {
+            GlyphPositionOrder::NonDecreasing => GlyphPositionOrder::NonDecreasing,
+            GlyphPositionOrder::Unordered => Self::classify_positions(left),
+        };
+        let right_glyphs: Vec<ShapedGlyph> = right.iter().map(rebase).collect();
+        let right_position_order = match self.position_order {
+            GlyphPositionOrder::Unordered => Self::classify_positions(&right_glyphs),
+            GlyphPositionOrder::NonDecreasing if !x_offset.0.is_finite() => {
+                Self::classify_positions(&right_glyphs)
+            }
+            GlyphPositionOrder::NonDecreasing => {
+                if right_glyphs
+                    .first()
+                    .is_some_and(|glyph| !glyph.position.x.0.is_finite())
+                    || right_glyphs
+                        .last()
+                        .is_some_and(|glyph| !glyph.position.x.0.is_finite())
+                {
+                    GlyphPositionOrder::Unordered
+                } else {
+                    GlyphPositionOrder::NonDecreasing
+                }
+            }
+        };
         (
             Self {
                 glyphs: left.to_vec(),
                 order: order(left),
+                position_order: left_position_order,
             },
             Self {
-                glyphs: right.iter().map(rebase).collect(),
+                glyphs: right_glyphs,
                 order: order(right),
+                position_order: right_position_order,
             },
         )
     }
@@ -955,6 +1051,26 @@ impl<'a> VisualRow<'a> {
         })
     }
 
+    #[inline]
+    fn run_slices(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (&'a [ShapedGlyph], GlyphPositionOrder)> {
+        let first = self.start.map_or(0, |at| at.run_ix);
+        let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
+        (first..limit).filter_map(move |ix| {
+            let run = &self.layout.runs[ix];
+            let start = self
+                .start
+                .filter(|at| at.run_ix == ix)
+                .map_or(0, |at| at.glyph_ix);
+            let end = self
+                .end
+                .filter(|at| at.run_ix == ix)
+                .map_or(run.glyphs.len(), |at| at.glyph_ix);
+            (start < end).then(|| (&run.glyphs[start..end], run.glyphs.position_order))
+        })
+    }
+
     /// Returns the row's horizontal offset in the unwrapped line.
     pub fn start_x(self) -> Pixels {
         self.start
@@ -982,6 +1098,22 @@ pub(super) struct PlacedRow<'a> {
     start_x: Pixels,
 }
 
+/// Minimum run-fragment length where binary search beats a linear scan.
+const BINARY_SEARCH_THRESHOLD: usize = 24;
+
+#[inline]
+fn partition_point_branchless<T>(mut slice: &[T], mut pred: impl FnMut(&T) -> bool) -> usize {
+    let mut base = 0usize;
+    while slice.len() > 1 {
+        let half = slice.len() / 2;
+        let rest = slice.len() - half;
+        let take_right = pred(&slice[half]);
+        base = std::hint::select_unpredictable(take_right, base + half, base);
+        slice = std::hint::select_unpredictable(take_right, &slice[half..], &slice[..rest]);
+    }
+    base + usize::from(slice.first().is_some_and(pred))
+}
+
 impl<'a> PlacedRow<'a> {
     fn unwrapped(layout: &'a LineLayout, origin: Point<Pixels>) -> Self {
         Self {
@@ -1005,11 +1137,52 @@ impl<'a> PlacedRow<'a> {
     }
 
     #[inline]
+    fn closer_index(
+        previous_index: usize,
+        previous_x: Pixels,
+        next_index: usize,
+        next_x: f32,
+        x: Pixels,
+    ) -> usize {
+        let next_is_closer = if next_x.is_finite() && previous_x.0.is_finite() && x.0.is_finite() {
+            next_x - x.0 < x.0 - previous_x.0
+        } else {
+            Pixels(next_x) - x < x - previous_x
+        };
+        std::hint::select_unpredictable(next_is_closer, next_index, previous_index)
+    }
+
+    #[inline]
     fn index_for_x(self, x: Pixels) -> usize {
-        for (_, glyphs) in self.row.runs().rev() {
-            for glyph in glyphs.iter().rev() {
-                if self.glyph_x(glyph) <= x {
-                    return glyph.index;
+        let origin_x = self.origin.x.0;
+        let start_x = self.start_x.0;
+        let x_val = x.0;
+        let fast_float = origin_x.is_finite() && start_x.is_finite() && x_val.is_finite();
+        for (glyphs, position_order) in self.row.run_slices().rev() {
+            match (position_order, fast_float) {
+                (GlyphPositionOrder::NonDecreasing, true)
+                    if glyphs.len() >= BINARY_SEARCH_THRESHOLD =>
+                {
+                    let pos = partition_point_branchless(glyphs, |glyph| {
+                        origin_x + (glyph.position.x.0 - start_x) <= x_val
+                    });
+                    if pos > 0 {
+                        return glyphs[pos - 1].index;
+                    }
+                }
+                (GlyphPositionOrder::NonDecreasing, true) => {
+                    for glyph in glyphs.iter().rev() {
+                        if origin_x + (glyph.position.x.0 - start_x) <= x_val {
+                            return glyph.index;
+                        }
+                    }
+                }
+                (GlyphPositionOrder::NonDecreasing, false) | (GlyphPositionOrder::Unordered, _) => {
+                    for glyph in glyphs.iter().rev() {
+                        if self.glyph_x(glyph) <= x {
+                            return glyph.index;
+                        }
+                    }
                 }
             }
         }
@@ -1020,23 +1193,81 @@ impl<'a> PlacedRow<'a> {
 
     #[inline]
     fn closest_index_for_x(self, x: Pixels) -> usize {
-        let mut previous = None;
-        for (_, glyphs) in self.row.runs() {
-            for glyph in glyphs {
-                let next_x = self.glyph_x(glyph);
-                if let Some((index, previous_x)) = previous {
-                    if index == glyph.index {
-                        continue;
-                    }
-                    if next_x >= x {
-                        return if next_x - x < x - previous_x {
-                            glyph.index
-                        } else {
-                            index
-                        };
+        let origin_x = self.origin.x.0;
+        let start_x = self.start_x.0;
+        let x_val = x.0;
+        let fast_float = origin_x.is_finite() && start_x.is_finite() && x_val.is_finite();
+        let mut previous: Option<(usize, Pixels)> = None;
+        for (glyphs, position_order) in self.row.run_slices() {
+            match (position_order, fast_float) {
+                (GlyphPositionOrder::NonDecreasing, true) => {
+                    let tail = if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
+                        let pos = partition_point_branchless(glyphs, |glyph| {
+                            origin_x + (glyph.position.x.0 - start_x) < x_val
+                        });
+                        if pos > 0 {
+                            let last_index = glyphs[pos - 1].index;
+                            let mut cluster_start = pos - 1;
+                            while cluster_start > 0 && glyphs[cluster_start - 1].index == last_index
+                            {
+                                cluster_start -= 1;
+                            }
+                            if cluster_start > 0
+                                || previous.is_none_or(|(prev_index, _)| prev_index != last_index)
+                            {
+                                previous = Some((last_index, self.glyph_x(&glyphs[cluster_start])));
+                            }
+                            if let (Some((prev_index, prev_x)), Some(next)) =
+                                (previous, glyphs.get(pos))
+                                && next.index != prev_index
+                            {
+                                let next_x = origin_x + (next.position.x.0 - start_x);
+                                return Self::closer_index(
+                                    prev_index, prev_x, next.index, next_x, x,
+                                );
+                            }
+                        }
+                        &glyphs[pos..]
+                    } else {
+                        glyphs
+                    };
+                    for glyph in tail {
+                        let next_x = origin_x + (glyph.position.x.0 - start_x);
+                        if let Some((index, previous_x)) = previous {
+                            if index == glyph.index {
+                                continue;
+                            }
+                            if next_x >= x_val {
+                                return Self::closer_index(
+                                    index,
+                                    previous_x,
+                                    glyph.index,
+                                    next_x,
+                                    x,
+                                );
+                            }
+                        }
+                        previous = Some((glyph.index, Pixels(next_x)));
                     }
                 }
-                previous = Some((glyph.index, next_x));
+                (GlyphPositionOrder::NonDecreasing, false) | (GlyphPositionOrder::Unordered, _) => {
+                    for glyph in glyphs {
+                        let next_x = self.glyph_x(glyph);
+                        if let Some((index, previous_x)) = previous {
+                            if index == glyph.index {
+                                continue;
+                            }
+                            if next_x >= x {
+                                return if next_x - x < x - previous_x {
+                                    glyph.index
+                                } else {
+                                    index
+                                };
+                            }
+                        }
+                        previous = Some((glyph.index, next_x));
+                    }
+                }
             }
         }
         if let Some((index, previous_x)) = previous
@@ -1961,6 +2192,7 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
                 position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
             }
         }
+        run.glyphs.refresh_position_order();
     }
 }
 
@@ -3409,5 +3641,265 @@ mod tests {
         let line = shape_numbered(&cache, 1);
         assert!(Arc::ptr_eq(&shape_numbered(&cache, 1), &line));
         assert!(!Arc::ptr_eq(&shape_numbered(&cache, 0), &held));
+    }
+
+    #[test]
+    fn shaped_glyphs_tracks_position_order_without_growing() {
+        assert_eq!(
+            size_of::<ShapedGlyphs>(),
+            size_of::<(Vec<ShapedGlyph>, u8)>()
+        );
+
+        let mut ordered = ShapedGlyphs::default();
+        assert_eq!(ordered.position_order, GlyphPositionOrder::NonDecreasing);
+        ordered.push(glyph_at(0., 0));
+        ordered.push(glyph_at(10., 1));
+        ordered.push(glyph_at(10., 1));
+        ordered.push(glyph_at(20., 2));
+        assert_eq!(ordered.position_order, GlyphPositionOrder::NonDecreasing);
+
+        let mut suffix = ShapedGlyphs::from_vec(vec![glyph_at(15., 3), glyph_at(25., 4)]);
+        assert_eq!(suffix.position_order, GlyphPositionOrder::NonDecreasing);
+        ordered.append(&mut suffix);
+        assert_eq!(ordered.position_order, GlyphPositionOrder::Unordered);
+        assert_eq!(suffix.position_order, GlyphPositionOrder::NonDecreasing);
+
+        let (left, right) = ordered.split_at_index(2, px(10.));
+        assert_eq!(left.position_order, GlyphPositionOrder::NonDecreasing);
+        assert_eq!(right.position_order, GlyphPositionOrder::Unordered);
+
+        let mut translated = ShapedGlyphs::from_vec(vec![glyph_at(0., 0), glyph_at(10., 1)]);
+        translated.translate(4, px(5.));
+        assert_eq!(translated.position_order, GlyphPositionOrder::NonDecreasing);
+        translated.translate(0, px(f32::INFINITY));
+        assert_eq!(translated.position_order, GlyphPositionOrder::Unordered);
+
+        let mut mutated = ShapedGlyphs::from_vec(vec![glyph_at(0., 0), glyph_at(10., 1)]);
+        let _ = mutated.positions_mut().next();
+        assert_eq!(mutated.position_order, GlyphPositionOrder::Unordered);
+
+        let nan_glyph = ShapedGlyphs::from_vec(vec![glyph_at(f32::NAN, 0)]);
+        assert_eq!(nan_glyph.position_order, GlyphPositionOrder::Unordered);
+    }
+
+    #[test]
+    fn binary_search_row_hit_testing_matches_linear_scan() {
+        fn linear_index_for_x(row: PlacedRow<'_>, x: Pixels) -> usize {
+            for (_, glyphs) in row.row.runs().rev() {
+                for glyph in glyphs.iter().rev() {
+                    if row.glyph_x(glyph) <= x {
+                        return glyph.index;
+                    }
+                }
+            }
+            row.row.start.map_or(0, |at| row.row.layout.glyph(at).index)
+        }
+
+        fn linear_closest_index_for_x(row: PlacedRow<'_>, x: Pixels) -> usize {
+            let mut previous = None;
+            for (_, glyphs) in row.row.runs() {
+                for glyph in glyphs {
+                    let next_x = row.glyph_x(glyph);
+                    if let Some((index, previous_x)) = previous {
+                        if index == glyph.index {
+                            continue;
+                        }
+                        if next_x >= x {
+                            return if next_x - x < x - previous_x {
+                                glyph.index
+                            } else {
+                                index
+                            };
+                        }
+                    }
+                    previous = Some((glyph.index, next_x));
+                }
+            }
+            if let Some((index, previous_x)) = previous
+                && row.end_x() - x >= x - previous_x
+            {
+                return index;
+            }
+            row.row.end_index()
+        }
+
+        let mut long_single_run = Vec::new();
+        for i in 0..48usize {
+            let x = (i * 8) as f32;
+            let index = if i % 7 == 0 {
+                // Multi-glyph cluster sharing one source byte index across increasing x.
+                (i / 7) * 14
+            } else if i % 7 == 1 {
+                (i / 7) * 14
+            } else {
+                i * 2
+            };
+            long_single_run.push(glyph_at(x, index));
+            if i % 11 == 5 {
+                // Zero-advance combining mark at the same x and index.
+                long_single_run.push(glyph_at(x, index));
+            } else if i % 13 == 3 {
+                // Distinct cluster sharing the exact same x position (zero-width advance).
+                long_single_run.push(glyph_at(x, index + 1));
+            }
+        }
+        assert!(long_single_run.len() >= BINARY_SEARCH_THRESHOLD);
+
+        let mut long_rtl_run_a = Vec::new();
+        let mut long_rtl_run_b = Vec::new();
+        for i in 0..28usize {
+            let x = (i * 9) as f32;
+            let index = if i >= 26 { 60 } else { (60 - i) * 2 };
+            long_rtl_run_a.push(glyph_at(x, index));
+        }
+        for i in 0..28usize {
+            let x = ((28 + i) * 9) as f32;
+            // First two glyphs continue the cluster from run A across the run boundary.
+            let index = if i < 2 { 60 } else { (32 - i) * 2 };
+            long_rtl_run_b.push(glyph_at(x, index));
+        }
+        assert!(long_rtl_run_a.len() >= BINARY_SEARCH_THRESHOLD);
+        assert!(long_rtl_run_b.len() >= BINARY_SEARCH_THRESHOLD);
+
+        let cases: Vec<(LineLayout, Vec<WrapBoundary>, GlyphPositionOrder)> = vec![
+            // Short single run (below BINARY_SEARCH_THRESHOLD) with clusters and duplicate x.
+            (
+                LineLayout {
+                    font_size: px(16.),
+                    width: px(60.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(vec![
+                            glyph_at(0., 0),
+                            glyph_at(0., 0),
+                            glyph_at(10., 0),
+                            glyph_at(20., 3),
+                            glyph_at(20., 4),
+                            glyph_at(35., 5),
+                            glyph_at(50., 6),
+                        ]),
+                    }],
+                    len: 8,
+                },
+                vec![],
+                GlyphPositionOrder::NonDecreasing,
+            ),
+            // Long single run (above BINARY_SEARCH_THRESHOLD) with clusters, combining marks, and wrapping.
+            (
+                LineLayout {
+                    font_size: px(16.),
+                    width: px(400.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(long_single_run),
+                    }],
+                    len: 100,
+                },
+                vec![WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 26,
+                }],
+                GlyphPositionOrder::NonDecreasing,
+            ),
+            // Long multi-run RTL row with a cluster spanning across a run boundary.
+            (
+                LineLayout {
+                    font_size: px(16.),
+                    width: px(520.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![
+                        ShapedRun {
+                            font_id: FontId(0),
+                            glyphs: ShapedGlyphs::from_vec(long_rtl_run_a),
+                        },
+                        ShapedRun {
+                            font_id: FontId(1),
+                            glyphs: ShapedGlyphs::from_vec(long_rtl_run_b),
+                        },
+                    ],
+                    len: 130,
+                },
+                vec![],
+                GlyphPositionOrder::NonDecreasing,
+            ),
+            // Non-monotonic glyph x positions must fall back to the linear scan.
+            (
+                LineLayout {
+                    font_size: px(16.),
+                    width: px(50.),
+                    ascent: px(12.),
+                    descent: px(4.),
+                    runs: vec![ShapedRun {
+                        font_id: FontId(0),
+                        glyphs: ShapedGlyphs::from_vec(vec![
+                            glyph_at(0., 0),
+                            glyph_at(25., 1),
+                            glyph_at(15., 2),
+                            glyph_at(40., 3),
+                        ]),
+                    }],
+                    len: 4,
+                },
+                vec![],
+                GlyphPositionOrder::Unordered,
+            ),
+        ];
+
+        for (layout, boundaries, expected_order) in cases {
+            let actual_order = if layout
+                .runs
+                .iter()
+                .all(|run| run.glyphs.position_order == GlyphPositionOrder::NonDecreasing)
+            {
+                GlyphPositionOrder::NonDecreasing
+            } else {
+                GlyphPositionOrder::Unordered
+            };
+            assert_eq!(actual_order, expected_order);
+            for origin_x in [px(0.), px(17.25)] {
+                for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                    let placed = PlacedLine::new(&layout, &boundaries, px(16.), align, px(120.))
+                        .at(point(origin_x, px(0.)));
+                    for row in placed.rows() {
+                        let mut probes = vec![
+                            px(-10.),
+                            px(f32::NEG_INFINITY),
+                            px(f32::INFINITY),
+                            px(f32::NAN),
+                            row.origin.x - px(1.),
+                            row.origin.x,
+                            row.end_x(),
+                            row.end_x() + px(1.),
+                        ];
+                        for (_, glyphs) in row.row.runs() {
+                            for glyph in glyphs {
+                                let gx = row.glyph_x(glyph);
+                                probes.push(px(gx.0.next_down()));
+                                probes.push(gx);
+                                probes.push(px(gx.0.next_up()));
+                                probes.push(gx + px(5.));
+                            }
+                        }
+                        for x in probes {
+                            assert_eq!(
+                                row.index_for_x(x),
+                                linear_index_for_x(row, x),
+                                "index_for_x mismatch at x={x:?}, align={align:?}"
+                            );
+                            assert_eq!(
+                                row.closest_index_for_x(x),
+                                linear_closest_index_for_x(row, x),
+                                "closest_index_for_x mismatch at x={x:?}, align={align:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
