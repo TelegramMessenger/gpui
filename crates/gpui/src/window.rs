@@ -7140,7 +7140,10 @@ impl Window {
                 });
 
             let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
-            let needs_timeout = previous_timeout.is_some()
+            // A single pending keystroke starts a new chord, even if it broke off an earlier one.
+            let continues_timed_chord =
+                previous_timeout.is_some() && currently_pending.keystrokes.len() > 1;
+            let needs_timeout = continues_timed_chord
                 || match_result.pending_has_binding
                 || text_input_requires_timeout
                 || standalone_modifier;

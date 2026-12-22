@@ -2362,6 +2362,26 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_chord_that_breaks_another_does_not_inherit_its_timeout(cx: &mut TestAppContext) {
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-x ctrl-s", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-b ctrl-x");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-s");
+
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pending_input_timeout_pauses_and_resumes(cx: &mut TestAppContext) {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
