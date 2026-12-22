@@ -162,7 +162,8 @@ pub trait AnimationExt {
         }
     }
 
-    /// Render this component or element with a chain of animations
+    /// Render this component or element with a chain of animations.
+    /// An empty chain renders the element unchanged and skips the animator.
     fn with_animations(
         self,
         id: impl Into<ElementId>,
@@ -456,6 +457,12 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
+        let element = self.element.take().expect("should only be called once");
+        if self.animations.is_empty() {
+            let mut element = element.into_any_element();
+            return (element.request_layout(window, cx), element);
+        }
+
         window.with_element_state_mut(global_id.unwrap(), |state, window| {
             let now = cx.background_executor().now();
             let state = state.get_or_insert_with(|| AnimationState {
@@ -477,7 +484,6 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
             debug_assert!(delta.is_finite(), "animated value should be finite");
 
-            let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
             match next {
@@ -1072,6 +1078,33 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(rendered_deltas.borrow().last(), Some(&0.25));
+    }
+
+    #[gpui::test]
+    fn test_empty_animation_chain_skips_the_animator_and_resets_time(cx: &mut TestAppContext) {
+        let (deltas, window) = open_test_window_with_animations(cx, Vec::new());
+        assert!(deltas.borrow().is_empty());
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        let set_chain = |cx: &mut TestAppContext, animations| {
+            window
+                .update(cx, |view, _, cx| {
+                    view.animations = animations;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        set_chain(cx, vec![one_second().with_max_fps(2.)]);
+        cx.executor().advance_clock(Duration::from_millis(250));
+        set_chain(cx, Vec::new());
+        assert_eq!(*deltas.borrow(), [0.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        set_chain(cx, vec![one_second().with_max_fps(2.)]);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.5]);
     }
 
     #[gpui::test]
