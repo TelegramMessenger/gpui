@@ -1,6 +1,7 @@
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{ffi::OsString, mem, path::PathBuf, sync::Arc};
 
 use itertools::Itertools;
+use parking_lot::Mutex;
 use smallvec::SmallVec;
 use windows::{
     Win32::{
@@ -27,7 +28,44 @@ use crate::platform::encode_arguments;
 #[derive(Default)]
 pub(crate) struct JumpList {
     actions: Vec<Box<dyn Action>>,
-    recent_workspaces: Arc<[SmallVec<[PathBuf; 2]>]>,
+    recent_folders: Arc<Mutex<RecentFolders>>,
+}
+
+#[derive(Default)]
+struct RecentFolders {
+    folders: Vec<SmallVec<[PathBuf; 2]>>,
+    /// What the user removed that `update_jump_list` hasn't returned yet. Windows only
+    /// reports it until the next jump list is committed.
+    removed: Vec<SmallVec<[PathBuf; 2]>>,
+}
+
+impl RecentFolders {
+    fn drop_removed(&mut self) {
+        self.folders.retain(|folder| !self.removed.contains(folder));
+    }
+}
+
+/// Commits the jump list without the folders the user removed from it. Returns those folders
+/// only if `returns_removed`, so that a dock menu change doesn't lose them.
+fn publish(
+    recent_folders: &Mutex<RecentFolders>,
+    returns_removed: bool,
+    commit: impl FnOnce(&[SmallVec<[PathBuf; 2]>]) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>>,
+) -> Vec<SmallVec<[PathBuf; 2]>> {
+    let folders = {
+        let mut recent_folders = recent_folders.lock();
+        recent_folders.drop_removed();
+        recent_folders.folders.clone()
+    };
+    let removed = commit(&folders).log_err().unwrap_or_default();
+    let mut recent_folders = recent_folders.lock();
+    recent_folders.removed.extend(removed);
+    recent_folders.drop_removed();
+    if returns_removed {
+        mem::take(&mut recent_folders.removed)
+    } else {
+        Vec::new()
+    }
 }
 
 impl JumpList {
@@ -41,8 +79,9 @@ impl JumpList {
         menus: Vec<MenuItem>,
         entries: Option<Vec<SmallVec<[PathBuf; 2]>>>,
     ) -> Task<Vec<SmallVec<[PathBuf; 2]>>> {
+        let returns_removed = entries.is_some();
         if let Some(entries) = entries {
-            self.recent_workspaces = entries.into();
+            self.recent_folders.lock().folders = entries;
         }
         let (names, actions): (Vec<_>, _) = menus
             .into_iter()
@@ -55,11 +94,11 @@ impl JumpList {
             })
             .unzip();
         self.actions = actions;
-        let recent_workspaces = self.recent_workspaces.clone();
+        let recent_folders = self.recent_folders.clone();
         executor.spawn(async move {
-            update_jump_list(&recent_workspaces, &names)
-                .log_err()
-                .unwrap_or_default()
+            publish(&recent_folders, returns_removed, |folders| {
+                update_jump_list(folders, &names)
+            })
         })
     }
 }
@@ -235,15 +274,40 @@ mod tests {
     use std::path::PathBuf;
 
     use gpui::SharedString;
-    use smallvec::smallvec;
+    use parking_lot::Mutex;
+    use smallvec::{SmallVec, smallvec};
     use windows::Win32::System::{
         Com::COINIT_APARTMENTTHREADED,
         Registry::{HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, RegLoadAppKeyW, RegOverridePredefKey},
     };
     use windows::core::HSTRING;
 
-    use super::{recent_folder_arguments, update_jump_list};
+    use super::{RecentFolders, publish, recent_folder_arguments, update_jump_list};
     use crate::util::ComApartment;
+
+    #[test]
+    fn folders_the_user_removed_reach_the_app_after_a_dock_menu_change() {
+        let folder = |path: &str| -> SmallVec<[PathBuf; 2]> { smallvec![PathBuf::from(path)] };
+        let (kept, removed) = (folder(r"C:\kept"), folder(r"C:\removed"));
+        let recent_folders = Mutex::new(RecentFolders::default());
+
+        // The app only changes its dock menu after the user removed a folder. Windows reports
+        // the removal here and forgets it once this list is committed.
+        let returned = publish(&recent_folders, false, |_| Ok(vec![removed.clone()]));
+        assert!(returned.is_empty());
+
+        recent_folders.lock().folders = vec![removed.clone(), kept.clone()];
+        let returned = publish(&recent_folders, true, |folders| {
+            assert_eq!(folders, std::slice::from_ref(&kept));
+            Ok(Vec::new())
+        });
+        assert_eq!(returned, [removed]);
+
+        publish(&recent_folders, false, |folders| {
+            assert_eq!(folders, std::slice::from_ref(&kept));
+            Ok(Vec::new())
+        });
+    }
 
     #[test]
     fn jump_list_without_dock_menu_is_committed() -> anyhow::Result<()> {
