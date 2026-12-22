@@ -888,7 +888,7 @@ impl StateInner {
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
         let start_y = cursor.start().height + scroll_top.offset_in_item;
         cursor.seek_forward(&Height(start_y + height), Bias::Left);
-        scroll_top.item_ix..cursor.start().count + 1
+        scroll_top.item_ix..(cursor.start().count + 1).min(items.summary().count)
     }
 
     fn scroll(
@@ -2259,6 +2259,33 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 0);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_event_visible_range_stays_within_item_count(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        for (item_count, padding_bottom, expected_range) in [(3, 0., 0..3), (10, 20., 6..10)] {
+            let state = ListState::new(item_count, crate::ListAlignment::Top, px(0.)).measure_all();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            state.set_scroll_handler({
+                let events = events.clone();
+                move |event, _, _| {
+                    events
+                        .borrow_mut()
+                        .push((event.visible_range.clone(), event.count));
+                }
+            });
+            draw_painted_list(&state, [0., padding_bottom], |_| 20., cx);
+
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-500.))),
+                ..Default::default()
+            });
+
+            assert_eq!(events.take(), [(expected_range, item_count)]);
+        }
     }
 
     #[gpui::test]
