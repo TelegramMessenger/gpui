@@ -43,12 +43,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
-    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSEventModifierFlags, NSEventType, NSModalResponseAbort, NSPasteboardWriting,
+    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -1983,8 +1983,12 @@ impl PlatformWindow for MacWindow {
         let done_tx = Cell::new(Some(done_tx));
 
         let block = RcBlock::new(move |answer: NSInteger| {
-            if let Some(done_tx) = done_tx.take() {
-                let _ = done_tx.send(answer.try_into().unwrap());
+            // The response is negative when the alert ends without a click. Dropping the
+            // sender then cancels the prompt.
+            if let Some(done_tx) = done_tx.take()
+                && let Ok(answer) = answer.try_into()
+            {
+                let _ = done_tx.send(answer);
             }
         });
 
@@ -3866,6 +3870,16 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             callback();
         }
 
+        // Closing a window doesn't end its sheets. They would keep it alive and never call
+        // their completion handlers. GPUI's own sheets end when their windows are dropped.
+        if let Some(window) = this.downcast_ref::<NSWindow>() {
+            for sheet in window.sheets() {
+                if !is_gpui_window(Retained::as_ptr(&sheet).cast_mut().cast()) {
+                    window.endSheet_returnCode(&sheet, NSModalResponseAbort);
+                }
+            }
+        }
+
         let _: () = msg_send![super(this, class!(NSWindow)), close];
     }
 }
@@ -4230,10 +4244,15 @@ extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
     }
 }
 
-extern "C" fn accepts_first_mouse(this: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
+extern "C" fn accepts_first_mouse(this: &AnyObject, _: Sel, event: *mut AnyObject) -> Bool {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
-    lock.first_mouse = true;
+    // AppKit also asks about a Control-click, but that is a right press for GPUI.
+    let event = unsafe { event.cast::<objc2_app_kit::NSEvent>().as_ref() };
+    lock.first_mouse = event.is_none_or(|event| {
+        let modifiers = event.modifierFlags();
+        !modifiers.contains(NSEventModifierFlags::Control)
+    });
     Bool::YES
 }
 

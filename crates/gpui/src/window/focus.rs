@@ -224,9 +224,16 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        let had_pending_input = self.pending_input.is_some();
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
+            return;
+        }
+
+        if self.focus.is_none() && !had_pending_input {
+            // Nothing to draw, but a native view may still have the keyboard.
+            self.sync_native_view_focus();
             return;
         }
 

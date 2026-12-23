@@ -876,12 +876,13 @@ impl SystemWindowTabController {
         }
 
         if let Some(tab_group_id) = tab_group_id {
+            Self::remove_tab(cx, id);
+            let controller = cx.global_mut::<SystemWindowTabController>();
             if let Some(tabs) = controller.tab_groups.get_mut(&tab_group_id) {
                 tabs.push(tab);
             }
         } else {
-            let new_group_id = controller.next_tab_group_id();
-            controller.tab_groups.insert(new_group_id, tabs);
+            Self::sync_tab_group(cx, tabs);
         }
     }
 
@@ -4960,6 +4961,40 @@ mod test {
                 tab_ids(controller, first_id),
                 vec![second_id, third_id, first_id]
             );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn test_add_tab_keeps_each_window_in_one_group(cx: &mut TestAppContext) {
+        let windows: Vec<_> = (0..3).map(|_| cx.add_window(|_, _| Empty)).collect();
+        let ids: Vec<_> = windows.iter().map(|window| window.window_id()).collect();
+        let tabs: Vec<_> = windows
+            .iter()
+            .map(|window| SystemWindowTab::new("tab".into(), (*window).into()))
+            .collect();
+        let groups = |cx: &crate::App| {
+            let mut groups: Vec<Vec<_>> = cx
+                .global::<SystemWindowTabController>()
+                .tab_groups()
+                .values()
+                .map(|group| group.iter().map(|tab| tab.id).collect())
+                .collect();
+            groups.sort();
+            groups
+        };
+
+        cx.update(|cx| {
+            SystemWindowTabController::add_tab(cx, ids[0], vec![tabs[0].clone()]);
+            SystemWindowTabController::add_tab(cx, ids[1], tabs[..2].to_vec());
+
+            // The second window has left the group, but the record still has it there.
+            SystemWindowTabController::add_tab(cx, ids[2], vec![tabs[0].clone(), tabs[2].clone()]);
+            assert_eq!(groups(cx), [vec![ids[0], ids[2]], vec![ids[1]]]);
+
+            // It comes back while it is recorded alone, and goes to the end of the group.
+            SystemWindowTabController::add_tab(cx, ids[1], tabs.clone());
+            assert_eq!(groups(cx), [vec![ids[0], ids[2], ids[1]]]);
         });
     }
 

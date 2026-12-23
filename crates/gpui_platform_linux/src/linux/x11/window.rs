@@ -440,6 +440,9 @@ pub(crate) struct X11WindowState {
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
     last_insets: [u32; 4],
+    min_size: Option<Size<Pixels>>,
+    /// The region set by the app, and the scale factor it was sent to the server with.
+    input_region: Option<(Vec<Bounds<Pixels>>, f32)>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
 
@@ -1028,6 +1031,8 @@ impl X11WindowState {
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
+                min_size: params.window_min_size,
+                input_region: None,
                 edge_constraints: None,
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
@@ -1509,6 +1514,53 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    /// Keeps the logical size, as GTK does, and the position on the screen.
+    pub(super) fn set_scale_factor(&self, scale_factor: f32) {
+        let mut state = self.state.borrow_mut();
+        let old_scale_factor = std::mem::replace(&mut state.scale_factor, scale_factor);
+        // Window managers apply a new minimum at once, so it must never exceed the size.
+        let grows = scale_factor > old_scale_factor;
+        if !grows {
+            self.update_min_size(&state).log_err();
+        }
+        if state.wm_state.fullscreen || state.wm_state.is_maximized() {
+            // The window manager decides the size on the screen, and it stays the same.
+            let device_bounds = state.bounds.to_device_pixels(old_scale_factor);
+            state.bounds = device_bounds.to_pixels(scale_factor);
+        } else {
+            // The logical position changes with the ConfigureNotify that follows.
+            let size = state.bounds.size.to_device_pixels(scale_factor);
+            check_reply(
+                || format!("X11 ConfigureWindow failed. size: {size:?}"),
+                self.xcb.configure_window(
+                    self.x_window,
+                    &xproto::ConfigureWindowAux::new()
+                        .width(size.width.0.max(1) as u32)
+                        .height(size.height.0.max(1) as u32),
+                ),
+            )
+            .log_err();
+        }
+        if grows {
+            self.update_min_size(&state).log_err();
+        }
+        drop(state);
+        self.notify_resize();
+    }
+
+    fn update_min_size(&self, state: &X11WindowState) -> anyhow::Result<()> {
+        let Some(min_size) = state.min_size else {
+            return Ok(());
+        };
+        let hints = WmSizeHints::get_normal_hints(&*self.xcb, self.x_window)?.reply()?;
+        let mut hints = hints.unwrap_or_default();
+        hints.min_size = Some(min_size_hint(min_size, state.scale_factor));
+        check_reply(
+            || "X11 change of WM_NORMAL_HINTS failed.",
+            hints.set_normal_hints(&*self.xcb, self.x_window),
+        )
     }
 
     fn notify_resize(&self) {
@@ -2084,6 +2136,16 @@ impl PlatformWindow for X11Window {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let scale_factor = self.scale_factor();
+        let outdated_region = self
+            .0
+            .state
+            .borrow_mut()
+            .input_region
+            .take_if(|(_, sent_with)| *sent_with != scale_factor);
+        if let Some((region, _)) = outdated_region {
+            self.set_input_region(Some(&region));
+        }
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;
         let Some(renderer) = &mut inner.renderer else {
@@ -2210,6 +2272,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        let scale_factor = self.scale_factor();
+        self.0.state.borrow_mut().input_region =
+            region.map(|region| (region.to_vec(), scale_factor));
         let xcb = self.0.xcb.as_ref();
         let window = self.0.x_window;
         let request = match region {

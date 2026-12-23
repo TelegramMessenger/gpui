@@ -7,6 +7,7 @@ use gpui::{
 };
 
 mod capture;
+mod first_mouse;
 pub(crate) mod ime;
 
 #[derive(Debug, PartialEq)]

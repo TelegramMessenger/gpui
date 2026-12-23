@@ -212,6 +212,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
     };
     let text_target = ("UTF8_STRING", TEXT.as_bytes());
     let image_target = ("image/png", PNG);
+    #[cfg(all(target_os = "linux", feature = "x11"))]
+    if compositor == "X11" {
+        check_replaced_copy(handle, &mut received, cx).await;
+    }
     for (item, targets) in [
         (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
         (ClipboardItem::new_image(&image), &[image_target][..]),
@@ -243,6 +247,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_selection_requests(cx).await;
         check_selection(cx);
+        #[cfg(feature = "x11")]
+        check_desktop_settings(handle, cx).await;
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
@@ -621,6 +627,53 @@ async fn check_attention(
 
 const TEXT: &str = "GPUI\n世界 🦀";
 const PNG: &[u8] = include_bytes!("../../../../gpui/examples/image/app-icon.png");
+
+// Another program copies something, and the memory of the app's own copy is free again.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+async fn check_replaced_copy(
+    handle: WindowHandle<Probe>,
+    received: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    const SIZE: usize = 64 << 20;
+    let used = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("RssAnon:"));
+        let kib = line.unwrap().trim().trim_end_matches(" kB");
+        kib.parse::<usize>().unwrap() << 10
+    };
+    let before = used();
+    let item = ClipboardItem::new_string("x".repeat(SIZE));
+    handle
+        .update(cx, |probe, _, _| probe.copy = Some(item))
+        .unwrap();
+    // By the second press, the app knows that the clipboard has a new owner: itself.
+    for _ in 0..2 {
+        press_keys(handle, &["F8"], cx).await;
+        assert_eq!(received.next().await, Some(Event::Down("f8".into(), false)));
+        assert_eq!(received.next().await, Some(Event::Up("f8".into())));
+    }
+    assert!(used() >= before + SIZE);
+    #[allow(deprecated, reason = "`main` has a newer name for it")]
+    let own = cx.update(|cx| cx.read_from_clipboard());
+    assert_eq!(own.unwrap().text().unwrap().len(), SIZE);
+
+    // The program stays in the background to serve its copy, so it must not keep our output open.
+    let copied = Command::new("sh")
+        .args([
+            "-c",
+            "echo other | xclip -selection clipboard >/dev/null 2>&1",
+        ])
+        .status()
+        .await;
+    assert!(copied.unwrap().success());
+    while used() > before + SIZE / 2 {
+        let pause = Duration::from_millis(10);
+        cx.background_executor().timer(pause).await;
+    }
+}
 
 // Ask a second client for the bytes, not GPUI's cached selection.
 async fn paste(compositor: &str, target: &str) -> Vec<u8> {
@@ -1188,6 +1241,247 @@ impl Render for CountRenders {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.0.set(self.0.get() + 1);
         div().size_full()
+    }
+}
+
+// The desktop's settings change the scale and the mouse cursor while the app runs.
+#[cfg(feature = "x11")]
+async fn check_desktop_settings(first: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        properties::WmSizeHints,
+        protocol::{
+            shape,
+            xfixes::ConnectionExt as _,
+            xproto::{AtomEnum, ConnectionExt as _, PropMode},
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    let bounds = |x, y, width, height| {
+        gpui::Bounds::new(point(px(x), px(y)), gpui::size(px(width), px(height)))
+    };
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[0].root;
+    let set_resources = |resources: &str| {
+        let (property, kind) = (AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING);
+        let bytes = resources.as_bytes();
+        connection
+            .change_property8(PropMode::REPLACE, root, property, kind, bytes)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let open_limited = async |cx: &mut AsyncApp| {
+        let options = WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds(440., 40., 200., 100.))),
+            window_min_size: Some(gpui::size(px(120.), px(80.))),
+            focus: false,
+            ..Default::default()
+        };
+        let window = cx.open_window(options, |_, cx| cx.new(|_| Clickable));
+        window.await.unwrap()
+    };
+    // The size on the screen and the smallest size that the window manager allows.
+    let device_sizes = |id: &str| {
+        let id = id.parse().unwrap();
+        let size = connection.get_geometry(id).unwrap().reply().unwrap();
+        let hints = WmSizeHints::get_normal_hints(&connection, id).unwrap();
+        let hints = hints.reply().unwrap().unwrap();
+        ((size.width, size.height), hints.min_size)
+    };
+    let input_region = |id: &str| {
+        let id = id.parse().unwrap();
+        let shape = shape::get_rectangles(&connection, id, shape::SK::INPUT).unwrap();
+        let input = shape.reply().unwrap().rectangles[0];
+        (input.x, input.y, input.width, input.height)
+    };
+
+    let second = open_limited(cx).await;
+    let (first_id, second_id) = (x11_window(first, cx), x11_window(second, cx));
+    let (send, mut changes) = mpsc::unbounded();
+    observe_scale(0, first, send.clone(), cx);
+    observe_scale(1, second, send, cx);
+    let set_region = |region: Option<&[gpui::Bounds<Pixels>]>, cx: &mut AsyncApp| {
+        let set = first.update(cx, |_, window, _| window.set_input_region(region));
+        set.unwrap();
+    };
+    set_region(Some(&[bounds(12., 8., 80., 40.)]), cx);
+    let (send, mut displays) = mpsc::unbounded();
+    let _observer = cx.update(|cx| {
+        cx.observe_displays(move |_, _| {
+            let _ = send.unbounded_send(());
+        })
+    });
+
+    set_resources("Xft.dpi:\t192\n");
+    let halved = [bounds(20., 20., 360., 240.), bounds(220., 20., 200., 100.)];
+    settle(&mut changes, 2., halved).await;
+    assert_eq!(device_sizes(&first_id), ((720, 480), None));
+    assert_eq!(device_sizes(&second_id), ((400, 200), Some((240, 160))));
+    next_frames(first, 2, cx).await;
+    assert_eq!(input_region(&first_id), (24, 16, 160, 80));
+    displays.next().await.unwrap();
+    let display = cx.update(|cx| cx.displays()[0].bounds());
+    assert_eq!(display.size, gpui::size(px(512.), px(384.)));
+    let third = open_limited(cx).await;
+    let third_id = x11_window(third, cx);
+    assert_eq!(device_sizes(&third_id), ((400, 200), Some((240, 160))));
+    third
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+
+    // The same scale again, as after a change of another setting, tells the windows nothing.
+    set_resources("Xft.dpi:\t192\nXft.antialias:\t1\n");
+    next_frames(first, 2, cx).await;
+    assert!(changes.try_recv().is_err());
+    set_resources("Xft.dpi:\t144\n");
+    let (x, y) = (440. / 1.5, 40. / 1.5);
+    let smaller = [bounds(y, y, 360., 240.), bounds(x, y, 200., 100.)];
+    settle(&mut changes, 1.5, smaller).await;
+    assert_eq!(device_sizes(&first_id), ((540, 360), None));
+    assert_eq!(device_sizes(&second_id), ((300, 150), Some((180, 120))));
+
+    // The window manager decides the size of a fullscreen window, so its logical size changes.
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let state = atom(b"_NET_WM_STATE");
+    let fullscreen = atom(b"_NET_WM_STATE_FULLSCREEN");
+    let id = second_id.parse().unwrap();
+    connection
+        .change_property32(PropMode::REPLACE, id, state, AtomEnum::ATOM, &[fullscreen])
+        .unwrap()
+        .check()
+        .unwrap();
+    let is_fullscreen = |cx: &mut AsyncApp| {
+        let state = second.update(cx, |_, window, _| window.is_fullscreen());
+        state.unwrap()
+    };
+    while !is_fullscreen(cx) {
+        next_frames(second, 1, cx).await;
+    }
+    while changes.try_recv().is_ok() {}
+    set_resources("Xft.dpi:\t96\n");
+    let original = [bounds(40., 40., 360., 240.), bounds(440., 40., 300., 150.)];
+    settle(&mut changes, 1., original).await;
+    assert_eq!(device_sizes(&first_id), ((360, 240), None));
+    assert_eq!(device_sizes(&second_id), ((300, 150), Some((120, 80))));
+    next_frames(first, 2, cx).await;
+    assert_eq!(input_region(&first_id), (12, 8, 80, 40));
+    set_region(None, cx);
+
+    // Each loaded cursor has its own serial number, also without an installed cursor theme.
+    connection.xfixes_query_version(5, 0).unwrap();
+    let mut x = 500;
+    let mut move_pointer = async |cx: &mut AsyncApp| {
+        x ^= 1;
+        connection
+            .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, 80)
+            .unwrap()
+            .check()
+            .unwrap();
+        next_frames(second, 2, cx).await;
+        let cursor = connection.xfixes_get_cursor_image().unwrap().reply();
+        cursor.unwrap().cursor_serial
+    };
+    let is_hovered = |cx: &mut AsyncApp| {
+        let hovered = second.update(cx, |_, window, _| window.is_window_hovered());
+        hovered.unwrap()
+    };
+    while !is_hovered(cx) {
+        move_pointer(cx).await;
+    }
+    let mut shown = move_pointer(cx).await;
+    for resources in [
+        "Xcursor.size:\t48\n",
+        "Xcursor.size:\t48\nXcursor.theme:\tother\n",
+    ] {
+        set_resources(resources);
+        let previous = shown;
+        for _ in 0..60 {
+            shown = move_pointer(cx).await;
+            if shown != previous {
+                break;
+            }
+        }
+        assert_ne!(shown, previous, "the old cursor with {resources:?}");
+    }
+    set_resources("Xcursor.size:\t48\nXcursor.theme:\tother\nXft.antialias:\t1\n");
+    for _ in 0..3 {
+        assert_eq!(move_pointer(cx).await, shown);
+    }
+
+    connection
+        .delete_property(root, AtomEnum::RESOURCE_MANAGER.into())
+        .unwrap()
+        .check()
+        .unwrap();
+    second
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(feature = "x11")]
+struct Clickable;
+
+#[cfg(feature = "x11")]
+impl Render for Clickable {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().cursor_pointer()
+    }
+}
+
+#[cfg(feature = "x11")]
+type Change = (usize, f32, gpui::Bounds<Pixels>);
+
+#[cfg(feature = "x11")]
+fn observe_scale<V: Render + 'static>(
+    index: usize,
+    window: WindowHandle<V>,
+    changes: mpsc::UnboundedSender<Change>,
+    cx: &mut AsyncApp,
+) {
+    let subscribe = window.update(cx, |_, window, cx| {
+        cx.observe_window_bounds(window, move |_, window, _| {
+            let _ = changes.unbounded_send((index, window.scale_factor(), window.bounds()));
+        })
+        .detach();
+    });
+    subscribe.unwrap();
+}
+
+// Waits until both windows have these bounds. Until then they report only the new scale.
+#[cfg(feature = "x11")]
+async fn settle(
+    changes: &mut mpsc::UnboundedReceiver<Change>,
+    scale: f32,
+    expected: [gpui::Bounds<Pixels>; 2],
+) {
+    let mut current = [None; 2];
+    while current != expected.map(Some) {
+        let (window, reported, bounds) = changes.next().await.unwrap();
+        assert_eq!(reported, scale);
+        current[window] = Some(bounds);
+    }
+}
+
+#[cfg(feature = "x11")]
+async fn next_frames<V: Render + 'static>(
+    window: WindowHandle<V>,
+    count: usize,
+    cx: &mut AsyncApp,
+) {
+    for _ in 0..count {
+        let (send, frame) = oneshot::channel();
+        let request = window.update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| {
+                let _ = send.send(());
+            });
+        });
+        request.unwrap();
+        frame.await.unwrap();
     }
 }
 

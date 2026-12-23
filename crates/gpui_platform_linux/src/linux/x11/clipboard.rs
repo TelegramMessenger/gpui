@@ -1465,6 +1465,11 @@ impl Clipboard {
     pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
         self.inner.is_owner(selection).unwrap_or(false)
     }
+
+    pub(crate) fn owns_selection(&self, selection: Atom) -> bool {
+        let kind = self.inner.kind_of(selection);
+        kind.is_some_and(|kind| self.is_owner(kind))
+    }
 }
 
 impl Drop for Clipboard {

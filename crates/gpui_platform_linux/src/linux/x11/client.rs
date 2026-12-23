@@ -33,7 +33,7 @@ use x11rb::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
         ConnectionExt as _, EventMask, NotifyMode, Visibility,
     },
-    protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
+    protocol::{Event, dri3, randr, render, xfixes, xinput, xkb, xproto},
     resource_manager::Database,
     wrapper::ConnectionExt as _,
     xcb_ffi::XCBConnection,
@@ -512,6 +512,15 @@ impl X11Connection {
                 }
             })
             .collect();
+        // The desktop's settings, such as the scale, are in a property of the first root window.
+        check_reply(
+            || "Failed to select property events of the root window",
+            xcb_connection.change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            ),
+        )
+        .log_err();
         let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
         log::info!(
             "x11: compositor present: {}, gtk_frame_extents_supported: {}",
@@ -588,6 +597,9 @@ impl X11Connection {
         let clipboard = Clipboard::new(display).context("Failed to initialize clipboard")?;
 
         let screen = &xcb_connection.setup().roots[x_root_index];
+        watch_clipboard(&xcb_connection, screen.root)
+            .context("X11: Failed to watch the clipboard")
+            .log_err();
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
 
         let xcb_connection = Rc::new(xcb_connection);
@@ -742,7 +754,7 @@ impl X11Client {
                             }
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
-                            // noop, X11 manages this for us.
+                            // We follow these through the resource database.
                         }
                         XDPEvent::TextRenderingMode(mode) => {
                             if client.with_common(|common| {
@@ -1178,6 +1190,22 @@ impl X11Client {
     }
 
     fn handle_event(&self, event: Event) -> Option<()> {
+        if let Event::PropertyNotify(event) = &event
+            && event.atom == xproto::Atom::from(AtomEnum::RESOURCE_MANAGER)
+        {
+            self.reload_resource_database()
+                .context("X11: Failed to follow the desktop's settings")
+                .log_err();
+            return Some(());
+        }
+        if let Event::XfixesSelectionNotify(event) = &event {
+            let mut state = self.0.borrow_mut();
+            // The event may be older than our last copy, which the app can still paste.
+            if !state.clipboard.owns_selection(event.selection) {
+                state.clipboard_item = None;
+            }
+            return Some(());
+        }
         match event {
             Event::UnmapNotify(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1996,6 +2024,51 @@ impl X11Client {
         .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
     }
 
+    /// Follows the scale factor and the mouse cursors when the desktop's settings change them.
+    /// They rewrite the whole database for any change, so mostly both stay the same.
+    fn reload_resource_database(&self) -> anyhow::Result<()> {
+        let mut state = self.0.borrow_mut();
+        let database = x11rb::resource_manager::new_from_default(&state.xcb_connection)?;
+        let cursors_changed = ["Xcursor.theme", "Xcursor.size"].iter().any(|name| {
+            database.get_string(name, "") != state.resource_database.get_string(name, "")
+        });
+        state.resource_database = database;
+        let scale_factor = get_scale_factor(
+            &state.xcb_connection,
+            &state.resource_database,
+            state.x_root_index,
+        );
+        let scale_changed = scale_factor != state.scale_factor;
+        if scale_changed || cursors_changed {
+            state
+                .reload_cursors()
+                .context("Failed to load the changed cursors")
+                .log_err();
+        }
+        if !scale_changed {
+            return Ok(());
+        }
+        state.scale_factor = scale_factor;
+        let windows: Vec<_> = state.windows.values().map(|w| w.window.clone()).collect();
+        let common = state.common.clone();
+        drop(state);
+
+        for window in windows {
+            window.set_scale_factor(scale_factor);
+        }
+        // GPUI reads the displays while it handles this.
+        let callback = common.borrow_mut().callbacks.displays_changed.take();
+        if let Some(mut callback) = callback {
+            callback();
+            common
+                .borrow_mut()
+                .callbacks
+                .displays_changed
+                .get_or_insert(callback);
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_window(
         &self,
         handle: AnyWindowHandle,
@@ -2679,6 +2752,22 @@ impl X11ClientState {
         cursor
     }
 
+    /// Without a size of their own, cursors follow the scale factor.
+    fn reload_cursors(&mut self) -> anyhow::Result<()> {
+        self.cursor_handle = cursor::Handle::new(
+            &self.xcb_connection,
+            self.x_root_index,
+            &self.resource_database,
+        )?
+        .reply()?;
+        // Each window takes its new cursor with its next style.
+        self.cursor_styles.clear();
+        for cursor in self.cursor_cache.drain().filter_map(|(_, cursor)| cursor) {
+            self.xcb_connection.free_cursor(cursor)?;
+        }
+        Ok(())
+    }
+
     fn get_or_create_invisible_cursor(&mut self) -> Option<xproto::Cursor> {
         if let Some(cursor) = self.invisible_cursor_cache {
             return Some(cursor);
@@ -3173,6 +3262,16 @@ enum DpiMode {
     Randr,
     Scale(f32),
     NotSet,
+}
+
+/// Asks for an event whenever a program copies something.
+fn watch_clipboard(connection: &XCBConnection, root: xproto::Window) -> anyhow::Result<()> {
+    let clipboard = connection.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    // The server has to know the version before any other request.
+    xfixes::query_version(connection, 1, 0)?.reply()?;
+    let mask = xfixes::SelectionEventMask::SET_SELECTION_OWNER;
+    xfixes::select_selection_input(connection, root, clipboard, mask)?.check()?;
+    Ok(())
 }
 
 fn get_scale_factor(

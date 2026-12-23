@@ -1693,6 +1693,27 @@ mod tests {
     }
 
     #[crate::test]
+    fn blurring_without_focus_redraws_only_to_clear_a_pending_shortcut(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("ctrl-b h", TestAction, None)]));
+        let handle = cx.add_window(|_, _| crate::Empty).into();
+        let blur_redraws = |cx: &mut TestAppContext| {
+            let result = cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(window.focused(cx).is_none());
+                assert!(!window.invalidator.is_dirty());
+                window.blur(cx);
+                window.invalidator.is_dirty()
+            });
+            result.unwrap()
+        };
+
+        assert!(!blur_redraws(cx));
+        cx.simulate_keystrokes(handle, "ctrl-b");
+        assert!(blur_redraws(cx));
+        assert!(!blur_redraws(cx));
+    }
+
+    #[crate::test]
     fn test_pending_input_observers_notified_on_focus_change_and_blur(cx: &mut TestAppContext) {
         #[derive(Clone)]
         struct CustomElement {
