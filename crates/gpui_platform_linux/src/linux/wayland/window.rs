@@ -2017,7 +2017,7 @@ impl PlatformWindow for WaylandWindow {
             // token: KWin and Mutter mark the window as demanding attention and end their
             // launch feedback once the token is passed to `activate`.
             if let Some(context) = state.client.activation_context() {
-                token.set_serial(context.serial.as_raw(), &state.globals.seat);
+                token.set_serial(context.serial.as_raw(), &state.client.seat());
                 token.set_surface(&context.requesting_surface);
             } else {
                 token.set_surface(&state.surface);
@@ -2278,7 +2278,7 @@ impl PlatformWindow for WaylandWindow {
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.show_window_menu(
-                &state.globals.seat,
+                &state.client.seat(),
                 serial.as_raw(),
                 f32::from(position.x) as i32,
                 f32::from(position.y) as i32,
@@ -2290,7 +2290,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel._move(&state.globals.seat, serial.as_raw());
+            toplevel._move(&state.client.seat(), serial.as_raw());
         }
     }
 
@@ -2307,7 +2307,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.resize(
-                &state.globals.seat,
+                &state.client.seat(),
                 state.client.get_serial(SerialKind::MousePress).as_raw(),
                 edge.to_xdg(),
             )

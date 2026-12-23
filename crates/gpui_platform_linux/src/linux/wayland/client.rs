@@ -257,7 +257,6 @@ pub(crate) struct Globals {
         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
     pub(super) wm_base: xdg_wm_base::XdgWmBase,
     pub(super) shm: wl_shm::WlShm,
-    pub(super) seat: wl_seat::WlSeat,
     pub(super) viewporter: Option<wp_viewporter::WpViewporter>,
     fractional_scale_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -275,6 +274,25 @@ pub(crate) struct Globals {
 }
 
 impl Globals {
+    /// Creates the devices through which `seat` uses the clipboard, the primary selection and
+    /// drags.
+    fn get_selection_devices(
+        &self,
+        seat: &wl_seat::WlSeat,
+    ) -> (
+        Option<wl_data_device::WlDataDevice>,
+        Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
+    ) {
+        (
+            self.data_device_manager
+                .as_ref()
+                .map(|manager| manager.get_data_device(seat, &self.qh, ())),
+            self.primary_selection_manager
+                .as_ref()
+                .map(|manager| manager.get_device(seat, &self.qh, ())),
+        )
+    }
+
     pub(super) fn fractional_scale_manager(
         &self,
     ) -> Option<&wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> {
@@ -286,7 +304,6 @@ impl Globals {
         globals: GlobalList,
         executor: ForegroundExecutor,
         qh: QueueHandle<WaylandClientStatePtr>,
-        seat: wl_seat::WlSeat,
         frame_ping: Ping,
     ) -> anyhow::Result<Self> {
         let dialog_v = XdgWmDialogV1::interface().version;
@@ -312,7 +329,6 @@ impl Globals {
             shm: globals
                 .bind(&qh, 1..=1, ())
                 .context("Wayland compositor does not provide wl_shm")?,
-            seat,
             // Accept any xdg_wm_base version up to 6, which added the `suspended`
             // toplevel state; older compositors bind at their own version.
             wm_base: globals
@@ -953,6 +969,11 @@ impl WaylandClientStatePtr {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
     }
 
+    /// The seat that the user's input comes from. The compositor can replace it.
+    pub(super) fn seat(&self) -> wl_seat::WlSeat {
+        self.get_client().borrow().wl_seat.clone()
+    }
+
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
         self.0
             .upgrade()?
@@ -1174,15 +1195,17 @@ impl WaylandClientState {
             log::error!("ignoring wl_seat below the required version");
             return;
         };
-        if let Some(wl_pointer) = self.wl_pointer.take() {
-            wl_pointer.release();
+        if let Some(data_device) = self.data_device.take() {
+            data_device.release();
         }
-        if let Some(wl_keyboard) = self.wl_keyboard.take() {
-            wl_keyboard.release();
+        if let Some(primary_selection) = self.primary_selection.take() {
+            primary_selection.destroy();
         }
         self.wl_seat.release();
         self.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
         self.wl_seat_global = Some(name);
+        (self.data_device, self.primary_selection) =
+            self.globals.get_selection_devices(&self.wl_seat);
     }
 
     fn hide_cursor_until_mouse_moves(&mut self) {
@@ -1406,14 +1429,8 @@ impl WaylandConnection {
         let (seat_global, seat) = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = foreground_executor.background_executor();
-        let globals = Globals::new(
-            globals,
-            foreground_executor,
-            qh.clone(),
-            seat.clone(),
-            frame_ping,
-        )
-        .context("failed to bind required Wayland globals")?;
+        let globals = Globals::new(globals, foreground_executor, qh.clone(), frame_ping)
+            .context("failed to bind required Wayland globals")?;
 
         if let Some(manager) = &globals.xdg_output_manager {
             for (id, output) in &wl_outputs {
@@ -1424,15 +1441,7 @@ impl WaylandConnection {
             }
         }
 
-        let data_device = globals
-            .data_device_manager
-            .as_ref()
-            .map(|data_device_manager| data_device_manager.get_data_device(&seat, &qh, ()));
-
-        let primary_selection = globals
-            .primary_selection_manager
-            .as_ref()
-            .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
+        let (data_device, primary_selection) = globals.get_selection_devices(&seat);
 
         let cursor = Cursor::new(&conn, &globals, 24);
 
@@ -2012,7 +2021,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         globals: &GlobalListContents,
-        _: &Connection,
+        connection: &Connection,
         qh: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
@@ -2059,8 +2068,17 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                         .find(|global| global.interface == "wl_seat")
                         .map(|global| (global.name, global.version))
                 });
+                let seat = state.wl_seat.clone();
+                drop(state);
+                // The compositor sends nothing more to the devices of this seat.
+                let no_devices = wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(wl_seat::Capability::empty()),
+                };
+                <Self as Dispatch<_, _>>::event(this, &seat, no_devices, &(), connection, qh);
                 if let Some((name, version)) = other_seat {
-                    state.replace_seat(registry, name, version, qh);
+                    client
+                        .borrow_mut()
+                        .replace_seat(registry, name, version, qh);
                 }
             }
             wl_registry::Event::GlobalRemove { name } => {
@@ -3965,6 +3983,92 @@ mod tests {
                 "at start: {at_start:?}, later: {later:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_removed_seat_takes_its_pointer_off_the_window() {
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("a pointer");
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 10.0,
+            },
+        );
+        assert!(window.is_hovered());
+
+        remove_first_seat(&mut client);
+        assert!(!window.is_hovered());
+        assert!(client.state().wl_pointer.is_none());
+        client.wayland.set_cursor_style(CursorStyle::PointingHand);
+    }
+
+    #[test]
+    fn a_replaced_seat_takes_over_the_clipboard_and_window_moves() {
+        let mut client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(100, "wl_seat", 7),
+                RegistryEvent::Global(101, "wl_data_device_manager", 3),
+                RegistryEvent::Global(102, "zwp_primary_selection_device_manager_v1", 1),
+            ],
+            &[],
+        );
+        let window = client.open_window();
+
+        remove_first_seat(&mut client);
+        window.start_window_move();
+
+        let state = client.state();
+        let globals = &state.globals;
+        let clipboard = globals.data_device_manager.as_ref().expect("a clipboard");
+        let primary_selection = globals
+            .primary_selection_manager
+            .as_ref()
+            .expect("a primary selection");
+        let toplevel = window.0.toplevel().expect("a toplevel");
+        for (name, object, opcode) in [
+            (
+                "clipboard",
+                clipboard.id(),
+                wl_data_device_manager::REQ_GET_DATA_DEVICE_OPCODE,
+            ),
+            (
+                "primary selection",
+                primary_selection.id(),
+                zwp_primary_selection_device_manager_v1::REQ_GET_DEVICE_OPCODE,
+            ),
+            ("window move", toplevel.id(), xdg_toplevel::REQ_MOVE_OPCODE),
+        ] {
+            let request = client.last_request(object.protocol_id(), opcode);
+            let seat = state.wl_seat.id().protocol_id();
+            assert!(
+                request
+                    .as_ref()
+                    .is_some_and(|arguments| arguments.contains(&seat)),
+                "{name}: {request:?} without the seat {seat}"
+            );
+        }
+    }
+
+    fn remove_first_seat(client: &mut TestClient) {
+        // The first object that a client creates.
+        const REGISTRY: u32 = 2;
+        client.emit(
+            REGISTRY,
+            wl_registry::EVT_GLOBAL_REMOVE_OPCODE,
+            &[FIRST_SEAT],
+        );
     }
 
     #[test]
