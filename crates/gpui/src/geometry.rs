@@ -215,7 +215,7 @@ impl Point<Pixels> {
     /// assert_eq!(p.magnitude(), 5.0);
     /// ```
     pub fn magnitude(&self) -> f64 {
-        ((self.x.0.powi(2) + self.y.0.powi(2)) as f64).sqrt()
+        f64::from(self.x.0).hypot(f64::from(self.y.0))
     }
 }
 
@@ -4434,5 +4434,52 @@ mod tests {
             let inner = Bounds::new(origin, size(10, 10));
             assert!(!inner.is_contained_within(&outer), "{inner:?}");
         }
+    }
+
+    #[test]
+    fn test_point_magnitude() {
+        assert_eq!(point(px(3.0), px(4.0)).magnitude(), 5.0);
+        assert_eq!(point(px(-3.0), px(4.0)).magnitude(), 5.0);
+        assert_eq!(point(px(3.0), px(-4.0)).magnitude(), 5.0);
+        assert_eq!(point(px(-3.0), px(-4.0)).magnitude(), 5.0);
+
+        for x in [0.0, -0.0] {
+            for y in [0.0, -0.0] {
+                let mag = point(px(x), px(y)).magnitude();
+                assert_eq!(mag, 0.0);
+                assert!(mag.is_sign_positive());
+            }
+        }
+
+        let large = point(px(1e20), px(0.0)).magnitude();
+        assert!(large.is_finite(), "expected finite magnitude, got {large}");
+        assert_eq!(large, f64::from(1e20_f32));
+
+        let max_corner = point(px(f32::MAX), px(f32::MAX)).magnitude();
+        assert!(
+            max_corner.is_finite(),
+            "expected finite magnitude, got {max_corner}"
+        );
+        assert!(max_corner > f64::from(f32::MAX));
+
+        let tiny = point(px(1e-25), px(0.0)).magnitude();
+        assert_eq!(tiny, f64::from(1e-25_f32));
+        let tiny_diag = point(px(1e-25), px(1e-25)).magnitude();
+        assert!(tiny_diag > f64::from(1e-25_f32));
+
+        let precise = point(px(10_000.0), px(1.0)).magnitude();
+        assert!(precise > 10_000.0, "expected > 10000.0, got {precise}");
+        assert!((precise - 100_000_001.0_f64.sqrt()).abs() <= 1e-11);
+
+        for coord in [f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(point(px(coord), px(1.0)).magnitude(), f64::INFINITY);
+            assert_eq!(point(px(1.0), px(coord)).magnitude(), f64::INFINITY);
+            assert_eq!(point(px(coord), px(f32::NAN)).magnitude(), f64::INFINITY);
+            assert_eq!(point(px(f32::NAN), px(coord)).magnitude(), f64::INFINITY);
+        }
+
+        assert!(point(px(f32::NAN), px(1.0)).magnitude().is_nan());
+        assert!(point(px(1.0), px(f32::NAN)).magnitude().is_nan());
+        assert!(point(px(f32::NAN), px(f32::NAN)).magnitude().is_nan());
     }
 }
