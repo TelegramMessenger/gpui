@@ -855,111 +855,56 @@ impl<T: Item> SumTree<T> {
                 child_trees,
                 ..
             } => {
-                let other_node = other.0.clone();
-                <T::Summary as Summary>::add_summary(summary, other_node.summary(), cx);
-
-                let height_delta = *height - other_node.height();
-                let mut summaries_to_append = ArrayVec::<T::Summary, { 2 * TREE_BASE }, u8>::new();
-                let mut trees_to_append = ArrayVec::<SumTree<T>, { 2 * TREE_BASE }, u8>::new();
-                if height_delta == 0 {
-                    summaries_to_append.extend(other_node.child_summaries().iter().cloned());
-                    trees_to_append.extend(other_node.child_trees().iter().cloned());
-                } else if height_delta == 1 && !other_node.is_underflowing() {
-                    summaries_to_append
-                        .push(other_node.summary().clone())
-                        .unwrap_oob();
-                    trees_to_append.push(other).unwrap_oob();
+                Summary::add_summary(summary, other.summary(), cx);
+                let height_delta = *height - other.0.height();
+                let (right_trees, right_summaries) = if height_delta == 0 {
+                    let trees = append_or_split(child_trees, other.0.child_trees());
+                    let summaries = append_or_split(child_summaries, other.0.child_summaries());
+                    trees.zip(summaries)?
                 } else {
-                    let tree_to_append = child_trees
-                        .last_mut()
-                        .unwrap()
-                        .push_tree_recursive(other, cx);
-                    *child_summaries.last_mut().unwrap() =
-                        child_trees.last().unwrap().0.summary().clone();
-
-                    if let Some(split_tree) = tree_to_append {
-                        summaries_to_append
-                            .push(split_tree.0.summary().clone())
-                            .unwrap_oob();
-                        trees_to_append.push(split_tree).unwrap_oob();
+                    let tree = if height_delta == 1 && !other.0.is_underflowing() {
+                        other
+                    } else {
+                        let last = child_trees.last_mut().unwrap();
+                        let split = last.push_tree_recursive(other, cx);
+                        *child_summaries.last_mut().unwrap() = last.summary().clone();
+                        split?
+                    };
+                    let tree_summary = tree.summary().clone();
+                    if !child_trees.is_full() {
+                        child_trees.push(tree).unwrap_oob();
+                        child_summaries.push(tree_summary).unwrap_oob();
+                        return None;
                     }
-                }
-
-                let child_count = child_trees.len() + trees_to_append.len();
-                if child_count > 2 * TREE_BASE {
-                    let left_summaries: ArrayVec<_, { 2 * TREE_BASE }, u8>;
-                    let right_summaries: ArrayVec<_, { 2 * TREE_BASE }, u8>;
-                    let left_trees;
-                    let right_trees;
-
-                    let midpoint = (child_count + child_count % 2) / 2;
-                    {
-                        let mut all_summaries = child_summaries
-                            .iter()
-                            .chain(summaries_to_append.iter())
-                            .cloned();
-                        left_summaries = all_summaries.by_ref().take(midpoint).collect();
-                        right_summaries = all_summaries.collect();
-                        let mut all_trees =
-                            child_trees.iter().chain(trees_to_append.iter()).cloned();
-                        left_trees = all_trees.by_ref().take(midpoint).collect();
-                        right_trees = all_trees.collect();
-                    }
-                    *summary = sum(left_summaries.iter(), cx);
-                    *child_summaries = left_summaries;
-                    *child_trees = left_trees;
-
-                    Some(SumTree(Arc::new(Node::Internal {
-                        height: *height,
-                        summary: sum(right_summaries.iter(), cx),
-                        child_summaries: right_summaries,
-                        child_trees: right_trees,
-                    })))
-                } else {
-                    child_summaries.extend(summaries_to_append);
-                    child_trees.extend(trees_to_append);
-                    None
-                }
+                    (
+                        split_with(child_trees, tree),
+                        split_with(child_summaries, tree_summary),
+                    )
+                };
+                *summary = sum(child_summaries.iter(), cx);
+                Some(SumTree(Arc::new(Node::Internal {
+                    height: *height,
+                    summary: sum(right_summaries.iter(), cx),
+                    child_summaries: right_summaries,
+                    child_trees: right_trees,
+                })))
             }
             Node::Leaf {
                 summary,
                 items,
                 item_summaries,
             } => {
-                let other_node = other.0;
-
-                let child_count = items.len() + other_node.items().len();
-                if child_count > 2 * TREE_BASE {
-                    let left_items;
-                    let right_items;
-                    let left_summaries;
-                    let right_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }, u8>;
-
-                    let midpoint = (child_count + child_count % 2) / 2;
-                    {
-                        let mut all_items = items.iter().chain(other_node.items().iter()).cloned();
-                        left_items = all_items.by_ref().take(midpoint).collect();
-                        right_items = all_items.collect();
-
-                        let mut all_summaries = item_summaries
-                            .iter()
-                            .chain(other_node.child_summaries())
-                            .cloned();
-                        left_summaries = all_summaries.by_ref().take(midpoint).collect();
-                        right_summaries = all_summaries.collect();
-                    }
-                    *items = left_items;
-                    *item_summaries = left_summaries;
+                let right_items = append_or_split(items, other.0.items());
+                let right_summaries = append_or_split(item_summaries, other.0.child_summaries());
+                if let Some((items, right_summaries)) = right_items.zip(right_summaries) {
                     *summary = sum(item_summaries.iter(), cx);
                     Some(SumTree(Arc::new(Node::Leaf {
-                        items: right_items,
+                        items,
                         summary: sum(right_summaries.iter(), cx),
                         item_summaries: right_summaries,
                     })))
                 } else {
-                    <T::Summary as Summary>::add_summary(summary, other_node.summary(), cx);
-                    items.extend(other_node.items().iter().cloned());
-                    item_summaries.extend(other_node.child_summaries().iter().cloned());
+                    Summary::add_summary(summary, other.summary(), cx);
                     None
                 }
             }
@@ -1613,6 +1558,25 @@ impl<T: KeyedItem> Edit<T> {
             Edit::Remove(key) => key.clone(),
         }
     }
+}
+
+fn append_or_split<T: Clone>(
+    left: &mut ArrayVec<T, { 2 * TREE_BASE }, u8>,
+    incoming: &[T],
+) -> Option<ArrayVec<T, { 2 * TREE_BASE }, u8>> {
+    let count = left.len() + incoming.len();
+    if count <= 2 * TREE_BASE {
+        left.extend(incoming.iter().cloned());
+        return None;
+    }
+
+    let midpoint = count.div_ceil(2);
+    let (prefix, suffix) = incoming.split_at(midpoint.saturating_sub(left.len()));
+    let mut right: ArrayVec<_, { 2 * TREE_BASE }, u8> =
+        left.drain(midpoint.min(left.len())..).collect();
+    left.extend(prefix.iter().cloned());
+    right.extend(suffix.iter().cloned());
+    Some(right)
 }
 
 fn split_with<T>(
