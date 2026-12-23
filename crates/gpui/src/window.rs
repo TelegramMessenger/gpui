@@ -8898,6 +8898,30 @@ impl Window {
             currently_pending = PendingInput::default();
         }
 
+        // A modifier tapped between the keys of a binding doesn't break it off.
+        let waits_for_key = currently_pending.keystrokes.last();
+        if key_down.is_none() && waits_for_key.is_some_and(|key| !key.is_modifier_key()) {
+            let mut input = currently_pending.keystrokes.clone();
+            input.push(keystroke.clone());
+            let tree = &self.rendered_frame.dispatch_tree;
+            let is_bound = |input| {
+                let (bindings, pending, _) = tree.bindings_for_input(input, &dispatch_path);
+                pending || !bindings.is_empty()
+            };
+            if !is_bound(&input[..]) && !is_bound(&input[input.len() - 1..]) {
+                self.pending_input = Some(currently_pending);
+                self.finish_dispatch_key_event(
+                    event,
+                    Some(&keystroke),
+                    input_preference,
+                    dispatch_path,
+                    self.context_stack(),
+                    cx,
+                );
+                return;
+            }
+        }
+
         let mut match_result = self.rendered_frame.dispatch_tree.dispatch_key(
             currently_pending.keystrokes,
             keystroke.clone(),

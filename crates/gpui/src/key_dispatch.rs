@@ -2351,6 +2351,51 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_tapped_modifier_keeps_a_binding_waiting(cx: &mut TestAppContext) {
+        let (cx, action_count, secondary_action_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-s", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-k ctrl-s", TestAction, Some("Terminal")),
+                KeyBinding::new("f1", SecondaryTestAction, Some("Terminal")),
+                KeyBinding::new("f1 f2", TestAction, Some("Terminal")),
+            ],
+        );
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+        let counts = || (action_count.take(), secondary_action_count.take());
+
+        cx.simulate_keystrokes("ctrl-k");
+        simulate_modifier_tap(cx, Modifiers::control());
+        cx.simulate_keystrokes("ctrl-s");
+        assert_eq!(counts(), (1, 0));
+        // The tap and `ctrl-s`, but not `ctrl-k` on its own.
+        assert_eq!(observed_keystrokes.take().len(), 2);
+
+        // The tap doesn't restart the timeout.
+        cx.simulate_keystrokes("f1");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
+        simulate_modifier_tap(cx, Modifiers::shift());
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT / 2);
+        cx.run_until_parked();
+        assert_eq!(counts(), (0, 1));
+
+        // A bound tap still ends the binding, and so does another modifier in a double tap.
+        for binding in ["control", "control control", "shift shift"] {
+            cx.update(|_, cx| cx.bind_keys([KeyBinding::new(binding, TestAction, None)]));
+        }
+        cx.simulate_keystrokes("f1");
+        simulate_modifier_tap(cx, Modifiers::control());
+        assert_eq!(counts(), (0, 1));
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(counts(), (1, 0));
+        for modifiers in [Modifiers::shift(), Modifiers::alt(), Modifiers::shift()] {
+            simulate_modifier_tap(cx, modifiers);
+        }
+        assert_eq!(counts(), (0, 0));
+    }
+
+    #[crate::test]
     fn test_combined_shortcut_has_no_standalone_modifier(cx: &mut TestAppContext) {
         let (cx, action_count, _) = setup_pending_input_test(
             cx,
