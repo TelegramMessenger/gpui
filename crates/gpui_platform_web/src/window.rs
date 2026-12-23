@@ -1,5 +1,5 @@
 use crate::display::WebDisplay;
-use crate::event_translation::{ClickState, TouchIds};
+use crate::event_translation::{ClickState, TouchIds, ime_mirror_bounds};
 use crate::events::{EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
@@ -580,6 +580,30 @@ impl WebWindowInner {
         Some(result)
     }
 
+    /// Moves the hidden input element to the caret of the composition in progress.
+    pub(crate) fn follow_ime_caret(&self) {
+        if let Some(caret) = self
+            .with_input_handler(|handler| handler.ime_candidate_bounds())
+            .flatten()
+        {
+            self.place_ime_mirror(caret);
+        }
+    }
+
+    fn place_ime_mirror(&self, caret: Bounds<Pixels>) {
+        // A software keyboard shows candidates itself, and moving its focused input can pan
+        // the page.
+        if self.touch_input {
+            return;
+        }
+        let canvas = self.canvas.get_bounding_client_rect();
+        let canvas = Bounds::new(
+            gpui::point(px(canvas.left() as f32), px(canvas.top() as f32)),
+            gpui::size(px(canvas.width() as f32), px(canvas.height() as f32)),
+        );
+        self.ime_mirror.place(ime_mirror_bounds(caret, canvas));
+    }
+
     pub(crate) fn register_appearance_change(self: &Rc<Self>) -> Option<EventListenerHandle> {
         let mql = self
             .browser_window
@@ -1059,7 +1083,11 @@ impl PlatformWindow for WebWindow {
         self.inner.state.borrow().renderer.gpu_specs()
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        if self.inner.is_composing.get() {
+            self.inner.place_ime_mirror(bounds);
+        }
+    }
 
     fn show_window_menu(&self, _position: Point<Pixels>) {}
 

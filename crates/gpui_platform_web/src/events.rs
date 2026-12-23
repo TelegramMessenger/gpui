@@ -1158,6 +1158,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_input("compositionstart", move |_event: JsValue| {
             this.is_composing.set(true);
+            this.follow_ime_caret();
         })
     }
 
@@ -1170,6 +1171,7 @@ impl WebWindowInner {
             this.with_input_handler(|handler| {
                 handler.replace_and_mark_text_in_range(None, &data, None);
             });
+            this.follow_ime_caret();
         })
     }
 
@@ -1196,6 +1198,7 @@ impl WebWindowInner {
             // the IME mid-commit. The deferred sync reconciles any
             // app-side divergence afterwards.
             this.ime_mirror.adopt_element_state();
+            this.ime_mirror.reset_placement();
             this.schedule_ime_mirror_sync();
         })
     }

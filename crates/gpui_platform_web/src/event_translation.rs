@@ -1,5 +1,6 @@
 use gpui::{
-    CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point, px,
+    Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point,
+    px, size,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
@@ -228,6 +229,22 @@ pub(crate) fn wheel_delta(
         2 => ScrollDelta::Pixels(point(page.width * x, page.height * y)),
         _ => ScrollDelta::Pixels(point(px(x), px(y))),
     }
+}
+
+/// Where to put the hidden input element in the page's viewport, so that an input method shows
+/// its candidates at `caret`. `caret` is relative to the canvas, and `canvas` to the viewport.
+pub(crate) fn ime_mirror_bounds(caret: Bounds<Pixels>, canvas: Bounds<Pixels>) -> Bounds<Pixels> {
+    // The caret may be scrolled out of view. The candidates then stay at the canvas edge.
+    let x = caret.origin.x.min(canvas.size.width).max(px(0.));
+    let y = caret
+        .origin
+        .y
+        .min(canvas.size.height - caret.size.height)
+        .max(px(0.));
+    Bounds::new(
+        point(canvas.origin.x + x, canvas.origin.y + y),
+        size(px(1.), caret.size.height.max(px(1.))),
+    )
 }
 
 pub(crate) struct ClickState {
@@ -509,6 +526,21 @@ mod tests {
         assert_eq!(pixels(0), point(px(0.), px(-1.)));
         assert_eq!(pixels(1), point(px(0.), px(-20.)));
         assert_eq!(pixels(2), point(px(0.), px(-600.)));
+    }
+
+    #[test]
+    fn the_input_element_follows_the_caret_of_a_composition() {
+        let canvas = Bounds::new(point(px(10.), px(20.)), size(px(800.), px(600.)));
+        let placed = |x, y| {
+            let caret = Bounds::new(point(px(x), px(y)), size(px(2.), px(18.)));
+            ime_mirror_bounds(caret, canvas)
+        };
+
+        let expected = Bounds::new(point(px(110.), px(220.)), size(px(1.), px(18.)));
+        assert_eq!(placed(100., 200.), expected);
+        // A caret that is scrolled out of view leaves the element inside the canvas.
+        assert_eq!(placed(-50., 700.).origin, point(px(10.), px(602.)));
+        assert_eq!(placed(900., -30.).origin, point(px(810.), px(20.)));
     }
 
     #[test]

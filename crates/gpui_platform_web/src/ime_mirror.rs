@@ -17,7 +17,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
+use gpui::{
+    Autocapitalize, Bounds, Pixels, Point, TextInputAction, TextInputConfiguration, px, size,
+};
 use wasm_bindgen::JsCast;
 
 use crate::window::WebWindowInner;
@@ -108,6 +110,16 @@ impl ImeMirror {
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
         style.set_property("font-size", "16px").ok();
+        // A desktop input method shows its candidates at the element's caret, so the element
+        // follows the app's caret during a composition. It must not wrap the composition onto
+        // several lines there, nor take clicks or make room for scrollbars.
+        if !touch_input {
+            element
+                .set_attribute("wrap", "off")
+                .map_err(|error| anyhow::anyhow!("Failed to configure wrapping: {error:?}"))?;
+            style.set_property("overflow", "hidden").ok();
+            style.set_property("pointer-events", "none").ok();
+        }
         body.append_child(&element)
             .map_err(|e| anyhow::anyhow!("Failed to append input to body: {e:?}"))?;
         Self::focus_element(&element);
@@ -206,6 +218,25 @@ impl ImeMirror {
 
     pub(crate) fn blur(&self) {
         self.element.blur().ok();
+    }
+
+    /// Moves the element to `bounds` in the page's viewport.
+    pub(crate) fn place(&self, bounds: Bounds<Pixels>) {
+        let style = self.element.style();
+        for (property, value) in [
+            ("left", bounds.origin.x),
+            ("top", bounds.origin.y),
+            ("height", bounds.size.height),
+        ] {
+            style
+                .set_property(property, &format!("{}px", f32::from(value)))
+                .ok();
+        }
+    }
+
+    /// Returns the element to the corner of the page.
+    pub(crate) fn reset_placement(&self) {
+        self.place(Bounds::new(Point::default(), size(px(1.), px(1.))));
     }
 
     pub(crate) fn virtual_keyboard_enabled(&self) -> bool {
