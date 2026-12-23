@@ -260,7 +260,11 @@ impl PathBuilder {
     /// Applies a transform to the path.
     #[inline]
     pub fn transform(&mut self, transform: Transform) {
-        self.transform = Some(transform);
+        if let Some(previous) = self.transform {
+            self.transform = Some(previous.then(&transform));
+        } else {
+            self.transform = Some(transform);
+        }
     }
 
     /// Applies a translation to the path.
@@ -760,6 +764,26 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn transform_applies_after_earlier_transforms() {
+        let mut builder = PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                point(px(0.), px(0.)),
+                point(px(1.), px(0.)),
+                point(px(1.), px(1.)),
+            ],
+            true,
+        );
+        builder.translate(point(px(10.), px(0.)));
+        builder.transform(Transform::scale(2., 2.));
+
+        let points = outline_points(builder);
+        let left = points.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        let right = points.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+        assert_eq!((left, right), (20., 22.));
     }
 
     #[test]
