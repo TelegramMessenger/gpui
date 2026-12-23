@@ -14,6 +14,7 @@ use crate::{
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
+    util::round_half_toward_zero_f64,
     window::{DeferredOpacityScope, ElementMouseListener},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -4640,6 +4641,7 @@ pub(super) struct UniformChildBounds {
     padding_top: Pixels,
     viewport_height: Pixels,
     flipped: bool,
+    scale_factor: f64,
 }
 
 impl UniformChildBounds {
@@ -4649,6 +4651,7 @@ impl UniformChildBounds {
         padding_top: Pixels,
         viewport_height: Pixels,
         flipped: bool,
+        scale_factor: f32,
     ) -> Self {
         Self {
             first,
@@ -4656,7 +4659,12 @@ impl UniformChildBounds {
             padding_top,
             viewport_height,
             flipped,
+            scale_factor: f64::from(scale_factor),
         }
+    }
+
+    pub(super) fn snap_offset(self, offset: PrecisePixels) -> PrecisePixels {
+        offset.map(|y| round_half_toward_zero_f64(y * self.scale_factor) / self.scale_factor)
     }
 
     pub(super) fn visible_rows(self, offset: PrecisePixels) -> Range<usize> {
@@ -4770,7 +4778,8 @@ impl ScrollHandleState {
                 (index, distance)
             }
             ChildBounds::Uniform(children) => {
-                let rows = children.visible_rows(offset.y);
+                let offset_y = children.snap_offset(offset.y);
+                let rows = children.visible_rows(offset_y);
                 if rows.is_empty() {
                     return (0, Pixels::ZERO);
                 }
@@ -4778,7 +4787,7 @@ impl ScrollHandleState {
                     ViewportEdge::Top => (rows.start, rows.start),
                     ViewportEdge::Bottom => (rows.end - 1, rows.end),
                 };
-                let y = PrecisePixels::from(children.first.size.height) * boundary + offset.y;
+                let y = PrecisePixels::from(children.first.size.height) * boundary + offset_y;
                 let distance =
                     Pixels::from(PrecisePixels::from(children.first.top()) - viewport + y);
                 (children.flip_index(row), distance)

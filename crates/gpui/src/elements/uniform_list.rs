@@ -468,6 +468,7 @@ impl Element for UniformList {
             padding.top,
             padded_bounds.size.height + padding.bottom,
             y_flipped,
+            window.scale_factor(),
         );
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
@@ -562,10 +563,11 @@ impl Element for UniformList {
 
                     // Rows are whole device pixels tall, so snapping the scroll position
                     // rather than each row's keeps them from rounding apart.
-                    let scroll_top = -scroll_offset.y.map(|y| window.pixel_snap_f64(y));
-                    let visible_range = children.visible_rows(scroll_offset.y);
+                    let painted_offset_y = children.snap_offset(scroll_offset.y);
+                    let scroll_top = -painted_offset_y;
+                    let visible_range = children.visible_rows(painted_offset_y);
                     let mut offset = scroll_offset.map(Pixels::from);
-                    offset.y = Pixels::from(-scroll_top);
+                    offset.y = Pixels::from(painted_offset_y);
                     drop(scroll_offset);
 
                     let items = if y_flipped {
@@ -1980,6 +1982,46 @@ mod test {
             }
             assert_eq!(base.offset().y, start - px(64.));
             assert_eq!(draw(cx)[0], (row + 2, px(0.)));
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_scroll_reports_rows_at_the_painted_scroll_position(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.25));
+        for flipped in [false, true] {
+            let handle = UniformListScrollHandle::new();
+            let base = handle.0.borrow().base_handle.clone();
+            let index_at = |row| if flipped { 19 - row } else { row };
+            handle.scroll_to_item_strict(index_at(0), ScrollStrategy::Top);
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            let draw = |cx: &mut VisualTestContext| {
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                    cx.new(|_| TestList {
+                        handle: handle.clone(),
+                        count: 20,
+                        row: px(20.),
+                        padding: px(0.),
+                        flipped,
+                        rows: rows.clone(),
+                    })
+                    .into_any_element()
+                });
+                rows.take()
+            };
+
+            assert_eq!(draw(cx).first(), Some(&(index_at(0), px(0.))));
+            let expected = (1..6)
+                .map(|row| (index_at(row), px(20.) * (row - 1)))
+                .collect::<Vec<_>>();
+            for (step, offset) in [(-19.75, -19.75), (-0.5, -20.25)] {
+                wheel(cx, px(step));
+                let visible = draw(cx);
+                assert_eq!(base.offset().y, px(offset));
+                assert_eq!(base.logical_scroll_top(), (index_at(1), px(0.)));
+                assert_eq!(base.logical_scroll_bottom(), (index_at(5), px(0.)));
+                assert_eq!(visible, expected);
+            }
         }
     }
 
