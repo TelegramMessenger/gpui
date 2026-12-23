@@ -2126,6 +2126,8 @@ pub struct Window {
     secondary_drag_buttons: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_highlight: Option<HitboxId>,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
@@ -3370,6 +3372,8 @@ impl Window {
             secondary_drag_buttons: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_highlight: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
@@ -10079,6 +10083,7 @@ impl Window {
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     fn paint_inspector_hitbox(&mut self, cx: &App) {
+        self.inspector_highlight = None;
         if let Some(inspector) = self.inspector.as_ref() {
             let inspector = inspector.read(cx);
             if let Some((hitbox_id, _)) =
@@ -10086,6 +10091,7 @@ impl Window {
                 && let Some(hitbox) = self.rendered_frame.records.find_hitbox(hitbox_id)
             {
                 self.paint_quad(crate::fill(hitbox.bounds, crate::rgba(0x61afef4d)));
+                self.inspector_highlight = Some(hitbox_id);
             }
         }
     }
@@ -10097,13 +10103,22 @@ impl Window {
         };
         if event.downcast_ref::<MouseMoveEvent>().is_some() {
             inspector.update(cx, |inspector, _cx| {
-                if let Some((_, inspector_id)) =
+                let hovered_hitbox = if let Some((mut hitbox_id, inspector_id)) =
                     self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
-                    && inspector.hover(inspector_id, self)
-                    && let Some((_, inspector_id)) =
-                        self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                 {
-                    inspector.set_active_element_id(inspector_id, self);
+                    if inspector.hover(inspector_id, self)
+                        && let Some((reset_hitbox_id, inspector_id)) =
+                            self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
+                    {
+                        hitbox_id = reset_hitbox_id;
+                        inspector.set_active_element_id(inspector_id, self);
+                    }
+                    Some(hitbox_id)
+                } else {
+                    None
+                };
+                if self.inspector_highlight != hovered_hitbox {
+                    self.refresh();
                 }
             });
         } else if event.downcast_ref::<crate::MouseDownEvent>().is_some() {
@@ -10131,10 +10146,16 @@ impl Window {
                     } else if *depth > max_depth {
                         *depth = max_depth;
                     }
-                    if let Some((_, inspector_id)) =
+                    let hovered_hitbox = if let Some((hitbox_id, inspector_id)) =
                         self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                     {
                         inspector.set_active_element_id(inspector_id, self);
+                        Some(hitbox_id)
+                    } else {
+                        None
+                    };
+                    if self.inspector_highlight != hovered_hitbox {
+                        self.refresh();
                     }
                 }
             });
@@ -19695,6 +19716,18 @@ mod inspector_tests {
         }
     }
 
+    fn inspector_highlighted(cx: &mut crate::VisualTestContext) -> bool {
+        cx.update(|window, _| {
+            let highlight = crate::Background::from(crate::rgba(0x61afef4d));
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .any(|quad| quad.background == highlight)
+        })
+    }
+
     #[gpui::test]
     fn picking_an_element_removes_its_highlight(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
@@ -19702,25 +19735,242 @@ mod inspector_tests {
         });
         cx.update(|window, cx| window.toggle_inspector(cx));
         cx.run_until_parked();
-        let highlighted = |cx: &mut crate::VisualTestContext| {
-            cx.update(|window, _| {
-                let highlight = crate::Background::from(crate::rgba(0x61afef4d));
-                window
-                    .rendered_frame
-                    .scene
-                    .quads
-                    .iter()
-                    .any(|quad| quad.background == highlight)
-            })
-        };
 
         let position = point(px(5.), px(5.));
         cx.simulate_mouse_move(position, None, Modifiers::default());
-        assert!(highlighted(cx), "hovering highlights the element");
+        assert!(inspector_highlighted(cx), "hovering highlights the element");
 
         cx.simulate_click(position, Modifiers::default());
         cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
-        assert!(!highlighted(cx), "the picked element is not highlighted");
+        assert!(
+            !inspector_highlighted(cx),
+            "the picked element is not highlighted"
+        );
+    }
+
+    fn setup_inspector_picking_boxes(
+        cx: &mut TestAppContext,
+    ) -> (
+        &mut crate::VisualTestContext,
+        Rc<std::cell::Cell<usize>>,
+        Rc<RefCell<Option<InspectorElementId>>>,
+        Point<Pixels>,
+        Point<Pixels>,
+    ) {
+        use crate::{InteractiveElement as _, StatefulInteractiveElement as _};
+
+        struct Boxes {
+            renders: Rc<std::cell::Cell<usize>>,
+        }
+
+        impl Render for Boxes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().child(div().size(px(40.))).child(div().size(px(40.)))
+            }
+        }
+
+        let active_id = Rc::new(RefCell::new(None));
+        let active_id_for_renderer = active_id.clone();
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |inspector, _, cx| {
+                *active_id_for_renderer.borrow_mut() = inspector.active_element_id().cloned();
+                div()
+                    .id("pick")
+                    .size_full()
+                    .on_click(cx.listener(|inspector, _, _, cx| {
+                        inspector.start_picking();
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+        });
+
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| Boxes { renders }
+        });
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+
+        let first_box = point(px(20.), px(20.));
+        let inspector_panel =
+            cx.update(|window, _| point(window.viewport_size().width - px(20.), px(20.)));
+        (cx, renders, active_id, first_box, inspector_panel)
+    }
+
+    fn set_selected_div_width(
+        cx: &mut crate::VisualTestContext,
+        selected_id: &InspectorElementId,
+        width: Pixels,
+    ) {
+        cx.update(|window, cx| {
+            window.with_inspector_state::<DivInspectorState, _>(
+                Some(selected_id),
+                cx,
+                |state, _| {
+                    state
+                        .as_mut()
+                        .expect("selected box has inspector state")
+                        .base_style
+                        .size
+                        .width = Some(crate::Length::from(width));
+                },
+            );
+        });
+    }
+
+    fn assert_selected_div_width(
+        cx: &mut crate::VisualTestContext,
+        selected_id: &InspectorElementId,
+        expected: Pixels,
+    ) {
+        cx.update(|window, cx| {
+            let active = window
+                .inspector
+                .as_ref()
+                .expect("open inspector")
+                .read(cx)
+                .active_element_id()
+                .cloned();
+            assert_eq!(active.as_ref(), Some(selected_id));
+            let width = window
+                .with_inspector_state::<DivInspectorState, _>(Some(selected_id), cx, |state, _| {
+                    state.as_ref().and_then(|state| state.base_style.size.width)
+                })
+                .flatten();
+            assert_eq!(width, Some(crate::Length::from(expected)));
+        });
+    }
+
+    #[gpui::test]
+    fn hovering_the_previously_selected_element_after_start_picking_highlights_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (cx, renders, active_id, first_box, inspector_panel) =
+            setup_inspector_picking_boxes(cx);
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        assert!(inspector_highlighted(cx), "hovering highlights the element");
+
+        cx.simulate_click(first_box, Modifiers::default());
+        cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
+        assert!(!inspector_highlighted(cx), "picking removes the highlight");
+
+        let selected_id = active_id.borrow().clone().expect("selected element id");
+        set_selected_div_width(cx, &selected_id, px(60.));
+
+        cx.simulate_click(inspector_panel, Modifiers::default());
+        cx.update(|window, cx| assert!(window.is_inspector_picking(cx)));
+        assert!(
+            !inspector_highlighted(cx),
+            "restarting picking over the inspector panel paints no highlight"
+        );
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        assert!(
+            inspector_highlighted(cx),
+            "hovering the previously selected element restores its highlight"
+        );
+
+        let renders_after_rehover = renders.get();
+        cx.simulate_mouse_move(point(px(25.), px(25.)), None, Modifiers::default());
+        assert_eq!(
+            renders.get(),
+            renders_after_rehover,
+            "moving within an already highlighted element should not trigger redundant redraws"
+        );
+        assert!(inspector_highlighted(cx));
+        assert_selected_div_width(cx, &selected_id, px(60.));
+    }
+
+    #[gpui::test]
+    fn moving_onto_the_inspector_panel_clears_and_restores_the_highlight(cx: &mut TestAppContext) {
+        let (cx, renders, active_id, first_box, inspector_panel) =
+            setup_inspector_picking_boxes(cx);
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        assert!(inspector_highlighted(cx), "hovering highlights the element");
+
+        let selected_id = active_id.borrow().clone().expect("selected element id");
+        set_selected_div_width(cx, &selected_id, px(60.));
+
+        cx.simulate_mouse_move(inspector_panel, None, Modifiers::default());
+        assert!(
+            !inspector_highlighted(cx),
+            "moving onto the inspector panel clears the highlight"
+        );
+        assert_selected_div_width(cx, &selected_id, px(60.));
+
+        let renders_on_panel = renders.get();
+        cx.simulate_mouse_move(
+            point(inspector_panel.x, inspector_panel.y + px(10.)),
+            None,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            renders.get(),
+            renders_on_panel,
+            "moving within the inspector panel without a highlight should not trigger redundant redraws"
+        );
+        assert!(!inspector_highlighted(cx));
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        assert!(
+            inspector_highlighted(cx),
+            "moving back onto the active element restores its highlight"
+        );
+
+        let renders_after_return = renders.get();
+        cx.simulate_mouse_move(point(px(25.), px(25.)), None, Modifiers::default());
+        assert_eq!(
+            renders.get(),
+            renders_after_return,
+            "moving within an already highlighted element should not trigger redundant redraws"
+        );
+        assert!(inspector_highlighted(cx));
+        assert_selected_div_width(cx, &selected_id, px(60.));
+    }
+
+    #[gpui::test]
+    fn rehovering_after_moving_off_before_draw_restores_the_highlight(cx: &mut TestAppContext) {
+        let (cx, renders, active_id, first_box, inspector_panel) =
+            setup_inspector_picking_boxes(cx);
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        cx.simulate_click(first_box, Modifiers::default());
+        let selected_id = active_id.borrow().clone().expect("selected element id");
+        set_selected_div_width(cx, &selected_id, px(60.));
+
+        cx.simulate_click(inspector_panel, Modifiers::default());
+        cx.update(|window, cx| assert!(window.is_inspector_picking(cx)));
+        assert!(!inspector_highlighted(cx));
+
+        cx.update(|window, cx| {
+            window.dispatch_mouse_move(first_box, cx);
+            window.dispatch_mouse_move(inspector_panel, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !inspector_highlighted(cx),
+            "drawing after returning to the inspector panel paints no highlight"
+        );
+
+        cx.simulate_mouse_move(first_box, None, Modifiers::default());
+        assert!(
+            inspector_highlighted(cx),
+            "hovering the element again after a no-target frame restores its highlight"
+        );
+
+        let renders_after_rehover = renders.get();
+        cx.simulate_mouse_move(point(px(25.), px(25.)), None, Modifiers::default());
+        assert_eq!(
+            renders.get(),
+            renders_after_rehover,
+            "moving within an already highlighted element should not trigger redundant redraws"
+        );
+        assert_selected_div_width(cx, &selected_id, px(60.));
     }
 
     #[gpui::test]
