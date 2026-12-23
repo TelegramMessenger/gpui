@@ -358,6 +358,7 @@ struct InProgressOutput {
     name: Option<String>,
     scale: Option<i32>,
     position: Option<Point<Pixels>>,
+    logical_position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
     logical_size: Option<Size<Pixels>>,
     xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
@@ -420,7 +421,8 @@ impl InProgressOutput {
     }
 
     fn complete(&self) -> Option<Output> {
-        if let Some((position, mode_size)) = self.position.zip(self.size) {
+        let position = self.logical_position.or(self.position);
+        if let Some((position, mode_size)) = position.zip(self.size) {
             let scale = self.scale.unwrap_or(1);
             // The mode is in the panel's own orientation, before the output transform.
             let size = if self.on_its_side {
@@ -2248,10 +2250,20 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr 
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
-        if let zxdg_output_v1::Event::LogicalSize { width, height } = event
-            && let Some(output) = state.in_progress_outputs.get_mut(output_id)
-        {
-            output.logical_size = Some(size(px(width as f32), px(height as f32)));
+        let Some(output) = state.in_progress_outputs.get_mut(output_id) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.logical_position = Some(point(px(x as f32), px(y as f32)));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical_size = Some(size(px(width as f32), px(height as f32)));
+            }
+            zxdg_output_v1::Event::Name { name } => {
+                output.name.get_or_insert(name);
+            }
+            _ => {}
         }
     }
 }
@@ -4468,11 +4480,68 @@ mod tests {
         );
     }
 
+    const XDG_OUTPUT_MANAGER: RegistryEvent = RegistryEvent::Global(6, "zxdg_output_manager_v1", 3);
+
+    fn connect_xdg_output(
+        globals: &'static [RegistryEvent],
+        global_name: Option<u32>,
+    ) -> (
+        TestClient,
+        ObjectId,
+        wl_output::WlOutput,
+        zxdg_output_v1::ZxdgOutputV1,
+    ) {
+        let client = TestClient::connect_with(globals, &[]);
+        let (id, output, xdg_output) = {
+            let state = client.state();
+            let id = match global_name {
+                Some(name) => state.output_globals[&name].clone(),
+                None => state.wl_outputs.keys().next().expect("an output").clone(),
+            };
+            (
+                id.clone(),
+                state.wl_outputs[&id].clone(),
+                state.in_progress_outputs[&id]
+                    .xdg_output
+                    .clone()
+                    .expect("an xdg_output"),
+            )
+        };
+        (client, id, output, xdg_output)
+    }
+
+    fn send_output_geometry(client: &TestClient, output: &wl_output::WlOutput) {
+        client.send(
+            output,
+            wl_output::Event::Geometry {
+                x: 0,
+                y: 0,
+                physical_width: 600,
+                physical_height: 340,
+                subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                make: String::new(),
+                model: String::new(),
+                transform: WEnum::Value(wl_output::Transform::Normal),
+            },
+        );
+    }
+
+    fn send_scaled_output_base(client: &TestClient, output: &wl_output::WlOutput) {
+        send_output_geometry(client, output);
+        client.send(
+            output,
+            wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 3840,
+                height: 2160,
+                refresh: 60_000,
+            },
+        );
+        client.send(output, wl_output::Event::Scale { factor: 2 });
+    }
+
     #[test]
     fn a_fractionally_scaled_output_has_its_logical_size() {
-        const XDG_OUTPUT_MANAGER: RegistryEvent =
-            RegistryEvent::Global(6, "zxdg_output_manager_v1", 3);
-
         // A 3840x2160 monitor, for which `wl_output` reports the scale 2.
         for (logical, expected) in [
             // At 150%.
@@ -4480,38 +4549,8 @@ mod tests {
             // At 200% in Mutter's physical layout mode.
             ((3840, 2160), size(px(1920.), px(1080.))),
         ] {
-            let client = TestClient::connect_with(&[XDG_OUTPUT_MANAGER], &[]);
-            let (id, output, xdg_output) = {
-                let state = client.state();
-                let (id, output) = state.wl_outputs.iter().next().expect("an output");
-                let xdg_output = state.in_progress_outputs[id].xdg_output.clone();
-                (
-                    id.clone(),
-                    output.clone(),
-                    xdg_output.expect("an xdg_output"),
-                )
-            };
-            for event in [
-                wl_output::Event::Geometry {
-                    x: 0,
-                    y: 0,
-                    physical_width: 600,
-                    physical_height: 340,
-                    subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
-                    make: String::new(),
-                    model: String::new(),
-                    transform: WEnum::Value(wl_output::Transform::Normal),
-                },
-                wl_output::Event::Mode {
-                    flags: WEnum::Value(wl_output::Mode::Current),
-                    width: 3840,
-                    height: 2160,
-                    refresh: 60_000,
-                },
-                wl_output::Event::Scale { factor: 2 },
-            ] {
-                client.send(&output, event);
-            }
+            let (client, id, output, xdg_output) = connect_xdg_output(&[XDG_OUTPUT_MANAGER], None);
+            send_scaled_output_base(&client, &output);
             let (width, height) = logical;
             client.send_with_data(
                 &xdg_output,
@@ -4520,8 +4559,109 @@ mod tests {
             );
             client.send(&output, wl_output::Event::Done);
 
-            let displays = client.wayland.displays();
-            assert_eq!(displays[0].bounds().size, expected, "{logical:?}");
+            assert_eq!(
+                client.wayland.displays()[0].bounds().size,
+                expected,
+                "{logical:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn xdg_output_logical_position_sets_display_bounds_origin() {
+        for (logical_position_first, (x, y)) in [(false, (1920, 100)), (true, (-1920, 0))] {
+            let (client, id, output, xdg_output) = connect_xdg_output(&[XDG_OUTPUT_MANAGER], None);
+            let pos = zxdg_output_v1::Event::LogicalPosition { x, y };
+            if logical_position_first {
+                client.send_with_data(&xdg_output, pos, &id);
+                send_scaled_output_base(&client, &output);
+            } else {
+                send_scaled_output_base(&client, &output);
+                client.send_with_data(&xdg_output, pos, &id);
+            }
+            client.send(&output, wl_output::Event::Done);
+
+            let expected_origin = point(px(x as f32), px(y as f32));
+            assert_eq!(
+                client.wayland.displays()[0].bounds(),
+                Bounds::new(expected_origin, size(px(1920.), px(1080.))),
+                "logical_position_first={logical_position_first}"
+            );
+            let window = client.open_window();
+            assert_eq!(window.display().unwrap().bounds().origin, expected_origin);
+
+            send_output_geometry(&client, &output);
+            client.send(&output, wl_output::Event::Done);
+            assert_eq!(
+                client.wayland.displays()[0].bounds().origin,
+                expected_origin
+            );
+
+            client.send_with_data(
+                &xdg_output,
+                zxdg_output_v1::Event::LogicalPosition { x: 2560, y: -120 },
+                &id,
+            );
+            client.send(&output, wl_output::Event::Done);
+            let updated_origin = point(px(2560.), px(-120.));
+            assert_eq!(client.wayland.displays()[0].bounds().origin, updated_origin);
+            assert_eq!(window.display().unwrap().bounds().origin, updated_origin);
+        }
+    }
+
+    #[test]
+    fn xdg_output_name_provides_display_uuid_and_prefers_wl_output_name() {
+        const V3_OUTPUT: RegistryEvent = RegistryEvent::Global(100, "wl_output", 3);
+
+        let (client, id, output, xdg_output) =
+            connect_xdg_output(&[XDG_OUTPUT_MANAGER, V3_OUTPUT], Some(100));
+        send_scaled_output_base(&client, &output);
+        client.send(&output, wl_output::Event::Done);
+        assert!(client.wayland.displays()[0].uuid().is_err());
+
+        client.send_with_data(
+            &xdg_output,
+            zxdg_output_v1::Event::Name {
+                name: "DP-1".into(),
+            },
+            &id,
+        );
+        client.send(&output, wl_output::Event::Done);
+        let dp1_uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"DP-1");
+        assert_eq!(client.wayland.displays()[0].uuid().unwrap(), dp1_uuid);
+        let window = client.open_window();
+        assert_eq!(window.display().unwrap().uuid().unwrap(), dp1_uuid);
+
+        client.send(&output, wl_output::Event::Scale { factor: 1 });
+        client.send(&output, wl_output::Event::Done);
+        assert_eq!(client.wayland.displays()[0].uuid().unwrap(), dp1_uuid);
+
+        let hdmi_uuid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_DNS, b"HDMI-A-1");
+        for xdg_name_first in [false, true] {
+            let (client, id, output, xdg_output) = connect_xdg_output(&[XDG_OUTPUT_MANAGER], None);
+            send_scaled_output_base(&client, &output);
+            let xdg_name = zxdg_output_v1::Event::Name {
+                name: "xdg-HDMI-A-1".into(),
+            };
+            let wl_name = wl_output::Event::Name {
+                name: "HDMI-A-1".into(),
+            };
+            if xdg_name_first {
+                client.send_with_data(&xdg_output, xdg_name, &id);
+                client.send(&output, wl_name);
+            } else {
+                client.send(&output, wl_name);
+                client.send_with_data(&xdg_output, xdg_name, &id);
+            }
+            client.send(&output, wl_output::Event::Done);
+
+            assert_eq!(
+                client.wayland.displays()[0].uuid().unwrap(),
+                hdmi_uuid,
+                "xdg_name_first={xdg_name_first}"
+            );
+            let window = client.open_window();
+            assert_eq!(window.display().unwrap().uuid().unwrap(), hdmi_uuid);
         }
     }
 
