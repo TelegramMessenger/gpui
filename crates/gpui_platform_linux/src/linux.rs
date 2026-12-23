@@ -8,6 +8,7 @@ mod power;
 mod system_notifications;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 mod text_system;
+mod url_scheme;
 #[cfg(feature = "wayland")]
 mod wayland;
 #[cfg(feature = "x11")]

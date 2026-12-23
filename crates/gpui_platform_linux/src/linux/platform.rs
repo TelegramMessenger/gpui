@@ -39,6 +39,7 @@ use crate::linux::{
     Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
     select_backend,
     system_notifications::{AppIdentity, SystemNotificationState},
+    url_scheme,
 };
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
@@ -1124,8 +1125,18 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.callbacks.text_scale_factor_change = Some(callback));
     }
 
-    fn register_url_scheme(&self, _: &str) -> Task<anyhow::Result<()>> {
-        Task::ready(Err(anyhow!("register_url_scheme unimplemented")))
+    fn register_url_scheme(&self, scheme: &str) -> Task<anyhow::Result<()>> {
+        let scheme = scheme.to_owned();
+        self.with_common(|common| {
+            let identifier = common
+                .app_identity
+                .as_ref()
+                .map(|identity| identity.identifier.clone());
+            common
+                .foreground_executor
+                .background_executor()
+                .spawn(async move { url_scheme::register(&scheme, identifier.as_deref()).await })
+        })
     }
 
     fn write_to_primary(&self, item: ClipboardItem) {
