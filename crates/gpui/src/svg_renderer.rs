@@ -386,7 +386,9 @@ impl ParsedSvg {
         } else {
             let mut bytes = pixmap.take();
             for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+                let rgba = u32::from_le_bytes(*pixel);
+                *pixel =
+                    ((rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
             }
             bytes
         };
@@ -911,14 +913,15 @@ mod tests {
     fn large_svg_raster_has_the_requested_size() -> Result<()> {
         // Large rasters skip supersampling, so they take a different path than icons.
         let image = test_renderer().render_single_frame(
-            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/></svg>"##,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="1" height="2" fill="#ff0000"/><rect x="1" width="1" height="2" fill="#00ffff" opacity=".5"/></svg>"##,
             1.0,
         )?;
-        let size = Size::new(DevicePixels(257), DevicePixels(300));
+        let size = Size::new(DevicePixels(257), DevicePixels(301));
         let (raster_size, bytes) = image.svg.as_ref().unwrap().rasterize_for_paint(size)?;
 
         assert_eq!(raster_size, size);
         assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
+        assert_eq!(&bytes[bytes.len() - 4..], &[128, 128, 0, 128]);
         Ok(())
     }
 
