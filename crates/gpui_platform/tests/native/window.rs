@@ -34,6 +34,26 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn window_title_longer_than_a_protocol_message(cx: &mut AsyncApp) {
+    let title = "€".repeat(3_000);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.clone().into()),
+            ..Default::default()
+        }),
+        ..window_options()
+    };
+    let handle = open_with_options(options, cx).await;
+    handle
+        .update(cx, |_, window, _| {
+            window.set_window_title(&title);
+            assert_eq!(window.window_title(), title);
+        })
+        .unwrap();
+    open_window(cx).await;
+}
+
+#[test]
 async fn closing_during_resize_does_not_target_a_replacement(cx: &mut AsyncApp) {
     let old = open_window(cx).await;
     let (send, resized) = oneshot::channel();

@@ -66,9 +66,11 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
+const STRING_LIMIT: usize = 4000;
+
 /// `wayland-client` panics on a string with a NUL byte.
 fn wayland_string(text: &str) -> String {
-    text.replace('\0', " ")
+    text[..text.floor_char_boundary(STRING_LIMIT)].replace('\0', " ")
 }
 
 #[derive(Debug, Clone, Copy)]
