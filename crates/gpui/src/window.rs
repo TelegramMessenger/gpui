@@ -204,6 +204,8 @@ impl WindowInvalidator {
     }
 
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
+        // Observers still need the change when this frame can render it.
+        cx.push_effect(Effect::Notify { emitter: entity });
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -227,7 +229,6 @@ impl WindowInvalidator {
             if became_dirty {
                 profiler::journal::record_frame_pending(window_id, dirty_at);
             }
-            cx.push_effect(Effect::Notify { emitter: entity });
             if let Some(waker) = waker {
                 waker();
             }

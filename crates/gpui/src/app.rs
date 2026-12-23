@@ -4186,6 +4186,51 @@ mod test {
     }
 
     #[gpui::test]
+    fn observers_see_changes_made_while_rendering_the_only_window(cx: &mut TestAppContext) {
+        struct List {
+            selection: Entity<usize>,
+            last_row: usize,
+            renders: usize,
+        }
+
+        impl Render for List {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                if *self.selection.read(cx) > self.last_row {
+                    self.selection.update(cx, |selection, cx| {
+                        *selection = self.last_row;
+                        cx.notify();
+                        cx.notify();
+                    });
+                }
+                Empty
+            }
+        }
+
+        let selection = cx.new(|_| 5usize);
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe(&selection, move |selection, cx| {
+                observed.borrow_mut().push(*selection.read(cx));
+            })
+        });
+        let (list, cx) = cx.add_window_view(|_, _| List {
+            selection,
+            last_row: 5,
+            renders: 0,
+        });
+        let renders = cx.read(|cx| list.read(cx).renders);
+        list.update(cx, |list, cx| {
+            list.last_row = 2;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(observed.take(), [2]);
+        assert_eq!(cx.read(|cx| list.read(cx).renders), renders + 1);
+    }
+
+    #[gpui::test]
     fn observers_added_while_a_notification_is_pending_see_later_changes(cx: &mut TestAppContext) {
         struct Counter(usize);
         struct Setting(usize);
