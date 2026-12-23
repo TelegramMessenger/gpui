@@ -1390,7 +1390,10 @@ impl FrameRecords {
     }
 
     pub(super) fn push_painted_image(&mut self, key: ImageTileKey) {
-        Self::sparse_entry(&mut self.painted_images, self.current).push(key);
+        let images = Self::sparse_entry(&mut self.painted_images, self.current);
+        if images.last() != Some(&key) {
+            images.push(key);
+        }
     }
 
     pub(crate) fn push_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: HitboxId) {

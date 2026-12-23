@@ -1992,6 +1992,77 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn adjacent_animated_images_share_a_paint_record_key(cx: &mut TestAppContext) {
+        const COPIES: usize = 12;
+        let delay = std::time::Duration::from_millis(100);
+        let animation = |base: u8| {
+            Arc::new(RenderImage::from_frames([base, base + 1, base + 2].map(
+                |shade| crate::ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], delay).unwrap(),
+            )))
+        };
+
+        struct Images(Vec<Arc<RenderImage>>);
+
+        impl Render for Images {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, img};
+
+                div().flex().children(
+                    self.0
+                        .iter()
+                        .enumerate()
+                        .map(|(index, image)| img(image.clone()).id(index).size(px(16.))),
+                )
+            }
+        }
+
+        let original = animation(10);
+        let original_id = original.id;
+        let weak = Arc::downgrade(&original);
+        let (view, window) = cx.add_window_view(|_, _| Images(vec![original; COPIES]));
+        window.update(|window, _| window.activate_window());
+        window.update(|window, cx| window.draw(cx).clear(cx));
+        window.background_executor.advance_clock(delay);
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), COPIES);
+            assert!(window.has_image_frame_atlas_entry(original_id, 0));
+            assert!(window.has_image_frame_atlas_entry(original_id, 1));
+        });
+
+        let replacement = animation(20);
+        let replacement_id = replacement.id;
+        view.update(window, |view, cx| {
+            view.0[COPIES - 1] = replacement;
+            cx.notify();
+        });
+        window.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), COPIES);
+            let keys: Vec<_> = window
+                .rendered_frame
+                .painted_images
+                .iter()
+                .map(|key| key.frame_id())
+                .collect();
+            assert_eq!(keys, [(original_id, 1), (replacement_id, 0)]);
+            assert!(window.has_image_frame_atlas_entry(original_id, 1));
+            assert!(!window.has_image_frame_atlas_entry(replacement_id, 1));
+        });
+
+        view.update(window, |view, cx| {
+            view.0 = vec![view.0.pop().unwrap()];
+            cx.notify();
+        });
+        window.update(|window, _| {
+            assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
+            assert!(window.has_image_frame_atlas_entry(replacement_id, 0));
+            assert!(!window.has_image_frame_atlas_entry(original_id, 0));
+            assert!(!window.has_image_frame_atlas_entry(original_id, 1));
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
     #[test]
     fn dropped_images_survive_only_while_their_tiles_are_painted() {
         let atlas = FixedTextureBytesAtlas::new(1024);
