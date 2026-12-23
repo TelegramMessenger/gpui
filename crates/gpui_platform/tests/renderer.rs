@@ -1021,6 +1021,23 @@ mod backdrop_effects {
     }
 
     #[test]
+    fn a_clipped_effect_step_leaves_no_strip_at_a_fractional_edge() -> Result<()> {
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
+        let mut effect = test_effects::inversion([8., 8., 8., 48.], SIZE);
+        effect.bounds = whole_frame().bounds;
+        effect
+            .steps
+            .extend(test_effects::inversion([32.25, 8., 16., 48.], SIZE).steps);
+        paint(&mut scene, effect, clip(0., 0., 16., 64.));
+
+        let image = render(&mut scene)?;
+        assert_pixel(&image, 12, 32, CYAN);
+        assert_pixel(&image, 32, 32, RED);
+        Ok(())
+    }
+
+    #[test]
     fn an_effect_runs_compute_steps_and_keeps_images() -> Result<()> {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));

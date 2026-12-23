@@ -214,6 +214,9 @@ pub fn effect_scissor(
         Some(clip) => bounds.intersect(&clip.bounds),
         None => bounds,
     };
+    if bounds.is_empty() {
+        return None;
+    }
     let left = bounds.left().0.floor().max(0.) as u32;
     let top = bounds.top().0.floor().max(0.) as u32;
     let right = (bounds.right().0.ceil().max(0.) as u32).min(width);
