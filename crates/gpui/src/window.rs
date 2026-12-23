@@ -8348,6 +8348,7 @@ impl Window {
             .expect("every pending key has flags");
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let context_stack = self.context_stack();
 
         let event = KeyDownEvent {
             keystroke: replay.keystroke.clone(),
@@ -8365,7 +8366,7 @@ impl Window {
                         &replay.keystroke,
                         input_preference,
                         Some(binding.action.as_ref()),
-                        Vec::default(),
+                        context_stack,
                         self,
                     );
                     return;
@@ -8381,7 +8382,7 @@ impl Window {
             &replay.keystroke,
             input_preference,
             None,
-            self.context_stack(),
+            context_stack,
             self,
         );
         if let Some(input) = replay.keystroke.key_char.as_deref()

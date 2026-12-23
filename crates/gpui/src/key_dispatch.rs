@@ -2029,7 +2029,7 @@ mod tests {
             &[ObservedKeystroke {
                 keystroke: Keystroke::parse("shift").expect("valid modifier"),
                 action_name: Some(TestAction.name()),
-                context_stack: Vec::new(),
+                context_stack: vec![terminal_context()],
             }]
         );
 
@@ -2047,6 +2047,35 @@ mod tests {
                 context_stack: vec![terminal_context()],
             }]
         );
+    }
+
+    #[crate::test]
+    fn test_replayed_keystrokes_report_the_context_they_were_pressed_in(cx: &mut TestAppContext) {
+        let (cx, action_count, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("Terminal")),
+                KeyBinding::new("ctrl-b h", SecondaryTestAction, Some("Terminal")),
+            ],
+        );
+        let (observed_keystrokes, _observer) = capture_observed_keystrokes(cx);
+        let ctrl_b = || ObservedKeystroke {
+            keystroke: Keystroke::parse("ctrl-b").expect("valid keystroke"),
+            action_name: Some(TestAction.name()),
+            context_stack: vec![terminal_context()],
+        };
+
+        // The chord times out.
+        cx.simulate_keystrokes("ctrl-b");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(observed_keystrokes.take(), [ctrl_b()]);
+
+        // Another key breaks the chord.
+        cx.simulate_keystrokes("ctrl-b f2");
+        assert_eq!(action_count.get(), 2);
+        assert_eq!(observed_keystrokes.take()[0], ctrl_b());
     }
 
     #[crate::test]
