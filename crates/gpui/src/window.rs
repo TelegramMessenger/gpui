@@ -7817,7 +7817,10 @@ impl Window {
         for node_id in dispatch_path {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
 
-            for key_listener in node.key_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for key_listener in listeners.keys.clone() {
                 key_listener(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     return;
@@ -7829,7 +7832,10 @@ impl Window {
         for node_id in dispatch_path.iter().rev() {
             // Handle low level key events
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for key_listener in node.key_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for key_listener in listeners.keys.clone() {
                 key_listener(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     return;
@@ -7849,7 +7855,10 @@ impl Window {
         };
         for node_id in dispatch_path.iter().rev() {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for listener in node.modifiers_changed_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for listener in listeners.modifiers.clone() {
                 listener(event, self, cx);
                 if !cx.is_propagating() {
                     return;
