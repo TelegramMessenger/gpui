@@ -721,7 +721,16 @@ impl Scene {
         {
             return false;
         }
-        self.record_composite_content(clipped_bounds);
+        // An effect can read outside its clip. Keep those reads in the draw order,
+        // but only its output contributes to the group's scratch target.
+        let output_bounds = if let Primitive::Custom(custom) = &primitive
+            && let Some(effect) = custom.effect()
+        {
+            clipped_bounds.intersect(&effect.clip.bounds)
+        } else {
+            clipped_bounds
+        };
+        self.record_composite_content(output_bounds);
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
@@ -4405,6 +4414,7 @@ mod tests {
         scene.set_composite_recording(true);
         // Below the effect, in the part that it reads and doesn't draw over.
         scene.insert_primitive(quad(30., 10.));
+        scene.push_composite_group();
         scene.push_layer();
         scene.set_open_layer_clip(ContentMask {
             bounds: bounds(0., 20.),
@@ -4419,6 +4429,7 @@ mod tests {
             },
         ));
         scene.pop_layer();
+        scene.pop_composite_group();
         scene.insert_primitive(quad(25., 20.));
         scene.finish();
 
@@ -4427,6 +4438,12 @@ mod tests {
         let placed = custom.effect().expect("an effect");
         assert_eq!(placed.clip.bounds, bounds(0., 20.));
         assert_eq!(scene.quads.len(), 2, "what the effect reads was culled");
+        assert!(scene.quads[0].order <= custom.order && custom.order < scene.quads[1].order);
+        let [parent, child] = scene.composite_groups() else {
+            panic!("expected the two nested groups")
+        };
+        assert_eq!(child.content_bounds, placed.clip.bounds);
+        assert_eq!(parent.visible_bounds, placed.clip.bounds);
     }
 
     #[test]
