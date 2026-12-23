@@ -1102,15 +1102,23 @@ impl LayoutCache {
         let scopes_used = self.scopes.len();
         shrink_map(&mut self.scopes, &mut self.scopes_retention, scopes_used);
 
-        // Every node an element requested this frame had its children set to nodes also
-        // requested this frame, so an unrequested node's parent is unrequested too (or it
-        // has none). Clearing their children therefore detaches all of them without
-        // touching the live tree. Measure functions can hold on to anything, so they're
-        // dropped now rather than when the node is reused or removed.
+        // Clear evicted nodes' children first so bulk subtree eviction detaches
+        // child-to-parent links in one pass without repeated `remove_child` calls.
+        // Measure functions can hold on to anything, so they're dropped now rather
+        // than when the node is reused or removed.
         for &id in &self.free_nodes {
             contexts.remove(node_key(id));
             if taffy.child_count(id) > 0 {
                 taffy.set_children(id, &[]).expect(EXPECT_MESSAGE);
+            }
+        }
+        // Under partial eviction (`clear_dropping`), a node from an evicted or
+        // shrunk scope can still be attached to a retained parent in an untouched
+        // scope. Detach any remaining parent links so `free_nodes` holds only
+        // rootless leaves.
+        for &id in &self.free_nodes {
+            if let Some(parent) = taffy.parent(id) {
+                taffy.remove_child(parent, id).expect(EXPECT_MESSAGE);
             }
         }
         peak_free_nodes = peak_free_nodes.max(self.free_nodes.len());
@@ -3219,5 +3227,186 @@ mod tests {
 
         grid_cols.set(None);
         assert_eq!(draw(cx), px(200.));
+    }
+
+    #[test]
+    fn clear_dropping_detaches_evicted_child_from_retained_parent() {
+        let mut engine = TaffyLayoutEngine::new();
+        let parent_scope = PathHash::EMPTY.mix_depth(1);
+        let mid_scope = PathHash::EMPTY.mix_depth(2);
+        let leaf_scope = PathHash::EMPTY.mix_depth(3);
+        let reused_scope = PathHash::EMPTY.mix_depth(4);
+
+        let mut style = Style::default();
+        style.size = size(px(20.).into(), px(20.).into());
+
+        // Frame 1: retained parent -> evicted mid -> evicted leaf.
+        let leaf = engine.request_layout(leaf_scope, (&style).into(), px(16.), 1.0, &[]);
+        let mid = engine.request_layout(mid_scope, (&style).into(), px(16.), 1.0, &[leaf]);
+        let parent = engine.request_layout(parent_scope, (&style).into(), px(16.), 1.0, &[mid]);
+        assert_eq!(engine.taffy.parent(leaf.0), Some(mid.0));
+        assert_eq!(engine.taffy.parent(mid.0), Some(parent.0));
+        engine.clear();
+
+        // Frame 2: drop mid and leaf while keeping parent's scope untouched.
+        engine.clear_dropping(&[leaf_scope, mid_scope]);
+        assert_eq!(engine.taffy.parent(leaf.0), None);
+        assert_eq!(engine.taffy.parent(mid.0), None);
+        assert_eq!(engine.taffy.child_count(parent.0), 0);
+        assert_eq!(engine.taffy.child_count(mid.0), 0);
+
+        // Frame 3: reusing `mid` from `free_nodes` as the parent of `parent`
+        // must not leave a stale parent link or cycle.
+        let reused = engine.request_layout(reused_scope, (&style).into(), px(16.), 1.0, &[parent]);
+        assert_eq!(reused, mid);
+        assert_eq!(engine.taffy.parent(reused.0), None);
+        assert_eq!(engine.taffy.parent(parent.0), Some(reused.0));
+
+        // Unreused `leaf` is removed cleanly at the end of Frame 3.
+        engine.clear_dropping(&[]);
+        assert_eq!(engine.taffy.parent(reused.0), None);
+        assert_eq!(engine.taffy.parent(parent.0), Some(reused.0));
+    }
+
+    #[crate::test]
+    fn cached_view_evicting_shared_child_scope_detaches_from_retained_parent(
+        cx: &mut TestAppContext,
+    ) {
+        let renders = Rc::new(Cell::new(0usize));
+        let child_size = Rc::new(Cell::new(px(20.)));
+        let panel_handle = Rc::new(RefCell::new(None));
+
+        struct SharedScopePanel {
+            renders: Rc<Cell<usize>>,
+            child_size: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for SharedScopePanel {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let shared = div()
+                    .id("shared")
+                    .size(self.child_size.get())
+                    .debug_selector(|| "shared".into());
+                if window.element_opacity() > 0.3 {
+                    // Place 1 claims the child scope on its FrameRecord first.
+                    shared.into_any_element()
+                } else {
+                    // Place 2 shares that child scope under a parent scope that only Place 2 owns.
+                    div()
+                        .p(px(10.))
+                        .size(px(100.))
+                        .child(shared)
+                        .into_any_element()
+                }
+            }
+        }
+
+        struct Host {
+            show_first: bool,
+            show_extra: bool,
+            panel: crate::Entity<SharedScopePanel>,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut root = div().size_full().flex().flex_col();
+                if self.show_first {
+                    root = root.child(
+                        div().opacity(0.5).size(px(100.)).child(
+                            self.panel
+                                .clone()
+                                .cached(crate::StyleRefinement::default().size(px(100.))),
+                        ),
+                    );
+                } else {
+                    root = root.child(div().size(px(100.)));
+                }
+                root = root.child(
+                    div().opacity(0.25).size(px(100.)).child(
+                        self.panel
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(100.))),
+                    ),
+                );
+                if self.show_extra {
+                    root = root.child(
+                        div()
+                            .id("extra")
+                            .size(px(30.))
+                            .debug_selector(|| "extra".into()),
+                    );
+                }
+                root
+            }
+        }
+
+        let renders_for_view = renders.clone();
+        let child_size_for_view = child_size.clone();
+        let panel_handle_for_view = panel_handle.clone();
+        let window = cx.open_window(size(px(400.), px(400.)), move |_, cx| {
+            let panel = cx.new(|_| SharedScopePanel {
+                renders: renders_for_view,
+                child_size: child_size_for_view,
+            });
+            *panel_handle_for_view.borrow_mut() = Some(panel.clone());
+            Host {
+                show_first: true,
+                show_extra: false,
+                panel,
+            }
+        });
+        let root = window.root(cx).expect("window should have a root");
+        let panel = panel_handle.borrow().clone().unwrap();
+
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 2);
+
+        // Frame 2: hide Place 1 while Place 2 replays its cached record. Dropping Place 1's
+        // record evicts the shared child scope while Place 2's parent scope stays retained.
+        root.update(cx, |host, cx| {
+            host.show_first = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 2);
+
+        // Frame 3: mount a new element that reuses a node from `free_nodes`.
+        root.update(cx, |host, cx| {
+            host.show_extra = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 2);
+
+        let (extra_bounds, shared_bounds) = cx
+            .update_window(window.into(), |_, window, _| {
+                (
+                    window.rendered_frame.debug_bounds["extra"],
+                    window.rendered_frame.debug_bounds["shared"],
+                )
+            })
+            .expect("window should remain open");
+        assert_eq!(extra_bounds.size, size(px(30.), px(30.)));
+        assert_eq!(
+            shared_bounds,
+            Bounds::new(point(px(10.), px(110.)), size(px(20.), px(20.)))
+        );
+
+        // Frame 4: dirtying the retained cached view rebuilds its child under the retained parent.
+        child_size.set(px(25.));
+        panel.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 3);
+
+        let updated_shared_bounds = cx
+            .update_window(window.into(), |_, window, _| {
+                window.rendered_frame.debug_bounds["shared"]
+            })
+            .expect("window should remain open");
+        assert_eq!(
+            updated_shared_bounds,
+            Bounds::new(point(px(10.), px(110.)), size(px(25.), px(25.)))
+        );
     }
 }
