@@ -79,7 +79,7 @@ impl ActionStatistics {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.longest_runtimes.is_empty()
+        self.longest_runtimes.is_empty() && self.running.is_empty()
     }
 
     #[cfg(feature = "profiler")]
@@ -449,6 +449,35 @@ mod tests {
         assert!(debug.contains("virtual_clock"));
 
         stats.save_action_timing(Instant::now());
+        assert!(stats.is_empty());
+    }
+
+    #[cfg(feature = "profiler")]
+    #[test]
+    fn is_empty_accounts_for_running_actions() {
+        let mut stats = ActionStatistics::default();
+        let base = Instant::now();
+
+        assert!(stats.is_empty());
+
+        stats.update_running_action("blocking", base);
+        assert!(!stats.is_empty());
+
+        let snapshot = stats.take();
+        assert!(!snapshot.is_empty());
+        assert!(!stats.is_empty());
+
+        stats.update_running_action("nested_fast", base + Duration::from_micros(10));
+        stats.save_action_timing(base + Duration::from_micros(20));
+        assert!(!stats.is_empty());
+
+        stats.save_action_timing(base + Duration::from_micros(50));
+        assert!(stats.is_empty());
+
+        stats.update_running_action("slow", base);
+        stats.save_action_timing(base + Duration::from_millis(1));
+        assert!(!stats.is_empty());
+        assert!(!stats.take().is_empty());
         assert!(stats.is_empty());
     }
 }
