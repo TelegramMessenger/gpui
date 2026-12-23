@@ -167,6 +167,7 @@ struct Xdnd {
     target: xproto::Window,
     drag_type: xproto::Atom,
     position: Point<Pixels>,
+    action: xproto::Atom,
     data: XdndData,
     drop_received: bool,
 }
@@ -1095,6 +1096,7 @@ impl X11Client {
             drop_received,
             source: _,
             drag_type: _,
+            action: _,
             data: _,
         } = *drag;
         state.close_xdnd_request(target, request, abandoned);
@@ -1110,6 +1112,8 @@ impl X11Client {
         }
         if drop_received {
             self.end_xdnd(success);
+        } else {
+            self.0.borrow().answer_xdnd_position();
         }
         Some(())
     }
@@ -1123,7 +1127,9 @@ impl X11Client {
             data,
             drop_received,
             drag_type: _,
+            action: _,
         } = state.xdnd_state.take()?;
+        let entered = matches!(data, XdndData::Received);
         if let XdndData::Requested(request) = data {
             state.close_xdnd_request(target, request, true);
         }
@@ -1131,7 +1137,7 @@ impl X11Client {
         let atoms = state.atoms;
         drop(state);
 
-        if let Some(window) = self.get_window(target) {
+        if entered && let Some(window) = self.get_window(target) {
             if success {
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
             } else {
@@ -1225,6 +1231,7 @@ impl X11Client {
                         target: event.window,
                         drag_type,
                         position: Point::default(),
+                        action: x11rb::NONE,
                         data: if drag_type == x11rb::NONE {
                             XdndData::Failed
                         } else {
@@ -1265,17 +1272,15 @@ impl X11Client {
                     state.start_xdnd_request(arg3);
                     let drag = state.xdnd_state.as_mut()?;
                     drag.position = position;
-                    let accepted = !matches!(drag.data, XdndData::Failed);
-                    xdnd_send_status(
-                        &state.xcb_connection,
-                        &atoms,
-                        event.window,
-                        source,
-                        accepted.then_some(arg4),
-                    );
+                    drag.action = arg4;
+                    let entered = matches!(drag.data, XdndData::Received);
+                    state.answer_xdnd_position();
                     drop(state);
-                    window
-                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
+                    if entered {
+                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending {
+                            position,
+                        }));
+                    }
                 } else if event.type_ == atoms.XdndDrop {
                     state.xdnd_state.as_mut()?.drop_received = true;
                     state.start_xdnd_request(arg2);
@@ -2219,6 +2224,28 @@ impl X11ClientState {
                 .map_or(XdndData::Failed, XdndData::Requested);
         }
         self.xdnd_state = Some(drag);
+    }
+
+    /// Tells the source whether it can drop. The offered type decides until the data is read.
+    fn answer_xdnd_position(&self) {
+        let Some(drag) = &self.xdnd_state else {
+            return;
+        };
+        let accepted = match drag.data {
+            // Don't wait for the data. GTK and Qt cancel a drop made before the first answer.
+            XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
+                drag.drag_type == self.atoms.TextUriList
+            }
+            XdndData::Received => true,
+            XdndData::Failed => false,
+        };
+        xdnd_send_status(
+            &self.xcb_connection,
+            &self.atoms,
+            drag.target,
+            drag.source,
+            accepted.then_some(drag.action),
+        );
     }
 
     fn request_xdnd_data(
