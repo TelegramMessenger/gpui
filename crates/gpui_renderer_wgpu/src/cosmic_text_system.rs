@@ -1438,8 +1438,9 @@ impl CosmicTextSystemState {
         let mut chain = Vec::new();
         for fallback_name in fallbacks.fallback_list() {
             let candidates = self.family_candidates(fallback_name);
-            let mut entries: SmallVec<[((u16, bool, u16), FamilyCandidate, SharedString); 4]> =
-                SmallVec::new();
+            let mut entries: SmallVec<
+                [((u16, bool, bool, u16), FamilyCandidate, SharedString); 4],
+            > = SmallVec::new();
             for candidate in candidates {
                 let Some(face) = self.face_for(candidate.database_id, candidate.from_system_db)
                 else {
@@ -1453,6 +1454,8 @@ impl CosmicTextSystemState {
                     (
                         face.stretch.to_number().abs_diff(stretch.to_number()),
                         face.style != style,
+                        // Without the same style, a slanted face is closer to slanted text.
+                        face.style == Style::Normal,
                         candidate.weight.0.abs_diff(requested_weight.0),
                     ),
                     candidate,
@@ -5741,6 +5744,70 @@ mod tests {
         let face = state.font_system.db().face(face_id).context("no face")?;
         assert_eq!(face.families[0].0, "GpuiTestColor");
         assert_eq!(face.stretch, Stretch::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn slanted_text_uses_a_slanted_fallback_face() -> Result<()> {
+        const PRIMARY_FONT: &[u8] =
+            include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
+        const FALLBACK_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+
+        let with_style = |data: &[u8], style: Style| {
+            let selection = match style {
+                Style::Normal => 0,
+                Style::Italic => 1,
+                Style::Oblique => 1 << 9,
+            };
+            // The oblique bit is defined since version 4 of the table.
+            with_os2_field(&with_os2_field(data, 0, 4)?, 62, selection)
+        };
+
+        for (style, fallback_styles, expected) in [
+            (
+                Style::Italic,
+                [Style::Normal, Style::Oblique],
+                Style::Oblique,
+            ),
+            (
+                Style::Oblique,
+                [Style::Normal, Style::Italic],
+                Style::Italic,
+            ),
+            (
+                Style::Italic,
+                [Style::Oblique, Style::Italic],
+                Style::Italic,
+            ),
+            (
+                Style::Normal,
+                [Style::Oblique, Style::Normal],
+                Style::Normal,
+            ),
+        ] {
+            let mut system_db = cosmic_text::fontdb::Database::new();
+            system_db.load_font_data(with_style(PRIMARY_FONT, style)?);
+            for style in fallback_styles {
+                system_db.load_font_data(with_style(FALLBACK_FONT, style)?);
+            }
+            let text_system = CosmicTextSystem::from_locale_and_system_db(
+                "en-US".to_string(),
+                system_db,
+                "GpuiTestFallback",
+            );
+            let font_id = text_system.font_id(&Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestColor".into()])),
+                ..gpui::font("GpuiTestFallback")
+            })?;
+            let layout =
+                text_system.layout_line("A", gpui::px(14.), &[FontRun { len: 1, font_id }]);
+
+            let state = text_system.0.read();
+            let face_id = state.loaded_font(layout.runs[0].font_id).font.id();
+            let face = state.font_system.db().face(face_id).context("no face")?;
+            assert_eq!(face.families[0].0, "GpuiTestColor");
+            assert_eq!(face.style, expected, "{style:?} {fallback_styles:?}");
+        }
         Ok(())
     }
 
