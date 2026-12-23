@@ -70,6 +70,7 @@ pub(super) struct TestWindowState {
     keep_unchanged_frames: bool,
     draw_count: usize,
     input_handler: Option<PlatformInputHandler>,
+    input_handler_changes: usize,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
     is_fullscreen: bool,
@@ -241,6 +242,7 @@ impl TestWindow {
             keep_unchanged_frames: false,
             draw_count: 0,
             input_handler: None,
+            input_handler_changes: 0,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
             is_fullscreen: false,
@@ -372,6 +374,12 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn text_input_configurations(&self) -> Vec<TextInputConfiguration> {
         self.0.lock().text_input_configurations.clone()
+    }
+
+    /// How often the input handler was taken or set.
+    #[cfg(test)]
+    pub(crate) fn input_handler_changes(&self) -> usize {
+        self.0.lock().input_handler_changes
     }
 
     #[cfg(test)]
@@ -765,11 +773,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.0.lock().input_handler = Some(input_handler);
+        let mut state = self.0.lock();
+        state.input_handler_changes += 1;
+        state.input_handler = Some(input_handler);
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.0.lock().input_handler.take()
+        let mut state = self.0.lock();
+        state.input_handler_changes += 1;
+        state.input_handler.take()
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {

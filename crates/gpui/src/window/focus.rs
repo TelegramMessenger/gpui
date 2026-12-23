@@ -253,11 +253,11 @@ impl Window {
     /// composition, so this waits for the update to end.
     fn end_composition_when_focus_leaves(&mut self, cx: &mut App) {
         self.defer(cx, |window, cx| {
-            if let Some(mut input_handler) = window.platform_window.take_input_handler() {
+            if let Some(mut input_handler) = window.take_input_handler() {
                 if input_handler.focus_id() != window.focus {
                     input_handler.unmark_text_during_update(window, cx);
                 } else {
-                    window.platform_window.set_input_handler(input_handler);
+                    window.set_input_handler(input_handler);
                 }
             }
         });

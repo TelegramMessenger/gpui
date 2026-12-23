@@ -2111,6 +2111,9 @@ pub struct Window {
     /// to invalidate a pending keyboard activation state when focus changes.
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
+    /// Set while a platform input handler types a waiting character. The platform window has
+    /// lent the handler out then, and must not get another one.
+    pub(crate) lent_input_handler: Option<Option<PlatformInputHandler>>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
@@ -3359,6 +3362,7 @@ impl Window {
             focus_enabled: true,
             focus_generation: FocusGeneration::INITIAL,
             pending_input: None,
+            lent_input_handler: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
@@ -4861,7 +4865,7 @@ impl Window {
         );
         self.requested_autoscroll = None;
 
-        if let Some(mut input_handler) = self.platform_window.take_input_handler() {
+        if let Some(mut input_handler) = self.take_input_handler() {
             if input_handler.focus_id() == self.focus {
                 // A reused record still needs its input handler.
                 self.rendered_frame
@@ -4952,7 +4956,7 @@ impl Window {
         let focused_text_input =
             if let Some(mut input_handler) = self.rendered_frame.records.take_input_handler() {
                 let accepts_text_input = input_handler.accepts_text_input(self, cx);
-                self.platform_window.set_input_handler(input_handler);
+                self.set_input_handler(input_handler);
                 self.focus.filter(|_| accepts_text_input)
             } else {
                 None
@@ -7928,10 +7932,10 @@ impl Window {
     /// input handler the default configuration applies, so a field's
     /// preferences don't outlive its focus.
     fn apply_text_input_configuration(&mut self, cx: &mut App) {
-        let configuration = match self.platform_window.take_input_handler() {
+        let configuration = match self.take_input_handler() {
             Some(mut input_handler) => {
                 let configuration = input_handler.text_input_configuration(self, cx);
-                self.platform_window.set_input_handler(input_handler);
+                self.set_input_handler(input_handler);
                 configuration
             }
             None => TextInputConfiguration::default(),
@@ -8096,7 +8100,7 @@ impl Window {
     }
 
     fn dispatch_key_char(&mut self, input: &str, cx: &mut App) -> bool {
-        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+        let Some(mut input_handler) = self.take_input_handler() else {
             return false;
         };
         // A handler can stop accepting text while a multi-key binding is pending.
@@ -8104,7 +8108,7 @@ impl Window {
         if accepts {
             input_handler.dispatch_input(input, self, cx);
         }
-        self.platform_window.set_input_handler(input_handler);
+        self.set_input_handler(input_handler);
         accepts
     }
 
@@ -8578,18 +8582,10 @@ impl Window {
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         // The press can move the focus or the caret, so type a waiting character before it.
-        if event.is::<crate::MouseDownEvent>()
-            && self.pending_input.as_ref().is_some_and(|pending| {
-                let timeout = pending.timeout.as_ref();
-                timeout.is_some_and(|timeout| !timeout.is_paused())
-            })
-        {
+        if event.is::<crate::MouseDownEvent>() && self.has_timed_pending_input() {
             let default_prevented = self.default_prevented;
-            self.flush_pending_input(cx);
             // Listeners turn the pointer position into a caret with the last layout.
-            if self.invalidator.is_dirty() {
-                self.draw(cx).clear(cx);
-            }
+            self.flush_pending_input_and_draw(cx);
             self.default_prevented = default_prevented;
             cx.propagate();
         }
@@ -8786,11 +8782,11 @@ impl Window {
         if !prefer_character_input {
             return InputPreference::KeyBindings;
         }
-        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+        let Some(mut input_handler) = self.take_input_handler() else {
             return InputPreference::KeyBindings;
         };
         let accepts_text_input = input_handler.accepts_text_input(self, cx);
-        self.platform_window.set_input_handler(input_handler);
+        self.set_input_handler(input_handler);
         if accepts_text_input {
             InputPreference::CharacterInput
         } else {
@@ -8940,10 +8936,10 @@ impl Window {
                 let text_input_requires_timeout = event
                     .downcast_ref::<KeyDownEvent>()
                     .filter(|key_down| key_down.keystroke.key_char.is_some())
-                    .and_then(|_| self.platform_window.take_input_handler())
+                    .and_then(|_| self.take_input_handler())
                     .map_or(false, |mut input_handler| {
                         let accepts = input_handler.accepts_text_input(self, cx);
-                        self.platform_window.set_input_handler(input_handler);
+                        self.set_input_handler(input_handler);
                         accepts
                     });
 
@@ -9053,6 +9049,35 @@ impl Window {
                 .log_err();
         });
         (started_at, task)
+    }
+
+    pub(crate) fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+        match &mut self.lent_input_handler {
+            Some(lent) => lent.take(),
+            None => self.platform_window.take_input_handler(),
+        }
+    }
+
+    pub(crate) fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
+        match &mut self.lent_input_handler {
+            Some(lent) => *lent = Some(input_handler),
+            None => self.platform_window.set_input_handler(input_handler),
+        }
+    }
+
+    /// Whether a timeout is about to end the pending multi-key binding.
+    pub(crate) fn has_timed_pending_input(&self) -> bool {
+        self.pending_input.as_ref().is_some_and(|pending| {
+            let timeout = pending.timeout.as_ref();
+            timeout.is_some_and(|timeout| !timeout.is_paused())
+        })
+    }
+
+    pub(crate) fn flush_pending_input_and_draw(&mut self, cx: &mut App) {
+        self.flush_pending_input(cx);
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
     }
 
     /// Ends a pending multi-key binding as its timeout does, dispatching what
@@ -9442,11 +9467,11 @@ impl Window {
     /// Updates the IME panel position suggestions for languages like japanese, chinese.
     pub fn invalidate_character_coordinates(&self) {
         self.on_next_frame(|window, cx| {
-            if let Some(mut input_handler) = window.platform_window.take_input_handler() {
+            if let Some(mut input_handler) = window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
                     window.platform_window.update_ime_position(bounds);
                 }
-                window.platform_window.set_input_handler(input_handler);
+                window.set_input_handler(input_handler);
             }
         });
     }

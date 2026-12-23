@@ -1033,8 +1033,9 @@ mod tests {
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
         Modifiers, MouseButton, MouseDownEvent, NoAction, OperatingSystem, Pixels, PlatformInfo,
-        PlatformInput, PlatformTarget, PlatformWindow, Point, Render, Subscription, TestAppContext,
-        UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
+        PlatformInput, PlatformInputHandler, PlatformTarget, PlatformWindow, Point, Render,
+        Subscription, TestAppContext, UTF16Selection, Unbind, VisualTestContext, Window,
+        action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -3066,6 +3067,58 @@ mod tests {
         press(cx);
         cx.simulate_keystrokes("ctrl-s");
         test.read_with(cx, |test, _| assert_eq!(test.action_count.get(), 1));
+    }
+
+    #[crate::test]
+    fn input_method_text_follows_a_waiting_character(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("j k", TestAction, None),
+                KeyBinding::new("ctrl-x ctrl-s", TestAction, None),
+            ]);
+        });
+        let mut platform_window = cx.platform_window();
+        let mut slot_changes = Vec::new();
+        let mut input = |cx: &mut VisualTestContext, insert: fn(&mut PlatformInputHandler)| {
+            let mut handler = platform_window.take_input_handler().unwrap();
+            let changes = platform_window.input_handler_changes();
+            insert(&mut handler);
+            slot_changes.push(platform_window.input_handler_changes() - changes);
+            platform_window.set_input_handler(handler);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            test.read_with(cx, |test, _| test.text.take())
+        };
+
+        let commit = |handler: &mut PlatformInputHandler| handler.replace_text_in_range(None, "é");
+        cx.simulate_keystrokes("j");
+        assert_eq!(input(cx, commit), "jé");
+        // The handler that the window borrowed still takes text.
+        assert_eq!(input(cx, commit), "é");
+
+        cx.simulate_keystrokes("j");
+        let compose = |handler: &mut PlatformInputHandler| {
+            handler.replace_and_mark_text_in_range(None, "か", None)
+        };
+        assert_eq!(input(cx, compose), "jか");
+
+        cx.simulate_keystrokes("j");
+        let paste = |handler: &mut PlatformInputHandler| {
+            handler.paste(crate::ClipboardItem::new_string("text".into()))
+        };
+        assert_eq!(input(cx, paste), "jtext");
+
+        // Without a timeout the binding keeps waiting.
+        cx.simulate_keystrokes("ctrl-x");
+        assert_eq!(input(cx, commit), "é");
+        cx.simulate_keystrokes("ctrl-s");
+        test.read_with(cx, |test, _| assert_eq!(test.action_count.get(), 1));
+        // The web and iOS windows drop a handler whose slot changes while they call it, so the
+        // waiting character must not change it more often than the inserted text alone.
+        assert_eq!(slot_changes[0], slot_changes[1]);
     }
 
     #[crate::test]

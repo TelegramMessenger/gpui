@@ -2483,6 +2483,77 @@ pub struct PlatformInputHandler {
     focus_id: Option<crate::FocusId>,
 }
 
+/// Stands in for an input handler that is lent to the window.
+struct LentInputHandler;
+
+impl InputHandler for LentInputHandler {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        None
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        false
+    }
+}
+
 /// IME input can arrive without a character-producing key press.
 fn hide_cursor_for_text_input(text: &str, cx: &App) {
     if !text.is_empty() && cx.cursor_hide_mode.hides_on_typing() {
@@ -2518,6 +2589,35 @@ impl PlatformInputHandler {
     /// use it to detect a field change without restarting the keyboard session.
     pub fn focus_id(&self) -> Option<crate::FocusId> {
         self.focus_id
+    }
+
+    /// Types a character that waits for the rest of a key binding. An input method can add text
+    /// without a key press that would end the binding first. Not for text with an explicit range:
+    /// that range does not count the character.
+    fn type_waiting_character(&mut self) {
+        let Self {
+            cx,
+            handler,
+            focus_id,
+        } = self;
+        cx.update(|window, cx| {
+            if !window.has_timed_pending_input() {
+                return;
+            }
+            // The window types into the handler it holds, and the key can move the focus.
+            let lent = Self {
+                cx: window.to_async(cx),
+                handler: std::mem::replace(handler, Box::new(LentInputHandler)),
+                focus_id: focus_id.take(),
+            };
+            window.lent_input_handler = Some(Some(lent));
+            window.flush_pending_input_and_draw(cx);
+            if let Some(current) = window.lent_input_handler.take().flatten() {
+                *handler = current.handler;
+                *focus_id = current.focus_id;
+            }
+        })
+        .ok();
     }
 
     pub fn selected_text_range(&mut self, ignore_disabled_input: bool) -> Option<UTF16Selection> {
@@ -2557,6 +2657,9 @@ impl PlatformInputHandler {
     }
 
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
+        if replacement_range.is_none() && !text.is_empty() {
+            self.type_waiting_character();
+        }
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(text, cx);
@@ -2580,6 +2683,9 @@ impl PlatformInputHandler {
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
     ) {
+        if range_utf16.is_none() && !new_text.is_empty() {
+            self.type_waiting_character();
+        }
         self.cx
             .update(|window, cx| {
                 hide_cursor_for_text_input(new_text, cx);
@@ -2602,6 +2708,7 @@ impl PlatformInputHandler {
     }
 
     pub fn paste(&mut self, item: ClipboardItem) {
+        self.type_waiting_character();
         self.cx
             .update(|window, cx| self.handler.paste(item, window, cx))
             .ok();
