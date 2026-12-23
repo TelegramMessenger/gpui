@@ -415,6 +415,11 @@ fn shrink_to_fit(
         let rows = covered(y, size.height, shrunk.height);
         for x in 0..shrunk.width.0 {
             let columns = covered(x, size.width, shrunk.width);
+            if rows.len() == 1 && columns.len() == 1 {
+                let pixel = pixels[rows.start * row_len + columns.start];
+                output.extend(if pixel[3] == 0 { [0; 4] } else { pixel });
+                continue;
+            }
             let mut color_sum = [0u64; 3];
             let mut alpha_sum = 0u64;
             for row in rows.clone() {
@@ -1189,6 +1194,19 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(atlas.uploads.borrow().len(), 2);
         });
+    }
+
+    #[test]
+    fn shrinking_single_pixel_samples_preserves_visible_color_only() {
+        let visible = [9, 80, 17, 1];
+        let clear = [45, 32, 90, 0];
+        let pixels = [visible, clear, visible, clear];
+        let (_, result) = super::shrink_to_fit(
+            size(DevicePixels(4), DevicePixels(1)),
+            pixels.as_flattened(),
+            DevicePixels(3),
+        );
+        assert_eq!(result.as_ref(), [visible, [0; 4], visible].as_flattened());
     }
 
     #[gpui::test]
