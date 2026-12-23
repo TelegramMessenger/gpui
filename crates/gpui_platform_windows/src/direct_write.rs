@@ -780,7 +780,8 @@ impl DirectWriteState {
                     interval
                 }
             };
-            Some(font_size * interval)
+            // DirectWrite rejects a tab stop of zero.
+            (interval > 0.0).then(|| font_size * interval)
         } else {
             None
         };
@@ -3305,6 +3306,39 @@ mod tests {
                 );
                 assert_eq!(layout.width, font_size * interval * 2.0);
             }
+        }
+        Ok(())
+    }
+
+    /// Icon fonts often have no space, and their `.notdef` has no width either.
+    #[test]
+    fn a_font_without_a_space_width_does_not_hide_its_line() -> Result<()> {
+        let mut icons = include_bytes!("../../gpui/test_fonts/GpuiTestWithoutM.ttf").to_vec();
+        let record = icons.windows(4).position(|tag| tag == b"hmtx");
+        let record = record.context("missing hmtx table")?;
+        let table = u32::from_be_bytes(icons[record + 8..record + 12].try_into()?) as usize;
+        // The font stores one advance for all of its glyphs.
+        icons[table..table + 2].fill(0);
+
+        let system = DirectWriteTextSystem::new()?;
+        system.add_fonts(vec![Cow::Owned(icons)])?;
+        let [icons, segoe] = ["GpuiTestWithoutM", "Segoe UI"].map(|family| {
+            system.font_id(&Font {
+                family: family.into(),
+                ..Default::default()
+            })
+        });
+        let (icons, segoe) = (icons?, segoe?);
+        for text in ["x", "x Home", "x\tHome"] {
+            let runs = [(icons, 1), (segoe, text.len() - 1)];
+            let layout = system.layout_line(
+                text,
+                px(16.),
+                &runs.map(|(font_id, len)| FontRun { font_id, len }),
+            );
+            let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+            let indices: Vec<_> = glyphs.map(|glyph| glyph.index).collect();
+            assert_eq!(indices, Vec::from_iter(0..text.len()), "{text:?}");
         }
         Ok(())
     }
