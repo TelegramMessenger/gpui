@@ -13378,6 +13378,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a11y_focus_reports_the_innermost_of_elements_sharing_a_handle(cx: &mut TestAppContext) {
+        struct Field(crate::FocusHandle);
+
+        impl Render for Field {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("field")
+                    .role(accesskit::Role::Group)
+                    .track_focus(&self.0)
+                    .child(
+                        div()
+                            .id("input")
+                            .role(accesskit::Role::TextInput)
+                            .track_focus(&self.0),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| Field(cx.focus_handle()));
+        cx.update(|window, cx| {
+            let handle = view.read(cx).0.clone();
+            window.focus(&handle, cx);
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+
+        cx.update(|window, _| {
+            let update = window.last_a11y_tree_update().unwrap();
+            let (_, focused) = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .unwrap();
+            assert_eq!(focused.role(), accesskit::Role::TextInput);
+        });
+    }
+
+    #[gpui::test]
     fn a11y_root_node_covers_the_window(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
         cx.simulate_accessibility_activation();
