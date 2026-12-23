@@ -1,6 +1,6 @@
 use gpui::{
-    Bounds, CursorStyle, Modifiers, MouseButton, Pixels, Point, ScrollDelta, Size, TouchId, point,
-    px, size,
+    Bounds, CursorStyle, Modifiers, MouseButton, NavigationDirection, Pixels, Point, ScrollDelta,
+    Size, TouchId, point, px, size,
 };
 use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
@@ -375,25 +375,38 @@ impl ClickState {
 
 /// Each DOM `button` number with its bit in DOM `buttons`, in the order that picks the button
 /// of a drag: left, right, middle, back, forward.
-const DOM_BUTTONS: [(i16, u16); 5] = [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)];
+const DOM_BUTTONS: [(i16, u16, MouseButton); 5] = [
+    (0, 1, MouseButton::Left),
+    (2, 2, MouseButton::Right),
+    (1, 4, MouseButton::Middle),
+    (3, 8, MouseButton::Navigate(NavigationDirection::Back)),
+    (4, 16, MouseButton::Navigate(NavigationDirection::Forward)),
+];
 
-/// Whether a `pointermove` reports `button` as newly pressed (`true`) or released (`false`),
-/// given the DOM `buttons` that were held before it and are held now. Browsers send
-/// `pointerdown` only for the first button held and `pointerup` only for the last.
-pub(crate) fn chorded_press(held: u16, button: i16, buttons: u16) -> Option<bool> {
-    // A move that changes no button has a `button` of -1.
-    let (_, bit) = DOM_BUTTONS
-        .into_iter()
-        .find(|&(number, _)| number == button)?;
-    // With nothing held, the press started outside the canvas.
-    (held != 0 && (held ^ buttons) & bit != 0).then_some(buttons & bit != 0)
-}
-
-/// The DOM `button` to report as pressed while the DOM `buttons` are held.
-pub(crate) fn held_button(buttons: u16) -> Option<i16> {
+/// A pen eraser and other unsupported buttons must not trigger a click.
+pub(crate) fn mouse_button(button: i16) -> Option<MouseButton> {
     DOM_BUTTONS
         .into_iter()
-        .find_map(|(button, bit)| (buttons & bit != 0).then_some(button))
+        .find_map(|(number, _, mapped)| (number == button).then_some(mapped))
+}
+
+/// Which button a `pointermove` reports as newly pressed (`true`) or released (`false`),
+/// given the DOM `buttons` that were held before it and are held now. Browsers send
+/// `pointerdown` only for the first button held and `pointerup` only for the last.
+pub(crate) fn chorded_press(held: u16, button: i16, buttons: u16) -> Option<(MouseButton, bool)> {
+    // A move that changes no button has a `button` of -1.
+    let (_, bit, mapped) = DOM_BUTTONS
+        .into_iter()
+        .find(|&(number, _, _)| number == button)?;
+    // With nothing held, the press started outside the canvas.
+    (held != 0 && (held ^ buttons) & bit != 0).then_some((mapped, buttons & bit != 0))
+}
+
+/// The button to report as pressed while the DOM `buttons` are held.
+pub(crate) fn held_button(buttons: u16) -> Option<MouseButton> {
+    DOM_BUTTONS
+        .into_iter()
+        .find_map(|(_, bit, button)| (buttons & bit != 0).then_some(button))
 }
 
 #[cfg(test)]
@@ -776,6 +789,15 @@ mod tests {
     }
 
     #[test]
+    fn a_pen_eraser_is_not_a_left_click() {
+        // Pointer Events uses button 0 for the pen tip and 5 for the eraser.
+        assert_eq!(mouse_button(0), Some(MouseButton::Left));
+        assert_eq!(mouse_button(5), None);
+        assert_eq!(held_button(32), None);
+        assert_eq!(chorded_press(1, 5, 33), None);
+    }
+
+    #[test]
     fn buttons_that_change_during_a_press_are_reported() {
         // Left press (`pointerdown`), right press, a plain move, then the left release. The
         // last three arrive as `pointermove`, and the right release as `pointerup`.
@@ -788,15 +810,15 @@ mod tests {
         assert_eq!(
             moves,
             [
-                (Some(true), Some(0)),
-                (None, Some(0)),
-                (Some(false), Some(2))
+                (Some((MouseButton::Right, true)), Some(MouseButton::Left)),
+                (None, Some(MouseButton::Left)),
+                (Some((MouseButton::Left, false)), Some(MouseButton::Right))
             ]
         );
 
         // The middle button is `button` 1 and the third bit of `buttons`.
-        assert_eq!(chorded_press(1, 1, 5), Some(true));
-        assert_eq!(held_button(4), Some(1));
+        assert_eq!(chorded_press(1, 1, 5), Some((MouseButton::Middle, true)));
+        assert_eq!(held_button(4), Some(MouseButton::Middle));
         // A press that started outside the canvas, and a button that did not change.
         assert_eq!(chorded_press(0, 0, 1), None);
         assert_eq!(chorded_press(1, 0, 1), None);

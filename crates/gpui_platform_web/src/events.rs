@@ -3,15 +3,14 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
-    TouchEvent, TouchPhase, point, px,
+    ModifiersChangedEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, ScrollEvent, ScrollSource, TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
     clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
-    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
+    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char, mouse_button,
     should_defer_keydown_to_ime_mirror, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
@@ -248,16 +247,17 @@ impl WebWindowInner {
                 return;
             }
 
+            // Keep the raw mask for chorded presses even when the first button is unsupported.
+            this.held_buttons.set(event.buttons());
+            let Some(button) = mouse_button(event.button()) else {
+                return;
+            };
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
-            let (button, press_modifiers) = crate::event_translation::mouse_press(
-                dom_mouse_button_to_gpui(event.button()),
-                modifiers,
-                this.is_mac,
-            );
+            let (button, press_modifiers) =
+                crate::event_translation::mouse_press(button, modifiers, this.is_mac);
             let time = event.time_stamp();
 
             this.pressed_button.set(Some(button));
-            this.held_buttons.set(event.buttons());
             let click_count = this
                 .click_state
                 .borrow_mut()
@@ -341,16 +341,19 @@ impl WebWindowInner {
                 return;
             }
 
+            this.held_buttons.set(0);
+            let Some(button) = mouse_button(event.button()) else {
+                return;
+            };
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
             let (button, release_modifiers) = crate::event_translation::mouse_release(
                 this.pressed_button.get(),
-                dom_mouse_button_to_gpui(event.button()),
+                button,
                 modifiers,
                 this.is_mac,
             );
 
             this.pressed_button.set(None);
-            this.held_buttons.set(0);
             let click_count = this.click_state.borrow().release_count(button);
 
             this.state.borrow_mut().mouse_position = position;
@@ -603,7 +606,7 @@ impl WebWindowInner {
         modifiers: Modifiers,
     ) {
         let buttons = event.buttons();
-        let Some(pressed) = crate::event_translation::chorded_press(
+        let Some((button, pressed)) = crate::event_translation::chorded_press(
             self.held_buttons.get(),
             event.button(),
             buttons,
@@ -612,9 +615,8 @@ impl WebWindowInner {
         };
         self.held_buttons.set(buttons);
         self.pressed_button
-            .set(crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui));
+            .set(crate::event_translation::held_button(buttons));
 
-        let button = dom_mouse_button_to_gpui(event.button());
         if pressed {
             let click_count =
                 self.click_state
@@ -1296,17 +1298,6 @@ fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
                 event.shift_key(),
             )
         }
-    }
-}
-
-fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
-    match button {
-        0 => MouseButton::Left,
-        1 => MouseButton::Middle,
-        2 => MouseButton::Right,
-        3 => MouseButton::Navigate(NavigationDirection::Back),
-        4 => MouseButton::Navigate(NavigationDirection::Forward),
-        _ => MouseButton::Left,
     }
 }
 
