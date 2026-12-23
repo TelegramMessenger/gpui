@@ -162,11 +162,10 @@ impl Scheduler for PlatformScheduler {
                 move |_| async move {
                     let _ = tx.send(());
                 },
-                move |runnable| {
-                    dispatcher.dispatch_after(duration, runnable);
-                },
+                // Задержка нужна только при первой постановке в очередь.
+                move |runnable| dispatcher.dispatch(runnable, Priority::default()),
             );
-        runnable.schedule();
+        self.dispatcher.dispatch_after(duration, runnable);
 
         Timer::new(rx)
     }
@@ -231,6 +230,7 @@ mod tests {
     struct SmokeDispatcher {
         expected_priority: ThreadPriority,
         idle: parking_lot::Mutex<Option<(RunnableVariant, Option<Duration>)>>,
+        delayed: parking_lot::Mutex<Option<(Duration, RunnableVariant)>>,
     }
 
     fn background_executor(expected_priority: ThreadPriority) -> BackgroundExecutor {
@@ -261,8 +261,8 @@ mod tests {
         fn idle_time_remaining(&self) -> Option<Duration> {
             Some(Duration::from_millis(5))
         }
-        fn dispatch_after(&self, _duration: Duration, _runnable: RunnableVariant) {
-            panic!("SmokeDispatcher does not implement timers");
+        fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+            assert!(self.delayed.lock().replace((duration, runnable)).is_none());
         }
         fn spawn_dedicated_thread(
             &self,
@@ -273,6 +273,31 @@ mod tests {
             assert_eq!(priority, self.expected_priority);
             std::thread::Builder::new().name(name).spawn(body)?;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn timer_holds_the_dispatcher_until_the_queued_task_runs_or_is_dropped() {
+        use futures::FutureExt as _;
+
+        for run in [true, false] {
+            let dispatcher = Arc::new(SmokeDispatcher::default());
+            let weak = Arc::downgrade(&dispatcher);
+            let delay = Duration::from_secs(17);
+            let mut timer = PlatformScheduler::new(dispatcher.clone()).timer(delay);
+            let (queued_delay, runnable) = dispatcher.delayed.lock().take().unwrap();
+            drop(dispatcher);
+
+            assert_eq!(queued_delay, delay);
+            assert!(weak.upgrade().is_some());
+            assert!((&mut timer).now_or_never().is_none());
+            if run {
+                runnable.run();
+            } else {
+                drop(runnable);
+            }
+            assert!(timer.now_or_never().is_some());
+            assert!(weak.upgrade().is_none());
         }
     }
 
