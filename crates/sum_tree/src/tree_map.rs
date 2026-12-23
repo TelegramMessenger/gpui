@@ -366,10 +366,17 @@ impl<K> TreeSet<K>
 where
     K: Clone + Ord,
 {
+    /// В упорядоченном входе оставляет последний из равных ключей, как при повторных вставках.
     pub fn from_ordered_entries(entries: impl IntoIterator<Item = K>) -> Self {
-        Self(TreeMap::from_ordered_entries(
-            entries.into_iter().map(|key| (key, ())),
-        ))
+        let mut entries = entries.into_iter().peekable();
+        let distinct = std::iter::from_fn(|| {
+            let mut key = entries.next()?;
+            while let Some(next) = entries.next_if_eq(&key) {
+                key = next;
+            }
+            Some((key, ()))
+        });
+        Self(TreeMap::from_ordered_entries(distinct))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -729,6 +736,30 @@ mod tests {
         let mut set = TreeSet::default();
         set.extend([1, 1]);
         assert_eq!(set.iter().collect::<Vec<_>>(), vec![&1]);
+    }
+
+    #[test]
+    fn ordered_set_keeps_the_same_key_as_repeated_inserts() {
+        let first = Rc::new(1);
+        let last = Rc::new(1);
+        let mut inserted = TreeSet::default();
+        inserted.insert(first.clone());
+        inserted.insert(last.clone());
+        let ordered = TreeSet::from_ordered_entries([first, last.clone()]);
+
+        assert!(inserted.iter().next().is_some_and(|k| Rc::ptr_eq(k, &last)));
+        assert!(ordered.iter().next().is_some_and(|k| Rc::ptr_eq(k, &last)));
+    }
+
+    #[test]
+    fn ordered_set_keeps_each_repeated_key_once() {
+        let mut set = TreeSet::from_ordered_entries((0..32).flat_map(|key| [key; 3]));
+        assert!(set.remove(&8));
+        assert!(!set.contains(&8));
+        assert_eq!(
+            set.iter().copied().collect::<Vec<_>>(),
+            (0..32).filter(|&key| key != 8).collect::<Vec<_>>()
+        );
     }
 
     #[test]
