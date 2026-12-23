@@ -551,13 +551,8 @@ impl Element for UniformList {
                             let item_origin =
                                 padded_bounds.origin + point(offset.x, Pixels::from(item_top));
 
-                            let available_width = if can_scroll_horizontally {
-                                padded_bounds.size.width + offset.x.abs()
-                            } else {
-                                padded_bounds.size.width
-                            };
                             let available_space = size(
-                                AvailableSpace::Definite(available_width),
+                                AvailableSpace::Definite(content_size.width),
                                 AvailableSpace::Definite(longest_item_size.height),
                             );
                             item.layout_as_root(available_space, window, cx);
@@ -945,6 +940,62 @@ mod test {
         let requests = requests.borrow();
         assert_eq!(requests.iter().filter(|range| range.len() == 1).count(), 1);
         assert!(requests.iter().any(|range| range.len() >= 5));
+    }
+
+    #[gpui::test]
+    fn unconstrained_rows_scroll_together_at_the_measured_width(cx: &mut TestAppContext) {
+        use crate::{ListHorizontalSizingBehavior, ParentElement, div};
+
+        struct Columns {
+            handle: UniformListScrollHandle,
+            ends: Rc<RefCell<Vec<Pixels>>>,
+        }
+
+        impl Render for Columns {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ends = self.ends.clone();
+                uniform_list("columns", 2, move |range, _, _| {
+                    range
+                        .map(|index| {
+                            let ends = ends.clone();
+                            let row = div().flex().justify_end().h(px(20.)).child(
+                                canvas(
+                                    move |bounds, _, _| ends.borrow_mut().push(bounds.right()),
+                                    |_, _, _, _| {},
+                                )
+                                .size(px(10.)),
+                            );
+                            if index == 1 {
+                                row.w(px(300.))
+                            } else {
+                                row.w_full()
+                            }
+                        })
+                        .collect()
+                })
+                .with_width_from_item(Some(1))
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .track_scroll(&self.handle)
+                .size_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let base = handle.0.borrow().base_handle.clone();
+        let ends = Rc::new(RefCell::new(Vec::new()));
+        let view = cx.new(|_| Columns {
+            handle,
+            ends: ends.clone(),
+        });
+        for offset in [0., -80., -200.] {
+            base.set_offset(point(px(offset), px(0.)));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(40.)), |_, _| {
+                view.clone().into_any_element()
+            });
+            assert_eq!(base.max_offset().x, px(200.));
+            assert_eq!(ends.take(), [px(300. + offset); 2]);
+        }
     }
 
     #[gpui::test]
