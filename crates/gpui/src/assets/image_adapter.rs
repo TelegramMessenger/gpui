@@ -262,6 +262,8 @@ enum InPlacePixelFormat {
     Rgb8,
     La8,
     L8,
+    L16,
+    La16,
 }
 
 #[derive(Clone, Copy)]
@@ -301,9 +303,9 @@ fn in_place_decode_plan(
         image::ColorType::Rgb8 => (InPlacePixelFormat::Rgb8, 3usize),
         image::ColorType::La8 => (InPlacePixelFormat::La8, 2usize),
         image::ColorType::L8 => (InPlacePixelFormat::L8, 1usize),
+        image::ColorType::L16 => (InPlacePixelFormat::L16, 2usize),
+        image::ColorType::La16 => (InPlacePixelFormat::La16, 4usize),
         image::ColorType::Rgba8
-        | image::ColorType::L16
-        | image::ColorType::La16
         | image::ColorType::Rgb16
         | image::ColorType::Rgba16
         | image::ColorType::Rgb32F
@@ -331,6 +333,11 @@ fn in_place_decode_plan(
     }))
 }
 
+fn sample_u8(bytes: [u8; 2]) -> u8 {
+    // ImageDecoder returns native-endian samples. Match image's rounded 16-to-8 conversion.
+    ((u32::from(u16::from_ne_bytes(bytes)) + 128) / 257) as u8
+}
+
 fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
     let count = pixels.len();
     // Expand backwards so each four-byte write leaves the unread prefix intact.
@@ -351,6 +358,19 @@ fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
             for index in (0..count).rev() {
                 let l = pixels.as_flattened()[index];
                 pixels[index] = [l, l, l, 255];
+            }
+        }
+        InPlacePixelFormat::L16 => {
+            for index in (0..count).rev() {
+                let l = sample_u8(pixels.as_flattened()[..plan.src_len].as_chunks::<2>().0[index]);
+                pixels[index] = [l, l, l, 255];
+            }
+        }
+        InPlacePixelFormat::La16 => {
+            for pixel in pixels.iter_mut() {
+                let [l0, l1, a0, a1] = *pixel;
+                let l = sample_u8([l0, l1]);
+                *pixel = [l, l, l, sample_u8([a0, a1])];
             }
         }
     }
@@ -727,6 +747,26 @@ mod tests {
                 DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(width, height, |x, y| {
                     image::LumaA([(x * 5 + y * 11) as u8, (255 - (x + y)) as u8])
                 }));
+            let samples = [
+                0u16,
+                128,
+                129,
+                256,
+                32_767,
+                32_768,
+                65_406,
+                65_407,
+                u16::MAX,
+            ];
+            let sample = |x, y| samples[((y * width + x) as usize) % samples.len()];
+            let gray16 =
+                DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    image::Luma([sample(x, y)])
+                }));
+            let gray_alpha16 =
+                DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    image::LumaA([sample(x, y), sample(x + 3, y)])
+                }));
             for orientation in [
                 Orientation::NoTransforms,
                 Orientation::Rotate180,
@@ -736,6 +776,8 @@ mod tests {
                 check_case(rgb.clone(), orientation)?;
                 check_case(luma.clone(), orientation)?;
                 check_case(luma_alpha.clone(), orientation)?;
+                check_case(gray16.clone(), orientation)?;
+                check_case(gray_alpha16.clone(), orientation)?;
             }
         }
         Ok(())
