@@ -3184,12 +3184,7 @@ fn get_scale_factor(
 
     // TODO: Use scale factor from XSettings here
 
-    if let Some(dpi) = resource_database
-        .get_value::<f32>("Xft.dpi", "Xft.dpi")
-        .ok()
-        .flatten()
-    {
-        let scale = dpi / 96.0; // base dpi
+    if let Some(scale) = xft_dpi_scale_factor(resource_database) {
         log::info!("Using scale factor from Xft.dpi: {}", scale);
         return scale;
     }
@@ -3201,6 +3196,20 @@ fn get_scale_factor(
 
     log::info!("Using default scale factor: 1.0");
     1.0
+}
+
+fn xft_dpi_scale_factor(resource_database: &Database) -> Option<f32> {
+    let dpi = resource_database
+        .get_value::<f32>("Xft.dpi", "Xft.dpi")
+        .ok()
+        .flatten()?;
+    let scale = dpi / 96.0; // base dpi
+    if valid_scale_factor(scale) {
+        Some(scale)
+    } else {
+        log::warn!("Ignoring invalid Xft.dpi value {dpi} (scale factor {scale})");
+        None
+    }
 }
 
 fn get_randr_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
@@ -4097,5 +4106,37 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xft_dpi_scale_factor_accepts_valid_values() {
+        for (data, expected) in [
+            ("Xft.dpi: 96\n", 1.0),
+            ("Xft.dpi: 144\n", 1.5),
+            ("Xft.dpi: 72\n", 0.75),
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), Some(expected), "for {data:?}");
+        }
+    }
+
+    #[test]
+    fn xft_dpi_scale_factor_rejects_invalid_and_missing_values() {
+        for data in [
+            "",
+            "Xcursor.size: 24\n",
+            "Xft.dpi: 0\n",
+            "Xft.dpi: -0\n",
+            "Xft.dpi: -96\n",
+            "Xft.dpi: NaN\n",
+            "Xft.dpi: inf\n",
+            "Xft.dpi: -inf\n",
+            "Xft.dpi: 1e-40\n",
+            "Xft.dpi: 1e-37\n",
+            "Xft.dpi: invalid\n",
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), None, "for {data:?}");
+        }
     }
 }
