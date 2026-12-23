@@ -2,7 +2,7 @@ mod window;
 
 use std::rc::Rc;
 
-use gpui::{AnyWindowHandle, PlatformDisplay, PlatformWindow, WindowParams};
+use gpui::{AnyWindowHandle, ForegroundExecutor, PlatformDisplay, PlatformWindow, WindowParams};
 
 pub(crate) use window::HeadlessWindow;
 
@@ -13,12 +13,14 @@ pub(crate) use window::HeadlessWindow;
 pub(crate) struct HeadlessConnection {
     /// Cloned into every open window, so its count tells whether windows are open.
     window_lease: Rc<()>,
+    foreground_executor: ForegroundExecutor,
 }
 
 impl HeadlessConnection {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(foreground_executor: ForegroundExecutor) -> Self {
         Self {
             window_lease: Rc::new(()),
+            foreground_executor,
         }
     }
 
@@ -42,6 +44,7 @@ impl HeadlessConnection {
         Ok(Box::new(HeadlessWindow::new(
             params,
             self.window_lease.clone(),
+            self.foreground_executor.clone(),
         )))
     }
 }

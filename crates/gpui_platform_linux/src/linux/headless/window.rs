@@ -10,9 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui::{
-    Bounds, Capslock, DispatchEventResult, GpuSpecs, HeadlessAtlas, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
+    Bounds, Capslock, DispatchEventResult, ForegroundExecutor, GpuSpecs, HeadlessAtlas, Modifiers,
+    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowParams, WindowVisibility,
 };
 
@@ -23,6 +23,8 @@ struct HeadlessWindowState {
     input_handler: Option<PlatformInputHandler>,
     title: Option<String>,
     is_fullscreen: bool,
+    foreground_executor: ForegroundExecutor,
+    resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
 }
 
 pub(crate) struct HeadlessWindow(Rc<RefCell<HeadlessWindowState>>);
@@ -45,7 +47,11 @@ impl raw_window_handle::HasDisplayHandle for HeadlessWindow {
 }
 
 impl HeadlessWindow {
-    pub(crate) fn new(params: WindowParams, lease: Rc<()>) -> Self {
+    pub(crate) fn new(
+        params: WindowParams,
+        lease: Rc<()>,
+        foreground_executor: ForegroundExecutor,
+    ) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.window_bounds.get_bounds(),
             _lease: lease,
@@ -55,6 +61,8 @@ impl HeadlessWindow {
                 .and_then(|bar| bar.title)
                 .map(|title| title.to_string()),
             is_fullscreen: false,
+            foreground_executor,
+            resize_callback: None,
         })))
     }
 }
@@ -93,7 +101,30 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        self.0.borrow_mut().bounds.size = size;
+        let scale_factor = self.scale_factor();
+        let mut state = self.0.borrow_mut();
+        if state.bounds.size == size {
+            return;
+        }
+        state.bounds.size = size;
+        let window = Rc::downgrade(&self.0);
+        // The caller is updating this window, so report the new size from a later task.
+        state
+            .foreground_executor
+            .spawn(async move {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let (size, callback) = {
+                    let mut state = window.borrow_mut();
+                    (state.bounds.size, state.resize_callback.take())
+                };
+                if let Some(mut callback) = callback {
+                    callback(size, scale_factor);
+                    window.borrow_mut().resize_callback.get_or_insert(callback);
+                }
+            })
+            .detach();
     }
 
     fn scale_factor(&self) -> f32 {
@@ -193,7 +224,9 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_hover_status_change(&self, _callback: Box<dyn FnMut(bool)>) {}
 
-    fn on_resize(&self, _callback: Box<dyn FnMut(Size<Pixels>, f32)>) {}
+    fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        self.0.borrow_mut().resize_callback = Some(callback);
+    }
 
     fn on_moved(&self, _callback: Box<dyn FnMut()>) {}
 

@@ -347,11 +347,12 @@ impl LinuxPlatform {
         let loop_handle = event_loop.handle();
         LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
             .expect("failed to register Linux event sources");
+        let headless = HeadlessConnection::new(common.borrow().foreground_executor.clone());
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
-            connection: RefCell::new(DisplayConnection::Headless(HeadlessConnection::new())),
+            connection: RefCell::new(DisplayConnection::Headless(headless)),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
             initial_windowing: RefCell::new(None),
@@ -497,7 +498,8 @@ impl LinuxPlatform {
         } else {
             match mode {
                 WindowingRequest::Headless => {
-                    self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+                    let headless = HeadlessConnection::new(self.foreground_executor());
+                    self.replace_connection(DisplayConnection::Headless(headless));
                     Ok(())
                 }
                 WindowingRequest::Windowed(environment) => {
@@ -569,7 +571,8 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        let headless = HeadlessConnection::new(self.foreground_executor());
+        self.replace_connection(DisplayConnection::Headless(headless));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
@@ -2480,6 +2483,36 @@ mod display_mode_tests {
                 })
             },
         );
+    }
+
+    #[test]
+    fn resizing_a_headless_window_updates_its_viewport() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        run_app(platform, |cx| {
+            Box::pin(async move {
+                use gpui::{AppContext as _, WindowOptions};
+
+                let window = cx
+                    .update(|cx| {
+                        cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| gpui::Empty))
+                    })
+                    .await
+                    .expect("open a headless window");
+                let size = gpui::size(gpui::px(640.), gpui::px(480.));
+                cx.update(|cx| window.update(cx, |_, window, _| window.resize(size)))
+                    .expect("resize the headless window");
+                // The platform reports the new size in an earlier task than this one.
+                cx.spawn(async |_| {}).await;
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        assert_eq!(window.bounds().size, size);
+                        assert_eq!(window.viewport_size(), size);
+                    })
+                })
+                .expect("read the headless window");
+            })
+        });
     }
 
     #[cfg(feature = "wayland")]
