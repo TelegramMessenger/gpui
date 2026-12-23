@@ -43,6 +43,20 @@ pub(crate) struct GroupStyle {
 
 type ConditionalStyle = ElementBox<StyleRefinement>;
 
+impl Style {
+    // Conditional styles are applied in order. A decoration-only hover takes
+    // its width from the preceding state, which may have removed the line.
+    fn refine(&mut self, refinement: &StyleRefinement) {
+        let previous = self.text.underline;
+        Refineable::refine(self, refinement);
+        if let Some(line) = &mut self.text.underline
+            && line.thickness.0.to_bits() == (-0.0_f32).to_bits()
+        {
+            line.thickness = previous.map_or(Pixels::ZERO, |line| line.thickness);
+        }
+    }
+}
+
 fn conditional_style(f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> ConditionalStyle {
     let style = f(StyleRefinement::default());
     ElementBox::new_with(|| style)
@@ -1084,11 +1098,31 @@ pub trait InteractiveElement: Sized {
 
     /// Apply the given style to this element when the mouse hovers over it
     fn hover(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self {
+        let interactivity = self.interactivity();
         debug_assert!(
-            self.interactivity().hover_style.is_none(),
+            interactivity.hover_style.is_none(),
             "hover style already set"
         );
-        self.interactivity().hover_style = Some(conditional_style(f));
+        let base = interactivity.base_style.text.underline;
+        interactivity.hover_style = Some(conditional_style(|mut style| {
+            let Some(line) = base.filter(|line| line.thickness > Pixels::ZERO) else {
+                return f(style);
+            };
+            // underline() upgrades either zero to 1px. Reserve negative zero
+            // for a width omitted by the callback; explicit removal writes +0.
+            let mut seed = line;
+            seed.thickness = Pixels(-0.0);
+            style.text.underline = Some(seed);
+            let mut style = f(style);
+            if style
+                .text
+                .underline
+                .is_some_and(|hover| hover == seed && hover.thickness.0.is_sign_negative())
+            {
+                style.text.underline = None;
+            }
+            style
+        }));
         self
     }
 
@@ -5073,6 +5107,55 @@ mod tests {
         let mut node = accesskit::Node::new(accesskit::Role::Button);
         outside.write_a11y_info(&mut node);
         assert_eq!(node.label(), Some("persistent"));
+    }
+
+    #[test]
+    fn hover_refines_an_existing_underline() {
+        let hovered = |mut link: Stateful<Div>| {
+            let interaction = link.interactivity();
+            let mut style = Style::default();
+            style.refine(&interaction.base_style);
+            if let Some(group) = &interaction.group_hover_style {
+                style.refine(&group.style);
+            }
+            style.refine(interaction.hover_style.as_ref().unwrap());
+            style.text.underline.unwrap()
+        };
+        let hidden = || {
+            div()
+                .id("link")
+                .group("row")
+                .underline()
+                .group_hover("row", |s| s.text_decoration_0())
+        };
+        let color = hovered(hidden().hover(|s| s.text_decoration_color(crate::red())));
+        let wave = hovered(hidden().hover(|s| s.text_decoration_wavy()));
+        assert_eq!((color.thickness, wave.thickness), (px(0.), px(0.)));
+        let unrelated = hovered(hidden().hover(|s| s.text_color(crate::red())));
+        assert_eq!(unrelated.thickness, px(0.));
+        let restored = hovered(hidden().hover(|s| s.underline()));
+        assert_eq!(restored.thickness, px(1.));
+
+        let link = || div().id("link").underline().text_decoration_2();
+        let zero =
+            hovered(link().hover(|s| s.text_decoration_color(crate::red()).text_decoration_0()));
+        assert_eq!(zero.thickness, px(0.));
+        let colored = hovered(
+            link()
+                .text_decoration_wavy()
+                .hover(|s| s.text_decoration_color(crate::red())),
+        );
+        let wave = hovered(
+            link()
+                .text_decoration_color(crate::red())
+                .hover(|s| s.text_decoration_wavy()),
+        );
+        let expected = crate::UnderlineStyle {
+            thickness: px(2.),
+            color: Some(crate::red()),
+            wavy: true,
+        };
+        assert_eq!((colored, wave), (expected, expected));
     }
 
     #[gpui::test]

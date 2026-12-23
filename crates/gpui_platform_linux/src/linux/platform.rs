@@ -380,22 +380,40 @@ impl LinuxPlatform {
     /// be reached, since the app can't start. A windowed initial mode whose environment names no
     /// allowed display server starts headless when that's allowed.
     fn connect_initially(&self) {
-        let request = self
-            .initial_windowing
-            .borrow_mut()
-            .take()
-            .unwrap_or_else(|| WindowingRequest::Windowed(GraphicalEnvironment::detect()));
-        // Dropped unused when starting headless, closing any inherited `WAYLAND_SOCKET`.
+        self.connect_initially_with(GraphicalEnvironment::detect);
+    }
+
+    fn connect_initially_with(&self, detect_environment: impl FnOnce() -> GraphicalEnvironment) {
+        // Dropped unused when starting headless or with an explicit windowing request,
+        // closing any inherited `WAYLAND_SOCKET`.
         let startup = self
             .startup_environment
             .borrow_mut()
             .take()
             .unwrap_or_default();
+        let (request, startup) = match self.initial_windowing.borrow_mut().take() {
+            Some(request) => (
+                request,
+                StartupEnvironment {
+                    #[cfg(feature = "wayland")]
+                    activation_token: startup.activation_token,
+                    #[cfg(feature = "wayland")]
+                    wayland_socket: None,
+                },
+            ),
+            None => (WindowingRequest::Windowed(detect_environment()), startup),
+        };
         let backend = match &request {
             WindowingRequest::Headless => None,
             WindowingRequest::Windowed(environment) => {
-                select_backend(self.allowed_modes, environment)
-                    .map(|backend| (backend, environment))
+                #[cfg(feature = "wayland")]
+                let selected = (self.allowed_modes.contains(WindowingModes::WAYLAND)
+                    && startup.wayland_socket.is_some())
+                .then_some(Backend::Wayland)
+                .or_else(|| select_backend(self.allowed_modes, environment));
+                #[cfg(not(feature = "wayland"))]
+                let selected = select_backend(self.allowed_modes, environment);
+                selected.map(|backend| (backend, environment))
             }
         };
         match backend {
@@ -3400,6 +3418,128 @@ mod display_mode_tests {
                 }
             });
         assert!(completed.get(), "scenario did not complete");
+    }
+
+    #[cfg(feature = "wayland")]
+    #[test]
+    fn inherited_wayland_socket_connects_without_wayland_display() {
+        use std::{io::Read as _, net::Shutdown, os::unix::net::UnixStream};
+
+        const MISSING_X11_DISPLAY: &str = "gpui-nonexistent-x11-display:999999";
+
+        let run_connect =
+            |modes, explicit_request: Option<WindowingRequest>, detected: GraphicalEnvironment| {
+                let (client, mut server) = UnixStream::pair().expect("socket pair");
+                server
+                    .shutdown(Shutdown::Write)
+                    .expect("half-close server end");
+                let platform = LinuxPlatform::new(modes);
+                if let Some(request) = explicit_request {
+                    platform.set_initial_windowing(request);
+                }
+                platform
+                    .startup_environment
+                    .borrow_mut()
+                    .get_or_insert_default()
+                    .wayland_socket = Some(client);
+
+                let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    platform.connect_initially_with(|| detected);
+                }))
+                .err()
+                .map(|payload| {
+                    payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap_or_default()
+                });
+
+                let mut received = Vec::new();
+                server
+                    .read_to_end(&mut received)
+                    .expect("read Wayland handshake from socket");
+                (platform.compositor_name(), panic, received)
+            };
+
+        for (modes, detected) in [
+            (WindowingModes::all(), GraphicalEnvironment::default()),
+            (WindowingModes::WAYLAND, GraphicalEnvironment::default()),
+            (
+                WindowingModes::all(),
+                GraphicalEnvironment {
+                    x11_display: Some(MISSING_X11_DISPLAY.into()),
+                    ..GraphicalEnvironment::default()
+                },
+            ),
+        ] {
+            let (_, panic, received) = run_connect(modes, None, detected);
+            let message = panic.expect("Wayland connection should be attempted on the socket");
+            assert!(
+                message.contains("failed to initialize Wayland registry"),
+                "expected Wayland handshake on inherited socket, got: {message}"
+            );
+            assert!(
+                !received.is_empty(),
+                "Wayland handshake bytes should be written to the inherited socket"
+            );
+        }
+
+        #[cfg(feature = "x11")]
+        {
+            let (_, panic, received) = run_connect(
+                WindowingModes::all(),
+                Some(WindowingRequest::Windowed(GraphicalEnvironment {
+                    x11_display: Some(MISSING_X11_DISPLAY.into()),
+                    ..GraphicalEnvironment::default()
+                })),
+                GraphicalEnvironment::default(),
+            );
+            let message = panic.expect("explicit X11 request should attempt X11 connection");
+            assert!(
+                message.contains("failed to connect to X server"),
+                "expected X11 connection attempt, got: {message}"
+            );
+            assert!(
+                received.is_empty(),
+                "inherited WAYLAND_SOCKET must not be used for an explicit X11 request"
+            );
+        }
+
+        {
+            let (_, panic, received) = run_connect(
+                WindowingModes::all(),
+                Some(WindowingRequest::Windowed(GraphicalEnvironment {
+                    wayland_display: Some(MISSING_WAYLAND_DISPLAY.into()),
+                    ..GraphicalEnvironment::default()
+                })),
+                GraphicalEnvironment::default(),
+            );
+            let message = panic.expect("explicit Wayland request should connect to its display");
+            assert!(
+                message.contains("failed to connect to Wayland compositor"),
+                "expected explicit WAYLAND_DISPLAY connection attempt, got: {message}"
+            );
+            assert!(
+                received.is_empty(),
+                "inherited WAYLAND_SOCKET must not be used for an explicit Wayland request"
+            );
+        }
+
+        for (modes, explicit_request) in [
+            (WindowingModes::all(), Some(WindowingRequest::Headless)),
+            (
+                WindowingModes::all(),
+                Some(WindowingRequest::Windowed(GraphicalEnvironment::default())),
+            ),
+            (WindowingModes::HEADLESS, None),
+        ] {
+            let (compositor, panic, received) =
+                run_connect(modes, explicit_request, GraphicalEnvironment::default());
+            assert!(panic.is_none(), "unexpected panic: {panic:?}");
+            assert_eq!(compositor, "headless");
+            assert!(received.is_empty());
+        }
     }
 
     /// Runs `scenario` on a headless platform in a child process, where `WAYLAND_DISPLAY` names a

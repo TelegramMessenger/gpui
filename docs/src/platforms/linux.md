@@ -63,9 +63,11 @@ system, so you don't need `font-kit` on Linux or FreeBSD.
 ## Platform notes {#platform-notes}
 
 - Run your app from a graphical session. With both backends enabled, GPUI
-  selects Wayland when `WAYLAND_DISPLAY` is set and nonempty. Otherwise, it
-  selects X11 when `DISPLAY` is set and nonempty. If the selected display is
-  unreachable, GPUI does not retry with the other backend.
+  selects Wayland when the process inherits a valid `WAYLAND_SOCKET` (unless
+  `Application::with_windowing` sets an explicit initial request) or when
+  `WAYLAND_DISPLAY` is set and nonempty. Otherwise, it selects X11 when
+  `DISPLAY` is set and nonempty. If the selected display is unreachable, GPUI
+  does not retry with the other backend.
 - Use a Wayland compositor that supports `xdg-shell`. Features such as
   fractional scaling need additional protocols that not all compositors support.
 - For native file dialogs, install `xdg-desktop-portal` and a portal backend with

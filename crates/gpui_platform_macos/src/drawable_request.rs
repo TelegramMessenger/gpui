@@ -33,6 +33,13 @@ mod mailbox {
     struct Layer(Retained<CAMetalLayer>);
     struct AcquiredDrawable(Drawable);
 
+    impl AcquiredDrawable {
+        fn matches_size(&self, size: NSSize) -> bool {
+            let texture = self.0.texture();
+            texture.width() == size.width as usize && texture.height() == size.height as usize
+        }
+    }
+
     // SAFETY: Only nextDrawable runs on the render thread, never AppKit or layer
     // configuration. The layer is retained through that call, including if the
     // window closes. This relies on Core Animation synchronizing acquisition with
@@ -50,10 +57,12 @@ mod mailbox {
         Queued {
             size: NSSize,
             layer: Layer,
+            resized: bool,
         },
         Acquiring {
             size: NSSize,
             discard: bool,
+            resized: bool,
         },
         Complete {
             size: NSSize,
@@ -62,12 +71,16 @@ mod mailbox {
     }
 
     impl State {
-        fn requested_size(&self) -> Option<NSSize> {
+        fn needs_synchronous(&self, size: NSSize) -> bool {
             match self {
-                Self::Idle => None,
-                Self::Queued { size, .. }
-                | Self::Acquiring { size, .. }
-                | Self::Complete { size, .. } => Some(*size),
+                Self::Idle => false,
+                Self::Queued {
+                    size: req, resized, ..
+                }
+                | Self::Acquiring {
+                    size: req, resized, ..
+                } => *resized || *req != size,
+                Self::Complete { size: req, .. } => *req != size,
             }
         }
     }
@@ -109,11 +122,26 @@ mod mailbox {
 
     impl Mailbox {
         pub(super) fn queue_if_idle(&self, layer: &CAMetalLayer, spawn_worker: impl FnOnce()) {
+            let size = layer.drawableSize();
             let mut state = self.state.lock();
+            let mut resized = false;
+            if let State::Complete {
+                size: req,
+                drawable,
+            } = &*state
+                && !drawable.as_ref().is_some_and(|d| d.matches_size(size))
+            {
+                resized = *req != size || drawable.is_some();
+                let stale = std::mem::take(&mut *state);
+                drop(state);
+                drop(stale);
+                state = self.state.lock();
+            }
             if matches!(*state, State::Idle) {
                 *state = State::Queued {
-                    size: layer.drawableSize(),
+                    size,
                     layer: Layer(layer.retain()),
+                    resized,
                 };
                 spawn_worker();
             }
@@ -123,10 +151,15 @@ mod mailbox {
             let mut state = self.state.lock();
             // A transaction can cancel queued work before the worker runs.
             match std::mem::replace(&mut *state, State::Idle) {
-                State::Queued { size, layer } => {
+                State::Queued {
+                    size,
+                    layer,
+                    resized,
+                } => {
                     *state = State::Acquiring {
                         size,
                         discard: false,
+                        resized,
                     };
                     Some(Acquisition {
                         mailbox: self.clone(),
@@ -148,6 +181,7 @@ mod mailbox {
                 State::Acquiring {
                     size,
                     discard: false,
+                    ..
                 } => {
                     *state = State::Complete {
                         size,
@@ -188,14 +222,14 @@ mod mailbox {
             let mut state = self.state.lock();
             // A resize must cover the new bounds in this refresh, even if the
             // display link beats AppKit's transaction callback to the draw.
-            let synchronous =
-                presents_with_transaction || state.requested_size().is_some_and(|req| req != size);
+            let synchronous = presents_with_transaction || state.needs_synchronous(size);
             let cold = match &mut *state {
                 State::Idle if synchronous => return Acquired::Synchronous,
                 State::Idle => {
                     *state = State::Queued {
                         size,
                         layer: Layer(layer.retain()),
+                        resized: false,
                     };
                     spawn_worker();
                     true
@@ -221,22 +255,29 @@ mod mailbox {
             drop(state);
             match taken {
                 State::Complete {
-                    drawable: Some(AcquiredDrawable(drawable)),
+                    drawable: Some(drawable),
                     ..
                 } => {
-                    let texture = drawable.texture();
-                    if texture.width() == size.width as usize
-                        && texture.height() == size.height as usize
-                    {
-                        Acquired::Drawable(drawable)
+                    if drawable.matches_size(size) {
+                        Acquired::Drawable(drawable.0)
                     } else {
                         Acquired::Synchronous
                     }
                 }
-                // Metal already attempted this frame. Don't pay a second timeout
-                // during a transaction or keep retrying a static scene every tick.
-                // The last image remains visible until the next invalidation.
-                State::Complete { drawable: None, .. } => Acquired::Failed,
+                // Metal already attempted this size for this frame. Don't pay a
+                // second timeout during a transaction or keep retrying a static
+                // scene every tick. If the layer resized since the request was
+                // queued, acquire synchronously at the new bounds.
+                State::Complete {
+                    size: req,
+                    drawable: None,
+                } => {
+                    if req == size {
+                        Acquired::Failed
+                    } else {
+                        Acquired::Synchronous
+                    }
+                }
                 State::Queued { .. } => Acquired::Synchronous,
                 State::Idle | State::Acquiring { .. } => {
                     unreachable!("waited for completion; request cannot be discarded during a draw")
@@ -362,6 +403,61 @@ mod tests {
         cx.run_until_parked();
         check_drawable(&renderer, 96);
 
+        // A failed prefetch from an older size must acquire synchronously once
+        // resized to new bounds.
+        prefetch();
+        drop(request.mailbox.begin().unwrap());
+        assert!(request.mailbox.is_failed());
+        resize(104.);
+        assert!(matches!(draw(&renderer), Acquired::Synchronous));
+        cx.run_until_parked();
+        assert!(request.mailbox.is_idle());
+
+        // A skipped draw followed by prefetch replaces a stale same-size failure.
+        prefetch();
+        drop(request.mailbox.begin().unwrap());
+        assert!(request.mailbox.is_failed());
+        prefetch();
+        cx.run_until_parked();
+        check_drawable(&renderer, 104);
+
+        // Prefetch replaces a stale-sized drawable, and keeps the resize
+        // synchronous if the draw beats the replacement worker.
+        prefetch();
+        cx.run_until_parked();
+        resize(96.);
+        prefetch();
+        cx.run_until_parked();
+        check_drawable(&renderer, 96);
+
+        prefetch();
+        cx.run_until_parked();
+        resize(104.);
+        prefetch();
+        assert!(matches!(draw(&renderer), Acquired::Synchronous));
+        cx.run_until_parked();
+        assert!(request.mailbox.is_idle());
+
+        // Replacing a stale old-size failure via prefetch also stays synchronous
+        // when the draw beats the new worker.
+        prefetch();
+        drop(request.mailbox.begin().unwrap());
+        assert!(request.mailbox.is_failed());
+        resize(96.);
+        prefetch();
+        assert!(matches!(draw(&renderer), Acquired::Synchronous));
+        cx.run_until_parked();
+        assert!(request.mailbox.is_idle());
+
+        // If the completed texture already matches the current layer size despite
+        // a stale requested size, prefetch keeps the valid drawable ready.
+        resize(80.);
+        prefetch();
+        resize(96.);
+        cx.run_until_parked();
+        prefetch();
+        check_drawable(&renderer, 96);
+
         // Occlusion while inside Metal must discard the late result and
         // prevent a second acquisition until the first one returns.
         prefetch();
@@ -423,5 +519,44 @@ mod tests {
                 check_drawable(&renderer, 112);
             }
         }
+
+        // Reclaiming a discarded in-flight failure from an older size during a
+        // resize transaction must acquire synchronously at the new bounds.
+        prefetch();
+        let acquiring = request.mailbox.begin().unwrap();
+        resize(128.);
+        request.discard();
+        real.dedicated()
+            .name("test-drawable-resize-fail")
+            .spawn(move |_| async move {
+                while acquiring.is_discarded() {
+                    std::thread::yield_now();
+                }
+                autoreleasepool(move |_| drop(acquiring));
+            })
+            .detach();
+        assert!(matches!(draw(&renderer), Acquired::Synchronous));
+        cx.run_until_parked();
+        assert!(request.mailbox.is_idle());
+
+        // If a draw without a transaction beats a replacement worker already
+        // inside Metal after a stale-size prefetch, wait for it instead of
+        // deferring with Pending.
+        renderer.set_presents_with_transaction(false);
+        prefetch();
+        cx.run_until_parked();
+        resize(136.);
+        prefetch();
+        let acquiring = request.mailbox.begin().unwrap();
+        real.dedicated()
+            .name("test-drawable-resize-wait")
+            .spawn(move |_| async move {
+                std::thread::sleep(Duration::from_millis(20));
+                autoreleasepool(move |_| acquiring.run());
+            })
+            .detach();
+        check_drawable(&renderer, 136);
+        cx.run_until_parked();
+        assert!(request.mailbox.is_idle());
     }
 }
