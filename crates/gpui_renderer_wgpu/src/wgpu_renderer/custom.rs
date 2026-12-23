@@ -31,16 +31,12 @@ struct Chunk {
 }
 
 impl Chunk {
-    fn write(&self, offset: u64, bytes: &[u8]) -> Result<wgpu::BindingResource<'_>> {
-        let size = bytes.len() as u64;
-        self.buffer
-            .get_mapped_range_mut(offset..offset + size)?
-            .copy_from_slice(bytes);
-        Ok(wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+    fn binding(&self, offset: u64, size: usize) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: &self.buffer,
             offset,
-            size: NonZeroU64::new(size),
-        }))
+            size: NonZeroU64::new(size as u64),
+        })
     }
 }
 
@@ -271,11 +267,21 @@ impl WgpuRendererCore {
         chunk
             .next
             .set(Some(start + size.next_multiple_of(alignment)));
+        let mut mapped = chunk.buffer.get_mapped_range_mut(start..start + size)?;
+        mapped.slice(..uniforms.len()).copy_from_slice(uniforms);
+        if !vertices.is_empty() {
+            let offset = vertex_offset as usize;
+            mapped
+                .slice(offset..offset + vertices.len())
+                .copy_from_slice(vertices);
+        }
+        drop(mapped);
+
         let mut entries: smallvec::SmallVec<[wgpu::BindGroupEntry<'_>; 4]> =
             smallvec::SmallVec::new();
         entries.push(wgpu::BindGroupEntry {
             binding: 0,
-            resource: chunk.write(start, uniforms)?,
+            resource: chunk.binding(start, uniforms.len()),
         });
         if let Some(view) = input {
             if self.custom.sampler.is_none() {
@@ -304,7 +310,7 @@ impl WgpuRendererCore {
         if !pass.vertices.is_empty() {
             entries.push(wgpu::BindGroupEntry {
                 binding: 3,
-                resource: chunk.write(start + vertex_offset, vertices)?,
+                resource: chunk.binding(start + vertex_offset, vertices.len()),
             });
         }
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
