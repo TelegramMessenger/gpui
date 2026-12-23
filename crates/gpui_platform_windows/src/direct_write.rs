@@ -862,8 +862,13 @@ impl DirectWriteState {
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let mut requested_fonts = SmallVec::<[(u32, FontId); 4]>::new();
+            let first_run = &font_runs[0];
+            let shared_font = font_runs.len() > 1
+                && font_runs
+                    .iter()
+                    .all(|run| run.font_id == first_run.font_id && run.len != 0)
+                && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len();
             let text_layout = {
-                let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
                 let collection = &font_info.font_collection;
                 let format: IDWriteTextFormat1 = components
@@ -905,12 +910,16 @@ impl DirectWriteState {
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
-                    length: current_text_utf16_length,
+                    length: if shared_font {
+                        text_wide.len() as u32
+                    } else {
+                        current_text_utf16_length
+                    },
                 };
                 layout.SetTypography(&font_info.features, text_range)?;
                 utf16_offset += current_text_utf16_length;
 
-                requested_fonts.push((utf16_offset, first_run.font_id));
+                requested_fonts.push((text_range.length, first_run.font_id));
                 layout
             };
 
@@ -918,8 +927,13 @@ impl DirectWriteState {
             // metrics also cover fallback fonts, so typing a character drawn with a taller
             // fallback font would move the whole line's baseline. DirectWrite puts a font's line
             // gap above the baseline, so the ascent includes it here too.
-            let (ascent, descent) =
+            let metric_runs = if shared_font {
+                &font_runs[..1]
+            } else {
                 font_runs
+            };
+            let (ascent, descent) =
+                metric_runs
                     .iter()
                     .fold((Pixels::ZERO, Pixels::ZERO), |(ascent, descent), run| {
                         let metrics = self.font_metrics(run.font_id);
@@ -945,18 +959,24 @@ impl DirectWriteState {
                     length: current_text_utf16_length,
                 };
                 utf16_offset += current_text_utf16_length;
-                requested_fonts.push((utf16_offset, run.font_id));
-                text_layout.SetFontCollection(collection, text_range)?;
-                text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                if !shared_font {
+                    requested_fonts.push((utf16_offset, run.font_id));
+                    text_layout.SetFontCollection(collection, text_range)?;
+                    text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                }
                 let font_size = if break_ligatures {
                     font_size.as_f32().next_up()
                 } else {
                     font_size.as_f32()
                 };
-                text_layout.SetFontSize(font_size, text_range)?;
-                text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
-                text_layout.SetTypography(&font_info.features, text_range)?;
+                if !shared_font || break_ligatures {
+                    text_layout.SetFontSize(font_size, text_range)?;
+                }
+                if !shared_font {
+                    text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
+                    text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                    text_layout.SetTypography(&font_info.features, text_range)?;
+                }
 
                 break_ligatures = !break_ligatures;
             }
@@ -2862,6 +2882,40 @@ mod tests {
                 .is_some_and(|glyph| glyph != GlyphId(0))
         );
         assert_eq!(system.fallback_font(base, character, &[fallback]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn styled_runs_keep_their_font_features_after_a_surrogate_pair() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestFeatures.ttf"
+        ))])?;
+        let font = gpui::font("GpuiTestFeatures");
+        let plain = fonts.font_id(&font)?;
+        let styled = fonts.font_id(&Font {
+            features: gpui::FontFeatures::new([("ss01".parse()?, 1)]),
+            ..font
+        })?;
+        let text = "k😀kkk";
+        let glyphs = |font_id: gpui::FontId, lengths: &[usize]| {
+            let runs = lengths
+                .iter()
+                .map(|&len| FontRun { font_id, len })
+                .collect::<Vec<_>>();
+            let line = fonts.layout_line(text, px(16.), &runs);
+            line.runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs
+                        .iter()
+                        .map(|glyph| (glyph.index, glyph.id, run.font_id))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = glyphs(styled, &[text.len()]);
+        assert_ne!(expected[0].1, glyphs(plain, &[text.len()])[0].1);
+        assert_eq!(glyphs(styled, &[1, "😀".len(), 1, 1, 1]), expected);
         Ok(())
     }
 
