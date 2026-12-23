@@ -442,7 +442,11 @@ impl TimedTransformation {
         let x = reach(near.x, far.x, from.scale.width, to.scale.width);
         let y = reach(near.y, far.y, from.scale.height, to.scale.height);
         let reach = if from.rotate == to.rotate {
-            let (sin, cos) = from.rotate.0.sin_cos();
+            let (sin, cos) = if from.rotate.0 == 0.0 {
+                (0.0, 1.0)
+            } else {
+                from.rotate.0.sin_cos()
+            };
             point(
                 ScaledPixels(x * cos.abs() + y * sin.abs()),
                 ScaledPixels(x * sin.abs() + y * cos.abs()),
