@@ -136,43 +136,46 @@ impl Keystroke {
         let mut key = None;
         let mut key_char = None;
 
-        let mut components = source.split('-');
+        let mut components = source.split('-').peekable();
         while let Some(component) = components.next() {
-            if component.eq_ignore_ascii_case("ctrl") {
-                modifiers.control = true;
-                continue;
-            }
-            if component.eq_ignore_ascii_case("alt") {
-                modifiers.alt = true;
-                continue;
-            }
-            if component.eq_ignore_ascii_case("shift") {
-                modifiers.shift = true;
-                continue;
-            }
-            if component.eq_ignore_ascii_case("fn") {
-                modifiers.function = true;
-                continue;
-            }
-            if component.eq_ignore_ascii_case("secondary") {
+            let modifier = if component.eq_ignore_ascii_case("ctrl") {
+                Some("control")
+            } else if component.eq_ignore_ascii_case("alt") {
+                Some("alt")
+            } else if component.eq_ignore_ascii_case("shift") {
+                Some("shift")
+            } else if component.eq_ignore_ascii_case("fn") {
+                Some("function")
+            } else if component.eq_ignore_ascii_case("secondary") {
                 let os = os.ok_or_else(|| InvalidKeystrokeError {
                     keystroke: source.to_owned(),
                 })?;
-                if os == OperatingSystem::Mac {
-                    modifiers.platform = true;
+                Some(if os == OperatingSystem::Mac {
+                    "platform"
                 } else {
-                    modifiers.control = true;
-                };
-                continue;
-            }
-
-            let is_platform = component.eq_ignore_ascii_case("cmd")
+                    "control"
+                })
+            } else if component.eq_ignore_ascii_case("cmd")
                 || component.eq_ignore_ascii_case("super")
-                || component.eq_ignore_ascii_case("win");
+                || component.eq_ignore_ascii_case("win")
+            {
+                Some("platform")
+            } else {
+                None
+            };
 
-            if is_platform {
-                modifiers.platform = true;
-                continue;
+            if let Some(modifier) = modifier {
+                if components.peek().is_some() {
+                    match modifier {
+                        "control" => modifiers.control = true,
+                        "alt" => modifiers.alt = true,
+                        "shift" => modifiers.shift = true,
+                        "function" => modifiers.function = true,
+                        "platform" => modifiers.platform = true,
+                        _ => unreachable!(),
+                    }
+                    continue;
+                }
             }
 
             // An empty source stays a keystroke without a key: `simulate_input` relies on it.
@@ -186,7 +189,7 @@ impl Keystroke {
                 }
                 "-"
             } else {
-                component
+                modifier.unwrap_or(component)
             };
 
             if let Some(next) = components.next() {
@@ -231,26 +234,6 @@ impl Keystroke {
             });
             break;
         }
-
-        // Allow for the user to specify a keystroke modifier as the key itself
-        // This sets the `key` to the modifier, and disables the modifier
-        key = key.or_else(|| {
-            use std::mem;
-            // std::mem::take clears bool incase its true
-            if mem::take(&mut modifiers.shift) {
-                Some("shift".to_string())
-            } else if mem::take(&mut modifiers.control) {
-                Some("control".to_string())
-            } else if mem::take(&mut modifiers.alt) {
-                Some("alt".to_string())
-            } else if mem::take(&mut modifiers.platform) {
-                Some("platform".to_string())
-            } else if mem::take(&mut modifiers.function) {
-                Some("function".to_string())
-            } else {
-                None
-            }
-        });
 
         let key = key.ok_or_else(|| InvalidKeystrokeError {
             keystroke: source.to_owned(),
@@ -1013,6 +996,41 @@ mod tests {
             let keystroke = Keystroke::parse(modifier).unwrap().with_simulated_ime();
             assert_eq!(keystroke.key_char, None, "{modifier}");
         }
+    }
+
+    #[test]
+    fn parse_modifier_key_pairs_and_round_trip() {
+        let cases = [
+            ("shift-alt", Modifiers::shift(), "alt"),
+            ("alt-shift", Modifiers::alt(), "shift"),
+            ("ctrl-alt", Modifiers::control(), "alt"),
+            ("shift-ctrl", Modifiers::shift(), "control"),
+            ("shift-cmd", Modifiers::shift(), "platform"),
+            ("shift-shift", Modifiers::shift(), "shift"),
+            ("shift", Modifiers::none(), "shift"),
+            ("ctrl", Modifiers::none(), "control"),
+            ("alt", Modifiers::none(), "alt"),
+            ("cmd", Modifiers::none(), "platform"),
+            ("fn", Modifiers::none(), "function"),
+        ];
+
+        for (source, modifiers, key) in cases {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(keystroke.modifiers, modifiers, "{source}");
+            assert_eq!(keystroke.key, key, "{source}");
+            for os in [OperatingSystem::Linux, OperatingSystem::Mac] {
+                assert_eq!(
+                    Keystroke::parse_with_os(&keystroke.unparse(os), os).unwrap(),
+                    keystroke,
+                    "{source} on {os:?}"
+                );
+            }
+        }
+
+        let secondary = Keystroke::parse_with_os("secondary", OperatingSystem::Mac).unwrap();
+        assert_eq!(secondary.key, "platform");
+        let secondary = Keystroke::parse_with_os("secondary", OperatingSystem::Linux).unwrap();
+        assert_eq!(secondary.key, "control");
     }
 
     #[test]
