@@ -430,10 +430,12 @@ impl TestScheduler {
 
         if let Some(runnable) = runnable {
             let is_foreground = runnable.session_id.is_some();
-            let was_main_thread = self.state.lock().is_main_thread;
-            self.state.lock().is_main_thread = is_foreground;
+            let was_main_thread =
+                mem::replace(&mut self.state.lock().is_main_thread, is_foreground);
+            let _restore_main_thread = mem::DropGuard::new(&self.state, move |state| {
+                state.lock().is_main_thread = was_main_thread;
+            });
             runnable.run();
-            self.state.lock().is_main_thread = was_main_thread;
             return true;
         }
 

@@ -581,6 +581,74 @@ fn block_on_releases_the_session_after_a_panic() {
 }
 
 #[test]
+fn step_restores_main_thread_after_background_task_panic() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    assert!(scheduler.is_main_thread());
+
+    let observed_in_background = Arc::new(AtomicBool::new(true));
+    let observed = observed_in_background.clone();
+    let bg_scheduler = scheduler.clone();
+    scheduler
+        .background()
+        .spawn(async move {
+            observed.store(bg_scheduler.is_main_thread(), SeqCst);
+            panic!("background task failed");
+        })
+        .detach();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scheduler.run();
+    }));
+    assert!(result.is_err());
+    assert!(!observed_in_background.load(SeqCst));
+    assert!(scheduler.is_main_thread());
+}
+
+#[test]
+fn step_restores_background_context_after_nested_foreground_task_panic() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    assert!(scheduler.is_main_thread());
+
+    let observed_in_foreground = Arc::new(AtomicBool::new(false));
+    let inner_panicked = Arc::new(AtomicBool::new(false));
+    let is_main_thread_after_inner_panic = Arc::new(AtomicBool::new(true));
+
+    let bg_scheduler = scheduler.clone();
+    let observed_fg = observed_in_foreground.clone();
+    let inner_panicked_flag = inner_panicked.clone();
+    let after_inner_flag = is_main_thread_after_inner_panic.clone();
+
+    scheduler
+        .background()
+        .spawn(async move {
+            assert!(!bg_scheduler.is_main_thread());
+
+            let fg_scheduler = bg_scheduler.clone();
+            bg_scheduler
+                .foreground()
+                .spawn(async move {
+                    observed_fg.store(fg_scheduler.is_main_thread(), SeqCst);
+                    panic!("foreground task failed");
+                })
+                .detach();
+
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(bg_scheduler.tick());
+            }));
+            inner_panicked_flag.store(result.is_err(), SeqCst);
+            after_inner_flag.store(bg_scheduler.is_main_thread(), SeqCst);
+        })
+        .detach();
+
+    scheduler.run();
+
+    assert!(observed_in_foreground.load(SeqCst));
+    assert!(inner_panicked.load(SeqCst));
+    assert!(!is_main_thread_after_inner_panic.load(SeqCst));
+    assert!(scheduler.is_main_thread());
+}
+
+#[test]
 #[should_panic(expected = "Parking forbidden.")]
 fn test_parking_panics() {
     let config = TestSchedulerConfig {
