@@ -20,7 +20,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use image::{Rgba, RgbaImage};
+use image::{ImageFormat, RgbaImage};
 use serde::{Serialize, Serializer};
 
 use crate::{Manifest, Platform, Runner};
@@ -44,11 +44,15 @@ pub struct PixelDifference {
 impl PixelDifference {
     /// The share of pixels that differ, from 0 to 1.
     pub fn share(&self) -> f64 {
-        if self.total_pixels == 0 {
-            return 0.;
-        }
-        self.differing_pixels as f64 / self.total_pixels as f64
+        pixel_share(self.differing_pixels, self.total_pixels)
     }
+}
+
+fn pixel_share(differing_pixels: u64, total_pixels: u64) -> f64 {
+    if total_pixels == 0 {
+        return 0.;
+    }
+    differing_pixels as f64 / total_pixels as f64
 }
 
 /// The result of comparing two images.
@@ -73,36 +77,62 @@ pub fn compare_images(
         };
     }
     let mut image = RgbaImage::new(expected.width(), expected.height());
-    let mut differing_pixels = 0;
-    let mut max_channel_difference = 0;
-    for ((expected, actual), difference) in expected
-        .pixels()
-        .zip(actual.pixels())
-        .zip(image.pixels_mut())
-    {
-        let channel_difference = expected
-            .0
-            .iter()
-            .zip(actual.0)
-            .map(|(expected, actual)| expected.abs_diff(actual))
-            .max()
-            .unwrap_or(0);
-        if channel_difference > tolerance.0 {
-            differing_pixels += 1;
-            max_channel_difference = max_channel_difference.max(channel_difference);
-            *difference = Rgba([255, 0, 255, 255]);
-        } else {
-            let [red, green, blue, _] = expected.0;
-            let gray = ((u16::from(red) + u16::from(green) + u16::from(blue)) / 12) as u8;
-            *difference = Rgba([gray, gray, gray, 255]);
-        }
-    }
+    let (differing_pixels, max_channel_difference) = compare_pixels(
+        expected,
+        actual,
+        tolerance,
+        Some(image.as_chunks_mut::<4>().0),
+    );
     Comparison::SameSize(PixelDifference {
         differing_pixels,
         total_pixels: u64::from(expected.width()) * u64::from(expected.height()),
         max_channel_difference,
         image,
     })
+}
+
+fn dim([red, green, blue, _]: [u8; 4]) -> [u8; 4] {
+    let gray = ((u16::from(red) + u16::from(green) + u16::from(blue)) / 12) as u8;
+    [gray, gray, gray, 255]
+}
+
+#[inline]
+fn compare_pixels(
+    expected: &RgbaImage,
+    actual: &RgbaImage,
+    tolerance: ChannelTolerance,
+    mut output: Option<&mut [[u8; 4]]>,
+) -> (u64, u8) {
+    let len = expected.width() as usize * expected.height() as usize * 4;
+    let expected = expected.as_raw()[..len].as_chunks::<4>().0;
+    let actual = actual.as_raw()[..len].as_chunks::<4>().0;
+    if expected == actual {
+        if let Some(output) = output {
+            for (pixel, difference) in expected.iter().zip(output) {
+                *difference = dim(*pixel);
+            }
+        }
+        return (0, 0);
+    }
+
+    let mut count = 0;
+    let mut max = 0;
+    for (index, (a, b)) in expected.iter().zip(actual).enumerate() {
+        let delta = a[0]
+            .abs_diff(b[0])
+            .max(a[1].abs_diff(b[1]))
+            .max(a[2].abs_diff(b[2]))
+            .max(a[3].abs_diff(b[3]));
+        let changed = delta > tolerance.0;
+        if changed {
+            count += 1;
+            max = max.max(delta);
+        }
+        if let Some(output) = &mut output {
+            output[index] = if changed { [255, 0, 255, 255] } else { dim(*a) };
+        }
+    }
+    (count, max)
 }
 
 /// The limits [`compare_render_sets`] applies.
@@ -153,13 +183,6 @@ impl RenderSet {
             .collect()
     }
 
-    fn image(&self, file: &str) -> Result<RgbaImage> {
-        let path = self.directory.join(file);
-        Ok(image::open(&path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .into_rgba8())
-    }
-
     fn summary(&self) -> SetSummary {
         let Manifest {
             platform,
@@ -173,6 +196,48 @@ impl RenderSet {
             commit: commit.clone(),
             runner: runner.clone(),
         }
+    }
+}
+
+/// One file on one platform. Identical files share the decoded baseline.
+struct Images {
+    baseline: RgbaImage,
+    current: Option<RgbaImage>,
+}
+
+impl Images {
+    fn read(baseline: &RenderSet, current: &RenderSet, file: &str) -> Result<Self> {
+        let baseline = baseline.directory.join(file);
+        let current = current.directory.join(file);
+        if ImageFormat::from_path(&baseline).ok() != Some(ImageFormat::Png) {
+            let open = |path: &Path| {
+                image::open(path)
+                    .map(|image| image.into_rgba8())
+                    .with_context(|| format!("reading {}", path.display()))
+            };
+            return Ok(Self {
+                baseline: open(&baseline)?,
+                current: Some(open(&current)?),
+            });
+        }
+        let read =
+            |path: &Path| fs::read(path).with_context(|| format!("reading {}", path.display()));
+        let decode = |path: &Path, bytes: &[u8]| {
+            image::load_from_memory_with_format(bytes, ImageFormat::Png)
+                .map(|image| image.into_rgba8())
+                .with_context(|| format!("reading {}", path.display()))
+        };
+        let bytes = read(&baseline)?;
+        let baseline = decode(&baseline, &bytes)?;
+        let next = read(&current)?;
+        let current = (next != bytes)
+            .then(|| decode(&current, &next))
+            .transpose()?;
+        Ok(Self { baseline, current })
+    }
+
+    fn current(&self) -> &RgbaImage {
+        self.current.as_ref().unwrap_or(&self.baseline)
     }
 }
 
@@ -528,40 +593,72 @@ pub fn compare_render_sets(
             });
         }
     }
+    // Visit one file at a time, collecting results in platform and pair order for the report.
+    let mut files: BTreeMap<&str, Vec<&PlatformName>> = BTreeMap::new();
+    let mut by_platform = BTreeMap::new();
+    let mut pairs = Vec::new();
+    let mut active = Vec::new();
     for (platform, current_set) in &current_sets {
+        let results = by_platform.entry(platform).or_insert_with(Vec::new);
         let Some(baseline_set) = baseline_sets.get(platform) else {
-            findings.push(Finding::PlatformAdded {
+            results.push(Finding::PlatformAdded {
                 platform: platform.clone(),
             });
             continue;
         };
-        compare_platform(
-            platform,
-            baseline_set,
-            current_set,
-            out,
-            thresholds,
-            &mut findings,
-        )?;
-    }
-
-    let platforms: Vec<&PlatformName> = current_sets
-        .keys()
-        .filter(|platform| baseline_sets.contains_key(*platform))
-        .collect();
-    let mut platform_pairs = Vec::new();
-    for (index, first) in platforms.iter().enumerate() {
-        for second in &platforms[index + 1..] {
-            let pair = compare_platforms(
-                (first, second),
-                (&baseline_sets[*first], &baseline_sets[*second]),
-                (&current_sets[*first], &current_sets[*second]),
-                out,
-                thresholds,
-                &mut findings,
-            )?;
-            platform_pairs.push(pair);
+        let baseline = baseline_set.files();
+        let current = current_set.files();
+        for file in baseline.difference(&current) {
+            results.push(Finding::ImageRemoved {
+                platform: platform.clone(),
+                file: file.to_string(),
+            });
         }
+        for file in current.difference(&baseline) {
+            results.push(Finding::ImageAdded {
+                platform: platform.clone(),
+                file: file.to_string(),
+            });
+        }
+        for file in baseline.intersection(&current) {
+            files.entry(file).or_default().push(platform);
+        }
+        active.push(platform);
+    }
+    for (index, &first) in active.iter().enumerate() {
+        for &second in &active[index + 1..] {
+            pairs.push((
+                PlatformPair {
+                    platforms: (first.clone(), second.clone()),
+                    images: BTreeMap::new(),
+                },
+                Vec::new(),
+            ));
+        }
+    }
+    for (file, platforms) in files {
+        let mut images = BTreeMap::new();
+        for platform in platforms {
+            let pair = Images::read(&baseline_sets[platform], &current_sets[platform], file)?;
+            if let Some(finding) =
+                compare_platform(platform, file, &pair, out, thresholds.same_platform)?
+            {
+                by_platform.entry(platform).or_default().push(finding);
+            }
+            images.insert(platform, pair);
+        }
+        for (pair, results) in &mut pairs {
+            let (first, second) = &pair.platforms;
+            if let (Some(a), Some(b)) = (images.get(first), images.get(second)) {
+                compare_platforms(pair, file, a, b, out, thresholds, results)?;
+            }
+        }
+    }
+    findings.extend(by_platform.into_values().flatten());
+    let mut platform_pairs = Vec::new();
+    for (pair, results) in pairs {
+        findings.extend(results);
+        platform_pairs.push(pair);
     }
 
     Ok(Report {
@@ -579,150 +676,122 @@ fn summarize(sets: &BTreeMap<PlatformName, RenderSet>) -> BTreeMap<PlatformName,
         .collect()
 }
 
-/// Compares one platform's images with its baseline images.
 fn compare_platform(
     platform: &PlatformName,
-    baseline: &RenderSet,
-    current: &RenderSet,
+    file: &str,
+    pair: &Images,
+    out: &Path,
+    tolerance: ChannelTolerance,
+) -> Result<Option<Finding>> {
+    let Some(current) = &pair.current else {
+        return Ok(None);
+    };
+    let baseline = &pair.baseline;
+    let directory = Path::new(&platform.0);
+    if baseline.dimensions() != current.dimensions() {
+        let images = save_images(
+            out,
+            directory,
+            file,
+            &[("baseline", baseline), ("current", current)],
+        )?;
+        return Ok(Some(Finding::ImageResized {
+            platform: platform.clone(),
+            file: file.to_string(),
+            baseline: baseline.dimensions(),
+            current: current.dimensions(),
+            images,
+        }));
+    }
+    if compare_pixels(baseline, current, tolerance, None).0 == 0 {
+        return Ok(None);
+    }
+    let Comparison::SameSize(difference) = compare_images(baseline, current, tolerance) else {
+        unreachable!()
+    };
+    let images = save_images(
+        out,
+        directory,
+        file,
+        &[
+            ("baseline", baseline),
+            ("current", current),
+            ("difference", &difference.image),
+        ],
+    )?;
+    Ok(Some(Finding::ImageChanged {
+        platform: platform.clone(),
+        file: file.to_string(),
+        differing_pixels: difference.differing_pixels,
+        max_channel_difference: difference.max_channel_difference,
+        images,
+    }))
+}
+
+fn compare_platforms(
+    pair: &mut PlatformPair,
+    file: &str,
+    a: &Images,
+    b: &Images,
     out: &Path,
     thresholds: Thresholds,
     findings: &mut Vec<Finding>,
 ) -> Result<()> {
-    let baseline_files = baseline.files();
-    let current_files = current.files();
-    for file in baseline_files.difference(&current_files) {
-        findings.push(Finding::ImageRemoved {
-            platform: platform.clone(),
-            file: file.to_string(),
-        });
-    }
-    for file in current_files.difference(&baseline_files) {
-        findings.push(Finding::ImageAdded {
-            platform: platform.clone(),
-            file: file.to_string(),
-        });
-    }
-    for file in baseline_files.intersection(&current_files) {
-        let baseline_image = baseline.image(file)?;
-        let current_image = current.image(file)?;
-        let directory = PathBuf::from(platform.to_string());
-        match compare_images(&baseline_image, &current_image, thresholds.same_platform) {
-            Comparison::DifferentSizes { expected, actual } => {
-                let images = save_images(
-                    out,
-                    &directory,
-                    file,
-                    &[("baseline", &baseline_image), ("current", &current_image)],
-                )?;
-                findings.push(Finding::ImageResized {
-                    platform: platform.clone(),
-                    file: file.to_string(),
-                    baseline: expected,
-                    current: actual,
-                    images,
-                });
-            }
-            Comparison::SameSize(difference) => {
-                if difference.differing_pixels == 0 {
-                    continue;
-                }
-                let images = save_images(
-                    out,
-                    &directory,
-                    file,
-                    &[
-                        ("baseline", &baseline_image),
-                        ("current", &current_image),
-                        ("difference", &difference.image),
-                    ],
-                )?;
-                findings.push(Finding::ImageChanged {
-                    platform: platform.clone(),
-                    file: file.to_string(),
-                    differing_pixels: difference.differing_pixels,
-                    max_channel_difference: difference.max_channel_difference,
-                    images,
-                });
-            }
+    let tolerance = thresholds.cross_platform;
+    let share = |left: &RgbaImage, right: &RgbaImage| {
+        if left.dimensions() != right.dimensions() {
+            return 1.;
         }
+        let total = u64::from(left.width()) * u64::from(left.height());
+        pixel_share(compare_pixels(left, right, tolerance, None).0, total)
+    };
+    let baseline_share = share(&a.baseline, &b.baseline);
+    let first_image = a.current();
+    let second_image = b.current();
+    let current_share = if a.current.is_none() && b.current.is_none() {
+        baseline_share
+    } else {
+        share(first_image, second_image)
+    };
+    pair.images.insert(
+        file.to_string(),
+        Shares {
+            baseline: baseline_share,
+            current: current_share,
+        },
+    );
+    if current_share > baseline_share + thresholds.cross_platform_margin {
+        let (first, second) = &pair.platforms;
+        let directory = PathBuf::from(format!("{first}-{second}"));
+        let current = compare_images(first_image, second_image, tolerance);
+        let baseline = compare_images(&a.baseline, &b.baseline, tolerance);
+        let mut images = vec![
+            (first.0.as_str(), first_image),
+            (second.0.as_str(), second_image),
+        ];
+        if let Comparison::SameSize(difference) = &current {
+            images.push(("difference", &difference.image));
+        }
+        if let Comparison::SameSize(difference) = &baseline {
+            images.push(("baseline-difference", &difference.image));
+        }
+        let images = save_images(out, &directory, file, &images)?;
+        findings.push(Finding::PlatformsDiverged {
+            platforms: pair.platforms.clone(),
+            file: file.to_string(),
+            baseline_share,
+            current_share,
+            images,
+        });
+    } else if current_share < baseline_share - thresholds.cross_platform_margin {
+        findings.push(Finding::PlatformsConverged {
+            platforms: pair.platforms.clone(),
+            file: file.to_string(),
+            baseline_share,
+            current_share,
+        });
     }
     Ok(())
-}
-
-/// Compares how much two platforms' images differ now with how much they differed in the
-/// baseline.
-fn compare_platforms(
-    (first, second): (&PlatformName, &PlatformName),
-    (first_baseline, second_baseline): (&RenderSet, &RenderSet),
-    (first_current, second_current): (&RenderSet, &RenderSet),
-    out: &Path,
-    thresholds: Thresholds,
-    findings: &mut Vec<Finding>,
-) -> Result<PlatformPair> {
-    let baseline_files: BTreeSet<&str> = first_baseline
-        .files()
-        .intersection(&second_baseline.files())
-        .copied()
-        .collect();
-    let files: BTreeSet<&str> = first_current
-        .files()
-        .intersection(&second_current.files())
-        .copied()
-        .filter(|file| baseline_files.contains(file))
-        .collect();
-    let directory = PathBuf::from(format!("{first}-{second}"));
-    let mut shares = BTreeMap::new();
-    for file in files {
-        let first_image = first_current.image(file)?;
-        let second_image = second_current.image(file)?;
-        let current = compare_images(&first_image, &second_image, thresholds.cross_platform);
-        let baseline = compare_images(
-            &first_baseline.image(file)?,
-            &second_baseline.image(file)?,
-            thresholds.cross_platform,
-        );
-        let current_share = share(&current);
-        let baseline_share = share(&baseline);
-        shares.insert(
-            file.to_string(),
-            Shares {
-                baseline: baseline_share,
-                current: current_share,
-            },
-        );
-        let platforms = (first.clone(), second.clone());
-        if current_share > baseline_share + thresholds.cross_platform_margin {
-            let mut images: Vec<(&str, &RgbaImage)> = vec![
-                (first.0.as_str(), &first_image),
-                (second.0.as_str(), &second_image),
-            ];
-            if let Comparison::SameSize(difference) = &current {
-                images.push(("difference", &difference.image));
-            }
-            if let Comparison::SameSize(difference) = &baseline {
-                images.push(("baseline-difference", &difference.image));
-            }
-            let images = save_images(out, &directory, file, &images)?;
-            findings.push(Finding::PlatformsDiverged {
-                platforms,
-                file: file.to_string(),
-                baseline_share,
-                current_share,
-                images,
-            });
-        } else if current_share < baseline_share - thresholds.cross_platform_margin {
-            findings.push(Finding::PlatformsConverged {
-                platforms,
-                file: file.to_string(),
-                baseline_share,
-                current_share,
-            });
-        }
-    }
-    Ok(PlatformPair {
-        platforms: (first.clone(), second.clone()),
-        images: shares,
-    })
 }
 
 /// `count` and `noun`, with `noun` in the plural unless `count` is 1.
@@ -730,14 +799,6 @@ fn counted(count: u64, noun: &str) -> String {
     match count {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),
-    }
-}
-
-/// The share of differing pixels, counting images of different sizes as entirely different.
-fn share(comparison: &Comparison) -> f64 {
-    match comparison {
-        Comparison::DifferentSizes { .. } => 1.,
-        Comparison::SameSize(difference) => difference.share(),
     }
 }
 
