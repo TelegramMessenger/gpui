@@ -3678,6 +3678,17 @@ impl Window {
     pub fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.platform_window
             .set_background_appearance(background_appearance);
+        // The text on screen was drawn for the previous appearance. The next draw notices the
+        // change and redraws cached views too.
+        if self.can_use_subpixel_rendering
+            != can_use_subpixel_rendering(self.platform_window.as_ref())
+        {
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
+        }
     }
 
     /// Mark the window as dirty at the platform level.
@@ -16214,6 +16225,45 @@ mod tests {
             cx.update(|_, cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
             cx.run_until_parked();
             assert_eq!(renders.get(), initial + 1);
+        }
+    }
+
+    #[gpui::test]
+    fn changing_the_background_appearance_redraws_subpixel_text(cx: &mut TestAppContext) {
+        use crate::WindowBackgroundAppearance::{Opaque, Transparent};
+
+        let renders = Rc::new(Cell::new(0));
+        let background = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let (renders, background) = (renders.clone(), background.clone());
+            move |_, _| {
+                FnView(Box::new(move |window, _| {
+                    renders.set(renders.get() + 1);
+                    if let Some(background) = background.get() {
+                        window.set_background_appearance(background);
+                    }
+                    div().child("text").into_any_element()
+                }))
+            }
+        });
+        cx.platform_window()
+            .simulate_subpixel_rendering_support(true);
+        cx.update(|window, _| window.refresh());
+        let initial = renders.get();
+
+        // Nothing is notified, so only the setter can ask for a frame.
+        for _ in 0..2 {
+            cx.update(|window, _| window.set_background_appearance(Transparent));
+            assert_eq!(renders.get(), initial + 1);
+        }
+
+        // A view that changes the appearance has text from before the change in its frame.
+        background.set(Some(Opaque));
+        cx.update(|window, _| window.refresh());
+        for _ in 0..2 {
+            // Tests have no frame loop: the next update draws whatever is still dirty.
+            cx.update(|_, _| {});
+            assert_eq!(renders.get(), initial + 3);
         }
     }
 
