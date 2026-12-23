@@ -180,7 +180,7 @@ pub(crate) struct DispatchResult {
     pub(crate) pending: SmallVec<[Keystroke; 1]>,
     pub(crate) pending_has_binding: bool,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
-    pub(crate) to_replay: SmallVec<[Replay; 1]>,
+    pub(crate) to_replay: Option<Replay>,
     pub(crate) context_stack: Vec<KeyContext>,
 }
 
@@ -801,8 +801,9 @@ impl DispatchTree {
     /// This returns three instructions to the input handler:
     /// - bindings: any bindings to execute before processing this keystroke
     /// - pending: the new set of pending keystrokes to store
-    /// - to_replay: any keystroke that had been pushed to pending, but are no-longer matched,
-    ///   these should be replayed first.
+    /// - to_replay: the first keystrokes that had been pushed to pending, but are no-longer
+    ///   matched. Replay them, then call dispatch_key again with the new `pending`, because
+    ///   they can move the focus or change the key contexts.
     pub(crate) fn dispatch_key(
         &mut self,
         mut input: SmallVec<[Keystroke; 1]>,
@@ -833,56 +834,38 @@ impl DispatchTree {
         }
         input.pop();
 
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
-
-        let mut result = self.dispatch_key(suffix, keystroke, dispatch_path);
-        to_replay.extend(result.to_replay);
-        result.to_replay = to_replay;
-        result
-    }
-
-    /// If the user types a matching prefix of a binding and then waits for a timeout
-    /// flush_dispatch() converts any previously pending input to replay events.
-    pub(crate) fn flush_dispatch(
-        &mut self,
-        input: SmallVec<[Keystroke; 1]>,
-        dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> SmallVec<[Replay; 1]> {
-        let (suffix, mut to_replay) = self.replay_prefix(input, dispatch_path);
-
-        if !suffix.is_empty() {
-            to_replay.extend(self.flush_dispatch(suffix, dispatch_path))
+        let (pending, replay) = self.replay_prefix(input, dispatch_path);
+        DispatchResult {
+            pending,
+            to_replay: Some(replay),
+            context_stack,
+            ..Default::default()
         }
-
-        to_replay
     }
 
     /// Converts the longest prefix of input to a replay event and returns the rest.
-    fn replay_prefix(
+    pub(crate) fn replay_prefix(
         &self,
         mut input: SmallVec<[Keystroke; 1]>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
-    ) -> (SmallVec<[Keystroke; 1]>, SmallVec<[Replay; 1]>) {
-        let mut to_replay: SmallVec<[Replay; 1]> = Default::default();
+    ) -> (SmallVec<[Keystroke; 1]>, Replay) {
         for last in (0..input.len()).rev() {
             let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
             if !bindings.is_empty() {
-                to_replay.push(Replay {
+                let replay = Replay {
                     keystroke: input.drain(0..=last).next_back().unwrap(),
                     keystroke_count: last + 1,
                     bindings,
-                });
-                break;
+                };
+                return (input, replay);
             }
         }
-        if to_replay.is_empty() {
-            to_replay.push(Replay {
-                keystroke: input.remove(0),
-                keystroke_count: 1,
-                bindings: SmallVec::new(),
-            });
-        }
-        (input, to_replay)
+        let replay = Replay {
+            keystroke: input.remove(0),
+            keystroke_count: 1,
+            bindings: SmallVec::new(),
+        };
+        (input, replay)
     }
 
     pub(crate) fn dispatch_path(
@@ -3047,8 +3030,10 @@ mod tests {
         assert_eq!(secondary_action_count.get(), 1);
     }
 
-    #[crate::test]
-    fn test_key_after_a_broken_chord_goes_to_the_new_focus(cx: &mut TestAppContext) {
+    fn setup_two_panes(
+        cx: &mut TestAppContext,
+        bindings: impl IntoIterator<Item = KeyBinding>,
+    ) -> (&mut VisualTestContext, Rc<RefCell<Vec<&'static str>>>) {
         struct TwoPanes {
             first: FocusHandle,
             second: FocusHandle,
@@ -3077,13 +3062,7 @@ mod tests {
             }
         }
 
-        cx.update(|cx| {
-            cx.bind_keys([
-                KeyBinding::new("ctrl-b", TestAction, Some("First")),
-                KeyBinding::new("ctrl-b h", TestAction, Some("First")),
-                KeyBinding::new("x", SecondaryTestAction, None),
-            ])
-        });
+        cx.update(|cx| cx.bind_keys(bindings));
         let handled_by = Rc::new(RefCell::new(Vec::new()));
         let (view, cx) = cx.add_window_view(|_, cx| TwoPanes {
             first: cx.focus_handle(),
@@ -3095,10 +3074,64 @@ mod tests {
             window.activate_window();
         });
         cx.run_until_parked();
+        (cx, handled_by)
+    }
+
+    #[crate::test]
+    fn test_key_after_a_broken_chord_goes_to_the_new_focus(cx: &mut TestAppContext) {
+        let (cx, handled_by) = setup_two_panes(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("First")),
+                KeyBinding::new("ctrl-b h", TestAction, Some("First")),
+                KeyBinding::new("x", SecondaryTestAction, None),
+            ],
+        );
 
         cx.simulate_keystrokes("ctrl-b x");
 
         assert_eq!(handled_by.borrow().as_slice(), ["Second"]);
+    }
+
+    #[crate::test]
+    fn test_key_after_a_longer_broken_chord_goes_to_the_new_focus(cx: &mut TestAppContext) {
+        let (cx, handled_by) = setup_two_panes(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("First")),
+                KeyBinding::new("ctrl-b h j", TestAction, Some("First")),
+                KeyBinding::new("x", SecondaryTestAction, None),
+            ],
+        );
+
+        cx.simulate_keystrokes("ctrl-b h x");
+
+        assert_eq!(handled_by.borrow().as_slice(), ["Second"]);
+    }
+
+    #[crate::test]
+    fn test_replayed_keys_use_the_bindings_of_the_new_focus(cx: &mut TestAppContext) {
+        let (cx, handled_by) = setup_two_panes(
+            cx,
+            [
+                KeyBinding::new("ctrl-b", TestAction, Some("First")),
+                KeyBinding::new("ctrl-b h j", TestAction, Some("First")),
+                KeyBinding::new("h", SecondaryTestAction, Some("Second")),
+            ],
+        );
+        let focus_first = cx.update(|window, cx| {
+            let first = window.focused(cx).unwrap();
+            move |window: &mut Window, cx: &mut App| window.focus(&first, cx)
+        });
+
+        cx.simulate_keystrokes("ctrl-b h x");
+        assert_eq!(handled_by.take(), ["Second"]);
+
+        cx.update(focus_first);
+        cx.simulate_keystrokes("ctrl-b h");
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(handled_by.take(), ["Second"]);
     }
 
     #[crate::test]

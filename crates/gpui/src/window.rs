@@ -7483,38 +7483,27 @@ impl Window {
             currently_pending = PendingInput::default();
         }
 
-        let mut unreplayed = currently_pending.keystrokes.clone();
         let mut match_result = self.rendered_frame.dispatch_tree.dispatch_key(
             currently_pending.keystrokes,
             keystroke.clone(),
             &dispatch_path,
         );
 
-        while !match_result.to_replay.is_empty() {
-            let replayed: usize = match_result
-                .to_replay
-                .iter()
-                .map(|replay| replay.keystroke_count)
-                .sum();
-            unreplayed.drain(..replayed);
-            self.replay_pending_input(
-                mem::take(&mut match_result.to_replay),
-                &mut currently_pending.key_flags,
-                cx,
-            );
+        while let Some(replay) = match_result.to_replay.take() {
+            self.replay_pending_input(replay, &mut currently_pending.key_flags, cx);
             cx.propagate();
 
             // Replayed keys can move focus or change key contexts, so match the rest again.
             if self.invalidator.is_dirty() {
                 self.draw(cx).clear(cx);
-                node_id = self.focus_node_id_in_rendered_frame(self.focus);
-                dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-                match_result = self.rendered_frame.dispatch_tree.dispatch_key(
-                    unreplayed.clone(),
-                    keystroke.clone(),
-                    &dispatch_path,
-                );
             }
+            node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+            match_result = self.rendered_frame.dispatch_tree.dispatch_key(
+                match_result.pending,
+                keystroke.clone(),
+                &dispatch_path,
+            );
         }
 
         if !match_result.pending.is_empty() {
@@ -7635,16 +7624,22 @@ impl Window {
             return;
         };
 
-        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
-        let to_replay = self
-            .rendered_frame
-            .dispatch_tree
-            .flush_dispatch(currently_pending.keystrokes, &dispatch_path);
-
         self.pending_input_changed(cx);
-        self.replay_pending_input(to_replay, &mut currently_pending.key_flags, cx)
+
+        while !currently_pending.keystrokes.is_empty() {
+            // The previous key can have moved focus or changed key contexts.
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+            }
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_tree = &self.rendered_frame.dispatch_tree;
+            let (keystrokes, replay) = dispatch_tree.replay_prefix(
+                currently_pending.keystrokes,
+                &dispatch_tree.dispatch_path(node_id),
+            );
+            currently_pending.keystrokes = keystrokes;
+            self.replay_pending_input(replay, &mut currently_pending.key_flags, cx);
+        }
     }
 
     fn finish_dispatch_key_event(
@@ -7854,64 +7849,60 @@ impl Window {
             .map(|pending_input| pending_input.keystrokes())
     }
 
+    /// Dispatches keys that were pending. The rendered frame must be up to date.
     fn replay_pending_input(
         &mut self,
-        replays: SmallVec<[Replay; 1]>,
+        replay: Replay,
         key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
         cx: &mut App,
     ) {
-        let mut consumed = 0;
-        'replay: for replay in replays {
-            consumed += replay.keystroke_count;
-            let flags = &key_flags[consumed - 1];
-            if self.invalidator.is_dirty() {
-                self.draw(cx).clear(cx);
-            }
-            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let flags = key_flags
+            .drain(..replay.keystroke_count)
+            .next_back()
+            .expect("every pending key has flags");
+        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
-            let event = KeyDownEvent {
-                keystroke: replay.keystroke.clone(),
-                is_held: flags.is_held,
-                prefer_character_input: flags.prefer_character_input,
-            };
+        let event = KeyDownEvent {
+            keystroke: replay.keystroke.clone(),
+            is_held: flags.is_held,
+            prefer_character_input: flags.prefer_character_input,
+        };
 
-            cx.propagate();
-            let input_preference = self.input_preference(event.prefer_character_input, cx);
-            if input_preference == InputPreference::KeyBindings {
-                for binding in replay.bindings {
-                    self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                    if !cx.is_propagating() {
-                        cx.dispatch_keystroke_observers(
-                            &replay.keystroke,
-                            input_preference,
-                            Some(binding.action.as_ref()),
-                            Vec::default(),
-                            self,
-                        );
-                        continue 'replay;
-                    }
+        cx.propagate();
+        let input_preference = self.input_preference(event.prefer_character_input, cx);
+        if input_preference == InputPreference::KeyBindings {
+            for binding in replay.bindings {
+                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
+                if !cx.is_propagating() {
+                    cx.dispatch_keystroke_observers(
+                        &replay.keystroke,
+                        input_preference,
+                        Some(binding.action.as_ref()),
+                        Vec::default(),
+                        self,
+                    );
+                    return;
                 }
             }
-
-            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-            if !cx.is_propagating() {
-                continue 'replay;
-            }
-            cx.dispatch_keystroke_observers(
-                &replay.keystroke,
-                input_preference,
-                None,
-                self.context_stack(),
-                self,
-            );
-            if let Some(input) = replay.keystroke.key_char.as_deref()
-                && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
-            {
-                self.dispatch_key_char(input, cx);
-            }
         }
-        key_flags.drain(..consumed);
+
+        self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+        if !cx.is_propagating() {
+            return;
+        }
+        cx.dispatch_keystroke_observers(
+            &replay.keystroke,
+            input_preference,
+            None,
+            self.context_stack(),
+            self,
+        );
+        if let Some(input) = replay.keystroke.key_char.as_deref()
+            && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
+        {
+            self.dispatch_key_char(input, cx);
+        }
     }
 
     fn focus_node_id_in_rendered_frame(&self, focus_id: Option<FocusId>) -> Option<DispatchNodeId> {
