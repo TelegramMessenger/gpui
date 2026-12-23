@@ -9,7 +9,7 @@ use calloop::EventLoop;
 use gpui::GraphicalEnvironment;
 use wayland_client::{Connection, Dispatch, Proxy};
 
-use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection};
+use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
 use crate::linux::LinuxCommon;
 
 /// A client of a compositor that announces its globals and then stays silent.
@@ -63,6 +63,17 @@ impl TestClient {
             wayland,
             _event_loop: event_loop,
         }
+    }
+
+    /// Opens a window that is never drawn. It must be dropped before the client.
+    pub(super) fn open_window(&self) -> WaylandWindow {
+        let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
+        let mut state = self.wayland.0.borrow_mut();
+        let id = state.windows.len() as u64 + 1;
+        let window = WaylandWindow::without_renderer(id, state.globals.clone(), pointer);
+        let surface_id = window.0.surface().id();
+        state.windows.insert(surface_id, window.0.clone());
+        window
     }
 
     pub(super) fn state(&self) -> Ref<'_, WaylandClientState> {

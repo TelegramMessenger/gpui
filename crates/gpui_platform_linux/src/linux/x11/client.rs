@@ -695,8 +695,16 @@ impl X11Client {
                     match event {
                         XDPEvent::WindowAppearance(appearance) => {
                             client.with_common(|common| common.appearance = appearance);
-                            for window in client.0.borrow_mut().windows.values_mut() {
-                                window.window.set_appearance(appearance);
+                            // Observers run inside the callback and can use the client.
+                            let windows = client
+                                .0
+                                .borrow()
+                                .windows
+                                .values()
+                                .map(|window| window.window.clone())
+                                .collect::<Vec<_>>();
+                            for mut window in windows {
+                                window.set_appearance(appearance);
                             }
                         }
                         XDPEvent::ButtonLayout(layout_str) => {

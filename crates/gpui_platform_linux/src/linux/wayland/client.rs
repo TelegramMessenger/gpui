@@ -111,8 +111,8 @@ use gpui::{
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowAppearance,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -791,6 +791,20 @@ impl WaylandClientStatePtr {
         }
     }
 
+    fn set_appearance(&self, appearance: WindowAppearance) {
+        if let Some(client) = self.0.upgrade() {
+            // Observers run inside the callback and can use the client.
+            let windows = {
+                let client = client.borrow();
+                client.common.borrow_mut().appearance = appearance;
+                client.windows.values().cloned().collect::<Vec<_>>()
+            };
+            for mut window in windows {
+                window.set_appearance(appearance);
+            }
+        }
+    }
+
     /// Returns the client, or `None` if it was dropped, for example by a switch to headless mode.
     pub(super) fn try_get_client(&self) -> Option<Rc<RefCell<WaylandClientState>>> {
         self.0.upgrade()
@@ -1431,15 +1445,7 @@ impl WaylandConnection {
                 let client = pointer.clone();
                 move |event, _, _| match event {
                     XDPEvent::WindowAppearance(appearance) => {
-                        if let Some(client) = client.0.upgrade() {
-                            let mut client = client.borrow_mut();
-
-                            client.common.borrow_mut().appearance = appearance;
-
-                            for window in client.windows.values_mut() {
-                                window.set_appearance(appearance);
-                            }
-                        }
+                        client.set_appearance(appearance);
                     }
                     XDPEvent::ButtonLayout(layout_str) => {
                         if let Some(client) = client.0.upgrade() {
@@ -3820,6 +3826,24 @@ mod tests {
         ] {
             assert_eq!(size_with_transform(transform), expected, "{transform:?}");
         }
+    }
+
+    #[test]
+    fn appearance_observers_can_use_the_client() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let observed = Rc::new(Cell::new(None));
+        window.on_appearance_changed(Box::new({
+            let connection = client.wayland.0.clone();
+            let observed = observed.clone();
+            // `App::active_window` and the clipboard borrow the client like this.
+            move || observed.set(Some(connection.try_borrow_mut().is_ok()))
+        }));
+
+        WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+            .set_appearance(WindowAppearance::Dark);
+        assert_eq!(observed.get(), Some(true));
+        assert_eq!(window.appearance(), WindowAppearance::Dark);
     }
 
     #[test]
