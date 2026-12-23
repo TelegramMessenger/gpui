@@ -404,7 +404,11 @@ pub trait AppContext {
     /// The returned [Reservation] allows you to obtain the [EntityId] for the future entity.
     fn reserve_entity<T: 'static>(&mut self) -> Reservation<T>;
 
-    /// Insert a new entity in the app context based on a [Reservation] previously obtained from [`reserve_entity`].
+    /// Insert a new entity based on a [Reservation] from [`reserve_entity`] in this app.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reservation belongs to a different app.
     ///
     /// [`reserve_entity`]: Self::reserve_entity
     fn insert_entity<T: 'static>(

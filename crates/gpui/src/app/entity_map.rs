@@ -270,6 +270,10 @@ impl EntityMap {
         self.entities[entity_id] = lease.entity.take();
     }
 
+    pub(super) fn owns_slot<T>(&self, slot: &Slot<T>) -> bool {
+        std::ptr::eq(slot.entity_map.as_ptr(), Arc::as_ptr(&self.ref_counts))
+    }
+
     fn assert_valid_context(&self, entity: &AnyEntity) {
         debug_assert!(
             Weak::ptr_eq(&entity.entity_map, &Arc::downgrade(&self.ref_counts)),

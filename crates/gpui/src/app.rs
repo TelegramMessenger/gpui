@@ -3799,8 +3799,12 @@ impl AppContext for App {
         reservation: Reservation<T>,
         build_entity: impl FnOnce(&mut Context<T>) -> T,
     ) -> Entity<T> {
+        let slot = reservation.0;
+        assert!(
+            self.entities.owns_slot(&slot),
+            "entity reservation belongs to a different app"
+        );
         self.update(|cx| {
-            let slot = reservation.0;
             let handle = slot.clone();
             let entity = build_entity(&mut Context::new_context(cx, slot.downgrade()));
 
@@ -4223,6 +4227,36 @@ mod test {
         // Later draws already used the window.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         assert_eq!(observed.take(), [Some(window.into())]);
+    }
+
+    #[test]
+    fn rejects_entity_reservation_from_another_app() {
+        use crate::TestApp;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut origin = TestApp::new();
+        let mut destination = TestApp::new();
+        let reservation = origin.update(|cx| cx.reserve_entity::<i32>());
+        let resident = destination.new_entity(|_| 7_i32);
+        assert_eq!(reservation.entity_id(), resident.entity_id());
+
+        let mut constructed = false;
+        let observed = Rc::new(Cell::new(None));
+        let result = destination.update(|cx| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                cx.insert_entity(reservation, |_| {
+                    constructed = true;
+                    42
+                })
+            }));
+            let observed = observed.clone();
+            cx.defer(move |cx| observed.set(Some(*resident.read(cx))));
+            result
+        });
+
+        assert!(result.is_err());
+        assert!(!constructed);
+        assert_eq!(observed.get(), Some(7));
     }
 
     #[gpui::test]
