@@ -722,7 +722,7 @@ fn test_many_with_arbitrary_seed() {
         let mut seeds_seen = Vec::new();
         let iterations = 3usize;
 
-        for current_seed in seed..seed + iterations as u64 {
+        for current_seed in test_scheduler::iteration_seeds(seed, iterations) {
             let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::with_seed(
                 current_seed,
             )));
@@ -739,6 +739,14 @@ fn test_many_with_arbitrary_seed() {
             "Expected {iterations} iterations starting at seed {seed}"
         );
     }
+}
+
+#[test]
+fn test_many_seeds_wrap_without_skipping_iterations() {
+    let seeds = |start, count| test_scheduler::iteration_seeds(start, count).collect::<Vec<_>>();
+    assert_eq!(seeds(u64::MAX, 1), [u64::MAX]);
+    assert_eq!(seeds(u64::MAX, 3), [u64::MAX, 0, 1]);
+    assert!(seeds(u64::MAX, 0).is_empty());
 }
 
 #[test]

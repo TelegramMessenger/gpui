@@ -31,6 +31,10 @@ use std::{
 
 const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 
+pub(super) fn iteration_seeds(start: u64, count: usize) -> impl Iterator<Item = u64> {
+    (0..count as u64).map(move |offset| start.wrapping_add(offset))
+}
+
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
@@ -44,7 +48,8 @@ impl TestScheduler {
         Self::with_seed(0, f)
     }
 
-    /// Run a test multiple times with sequential seeds (0, 1, 2, ...)
+    /// Run a test multiple times with sequential seeds starting at `SEED` (default 0).
+    /// The sequence wraps from `u64::MAX` to 0.
     pub fn many<R>(
         default_iterations: usize,
         mut f: impl AsyncFnMut(Arc<TestScheduler>) -> R,
@@ -59,7 +64,7 @@ impl TestScheduler {
 
         let interactive = !std::env::var("SCHEDULER_NONINTERACTIVE").is_ok();
 
-        (seed..seed + num_iterations as u64)
+        iteration_seeds(seed, num_iterations)
             .map(|seed| {
                 let mut unwind_safe_f = std::panic::AssertUnwindSafe(&mut f);
                 if interactive {
