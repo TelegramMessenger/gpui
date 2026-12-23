@@ -698,13 +698,19 @@ impl CosmicTextSystemState {
 
         let name = gpui::font_name_with_fallbacks(name, &self.system_font_fallback);
 
-        let families = self
-            .font_system
-            .db()
-            .faces()
-            .filter(|face| face.families.iter().any(|family| *name == family.0))
-            .map(|face| face.id)
-            .collect::<SmallVec<[_; 4]>>();
+        let faces_named = |is_name: &dyn Fn(&str) -> bool| {
+            self.font_system
+                .db()
+                .faces()
+                .filter(|face| face.families.iter().any(|family| is_name(&family.0)))
+                .map(|face| face.id)
+                .collect::<SmallVec<[_; 4]>>()
+        };
+        // The exact spelling goes first, which keeps apart families that differ only in case.
+        let mut families = faces_named(&|family| family == name);
+        if families.is_empty() {
+            families = faces_named(&|family| family.eq_ignore_ascii_case(name));
+        }
 
         // Load a variable face once per named instance weight, so that
         // asking for bold picks the Bold instance instead of drawing the
@@ -2728,6 +2734,21 @@ mod tests {
             assert_ne!(installed, original_fallback);
             assert_eq!(text_system.resolve_font(requested), installed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_family_spelling_wins_over_another_case() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Owned(rename_family(LILEX, "Lilex", "LILEX")),
+        ])?;
+        let face = |family: &'static str| -> Result<_> {
+            let font_id = text_system.font_id(&gpui::font(family))?;
+            Ok(text_system.0.read().loaded_fonts[font_id.0].font.id())
+        };
+        assert_ne!(face("Lilex")?, face("LILEX")?);
         Ok(())
     }
 

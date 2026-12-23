@@ -2689,6 +2689,22 @@ fn missing_weights_and_styles_select_the_face_the_family_has() -> Result<()> {
     Ok(())
 }
 
+/// CoreText looks up fonts added at runtime by their exact family name.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn family_names_match_in_any_case() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let glyph = |family| -> Result<_> {
+        let font_id = text_system.font_id(&font(family))?;
+        Ok(expected_glyph(&*text_system, font_id, 'm'))
+    };
+    assert_eq!(glyph("lilex")?, glyph("Lilex")?);
+    assert_eq!(glyph("IBM PLEX SANS")?, glyph("IBM Plex Sans")?);
+    assert_ne!(glyph("Lilex")?, glyph("IBM Plex Sans")?);
+    Ok(())
+}
+
 #[test]
 fn all_font_names_lists_added_families() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
