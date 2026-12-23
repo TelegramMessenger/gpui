@@ -688,6 +688,12 @@ impl WebWindowInner {
                 this.state.borrow().bounds.size,
             );
 
+            // Trackpad pinch zoom sets ctrlKey too, so a wheel event can tell us
+            // that Control was released, but not that it was pressed.
+            let mut held = modifiers;
+            held.control &= this.state.borrow().modifiers.control;
+            this.report_pointer_modifiers(held);
+
             this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
                 position,
                 delta,
