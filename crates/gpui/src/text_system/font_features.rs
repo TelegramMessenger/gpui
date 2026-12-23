@@ -186,6 +186,10 @@ impl FontFeatures {
         let mut builder = FontFeaturesBuilder::Empty;
         while let Some(feature) = iter.next() {
             builder.push(feature, iter.size_hint().0);
+            if let FontFeaturesBuilder::Shared(list) = &mut builder {
+                list.extend(iter);
+                break;
+            }
         }
         builder.finish()
     }
