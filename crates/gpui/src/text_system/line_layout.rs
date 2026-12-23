@@ -241,6 +241,22 @@ impl ShapedGlyphs {
         self.glyphs.append(&mut other.glyphs);
     }
 
+    /// Build a slice of a byte-ordered line. The endpoints suffice to distinguish
+    /// a single cluster from ascending indices.
+    pub(super) fn from_byte_ordered(glyphs: Vec<ShapedGlyph>) -> Self {
+        let order = match (glyphs.first(), glyphs.last()) {
+            (Some(first), Some(last)) => GlyphIndexOrder::between(first.index, last.index),
+            _ => GlyphIndexOrder::Constant,
+        };
+        let mut result = Self {
+            glyphs,
+            order,
+            ..Self::default()
+        };
+        result.refresh_position_order();
+        result
+    }
+
     /// Move a segment's glyphs into the coordinate space of its containing line.
     pub fn translate(&mut self, text_offset: usize, x_offset: Pixels) {
         for glyph in &mut self.glyphs {

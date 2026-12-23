@@ -290,29 +290,27 @@ impl<'a> ShapedLineCursor<'a> {
         let mut runs = Vec::new();
         let mut next_x = self.line.layout.width;
         while let Some(run) = self.line.layout.runs.get(self.run_index) {
-            let start = self.glyph_index;
-            while let Some(glyph) = run.glyphs.get(self.glyph_index) {
-                if glyph.index >= byte_index {
-                    break;
-                }
-                self.glyph_index += 1;
-            }
-            let end = self.glyph_index;
-            if start < end {
+            let remaining = &run.glyphs[self.glyph_index..];
+            let count = remaining
+                .iter()
+                .position(|glyph| glyph.index >= byte_index)
+                .unwrap_or(remaining.len());
+            self.glyph_index += count;
+            if count > 0 {
+                let glyphs = remaining[..count]
+                    .iter()
+                    .map(|glyph| crate::ShapedGlyph {
+                        position: point(glyph.position.x - previous_x, glyph.position.y),
+                        index: glyph.index - previous_index,
+                        ..*glyph
+                    })
+                    .collect();
                 runs.push(crate::ShapedRun {
                     font_id: run.font_id,
-                    glyphs: run.glyphs[start..end]
-                        .iter()
-                        .map(|glyph| crate::ShapedGlyph {
-                            id: glyph.id,
-                            position: point(glyph.position.x - previous_x, glyph.position.y),
-                            index: glyph.index - previous_index,
-                            is_emoji: glyph.is_emoji,
-                        })
-                        .collect(),
+                    glyphs: crate::ShapedGlyphs::from_byte_ordered(glyphs),
                 });
             }
-            if let Some(glyph) = run.glyphs.get(self.glyph_index) {
+            if let Some(glyph) = remaining.get(count) {
                 next_x = glyph.position.x;
                 break;
             }
