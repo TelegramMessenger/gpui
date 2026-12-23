@@ -464,8 +464,12 @@ impl DispatchTree {
     }
 
     pub(crate) fn set_key_context(&mut self, context: KeyContext) {
-        self.active_node().context = Some(context.clone());
-        self.context_stack.push(context);
+        let node = self.active_node();
+        if node.context.replace(context.clone()).is_some() {
+            *self.context_stack.last_mut().unwrap() = context;
+        } else {
+            self.context_stack.push(context);
+        }
     }
 
     pub(crate) fn set_focus_id(&mut self, focus_id: FocusId) {
@@ -476,9 +480,17 @@ impl DispatchTree {
     }
 
     pub(crate) fn set_view_id(&mut self, view_id: EntityId) {
+        if self.view_stack.last().copied() == Some(view_id) {
+            return;
+        }
+
+        let node_id = *self.node_stack.last().unwrap();
+        let node = &mut self.nodes[node_id.0];
+        if node.view_id.take().is_some() {
+            self.view_stack.pop();
+        }
         if self.view_stack.last().copied() != Some(view_id) {
-            let node_id = *self.node_stack.last().unwrap();
-            self.nodes[node_id.0].view_id = Some(view_id);
+            node.view_id = Some(view_id);
             self.pending_updates
                 .push(PendingDispatchUpdate::View(view_id, node_id));
             self.view_stack.push(view_id);
@@ -3820,6 +3832,46 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+
+    #[test]
+    fn repeated_key_context_does_not_leak_to_siblings() {
+        let mut tree = test_dispatch_tree(Vec::new());
+        tree.push_node();
+        tree.push_node();
+        tree.set_key_context(KeyContext::parse("First").unwrap());
+        tree.set_key_context(KeyContext::parse("Second").unwrap());
+        tree.pop_node();
+
+        tree.push_node();
+        assert!(tree.context_stack.is_empty());
+    }
+
+    #[test]
+    fn repeated_view_id_preserves_sibling_and_parent_lookups() {
+        let mut tree = test_dispatch_tree(Vec::new());
+        let [a, b] = [1, 2].map(|id| crate::EntityId::from(slotmap::KeyData::from_ffi(id)));
+        let root = tree.push_node();
+        let first = tree.push_node();
+        tree.set_view_id(a);
+        tree.set_view_id(b);
+        tree.pop_node();
+        assert!(tree.view_stack.is_empty());
+
+        let sibling = tree.push_node();
+        tree.set_view_id(a);
+        let child = tree.push_node();
+        tree.set_view_id(b);
+        tree.set_view_id(a);
+        assert_eq!(tree.node(child).view_id, None);
+        tree.pop_node();
+        assert_eq!(tree.view_stack, [a]);
+        tree.pop_node();
+        tree.pop_node();
+
+        tree.publish(Some(root));
+        assert_eq!(tree.view_node_ids[&a].as_slice(), &[sibling]);
+        assert_eq!(tree.view_node_ids[&b].as_slice(), &[first]);
     }
 
     #[test]
