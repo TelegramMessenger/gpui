@@ -206,6 +206,19 @@ try {
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Unsupported scripts should stay native");
     assert.deepEqual(errors, [], "Browser reported errors");
+
+    await call("Runtime.evaluate", {
+        expression: `import("/font-fallback-test.js").then(tests => tests.open_url("about:blank"))`,
+        awaitPromise: true,
+        userGesture: true,
+    });
+    let opened;
+    for (let attempt = 0; attempt < 50 && !opened; attempt++) {
+        const { targetInfos } = await call("Target.getTargets");
+        opened = targetInfos.find(target => target.openerId);
+        if (!opened) await delay(100);
+    }
+    assert.equal(opened?.canAccessOpener, false, "An opened page should not reach the app");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
     socket?.close();

@@ -19,6 +19,11 @@ impl MissingGlyphSink for Reports {
 }
 
 #[wasm_bindgen]
+pub fn open_url(url: &str) {
+    gpui_platform::current_platform(false).open_url(url);
+}
+
+#[wasm_bindgen]
 pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
     let platform = gpui_platform::current_platform(false);
     let text_system = platform.text_system();
