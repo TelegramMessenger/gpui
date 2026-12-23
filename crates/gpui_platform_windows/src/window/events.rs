@@ -103,6 +103,16 @@ impl WindowsWindowInner {
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+            WM_INITMENU if !self.is_movable => {
+                // SAFETY: The receiving window owns this system menu.
+                unsafe {
+                    let menu = GetSystemMenu(handle, false);
+                    if !menu.is_invalid() {
+                        let _ = EnableMenuItem(menu, SC_MOVE, MF_BYCOMMAND | MF_GRAYED);
+                    }
+                }
+                None
+            }
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),

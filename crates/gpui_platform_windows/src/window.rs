@@ -5786,6 +5786,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn native_system_menu_disables_move_for_immovable_windows() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::{
+                Input::KeyboardAndMouse::SetActiveWindow,
+                WindowsAndMessaging::{
+                    EndMenu, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetGUIThreadInfo, GetMenuState,
+                    GetSystemMenu, GetWindowThreadProcessId, KillTimer, MF_BYCOMMAND, MF_DISABLED,
+                    MF_GRAYED, SC_KEYMENU, SC_MOVE, SC_SIZE, SW_SHOW, SendMessageW, SetTimer,
+                    ShowWindow, WM_SYSCOMMAND,
+                },
+            },
+        };
+
+        thread_local! {
+            static COMMANDS: Cell<Option<[u32; 2]>> = const { Cell::new(None) };
+        }
+
+        unsafe extern "system" fn read_menu(hwnd: HWND, _: u32, timer: usize, _: u32) {
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: The timer runs on the test window's thread with a live HWND.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), timer);
+                let thread = GetWindowThreadProcessId(hwnd, None);
+                if GetGUIThreadInfo(thread, &mut info).is_ok()
+                    && info.flags.contains(GUI_SYSTEMMENUMODE)
+                    && info.hwndMenuOwner == hwnd
+                {
+                    let menu = GetSystemMenu(hwnd, false);
+                    COMMANDS.set(Some(
+                        [SC_MOVE, SC_SIZE].map(|command| GetMenuState(menu, command, MF_BYCOMMAND)),
+                    ));
+                }
+                let _ = EndMenu();
+            }
+        }
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async |cx, _, _| {
+            for is_movable in [true, false] {
+                let handle = cx
+                    .open_window(
+                        WindowOptions {
+                            is_movable,
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                COMMANDS.set(None);
+                // SAFETY: This operates on the test window outside its GPUI update.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetActiveWindow(hwnd);
+                    let timer = SetTimer(Some(hwnd), 42, 20, Some(read_menu));
+                    anyhow::ensure!(timer != 0, "could not install the menu observer");
+                    SendMessageW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        Some(WPARAM(SC_KEYMENU as usize)),
+                        Some(LPARAM(0x20)),
+                    );
+                    let _ = KillTimer(Some(hwnd), timer);
+                }
+                let [move_state, size_state] = COMMANDS
+                    .take()
+                    .context("the native system menu was not visible")?;
+                let disabled = (MF_DISABLED | MF_GRAYED).0;
+                anyhow::ensure!(size_state & disabled == 0, "Size should remain enabled");
+                anyhow::ensure!(move_state != u32::MAX, "Move should be present");
+                anyhow::ensure!(
+                    (move_state & disabled == 0) == is_movable,
+                    "Move has incorrect enabled state for is_movable={is_movable}: {move_state:#x}"
+                );
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
         use crate::messages::WM_GPUI_SHOW_WINDOW_MENU;
         use crate::util::HiLoWord;
