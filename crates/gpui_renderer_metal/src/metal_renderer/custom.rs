@@ -12,9 +12,20 @@ type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Source = &'static str;
 
 #[derive(Default)]
-pub(super) struct Cache {
+pub(super) struct Programs {
     libraries: HashMap<Source, Retained<ProtocolObject<dyn MTLLibrary>>>,
     pipelines: BTreeMap<(Source, Source, Source), Pipeline>,
+}
+
+#[cfg(test)]
+impl Programs {
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.libraries.len(), self.pipelines.len())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cache {
     sampler: Option<Sampler>,
     blur: [Option<BlurPipelines>; 2],
     pub(super) blur_targets: Vec<BlurTarget>,
@@ -172,7 +183,7 @@ impl MetalRenderer {
             (1..1024).contains(&pass.uniforms.len()) && pass.vertices.len() < 1024,
             "invalid inline data"
         );
-        let cache = &mut self.custom;
+        let mut cache = self.pipelines.custom.borrow_mut();
         // Compare the short entry point names first instead of hashing the entire shader on every draw.
         let key = (pass.vertex, pass.fragment, pass.source);
         let pipeline = match cache.pipelines.get(&key) {
@@ -198,6 +209,7 @@ impl MetalRenderer {
                 pipeline
             }
         };
+        drop(cache);
         let sampler = self.linear_sampler()?;
         let mut bounds = pass.bounds;
         let mut content_mask = pass.content_mask;

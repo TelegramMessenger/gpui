@@ -218,6 +218,7 @@ impl BuiltinPipeline {
 }
 
 struct MetalPipelines {
+    custom: RefCell<custom::Programs>,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     path_tiles_pipeline_state: BuiltinPipeline,
     shadows_pipeline_state: BuiltinPipeline,
@@ -529,6 +530,7 @@ impl MetalPipelines {
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
         Ok(Self {
+            custom: RefCell::default(),
             device,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -3461,6 +3463,41 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             blur,
             None,
         )
+    }
+
+    #[test]
+    fn custom_programs_follow_the_device() -> Result<()> {
+        let mut first = MetalRenderer::new_headless(Default::default())?;
+        let mut second =
+            MetalRenderer::new_internal(first.device.clone(), None, true, Default::default())?;
+        let area = [0., 0., 16., 16.];
+        let mut scene = Scene::default();
+        insert_backdrop(&mut first, &mut scene, area, 0.)?;
+        assert_eq!(second.pipelines.custom.borrow().counts(), (1, 1));
+        scene.clear();
+        scene.insert_primitive(solid(0., 0., 16., 16., gpui::red()));
+        insert_shaded_backdrop(
+            &mut second,
+            &mut scene,
+            area,
+            BackdropBlur {
+                sigma: 0.,
+                linear: false,
+            },
+            "backdrop_test_invert",
+        )?;
+        assert_eq!(first.pipelines.custom.borrow().counts(), (1, 2));
+        drop(first);
+        scene.finish();
+        let image =
+            second.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert!(
+            image
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == [255, 255, 0, 255])
+        );
+        Ok(())
     }
 
     #[test]
