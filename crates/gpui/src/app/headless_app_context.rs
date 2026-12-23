@@ -17,7 +17,17 @@ use crate::{
     platform::TestPlatform,
 };
 use anyhow::Result;
+#[cfg(any(test, gpui_leak_detection))]
+use parking_lot::RwLock;
 use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
+
+struct DrainTasks(TestDispatcher);
+
+impl Drop for DrainTasks {
+    fn drop(&mut self) {
+        self.0.drain_tasks();
+    }
+}
 
 /// A cross-platform headless app context for tests that need real text shaping.
 ///
@@ -36,15 +46,20 @@ use std::{future::Future, rc::Rc, sync::Arc, time::Duration};
 /// );
 /// ```
 pub struct HeadlessAppContext {
-    /// The underlying app cell.
-    pub app: Rc<AppCell>,
     /// The background executor for running async tasks.
     pub background_executor: BackgroundExecutor,
     /// The foreground executor for running tasks on the main thread.
     pub foreground_executor: ForegroundExecutor,
-    dispatcher: TestDispatcher,
     platform: Rc<TestPlatform>,
     text_system: Arc<TextSystem>,
+    /// The underlying app cell.
+    pub app: Rc<AppCell>,
+    // Drop after `app` so tasks canceled during teardown are also drained,
+    // and before `_ref_counts` so handles held by pending tasks are released
+    // before `LeakDetector` checks for leaks.
+    dispatcher: DrainTasks,
+    #[cfg(any(test, gpui_leak_detection))]
+    _ref_counts: Arc<RwLock<super::EntityRefCounts>>,
 }
 
 impl HeadlessAppContext {
@@ -86,15 +101,19 @@ impl HeadlessAppContext {
         let http_client = http_client::FakeHttpClient::with_404_response();
         let app = App::new_app(platform.clone(), asset_source, http_client);
         let text_system = app.borrow().text_system().clone();
+        #[cfg(any(test, gpui_leak_detection))]
+        let _ref_counts = app.borrow().entities.ref_counts_drop_handle();
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
-            app,
             background_executor,
             foreground_executor,
-            dispatcher,
             platform,
             text_system,
+            app,
+            dispatcher: DrainTasks(dispatcher),
+            #[cfg(any(test, gpui_leak_detection))]
+            _ref_counts,
         }
     }
 
@@ -125,7 +144,7 @@ impl HeadlessAppContext {
 
     /// Runs all pending tasks until parked.
     pub fn run_until_parked(&self) {
-        self.dispatcher.run_until_parked();
+        self.dispatcher.0.run_until_parked();
     }
 
     /// Simulates the window moving to a display with a different scale factor.
@@ -141,17 +160,17 @@ impl HeadlessAppContext {
 
     /// Advances the simulated clock.
     pub fn advance_clock(&self, duration: Duration) {
-        self.dispatcher.advance_clock(duration);
+        self.dispatcher.0.advance_clock(duration);
     }
 
     /// Enables parking mode, allowing blocking on real I/O (e.g., async asset loading).
     pub fn allow_parking(&self) {
-        self.dispatcher.allow_parking();
+        self.dispatcher.0.allow_parking();
     }
 
     /// Disables parking mode, returning to deterministic test execution.
     pub fn forbid_parking(&self) {
-        self.dispatcher.forbid_parking();
+        self.dispatcher.0.forbid_parking();
     }
 
     /// Updates app state.
@@ -197,8 +216,8 @@ impl HeadlessAppContext {
 
 impl Drop for HeadlessAppContext {
     fn drop(&mut self) {
-        // Shut down the app so windows are closed and entity handles are
-        // released before the LeakDetector runs.
+        // Shut down the app before field teardown drops `app`, drains pending
+        // tasks, and runs `LeakDetector`.
         self.app.borrow_mut().shutdown();
     }
 }
@@ -324,5 +343,46 @@ mod tests {
         cx.update(|cx| cx.set_global(Setting));
 
         assert_eq!(notifications.get(), 1);
+    }
+
+    #[test]
+    fn drop_drains_pending_tasks_before_leak_detection() {
+        let sentinel = Arc::new(());
+        let weak_sentinel = Arc::downgrade(&sentinel);
+
+        {
+            let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+            let foreground_entity = cx.new(|_| ());
+            cx.update(|cx| {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(10))
+                        .await;
+                    drop((foreground_entity, sentinel));
+                })
+                .detach();
+            });
+
+            let background_entity = cx.new(|_| ());
+            let timer = cx.background_executor().timer(Duration::from_secs(10));
+            cx.background_spawn(async move {
+                timer.await;
+                drop(background_entity);
+            })
+            .detach();
+
+            cx.run_until_parked();
+        }
+
+        assert!(weak_sentinel.upgrade().is_none());
+    }
+
+    #[test]
+    fn drop_still_detects_leaked_entity_handle() {
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let leaked = cx.new(|_| ());
+        let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(cx)));
+        assert!(teardown.is_err());
+        drop(leaked);
     }
 }
