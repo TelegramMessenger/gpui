@@ -49,15 +49,15 @@ graphics, and DirectWrite text. `font-kit` has no effect on Windows.
 
 ## Platform notes {#platform-notes}
 
-Use a GPU and driver that support Direct3D 11. For a native `--release` build,
-GPUI uses the Windows SDK's `fxc.exe` to compile and embed shaders. A default
-debug build does not use `fxc.exe` at build time.
+Use a GPU and driver that support Direct3D 11. By default, native Windows builds
+use the Windows SDK's `fxc.exe` to compile and embed Direct3D 11 shaders in both
+debug and release builds.
 
 ## Troubleshooting {#troubleshooting}
 
 - If Cargo can't find `link.exe`, check that you've installed the C++ workload
   and reopen your developer shell.
-- If a release build can't run `fxc.exe`, check that your Windows SDK includes
+- If a build can't run `fxc.exe`, check that your Windows SDK includes
   it. GPUI can find it in an installed SDK even if it isn't on `PATH`. If GPUI
   still can't find it, set `GPUI_FXC_PATH` to the full path to `fxc.exe`.
 
