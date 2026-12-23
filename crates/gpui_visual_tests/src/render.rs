@@ -183,6 +183,19 @@ impl SceneRenderer {
         scenes: &[&SceneSpec],
         variant: Variant,
     ) -> Result<Vec<RgbaImage>> {
+        let mut images = Vec::with_capacity(scenes.len());
+        self.visit_sequence(scenes, variant, |_, image| images.push(image))?;
+        Ok(images)
+    }
+
+    /// Delivers each capture in scene order as soon as it is ready. The visitor can retain
+    /// just the images it needs. The window is as large as the largest scene.
+    pub fn visit_sequence(
+        &mut self,
+        scenes: &[&SceneSpec],
+        variant: Variant,
+        mut visit: impl FnMut(usize, RgbaImage),
+    ) -> Result<()> {
         let palette = variant.backdrop.palette();
         let window_size = scenes.iter().fold(size(px(1.), px(1.)), |max, scene| {
             size(
@@ -207,7 +220,6 @@ impl SceneRenderer {
         self.cx
             .simulate_window_scale_factor_change(window, variant.scale.0);
 
-        let mut images = Vec::with_capacity(scenes.len());
         for (index, scene) in scenes.iter().enumerate() {
             if index > 0 {
                 self.cx.update_window(window, |_, window, cx| {
@@ -219,12 +231,12 @@ impl SceneRenderer {
                 })?;
             }
             self.settle(window)?;
-            images.push(self.capture_rgba(window)?);
+            visit(index, self.capture_rgba(window)?);
         }
         self.cx
             .update_window(window, |_, window, _| window.remove_window())?;
         self.cx.run_until_parked();
-        Ok(images)
+        Ok(())
     }
 
     fn capture_frames(

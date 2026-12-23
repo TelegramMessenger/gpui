@@ -133,11 +133,19 @@ fn filling_the_atlas_does_not_change_later_frames() -> Result<()> {
     for name in ["sprites", "text_shaping", "kitchen_sink"] {
         let scene = find(&scenes, name);
         let sequence = [scene, &fillers[0], &fillers[1], &fillers[2], scene];
-        let images = renderer.render_in_sequence(&sequence, VARIANT)?;
-        let (Some(before), Some(after)) = (images.first(), images.last()) else {
-            anyhow::bail!("render_in_sequence returned no images for {name}");
+        let mut before = None;
+        let mut after = None;
+        renderer.visit_sequence(&sequence, VARIANT, |index, image| {
+            if index == 0 {
+                before = Some(image);
+            } else if index == sequence.len() - 1 {
+                after = Some(image);
+            }
+        })?;
+        let (Some(before), Some(after)) = (before, after) else {
+            anyhow::bail!("missing endpoint captures for {name}");
         };
-        mismatches.extend(compare(name, "after_filling_atlas", before, after, 0));
+        mismatches.extend(compare(name, "after_filling_atlas", &before, &after, 0));
     }
     report(mismatches)
 }
