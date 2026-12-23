@@ -1,7 +1,7 @@
 use crate::SharedString;
 use anyhow::{Context as _, Result};
-use gpui_util::collections::FxHashMap;
-use std::{fmt, ptr};
+use gpui_util::collections::{FxHashMap, FxHasher};
+use std::{fmt, hash::Hasher as _, ptr};
 
 /// A datastructure for resolving whether an action should be dispatched
 /// at this point in the element tree. Contains a set of identifiers
@@ -274,6 +274,12 @@ impl KeyBindingContextPredicate {
         // Test both sides of a conjunction at the same depth. Only compound predicates
         // need to recurse into the stack, including contexts below the current one.
         let (first, second) = match self {
+            // Negation evaluates against the full context stack regardless of depth.
+            Self::Not(_) => {
+                return self
+                    .eval_with_matches(contexts, contexts, &mut None)
+                    .then_some(contexts.len());
+            }
             Self::And(left, right) => (left.as_ref(), Some(right.as_ref())),
             _ => (self, None),
         };
@@ -295,6 +301,20 @@ impl KeyBindingContextPredicate {
             }
         }
         None
+    }
+
+    /// Returns a bitmask of context keys and key-value pairs that must appear
+    /// somewhere in a context stack for this predicate to match.
+    pub(crate) fn required_context_mask(&self) -> u64 {
+        match self {
+            Self::Identifier(name) => key_mask_bits(name),
+            Self::Equal(key, value) => entry_mask_bits(key, value),
+            Self::NotEqual(_, _) | Self::Not(_) => 0,
+            Self::And(left, right) | Self::Descendant(left, right) => {
+                left.required_context_mask() | right.required_context_mask()
+            }
+            Self::Or(left, right) => left.required_context_mask() & right.required_context_mask(),
+        }
     }
 
     /// Eval a predicate against a set of contexts, arranged from lowest to highest.
@@ -338,7 +358,10 @@ impl KeyBindingContextPredicate {
                 self.memoized_match(None, all_contexts, predicate_matches, |predicate_matches| {
                     // An identifier only needs the current context, not each prefix of the stack.
                     if let Self::Identifier(name) = pred.as_ref() {
-                        return !all_contexts.iter().any(|context| context.contains(name));
+                        return !all_contexts
+                            .iter()
+                            .rev()
+                            .any(|context| context.contains(name));
                     }
                     !(1..=all_contexts.len()).any(|depth| {
                         pred.eval_with_matches(
@@ -669,6 +692,45 @@ fn skip_whitespace(source: &str) -> &str {
         .find(|c: char| !c.is_whitespace())
         .unwrap_or(source.len());
     &source[len..]
+}
+
+#[inline]
+fn hash_mask_bits(hash: u64) -> u64 {
+    // FxHasher accumulates in `usize` and zero-extends in `finish()`, so shift
+    // from the top of `usize::BITS` (58/52 on 64-bit, 26/20 on 32-bit).
+    let shift_hi = usize::BITS - 6;
+    let shift_lo = usize::BITS - 12;
+    (1u64 << ((hash >> shift_hi) & 63)) | (1u64 << ((hash >> shift_lo) & 63))
+}
+
+#[inline]
+fn key_mask_bits(key: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key.as_bytes());
+    hash_mask_bits(hasher.finish())
+}
+
+#[inline]
+fn entry_mask_bits(key: &str, value: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key.as_bytes());
+    let key_bits = hash_mask_bits(hasher.finish());
+    hasher.write_u8(0xff);
+    hasher.write(value.as_bytes());
+    key_bits | hash_mask_bits(hasher.finish())
+}
+
+pub(crate) fn context_stack_mask(contexts: &[KeyContext]) -> u64 {
+    let mut mask = 0u64;
+    for context in contexts {
+        for entry in &context.0 {
+            mask |= match &entry.value {
+                Some(value) => entry_mask_bits(&entry.key, value),
+                None => key_mask_bits(&entry.key),
+            };
+        }
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -1093,6 +1155,106 @@ mod tests {
         assert_eq!(depth_of("Pane > (Toolbar && !Editor)", &contexts), None);
         assert_eq!(depth_of("Pane > !Editor", &contexts[..3]), Some(3));
         assert_eq!(depth_of("Pane > !Workspace", &contexts), Some(4));
+    }
+
+    #[test]
+    fn required_context_mask_matches_depth_of_for_compound_predicates() {
+        let stacks = [
+            vec![],
+            vec![KeyContext::parse("Workspace").unwrap()],
+            vec![
+                KeyContext::parse("Workspace").unwrap(),
+                KeyContext::parse("Pane").unwrap(),
+                KeyContext::parse("Editor mode = browse").unwrap(),
+            ],
+            vec![
+                KeyContext::parse("Workspace").unwrap(),
+                KeyContext::parse("Pane").unwrap(),
+                KeyContext::parse("Editor mode = rename").unwrap(),
+                KeyContext::parse("Menu").unwrap(),
+            ],
+            vec![
+                KeyContext::parse("Workspace").unwrap(),
+                KeyContext::parse("Pane").unwrap(),
+                KeyContext::parse("TextInput").unwrap(),
+            ],
+        ];
+        let predicates = [
+            "Editor",
+            "mode",
+            "mode == browse",
+            "mode != rename",
+            "!TextInput",
+            "!Menu && Editor",
+            "Editor && !Menu",
+            "!TextInput && !Menu",
+            "!!Pane",
+            "Editor && mode == browse",
+            "(Editor && mode == browse) || (Terminal && mode == browse)",
+            "Editor || Terminal",
+            "Pane > Editor",
+            "Pane > !Menu",
+            "!(Workspace > Menu)",
+        ];
+        for source in predicates {
+            let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+            let required = predicate.required_context_mask();
+            for stack in &stacks {
+                let stack_mask = context_stack_mask(stack);
+                if predicate.depth_of(stack).is_some() {
+                    assert_eq!(
+                        required & !stack_mask,
+                        0,
+                        "mask missed matching predicate {source:?} on {stack:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            KeyBindingContextPredicate::parse("!Menu && Editor")
+                .unwrap()
+                .depth_of(&stacks[2]),
+            Some(3)
+        );
+        assert_eq!(
+            KeyBindingContextPredicate::parse("!Menu && Editor")
+                .unwrap()
+                .depth_of(&stacks[3]),
+            None
+        );
+        assert_eq!(
+            KeyBindingContextPredicate::parse("!TextInput && !Menu")
+                .unwrap()
+                .depth_of(&stacks[2]),
+            Some(3)
+        );
+        assert_eq!(
+            KeyBindingContextPredicate::parse("!TextInput && !Menu")
+                .unwrap()
+                .depth_of(&stacks[4]),
+            None
+        );
+
+        let union_mask = [
+            "Editor",
+            "Terminal",
+            "Pane",
+            "Workspace",
+            "Search",
+            "Outline",
+        ]
+        .into_iter()
+        .fold(0u64, |acc, name| {
+            let mask = KeyBindingContextPredicate::parse(name)
+                .unwrap()
+                .required_context_mask();
+            assert_ne!(mask, 0);
+            acc | mask
+        });
+        assert!(
+            union_mask.count_ones() >= 6,
+            "context masks should span multiple bit positions, got {union_mask:#x}"
+        );
     }
 
     // MARK: - Display

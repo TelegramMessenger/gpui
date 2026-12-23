@@ -79,31 +79,17 @@ impl Keystroke {
     /// This method assumes that `self` was typed and `target' is in the keymap, and checks
     /// both possibilities for self against the target.
     pub fn should_match(&self, target: &KeybindingKeystroke) -> bool {
-        #[cfg(not(target_os = "windows"))]
         if let Some(key_char) = self
             .key_char
             .as_ref()
             .filter(|key_char| key_char != &&self.key)
         {
-            let ime_modifiers = Modifiers {
-                control: self.modifiers.control,
-                platform: self.modifiers.platform,
-                ..Default::default()
-            };
-
-            if &target.inner.key == key_char && target.inner.modifiers == ime_modifiers {
-                return true;
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        if let Some(key_char) = self
-            .key_char
-            .as_ref()
-            .filter(|key_char| key_char != &&self.key)
-        {
-            // On Windows, if key_char is set, then the typed keystroke produced the key_char
-            if &target.inner.key == key_char && target.inner.modifiers == Modifiers::none() {
+            // On Windows, `ime_modifiers()` is `Modifiers::none()` because any typed `key_char`
+            // matches the produced character without modifiers. On other platforms, control and
+            // platform modifiers are preserved.
+            if &target.inner.key == key_char
+                && target.inner.modifiers == self.modifiers.ime_modifiers()
+            {
                 return true;
             }
         }
@@ -561,6 +547,23 @@ impl Modifiers {
     /// Returns [`Modifiers`] with no modifiers.
     pub fn none() -> Modifiers {
         Default::default()
+    }
+
+    /// Returns the modifiers preserved when matching a keystroke by its produced `key_char`.
+    #[inline]
+    pub(crate) fn ime_modifiers(self) -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::none()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {
+                control: self.control,
+                platform: self.platform,
+                ..Default::default()
+            }
+        }
     }
 
     /// Returns [`Modifiers`] with just the command key.
