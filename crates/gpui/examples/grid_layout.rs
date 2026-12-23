@@ -55,7 +55,7 @@ impl Render for HolyGrailExample {
                     .grid_cols(5)
                     .grid_rows(5)
                     .child(header.row_span(1).col_span_full())
-                    .child(table_of_contents.col_span(1).h_56())
+                    .child(table_of_contents.col_span(1).row_span(3))
                     .child(content.col_span(3).row_span(3))
                     .child(ad.col_span(1).row_span(3))
                     .child(footer.row_span(1).col_span_full())
