@@ -2939,8 +2939,8 @@ fn compute_run_spans_with_slots(
     let mut span_slot: Option<usize> = None;
     let mut ascii_checked = 0u128;
     let mut ascii_primary = 0u128;
-    let mut visit = |abs: usize, ch: char| {
-        let next_slot = if ch.is_ascii() {
+    let mut visit = |abs: usize, ch: char, grapheme: &str| {
+        let mut next_slot = if ch.is_ascii() {
             let bit = 1u128 << (ch as u8);
             if ascii_checked & bit == 0 {
                 ascii_checked |= bit;
@@ -2962,6 +2962,21 @@ fn compute_run_spans_with_slots(
                 fallback_covers,
             )
         };
+        // A span of its own would break the joining of an Arabic word.
+        if grapheme.len() > ch.len_utf8() && !matches!(ch.script(), Script::Arabic | Script::Syriac)
+        {
+            let covered = match next_slot {
+                None => covers_grapheme(grapheme, &mut *primary_covers),
+                Some(ix) => covers_grapheme(grapheme, |ch| fallback_covers(ix, ch)),
+            };
+            if !covered {
+                next_slot = span_slot
+                    .into_iter()
+                    .chain(0..fallback_count)
+                    .find(|&ix| covers_grapheme(grapheme, |ch| fallback_covers(ix, ch)))
+                    .or(next_slot);
+            }
+        }
         if next_slot == span_slot {
             return;
         }
@@ -2976,7 +2991,7 @@ fn compute_run_spans_with_slots(
         let mut i = 0;
         while i < bytes.len() {
             let b = bytes[i];
-            visit(run_offset + i, b as char);
+            visit(run_offset + i, b as char, "");
             if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
                 i += 2;
             } else {
@@ -2986,13 +3001,31 @@ fn compute_run_spans_with_slots(
     } else {
         for (grapheme_idx, grapheme) in run_text.grapheme_indices(true) {
             let ch = grapheme.chars().next().unwrap_or('\0');
-            visit(run_offset + grapheme_idx, ch);
+            visit(run_offset + grapheme_idx, ch, grapheme);
         }
     }
     if span_start < run_end {
         spans.push((span_start, run_end, span_slot));
     }
     spans
+}
+
+/// Whether a font draws all of `grapheme`. Shaping composes a letter with its marks where it can,
+/// so a font with an "é" needs no combining accent for it.
+fn covers_grapheme(grapheme: &str, mut covers: impl FnMut(char) -> bool) -> bool {
+    let mut chars = grapheme.chars();
+    let Some(mut letter) = chars.next() else {
+        return true;
+    };
+    covers(letter)
+        && chars.all(|mark| {
+            let composed = <char as swash::text::Codepoint>::compose(letter, mark);
+            if let Some(composed) = composed.filter(|&ch| covers(ch)) {
+                letter = composed;
+                return true;
+            }
+            is_ignorable_fallback_char(mark) || covers(mark)
+        })
 }
 
 fn pick_fallback_slot(
@@ -5073,6 +5106,56 @@ mod tests {
         let text = "\u{0905}\u{0902}";
         let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+    }
+
+    #[test]
+    fn a_letter_and_its_marks_use_a_fallback_that_covers_both() {
+        let primary = fid(0);
+        let fb = chain(&[1, 2]);
+        let covers = |id: FontId, ch: char| match id.0 {
+            0 => matches!(ch, 'a' | 'é' | 'e' | '\u{0628}'),
+            1 => matches!(ch, 'a' | 'e' | '\u{0628}'),
+            _ => true,
+        };
+        let spans = |text| compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+        let letter = "a".len();
+        let marked = "a\u{0301}".len();
+        assert_eq!(
+            spans("aa\u{0301}a").as_slice(),
+            &[
+                span(0, letter, None, primary),
+                span(letter, letter + marked, Some(1), fid(2)),
+                span(letter + marked, letter + marked + letter, None, primary),
+            ]
+        );
+        for text in ["e\u{0301}", "a\u{fe0f}", "\u{0628}\u{064e}\u{0628}"] {
+            assert_eq!(
+                spans(text).as_slice(),
+                &[span(0, text.len(), None, primary)],
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn marks_the_font_lacks_are_drawn_in_the_fallback_font() -> Result<()> {
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(COLOR_FONT)])?;
+        for family in ["Lilex", "IBM Plex Sans"] {
+            let font_id = system.font_id(&gpui::Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec![family.into()])),
+                ..gpui::font("GpuiTestColor")
+            })?;
+            let text = "A\u{301}";
+            let run = FontRun {
+                font_id,
+                len: text.len(),
+            };
+            let layout = system.layout_line(text, gpui::px(16.), &[run]);
+            assert_eq!(run_family_at(&system, &layout, 0).as_deref(), Some(family));
+        }
+        Ok(())
     }
 
     #[test]
