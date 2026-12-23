@@ -3581,7 +3581,20 @@ impl Window {
 
     /// Sets the window's base rem size, which defaults to 16px.
     pub fn set_rem_size(&mut self, rem_size: impl Into<Pixels>) {
-        self.rem_size = rem_size.into();
+        let rem_size = rem_size.into();
+        if self.rem_size == rem_size {
+            return;
+        }
+        self.rem_size = rem_size;
+        // Views set it while rendering too, which needs no further frame. Cached views have
+        // the rem size in their reuse keys, so a frame is enough and a refresh isn't needed.
+        if self.invalidator.not_drawing() {
+            self.invalidator.set_dirty(
+                true,
+                #[cfg(feature = "profiler")]
+                || self.window_profiler.now(),
+            );
+        }
     }
 
     /// Acquire a globally unique identifier for the given ElementId.
@@ -14581,6 +14594,37 @@ mod tests {
                 "reusing the paint preserves the close button"
             );
         }
+    }
+
+    #[gpui::test]
+    fn changing_the_rem_size_redraws_an_idle_window(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div()
+                        .w(crate::rems(2.))
+                        .h(px(10.))
+                        .bg(crate::rgb(0xff0000))
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.run_until_parked();
+        let initial = renders.get();
+
+        for _ in 0..2 {
+            // Nothing is notified, so only the setter can ask for a frame.
+            cx.update(|window, _| window.set_rem_size(px(20.)));
+            cx.run_until_parked();
+            assert_eq!(renders.get(), initial + 1);
+        }
+        cx.update(|window, _| {
+            let quad = window.rendered_frame.scene.quads[0];
+            assert_eq!(quad.bounds.size.width.0 / window.scale_factor(), 40.);
+        });
     }
 
     #[gpui::test]
