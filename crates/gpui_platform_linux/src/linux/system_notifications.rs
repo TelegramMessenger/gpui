@@ -5,10 +5,11 @@
 //! that posted a notification replace or close it, and removes it when that connection ends.
 
 use gpui_util::collections::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
@@ -29,6 +30,8 @@ const SERVER_PATH: &str = "/org/freedesktop/Notifications";
 const DEFAULT_ACTION: &str = "default";
 
 type ResponseCallback = Rc<RefCell<Option<Box<dyn FnMut(SystemNotificationResponse)>>>>;
+/// What the user chose, and the server's token that lets the app take the focus for it.
+type Response = (SystemNotificationResponse, Option<String>);
 
 /// The values given to `App::set_app_identity`.
 pub(crate) struct AppIdentity {
@@ -122,9 +125,11 @@ pub(crate) struct SystemNotificationState {
     /// Goes to the task that talks to the notification server. It is closed until the first post,
     /// so apps that never post a notification don't connect to the session bus.
     requests: mpsc::UnboundedSender<Request>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
-    response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
+    response_sender: mpsc::UnboundedSender<Response>,
+    response_receiver: Option<mpsc::UnboundedReceiver<Response>>,
     callback: ResponseCallback,
+    /// The token of the last response, and when the app got it.
+    activation_token: Rc<Cell<Option<(String, Instant)>>>,
     _response_task: Option<Task<()>>,
 }
 
@@ -138,6 +143,8 @@ struct Post {
     number: u64,
     /// The caller's action ids by the ones that the server gets.
     action_ids: FxHashMap<String, SharedString>,
+    /// The server sends it right before the user's action.
+    activation_token: Option<String>,
 }
 
 struct NotifyArguments {
@@ -180,6 +187,7 @@ impl SystemNotificationState {
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
+            activation_token: Rc::default(),
             _response_task: None,
         }
     }
@@ -206,6 +214,7 @@ impl SystemNotificationState {
             number: self.posted.lock().begin(&notification.tag),
             tag: notification.tag,
             action_ids,
+            activation_token: None,
         };
         self.requests
             .unbounded_send(Request::Show(post, built))
@@ -253,8 +262,10 @@ impl SystemNotificationState {
         // them to the registered callback on the main thread.
         if let Some(mut receiver) = self.response_receiver.take() {
             let callback = self.callback.clone();
+            let activation_token = self.activation_token.clone();
             self._response_task = Some(executor.spawn(async move {
-                while let Some(response) = receiver.next().await {
+                while let Some((response, token)) = receiver.next().await {
+                    activation_token.set(token.map(|token| (token, Instant::now())));
                     // Take the callback out for the call: it may re-enter the
                     // platform or replace itself.
                     let taken = callback.borrow_mut().take();
@@ -266,11 +277,27 @@ impl SystemNotificationState {
             }));
         }
     }
+
+    /// Returns the token that lets a window take the focus, if the user has just clicked a
+    /// notification. The app has a few seconds, in case it loads something before it shows the
+    /// window.
+    #[cfg_attr(not(any(feature = "wayland", feature = "x11")), allow(dead_code))]
+    pub(crate) fn take_activation_token(&self) -> Option<String> {
+        let (token, clicked_at) = self.activation_token.take()?;
+        (clicked_at.elapsed() < Duration::from_secs(5)).then_some(token)
+    }
+
+    /// Acts as if the user had clicked a notification.
+    #[cfg(test)]
+    pub(crate) fn set_activation_token(&self, token: &str) {
+        self.activation_token
+            .set(Some((token.into(), Instant::now())));
+    }
 }
 
 struct ServerConnection {
     posted: Arc<Mutex<PostedNotifications>>,
-    response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+    response_sender: mpsc::UnboundedSender<Response>,
     connection: Connection,
     /// Everything that arrives on the connection.
     messages: MessageStream,
@@ -281,7 +308,7 @@ struct ServerConnection {
 impl ServerConnection {
     async fn open(
         posted: Arc<Mutex<PostedNotifications>>,
-        response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+        response_sender: mpsc::UnboundedSender<Response>,
     ) -> zbus::Result<Self> {
         let connection = Connection::session().await?;
         let messages = MessageStream::from(&connection);
@@ -385,9 +412,15 @@ impl ServerConnection {
     }
 
     fn receive(&mut self, message: &Message) {
-        let Some((id, action)) = parse_answer(message) else {
+        let Some((id, answer)) = parse_answer(message) else {
             return;
         };
+        if let Answer::ActivationToken(token) = answer {
+            if let Some(post) = self.shown.get_mut(&id) {
+                post.activation_token = Some(token);
+            }
+            return;
+        }
         let Some(post) = self.shown.remove(&id) else {
             return;
         };
@@ -395,18 +428,19 @@ impl ServerConnection {
         if !self.posted.lock().finish(&post.tag, post.number) {
             return;
         }
-        let Some(transport_id) = action else {
+        let Answer::Action(transport_id) = answer else {
             return;
         };
         let Some(action_id) = response_action_id(&transport_id, &post.action_ids) else {
             log::warn!("system notification returned unknown action {transport_id:?}");
             return;
         };
+        let response = SystemNotificationResponse {
+            tag: post.tag,
+            action_id,
+        };
         self.response_sender
-            .unbounded_send(SystemNotificationResponse {
-                tag: post.tag,
-                action_id,
-            })
+            .unbounded_send((response, post.activation_token))
             .ok();
     }
 }
@@ -417,17 +451,27 @@ fn method(name: &'static str) -> message::Builder<'static> {
         .interface(SERVER)
 }
 
-/// Returns the id of the notification, and the chosen action unless it was closed without one.
-fn parse_answer(signal: &Message) -> Option<(u32, Option<String>)> {
+enum Answer {
+    ActivationToken(String),
+    Action(String),
+    Closed,
+}
+
+/// Returns the id of the notification, and what the server says about it.
+fn parse_answer(signal: &Message) -> Option<(u32, Answer)> {
     let body = signal.body();
     match signal.header().member()?.as_str() {
+        "ActivationToken" => {
+            let (id, token) = body.deserialize().ok()?;
+            Some((id, Answer::ActivationToken(token)))
+        }
         "ActionInvoked" => {
             let (id, transport_id) = body.deserialize().ok()?;
-            Some((id, Some(transport_id)))
+            Some((id, Answer::Action(transport_id)))
         }
         "NotificationClosed" => {
             let (id, _reason) = body.deserialize::<(u32, u32)>().ok()?;
-            Some((id, None))
+            Some((id, Answer::Closed))
         }
         _ => None,
     }
@@ -489,7 +533,7 @@ mod tests {
     use super::*;
     use crate::linux::LinuxPlatform;
     use futures::FutureExt as _;
-    use gpui::{Platform as _, SystemNotificationAction, WindowingModes};
+    use gpui::{Platform as _, SystemNotificationAction, WindowingModes, WindowingRequest};
     use std::pin::pin;
 
     #[test]
@@ -888,24 +932,27 @@ mod tests {
             let mut notifications = SystemNotificationState::new();
             let mut responses = notifications.response_receiver.take().expect("a receiver");
             let (server, mut received) = Server::start().await;
-            let response = |action_id: &'static str| {
-                Some(SystemNotificationResponse {
+            let response = |action_id: &'static str, token: Option<&str>| {
+                let response = SystemNotificationResponse {
                     tag: "chat".into(),
                     action_id: Some(action_id.into()),
-                })
+                };
+                Some((response, token.map(String::from)))
             };
 
             notifications.show(&executor, None, notification("chat", "Alice"));
             assert_eq!(received.next().await, notify("Alice", 0));
             notifications.show(&executor, None, notification("chat", "Bob"));
             assert_eq!(received.next().await, notify("Bob", 1));
-            assert_eq!(responses.next().await, response("Alice"));
+            assert_eq!(responses.next().await, response("Alice", None));
 
             // Posts go out one after the other, so the answer to the second one is there.
             notifications.show(&executor, None, notification("call", "Carol"));
             assert_eq!(received.next().await, notify("Carol", 0));
+            emit(&server, "ActivationToken", (1, "for Bob")).await;
+            emit(&server, "ActivationToken", (2, "for Carol")).await;
             emit(&server, "ActionInvoked", (1, "gpui-action-0")).await;
-            assert_eq!(responses.next().await, response("Bob"));
+            assert_eq!(responses.next().await, response("Bob", Some("for Bob")));
 
             // Nothing is left to replace.
             notifications.show(&executor, None, notification("chat", "Dave"));
@@ -918,12 +965,70 @@ mod tests {
                 Some(Some(ServerCall::Close(2)))
             );
             emit(&server, "ActionInvoked", (3, "gpui-action-0")).await;
-            assert_eq!(responses.next().await, response("Dave"));
+            assert_eq!(responses.next().await, response("Dave", None));
         };
         run_on_private_bus(
             "a_response_belongs_to_the_notification_that_was_on_screen",
             scenario,
         );
+    }
+
+    #[test]
+    fn the_token_of_a_response_is_there_while_the_app_handles_it() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        let notifications = Rc::new(RefCell::new(SystemNotificationState::new()));
+        let respond = |action_id: &'static str, token: Option<&str>| {
+            let response = SystemNotificationResponse {
+                tag: "chat".into(),
+                action_id: Some(action_id.into()),
+            };
+            let sender = notifications.borrow().response_sender.clone();
+            sender
+                .unbounded_send((response, token.map(String::from)))
+                .expect("send the response");
+        };
+        respond("show", Some("one"));
+        respond("mark as read", Some("two"));
+        respond("show", None);
+
+        let tokens = Rc::new(RefCell::new(Vec::new()));
+        platform.run(Box::new({
+            let platform = platform.clone();
+            let tokens = tokens.clone();
+            move || {
+                let callback = {
+                    let platform = platform.clone();
+                    let notifications = notifications.clone();
+                    move |response: SystemNotificationResponse| {
+                        if response.action_id.as_deref() == Some("show") {
+                            let token = notifications.borrow().take_activation_token();
+                            tokens.borrow_mut().push(token);
+                        }
+                        if tokens.borrow().len() == 2 {
+                            platform.quit();
+                        }
+                    }
+                };
+                notifications
+                    .borrow_mut()
+                    .on_response(&platform.foreground_executor(), Box::new(callback));
+            }
+        }));
+        assert_eq!(*tokens.borrow(), [Some("one".to_owned()), None]);
+    }
+
+    #[test]
+    fn a_token_lasts_for_one_window_and_a_few_seconds() {
+        let notifications = SystemNotificationState::new();
+        notifications.set_activation_token("new");
+        assert_eq!(notifications.take_activation_token(), Some("new".into()));
+        assert_eq!(notifications.take_activation_token(), None);
+
+        let clicked_at = Instant::now() - Duration::from_secs(60);
+        let token = Some(("old".into(), clicked_at));
+        notifications.activation_token.set(token);
+        assert_eq!(notifications.take_activation_token(), None);
     }
 
     #[test]

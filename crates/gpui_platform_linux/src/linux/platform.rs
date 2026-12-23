@@ -104,7 +104,7 @@ pub(crate) struct LinuxCommon {
     pub(crate) callbacks: PlatformHandlers,
     pub(crate) signal: LoopSignal,
     app_identity: Option<AppIdentity>,
-    system_notifications: SystemNotificationState,
+    pub(crate) system_notifications: SystemNotificationState,
     #[cfg_attr(
         not(all(target_os = "linux", any(feature = "wayland", feature = "x11"))),
         allow(dead_code)

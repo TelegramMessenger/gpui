@@ -64,9 +64,10 @@ fn check_refresh_rate_after_mode_change() {
 
     let mut event_loop = calloop::EventLoop::try_new().unwrap();
     let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+    let common = Rc::new(RefCell::new(common));
     let client = X11Connection::attach(
         event_loop.handle(),
-        Rc::new(RefCell::new(common)),
+        common.clone(),
         &GraphicalEnvironment::detect(),
     )
     .unwrap();
@@ -182,6 +183,40 @@ fn check_refresh_rate_after_mode_change() {
         .check()
         .unwrap();
     assert_eq!(after, at_144_hz);
+    check_activation_time(&common.borrow(), window.as_ref());
+}
+
+// The window manager compares the time with the user's last click elsewhere.
+#[cfg(feature = "x11")]
+fn check_activation_time(common: &crate::linux::LinuxCommon, window: &dyn gpui::PlatformWindow) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            Event,
+            xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask},
+        },
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let events = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    connection
+        .change_window_attributes(root, &events)
+        .unwrap()
+        .check()
+        .unwrap();
+    let activation_time = || {
+        window.activate();
+        loop {
+            if let Event::ClientMessage(message) = connection.wait_for_event().unwrap() {
+                return message.data.as_data32()[1];
+            }
+        }
+    };
+    let notifications = &common.system_notifications;
+    notifications.set_activation_token("host;1766512345;678901;2215_TIME4123456");
+    assert_eq!(activation_time(), 4123456);
+    assert_eq!(activation_time(), x11rb::CURRENT_TIME);
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {

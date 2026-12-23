@@ -303,6 +303,13 @@ impl X11ClientStatePtr {
         self.0.upgrade().map(X11Client)
     }
 
+    pub(super) fn take_activation_token(&self) -> Option<String> {
+        let client = self.get_client()?;
+        let state = client.0.borrow();
+        let common = state.common.borrow();
+        common.system_notifications.take_activation_token()
+    }
+
     pub(super) fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;

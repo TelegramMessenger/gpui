@@ -998,6 +998,13 @@ impl WaylandClientStatePtr {
         self.get_client().borrow().wl_seat.clone()
     }
 
+    pub(super) fn take_activation_token(&self) -> Option<String> {
+        let client = self.get_client();
+        let state = client.borrow();
+        let common = state.common.borrow();
+        common.system_notifications.take_activation_token()
+    }
+
     pub(super) fn activation_context(&self) -> Option<ActivationContext> {
         self.0
             .upgrade()?
@@ -4118,6 +4125,35 @@ mod tests {
         assert_eq!(client.wayland.active_window(), Some(second.0.handle()));
         assert!(!first.is_active());
         assert!(second.is_active());
+    }
+
+    #[test]
+    fn a_window_activates_with_the_token_of_a_clicked_notification() {
+        let globals = &[RegistryEvent::Global(100, "xdg_activation_v1", 1)];
+        let client = TestClient::connect_with(globals, &[]);
+        let window = client.open_window();
+        let surface = window.0.surface().id().protocol_id();
+        let activation = client.state().globals.activation.clone();
+        let activation = activation.expect("xdg-activation").id().protocol_id();
+        let activated = || client.requests(activation, xdg_activation_v1::REQ_ACTIVATE_OPCODE);
+        let asked = || {
+            let opcode = xdg_activation_v1::REQ_GET_ACTIVATION_TOKEN_OPCODE;
+            client.requests(activation, opcode).len()
+        };
+
+        let common = client.state().common.clone();
+        let notifications = &common.borrow().system_notifications;
+        notifications.set_activation_token("abc");
+        window.activate();
+        // The length of the text with its NUL byte, and the text.
+        let token = [4, u32::from_ne_bytes(*b"abc\0")];
+        assert_eq!(activated(), [[token[0], token[1], surface]]);
+        assert_eq!(asked(), 0);
+
+        // Each token is for one window. Without one, the window asks the compositor.
+        window.activate();
+        assert_eq!(activated().len(), 1);
+        assert_eq!(asked(), 1);
     }
 
     #[test]

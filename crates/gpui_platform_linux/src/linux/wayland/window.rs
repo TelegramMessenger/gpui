@@ -2085,6 +2085,10 @@ impl PlatformWindow for WaylandWindow {
     fn activate(&self) {
         let state = self.borrow();
         if let Some(activation) = &state.globals.activation {
+            if let Some(token) = state.client.take_activation_token() {
+                activation.activate(token, &state.surface);
+                return;
+            }
             let token = activation.get_activation_token(
                 &state.globals.qh,
                 PendingActivation::Window(state.surface.id()),

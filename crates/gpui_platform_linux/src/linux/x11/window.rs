@@ -525,6 +525,13 @@ where
         .with_context(failure_context)
 }
 
+/// Returns the time of the click that an activation token is for. On X11 the token is a startup ID.
+/// <https://specifications.freedesktop.org/startup-notification/latest/>
+fn startup_id_time(token: &str) -> Option<xproto::Timestamp> {
+    let (_, time) = token.rsplit_once("_TIME")?;
+    time.parse().ok()
+}
+
 /// Sets or clears the ICCCM WM_HINTS urgency flag, preserving the other hints.
 ///
 /// Clearing when the flag isn't set is skipped: writing it back would create a
@@ -1789,7 +1796,12 @@ impl PlatformWindow for X11Window {
             .log_err();
         }
 
-        let data = [1, xproto::Time::CURRENT_TIME.into(), 0, 0, 0];
+        // KWin lets an app in the background take the focus only with the time of a click.
+        let activation_token = self.0.state.borrow().client.take_activation_token();
+        let time = activation_token
+            .and_then(|token| startup_id_time(&token))
+            .unwrap_or(x11rb::CURRENT_TIME);
+        let data = [1, time, 0, 0, 0];
         let message = xproto::ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -2455,6 +2467,19 @@ mod tests {
         };
         let state = client.get_window(raw.window.get()).unwrap();
         (window, state)
+    }
+
+    #[test]
+    fn startup_ids_end_with_the_time_of_the_click() {
+        for (startup_id, time) in [
+            ("gnome-shell/Chat/2215-3-host_TIME4123456", Some(4123456)),
+            ("host;1766512345;678901;2215_TIME4123456", Some(4123456)),
+            ("a_TIME1-b_TIME4123456", Some(4123456)),
+            ("a_TIMER", None),
+            ("4123456", None),
+        ] {
+            assert_eq!(startup_id_time(startup_id), time, "{startup_id}");
+        }
     }
 
     #[test]
