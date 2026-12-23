@@ -789,7 +789,7 @@ where
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
-    Clipboard,
+    Clipboard(Arc<gpui::ClipboardItem>),
     /// A file drag, with the URI list that it offers.
     Drag(Arc<[u8]>),
 }
@@ -1866,8 +1866,8 @@ impl WaylandConnection {
                 );
                 return;
             };
-            state.clipboard.set_primary(item);
-            let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
+            let contents = state.clipboard.set_primary(item);
+            let data_source = primary_selection_manager.create_source(&state.globals.qh, contents);
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
@@ -1892,9 +1892,9 @@ impl WaylandConnection {
                 );
                 return;
             };
-            state.clipboard.set(item);
+            let contents = state.clipboard.set(item);
             let data_source = data_device_manager
-                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+                .create_data_source(&state.globals.qh, DataSourceKind::Clipboard(contents));
             for mime_type in mime_types {
                 data_source.offer(mime_type);
             }
@@ -3677,10 +3677,13 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
         let mut state = client.borrow_mut();
 
         match (kind, event) {
-            (DataSourceKind::Clipboard, wl_data_source::Event::Send { mime_type, fd }) => {
-                state.clipboard.send(mime_type, fd);
+            (
+                DataSourceKind::Clipboard(contents),
+                wl_data_source::Event::Send { mime_type, fd },
+            ) => {
+                state.clipboard.send(contents, &mime_type, fd);
             }
-            (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+            (DataSourceKind::Clipboard(_), wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
             }
             (DataSourceKind::Drag(uri_list), wl_data_source::Event::Send { fd, .. }) => {
@@ -3768,23 +3771,24 @@ impl Dispatch<zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1, ()>
     }
 }
 
-impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
+impl
+    Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, Arc<gpui::ClipboardItem>>
     for WaylandClientStatePtr
 {
     fn event(
         this: &mut Self,
         selection_source: &zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
         event: zwp_primary_selection_source_v1::Event,
-        _: &(),
+        contents: &Arc<gpui::ClipboardItem>,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        let state = client.borrow_mut();
+        let state = client.borrow();
 
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
-                state.clipboard.send_primary(mime_type, fd);
+                state.clipboard.send_text(contents, &mime_type, fd);
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
                 selection_source.destroy();

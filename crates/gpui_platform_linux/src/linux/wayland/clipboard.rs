@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    sync::Arc,
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -30,9 +31,9 @@ pub(crate) struct Clipboard {
     loop_handle: LoopHandle<'static, ()>,
     self_mime: String,
 
-    // Internal clipboard
-    contents: Option<ClipboardItem>,
-    primary_contents: Option<ClipboardItem>,
+    // A send can arrive after the next copy. Share each item with the source that offered it.
+    contents: Option<Arc<ClipboardItem>>,
+    primary_contents: Option<Arc<ClipboardItem>>,
     /// Whether `contents` is newer than `current_offer`: the compositor has not yet
     /// announced a selection since it was written.
     contents_unannounced: bool,
@@ -191,14 +192,14 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn set(&mut self, item: ClipboardItem) {
-        self.contents = Some(item);
+    pub(super) fn set(&mut self, item: ClipboardItem) -> Arc<ClipboardItem> {
         self.contents_unannounced = true;
+        self.contents.insert(Arc::new(item)).clone()
     }
 
-    pub(super) fn set_primary(&mut self, item: ClipboardItem) {
-        self.primary_contents = Some(item);
+    pub(super) fn set_primary(&mut self, item: ClipboardItem) -> Arc<ClipboardItem> {
         self.primary_contents_unannounced = true;
+        self.primary_contents.insert(Arc::new(item)).clone()
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
@@ -232,24 +233,18 @@ impl Clipboard {
         types
     }
 
-    pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
-        let Some(contents) = self.contents.as_ref() else {
-            return;
-        };
+    pub(super) fn send(&self, contents: &ClipboardItem, mime_type: &str, fd: OwnedFd) {
         if let Some(image) = clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
-        } else if TEXT_MIME_TYPES.contains(&mime_type.as_str())
-            && let Some(text) = contents.text()
-        {
-            self.send_bytes(fd, text.into_bytes());
+        } else {
+            self.send_text(contents, mime_type, fd);
         }
     }
 
-    pub(super) fn send_primary(&self, mime_type: String, fd: OwnedFd) {
-        if TEXT_MIME_TYPES.contains(&mime_type.as_str())
-            && let Some(contents) = &self.primary_contents
+    pub(super) fn send_text(&self, contents: &ClipboardItem, mime_type: &str, fd: OwnedFd) {
+        if TEXT_MIME_TYPES.contains(&mime_type)
             && let Some(text) = contents.text()
         {
             self.send_bytes(fd, text.into_bytes());
@@ -266,7 +261,7 @@ impl Clipboard {
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
         if self.contents_unannounced {
-            return self.contents.clone();
+            return self.contents.as_deref().cloned();
         }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
@@ -274,7 +269,7 @@ impl Clipboard {
         }
 
         if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
+            return self.contents.as_deref().cloned();
         }
 
         let item = offer
@@ -290,7 +285,7 @@ impl Clipboard {
         preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
         if self.primary_contents_unannounced {
-            return self.primary_contents.clone();
+            return self.primary_contents.as_deref().cloned();
         }
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
@@ -298,7 +293,7 @@ impl Clipboard {
         }
 
         if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
+            return self.primary_contents.as_deref().cloned();
         }
 
         let item = offer
@@ -359,17 +354,50 @@ mod tests {
     use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
 
     #[test]
+    fn a_delayed_send_uses_the_item_offered_by_that_source() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let item = |text: &str, bytes: Vec<u8>| ClipboardItem {
+            entries: vec![
+                text.to_owned().into(),
+                Image::from_bytes(ImageFormat::PNG, bytes).into(),
+            ],
+        };
+        let first = clipboard.set(item("first", vec![1, 2]));
+        // The compositor queued a send for the first source before the second copy.
+        let latest = item("second", vec![3, 4]);
+        clipboard.set(latest.clone());
+
+        for (mime, expected) in [("text/plain", b"first".as_slice()), ("image/png", &[1, 2])] {
+            let (mut reader, writer) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            clipboard.send(&first, mime, writer.into());
+            event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, expected, "{mime}");
+        }
+        assert_eq!(
+            clipboard.read(&ClipboardImagePreferences::new(&[])),
+            Some(latest)
+        );
+    }
+
+    #[test]
     fn primary_selection_sends_only_offered_text_formats() {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let mut event_loop = EventLoop::try_new().unwrap();
         let mut clipboard = Clipboard::new(connection, event_loop.handle());
-        clipboard.set_primary(ClipboardItem::new_string("sample".into()));
+        let first = clipboard.set_primary(ClipboardItem::new_string("sample".into()));
+        clipboard.set_primary(ClipboardItem::new_string("replacement".into()));
 
         let mut receive = |mime: &str| {
             let (mut reader, writer) = UnixStream::pair().unwrap();
             reader.set_nonblocking(true).unwrap();
-            clipboard.send_primary(mime.into(), writer.into());
+            clipboard.send_text(&first, mime, writer.into());
             event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).unwrap();
