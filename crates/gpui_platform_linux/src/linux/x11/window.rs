@@ -587,8 +587,7 @@ impl X11WindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
-        client_side_decorations_supported: bool,
-        net_moveresize_supported_by_screen: &[bool],
+        wm_support: &[super::WmSupport],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -961,11 +960,7 @@ impl X11WindowState {
             }
 
             let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-            let supports_net_moveresize_window = params.kind != WindowKind::PopUp
-                && net_moveresize_supported_by_screen
-                    .get(x_screen_index)
-                    .copied()
-                    .unwrap_or(false);
+            let support = &wm_support[x_screen_index];
 
             Ok(Self {
                 title: title.unwrap_or_default().to_string(),
@@ -995,8 +990,9 @@ impl X11WindowState {
                 appearance,
                 handle,
                 background_appearance: WindowBackgroundAppearance::Opaque,
-                client_side_decorations_supported,
-                supports_net_moveresize_window,
+                client_side_decorations_supported: support.client_decorations,
+                supports_net_moveresize_window: params.kind != WindowKind::PopUp
+                    && support.moveresize,
                 decorations: WindowDecorations::Server,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
@@ -1081,8 +1077,7 @@ impl X11Window {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
-        client_side_decorations_supported: bool,
-        net_moveresize_supported_by_screen: &[bool],
+        wm_support: &[super::WmSupport],
         x_main_screen_index: usize,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
@@ -1101,8 +1096,7 @@ impl X11Window {
                 compositor_gpu,
                 params,
                 xcb,
-                client_side_decorations_supported,
-                net_moveresize_supported_by_screen,
+                wm_support,
                 x_main_screen_index,
                 x_window,
                 atoms,

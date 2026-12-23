@@ -227,6 +227,11 @@ struct ScrollAxisState {
     scroll_value: Option<i64>,
 }
 
+pub(crate) struct WmSupport {
+    pub(super) client_decorations: bool,
+    pub(super) moveresize: bool,
+}
+
 pub(crate) struct X11ClientState {
     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
     this: X11ClientStatePtr,
@@ -248,10 +253,7 @@ pub(crate) struct X11ClientState {
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
-    client_side_decorations_supported: bool,
-    /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
-    /// indexed by screen. Each screen can have its own window manager.
-    net_moveresize_supported_by_screen: Rc<[bool]>,
+    wm_support: Box<[WmSupport]>,
     pub(crate) x_root_index: usize,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
@@ -493,31 +495,20 @@ impl X11Connection {
             .log_err();
         }
 
-        let root = xcb_connection.setup().roots[0].root;
-        let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
-        let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
-        let gtk_frame_extents_supported = supported_atoms.contains(&atoms._GTK_FRAME_EXTENTS);
-        let net_moveresize_supported_by_screen: Rc<[bool]> = xcb_connection
+        let wm_support = xcb_connection
             .setup()
             .roots
             .iter()
             .enumerate()
             .map(|(index, screen)| {
-                // Screen 0's list was already read above; avoid a second round trip.
-                if index == 0 {
-                    supported_atoms.contains(&atoms._NET_MOVERESIZE_WINDOW)
-                } else {
-                    read_net_supported(&xcb_connection, &atoms, screen.root)
-                        .contains(&atoms._NET_MOVERESIZE_WINDOW)
+                let supported = read_net_supported(&xcb_connection, &atoms, screen.root);
+                WmSupport {
+                    client_decorations: supported.contains(&atoms._GTK_FRAME_EXTENTS)
+                        && check_compositor_present(&xcb_connection, index),
+                    moveresize: supported.contains(&atoms._NET_MOVERESIZE_WINDOW),
                 }
             })
             .collect();
-        let client_side_decorations_supported = compositor_present && gtk_frame_extents_supported;
-        log::info!(
-            "x11: compositor present: {}, gtk_frame_extents_supported: {}",
-            compositor_present,
-            gtk_frame_extents_supported
-        );
 
         let xkb = get_reply(
             || "Failed to initialize XKB extension",
@@ -623,8 +614,7 @@ impl X11Connection {
                 xkb_context,
                 xcb_connection,
                 xkb_device_id,
-                client_side_decorations_supported,
-                net_moveresize_supported_by_screen,
+                wm_support,
                 x_root_index,
                 resource_database,
                 atoms,
@@ -2012,8 +2002,6 @@ impl X11Client {
             .context("X11: Failed to generate window ID")?;
 
         let xcb_connection = state.xcb_connection.clone();
-        let client_side_decorations_supported = state.client_side_decorations_supported;
-        let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
@@ -2032,8 +2020,7 @@ impl X11Client {
             compositor_gpu,
             params,
             &xcb_connection,
-            client_side_decorations_supported,
-            &net_moveresize_supported_by_screen,
+            &state.wm_support,
             x_root_index,
             x_window,
             &atoms,
