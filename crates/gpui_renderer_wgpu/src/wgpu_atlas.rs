@@ -2386,6 +2386,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size,
             });
             atlas
                 .get_or_insert_with(key, &mut || {

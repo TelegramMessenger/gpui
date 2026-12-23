@@ -6625,6 +6625,7 @@ mod tests {
                         AtlasKey::Image(RenderImageParams {
                             image_id: ImageId(id),
                             frame_index: 0,
+                            size: device_size(513, 4),
                         }),
                         &mut || {
                             let mut bytes = Vec::with_capacity(513 * 4 * 4);
