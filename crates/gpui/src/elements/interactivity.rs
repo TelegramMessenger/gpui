@@ -2538,7 +2538,10 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
-                    // An active style can show the element, or be what hides it.
+                    // A hover or an active style can show the element, or be what hides it.
+                    if let Some(hitbox) = hitbox {
+                        self.paint_hover_listener(hitbox, element_state.as_deref(), window);
+                    }
                     if (self.active_style.is_some() || self.group_active_style.is_some())
                         && let Some(element_state) = element_state
                     {
@@ -2809,23 +2812,10 @@ impl Interactivity {
             .unwrap_or_default();
 
         if self.hover_style.is_some() {
-            let hover_state = hover_state.clone();
-            let hitbox_id = hitbox.id;
             // Content can move under a still pointer, which changes what is painted but not the state.
-            let painted_hovered = hitbox_id.is_hovered(window);
-            painted_hover.element = painted_hovered;
-            let current_view = window.current_view();
-
-            window.on_hover_input(move |window, cx| {
-                let hovered = hitbox_id.is_hovered(window);
-                let state_changed = hover_state.as_ref().is_some_and(|state| {
-                    mem::replace(&mut state.borrow_mut().element, hovered) != hovered
-                });
-                if state_changed || hovered != painted_hovered {
-                    cx.notify(current_view);
-                }
-            });
+            painted_hover.element = hitbox.is_hovered(window);
         }
+        self.paint_hover_listener(hitbox, element_state.as_deref(), window);
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
@@ -3256,6 +3246,31 @@ impl Interactivity {
 
             self.paint_active_state_listeners(Some(hitbox), element_state, window, cx);
         }
+    }
+
+    fn paint_hover_listener(
+        &self,
+        hitbox: &Hitbox,
+        element_state: Option<&InteractiveElementState>,
+        window: &mut Window,
+    ) {
+        if self.hover_style.is_none() {
+            return;
+        }
+        let hover_state = element_state.and_then(|state| state.hover_state.clone());
+        let hitbox_id = hitbox.id;
+        let painted_hovered = hitbox_id.is_hovered(window);
+        let current_view = window.current_view();
+
+        window.on_hover_input(move |window, cx| {
+            let hovered = hitbox_id.is_hovered(window);
+            let state_changed = hover_state.as_ref().is_some_and(|state| {
+                mem::replace(&mut state.borrow_mut().element, hovered) != hovered
+            });
+            if state_changed || hovered != painted_hovered {
+                cx.notify(current_view);
+            }
+        });
     }
 
     /// `hitbox` is `None` for a hidden element, which can only be pressed through its group.
@@ -9300,6 +9315,52 @@ mod tests {
         // A press outside of the group changes nothing.
         cx.simulate_mouse_down(point(px(200.), px(200.)), left, Modifiers::none());
         assert_eq!(painted(), [false, true, true]);
+    }
+
+    #[gpui::test]
+    fn hover_styles_can_show_and_hide_an_element(cx: &mut TestAppContext) {
+        struct Buttons([Rc<Cell<bool>>; 2]);
+
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [shown, hidden] = self.0.each_ref().map(|painted| {
+                    painted.set(false);
+                    let painted = painted.clone();
+                    canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))
+                });
+                div()
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .invisible()
+                            .hover(|style| style.visible())
+                            .child(shown),
+                    )
+                    .child(
+                        div()
+                            .id("hidden")
+                            .size(px(10.))
+                            .hover(|style| style.invisible())
+                            .child(hidden),
+                    )
+            }
+        }
+
+        let painted = [(); 2].map(|_| Rc::new(Cell::new(false)));
+        let (_, cx) = cx.add_window_view(|_, _| Buttons(painted.clone()));
+        for (position, expected) in [
+            (point(px(50.), px(50.)), [false, true]),
+            (point(px(5.), px(5.)), [true, true]),
+            (point(px(5.), px(15.)), [false, false]),
+            (point(px(50.), px(50.)), [false, true]),
+        ] {
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            assert_eq!(
+                painted.each_ref().map(|painted| painted.get()),
+                expected,
+                "pointer at {position:?}"
+            );
+        }
     }
 
     #[gpui::test]
