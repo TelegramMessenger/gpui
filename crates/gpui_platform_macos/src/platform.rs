@@ -864,8 +864,11 @@ impl Platform for MacPlatform {
         options: PathPromptOptions,
     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
         let (done_tx, done_rx) = oneshot::channel();
-        self.foreground_executor()
+        let executor = self.foreground_executor();
+        let directory = options.resolve_starting_directory(&executor.background_executor());
+        executor
             .spawn(async move {
+                let directory = directory.await;
                 // AppKit can return nil despite the nonnull annotation used by objc2's
                 // generated binding. This runs on the main thread via the foreground executor.
                 // TODO: Switch back to NSOpenPanel::openPanel when objc2-app-kit 0.4
@@ -878,6 +881,9 @@ impl Platform for MacPlatform {
                     _ = done_tx.send(Err(anyhow!("macOS could not create the open dialog")));
                     return;
                 };
+                if let Some(url) = directory.as_deref().and_then(NSURL::from_directory_path) {
+                    panel.setDirectoryURL(Some(&url));
+                }
                 panel.setCanChooseDirectories(options.directories);
                 panel.setCanChooseFiles(options.files);
                 panel.setAllowsMultipleSelection(options.multiple);

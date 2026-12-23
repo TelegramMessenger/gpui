@@ -3593,8 +3593,29 @@ pub struct PathPromptOptions {
     pub directories: bool,
     /// Should the prompt allow multiple files to be selected?
     pub multiple: bool,
+    /// Suggested starting directory. If missing or unreadable, the platform
+    /// uses its default. The file picker may ignore this hint.
+    pub starting_directory: Option<PathBuf>,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+}
+
+impl PathPromptOptions {
+    /// Check the directory off the UI thread before presenting a native picker.
+    #[doc(hidden)]
+    pub fn resolve_starting_directory(
+        &self,
+        executor: &BackgroundExecutor,
+    ) -> Task<Option<PathBuf>> {
+        let Some(directory) = self.starting_directory.clone() else {
+            return Task::ready(None);
+        };
+        executor.spawn_blocking(move || {
+            let directory = std::path::absolute(directory).ok()?;
+            directory.read_dir().ok()?;
+            Some(directory)
+        })
+    }
 }
 
 /// What kind of prompt styling to show

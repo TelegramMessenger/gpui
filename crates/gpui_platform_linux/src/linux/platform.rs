@@ -825,7 +825,10 @@ impl Platform for LinuxPlatform {
         let _ = (done_tx.send(Ok(None)), options);
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
-        let identifier = self.connection.borrow().window_identifier();
+        let (identifier, directory) = (
+            self.connection.borrow().window_identifier(),
+            options.resolve_starting_directory(&self.foreground_executor().background_executor()),
+        );
 
         #[cfg(any(feature = "wayland", feature = "x11"))]
         self.foreground_executor()
@@ -837,6 +840,8 @@ impl Platform for LinuxPlatform {
                 };
 
                 let request = match ashpd::desktop::file_chooser::OpenFileRequest::default()
+                    .current_folder::<PathBuf>(directory.await)
+                    .unwrap_or_default()
                     .identifier(identifier.await)
                     .modal(true)
                     .title(title)

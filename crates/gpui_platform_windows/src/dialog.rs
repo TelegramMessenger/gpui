@@ -28,7 +28,7 @@ use windows::{
             },
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
+                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
                 IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
                 SIGDN_FILESYSPATH,
             },
@@ -266,6 +266,12 @@ fn file_open_dialog(options: PathPromptOptions, window: HWND) -> Result<Option<V
     let folder_dialog: IFileOpenDialog =
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)? };
 
+    if let Some(directory) = options.starting_directory
+        && directory.read_dir().is_ok()
+    {
+        set_dialog_folder(&folder_dialog, &directory).log_err();
+    }
+
     // Without this the user can pick items that have no path, such as "This PC".
     let mut dialog_options = FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM;
     if options.multiple {
@@ -318,7 +324,7 @@ fn file_save_dialog(
 ) -> Result<Option<PathBuf>> {
     // SAFETY: show_dialog initialized the dialog thread's COM apartment.
     let dialog: IFileSaveDialog = unsafe { CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL)? };
-    if !directory.to_string_lossy().is_empty() {
+    if !directory.as_os_str().is_empty() {
         set_dialog_folder(&dialog, &directory).log_err();
     }
 
@@ -350,7 +356,7 @@ fn file_save_dialog(
     shell_item_path(&item).map(Some)
 }
 
-fn set_dialog_folder(dialog: &IFileSaveDialog, directory: &Path) -> Result<()> {
+fn set_dialog_folder(dialog: &IFileDialog, directory: &Path) -> Result<()> {
     let full_path = directory
         .canonicalize()
         .context("failed to canonicalize directory")?;
@@ -750,6 +756,7 @@ mod tests {
                 files: false,
                 directories: true,
                 multiple: false,
+                starting_directory: None,
                 prompt: None,
             },
             HWND::default(),
