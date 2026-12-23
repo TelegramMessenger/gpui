@@ -54,7 +54,7 @@ pub struct ColorGlyphSupport {
 /// A face whose tables can't be read has no color glyphs and is proportional.
 #[derive(Clone, Debug, Default)]
 pub struct FontFaceInfo {
-    color_glyphs: Box<[u16]>,
+    color_glyphs: Box<[u8]>,
     fallback_class: FallbackFontClass,
 }
 
@@ -126,33 +126,41 @@ impl FontFaceInfo {
             };
         }
 
-        let color_glyphs = (0..count)
-            .filter(|&id| {
-                let glyph = skrifa::GlyphId::from(id);
-                let in_colr = layers.as_ref().is_some_and(|layers| {
-                    layers.v0_base_glyph(glyph).is_some()
-                        || (colr == ColrSupport::LayersAndPaintGraphs
-                            && layers.v1_base_glyph(glyph).is_some())
-                });
-                in_colr
-                    || if let Some(strike) = &strike {
-                        has_sbix_image(strike, glyph)
-                    } else {
-                        cbdt.as_ref()
-                            .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
-                    }
-            })
-            .collect();
+        let color_ids = (0..count).filter(|&id| {
+            let glyph = skrifa::GlyphId::from(id);
+            let in_colr = layers.as_ref().is_some_and(|layers| {
+                layers.v0_base_glyph(glyph).is_some()
+                    || (colr == ColrSupport::LayersAndPaintGraphs
+                        && layers.v1_base_glyph(glyph).is_some())
+            });
+            in_colr
+                || if let Some(strike) = &strike {
+                    has_sbix_image(strike, glyph)
+                } else {
+                    cbdt.as_ref()
+                        .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
+                }
+        });
+        let mut color_glyphs = vec![0; usize::from(count.div_ceil(8))];
+        let mut len = 0;
+        for id in color_ids {
+            let byte = usize::from(id / 8);
+            color_glyphs[byte] |= 1 << (id % 8);
+            len = byte + 1;
+        }
+        color_glyphs.truncate(len);
         Self {
-            color_glyphs,
+            color_glyphs: color_glyphs.into_boxed_slice(),
             fallback_class,
         }
     }
 
     /// Returns whether the rasterizer draws `glyph_id` in color.
+    #[inline]
     pub fn is_color_glyph(&self, glyph_id: GlyphId) -> bool {
-        u16::try_from(glyph_id.0)
-            .is_ok_and(|glyph_id| self.color_glyphs.binary_search(&glyph_id).is_ok())
+        self.color_glyphs
+            .get((glyph_id.0 / 8) as usize)
+            .is_some_and(|byte| byte & (1 << (glyph_id.0 % 8)) != 0)
     }
 
     /// Returns the class of fallback font that stands in for this face, from the `isFixedPitch`
