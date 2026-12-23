@@ -161,7 +161,7 @@ pub(crate) fn cursor_style_methods(input: TokenStream) -> TokenStream {
     let visibility = input.method_visibility;
     let output = quote! {
         /// Set the cursor style when hovering over this element
-        #visibility fn cursor(mut self, cursor: CursorStyle) -> Self {
+        #visibility fn cursor(mut self, cursor: ::gpui::CursorStyle) -> Self {
             self.style().mouse_cursor = Some(cursor);
             self
         }
