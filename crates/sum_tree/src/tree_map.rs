@@ -41,14 +41,17 @@ where
     K: Clone + Ord;
 
 impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
+    /// Builds a map from entries in nondecreasing key order, keeping the last pair for each key.
     pub fn from_ordered_entries(entries: impl IntoIterator<Item = (K, V)>) -> Self {
-        let tree = SumTree::from_iter(
-            entries
-                .into_iter()
-                .map(|(key, value)| MapEntry { key, value }),
-            (),
-        );
-        Self(tree)
+        let mut entries = entries.into_iter().peekable();
+        let distinct = std::iter::from_fn(|| {
+            let (mut key, mut value) = entries.next()?;
+            while let Some(next) = entries.next_if(|(next_key, _)| *next_key == key) {
+                (key, value) = next;
+            }
+            Some(MapEntry { key, value })
+        });
+        Self(SumTree::from_iter(distinct, ()))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -701,6 +704,21 @@ mod tests {
                     .eq(right.map(|key| key + 10))
             );
         }
+    }
+
+    #[test]
+    fn ordered_map_keeps_the_last_entry_for_each_key() {
+        let entries = (0..100).map(|i| (i / 3, i));
+        let mut expected = TreeMap::default();
+        for (key, value) in entries.clone() {
+            expected.insert(key, value);
+        }
+
+        let mut map = TreeMap::from_ordered_entries(entries);
+        assert_eq!(map.get(&1), Some(&5));
+        assert!(map.iter().eq(expected.iter()));
+        assert_eq!(map.remove(&1), Some(5));
+        assert!(!map.contains_key(&1));
     }
 
     #[test]
