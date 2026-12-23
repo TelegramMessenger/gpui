@@ -1172,7 +1172,11 @@ impl WebWindowInner {
             let data = event.data().unwrap_or_default();
             this.is_composing.set(true);
             this.with_input_handler(|handler| {
-                handler.replace_and_mark_text_in_range(None, &data, None);
+                // Without marked text, an empty update would replace the selection,
+                // for example one made after a press ended the composition.
+                if !data.is_empty() || handler.marked_text_range().is_some() {
+                    handler.replace_and_mark_text_in_range(None, &data, None);
+                }
             });
             this.follow_ime_caret();
         })
