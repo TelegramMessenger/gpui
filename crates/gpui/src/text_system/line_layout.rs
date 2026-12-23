@@ -898,7 +898,11 @@ impl LineLayout {
         }
         let clusters = line_clusters(self);
         if clusters.paint.is_empty() {
-            return (index == 0 && count == 0).then_some(0);
+            if self.len == 0 {
+                return (index == 0 && count == 0).then_some(0);
+            }
+            let current = snap_cluster_index(&[], index, self.len)?;
+            return visual_index_from_stops(&[0, self.len], current, direction, count);
         }
         let indices = logical_cluster_indices(&clusters);
         let current = snap_cluster_index(&indices, index, self.len)?;
@@ -6279,6 +6283,23 @@ mod tests {
             layout.visual_index_from(4, VisualCaretDirection::Right, 1),
             Some(5)
         );
+    }
+
+    #[test]
+    fn visual_steps_cross_a_glyphless_line() {
+        let line = wrap_fixture("\u{feff}", &[], 20., None);
+        let len = line.len();
+        let step = |index, direction, count| {
+            line.visual_index_from(index, direction, count, WrapAffinity::Upstream)
+        };
+        assert_eq!(step(0, VisualCaretDirection::Right, 1), Some(len));
+        assert_eq!(step(len, VisualCaretDirection::Left, 1), Some(0));
+        assert_eq!(step(len, VisualCaretDirection::Left, 0), Some(len));
+        assert_eq!(step(1, VisualCaretDirection::Right, 0), Some(0));
+        assert_eq!(step(len, VisualCaretDirection::Right, 1), None);
+        assert_eq!(step(0, VisualCaretDirection::Left, 1), None);
+        assert_eq!(step(0, VisualCaretDirection::Right, 2), None);
+        assert_eq!(step(len + 1, VisualCaretDirection::Left, 0), None);
     }
 
     #[test]
