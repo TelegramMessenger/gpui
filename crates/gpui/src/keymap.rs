@@ -191,6 +191,7 @@ impl Keymap {
         // Соседние привязки одного сочетания в разных контекстах имеют одного победителя.
         let mut previous = None;
         self.action_candidates(action)
+            .filter(move |(_, binding)| self.binding_enabled(binding, context).is_some())
             .filter_map(move |(ix, binding)| {
                 let keystrokes = binding.keystrokes();
                 let winner = match previous {
@@ -1863,6 +1864,51 @@ mod tests {
             (describe_bindings(&expected), expected_pending),
             "input: {input:?}, context: {context:?}"
         );
+    }
+
+    #[test]
+    fn contextual_shortcuts_come_only_from_bindings_enabled_in_the_stack() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-a", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-b", ActionAlpha, Some("Terminal")),
+            KeyBinding::new("ctrl-b", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-c", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-c", ActionAlpha, Some("Terminal")),
+            KeyBinding::new("ctrl-d", ActionAlpha, Some("!Editor")),
+            KeyBinding::new("ctrl-k x", ActionAlpha, Some("Terminal")),
+        ]);
+        for (contexts, expected) in [
+            (
+                &["Workspace", "Editor"][..],
+                &["ctrl-a", "ctrl-b", "ctrl-c"][..],
+            ),
+            (&["Terminal"], &["ctrl-b", "ctrl-c", "ctrl-d", "ctrl-k x"]),
+            (&[], &["ctrl-d"]),
+        ] {
+            let stack = contexts
+                .iter()
+                .map(|name| KeyContext::parse(name).unwrap())
+                .collect::<Vec<_>>();
+            let found = keymap
+                .bindings_for_action_in_context(&ActionAlpha, &stack)
+                .cloned()
+                .collect::<Vec<_>>();
+            let found = describe_bindings(&found)
+                .into_iter()
+                .map(|(keystrokes, _)| keystrokes)
+                .collect::<Vec<_>>();
+            assert_eq!(found, expected, "{contexts:?}");
+
+            let last = keymap
+                .bindings_for_action_in_context(&ActionAlpha, &stack)
+                .next_back()
+                .cloned();
+            assert_eq!(
+                describe_bindings(last.as_slice())[0].0,
+                expected[expected.len() - 1],
+                "{contexts:?}"
+            );
+        }
     }
 
     fn describe_bindings(bindings: &[KeyBinding]) -> Vec<(String, &'static str)> {
