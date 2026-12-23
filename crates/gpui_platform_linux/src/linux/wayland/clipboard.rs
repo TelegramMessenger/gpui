@@ -23,6 +23,7 @@ pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 const PREFERRED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
+const MAX_TEXT_READ_ATTEMPTS: usize = 8;
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
 
 pub(crate) struct Clipboard {
@@ -105,35 +106,32 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        // Сохраняем прежний выбор, если источник предлагает несколько форматов.
-        let mime_type = self
-            .mime_types
-            .iter()
-            .find(|mime_type| PREFERRED_TEXT_MIME_TYPES.contains(&mime_type.as_str()))
-            .or_else(|| {
-                self.mime_types
-                    .iter()
-                    .find(|mime_type| is_utf8_plain_text(mime_type))
-            })
-            .or_else(|| {
-                self.mime_types
-                    .iter()
-                    .find(|mime_type| mime_type.trim().eq_ignore_ascii_case("text/plain"))
-            })?;
-        let bytes = self.read_bytes(connection, mime_type)?;
-        let text_content = match String::from_utf8(bytes) {
-            Ok(content) => content,
-            Err(e) => {
-                log::error!("Failed to convert clipboard content to UTF-8: {}", e);
-                return None;
-            }
-        };
+        // Keep the source's order within each preference group.
+        let offered = self.mime_types.iter().map(String::as_str);
+        let preferred = offered
+            .clone()
+            .filter(|mime| PREFERRED_TEXT_MIME_TYPES.contains(mime));
+        let utf8 = offered.clone().filter(|mime| is_utf8_plain_text(mime));
+        let plain = offered.filter(|mime| mime.trim().eq_ignore_ascii_case("text/plain"));
 
-        // Normalize the text to unix line endings, otherwise
-        // copying from eg: firefox inserts a lot of blank
-        // lines, and that is super annoying.
-        let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+        let mut invalid = Vec::new();
+        for mime in preferred.chain(utf8).chain(plain) {
+            // The preferred MIME type also matches the UTF-8 parser.
+            if invalid.contains(&mime) {
+                continue;
+            }
+
+            // Retry only decoding failures. Don't wait out another pipe timeout.
+            let bytes = self.read_bytes(connection, mime)?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                return Some(ClipboardItem::new_string(text.replace("\r\n", "\n")));
+            }
+            invalid.push(mime);
+            if invalid.len() == MAX_TEXT_READ_ATTEMPTS {
+                break;
+            }
+        }
+        None
     }
 
     fn read_image(
@@ -556,6 +554,48 @@ mod tests {
         let mut invalid = DataOffer::new(Source(bare, b"\xff"));
         invalid.add_mime_type(bare.into());
         assert_eq!(invalid.read_text(&connection), None);
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back_to_the_next_offered_text_format() {
+        #[derive(Default)]
+        struct Source(std::cell::RefCell<Vec<String>>);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                let bytes = match mime_type.as_str() {
+                    "text/plain" => "Привет\r\nмир".as_bytes(),
+                    "UTF8_STRING" => b"",
+                    _ => b"\xff",
+                };
+                self.0.borrow_mut().push(mime_type);
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(bytes)
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source::default());
+        let preferred = "text/plain;charset=utf-8";
+        let alias = "Text/Plain; Charset=\"utf-8\"";
+        for mime in ["text/plain", alias, preferred, preferred] {
+            offer.add_mime_type(mime.into());
+        }
+        assert_eq!(
+            offer.read_text(&connection),
+            Some(ClipboardItem::new_string("Привет\nмир".into()))
+        );
+        assert_eq!(offer.inner.0.take(), [preferred, alias, "text/plain"]);
+
+        // An empty string is valid and takes precedence over the other formats.
+        offer.add_mime_type("UTF8_STRING".into());
+        assert_eq!(
+            offer.read_text(&connection),
+            Some(ClipboardItem::new_string(String::new()))
+        );
+        assert_eq!(offer.inner.0.take(), [preferred, "UTF8_STRING"]);
     }
 
     #[test]
