@@ -12,6 +12,7 @@ use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
+    panic::AssertUnwindSafe,
     path::Path,
     sync::{
         Arc, LazyLock,
@@ -161,7 +162,10 @@ impl SvgRenderer {
             },
         };
         static OPTIONS: LazyLock<usvg::Options> = LazyLock::new(usvg::Options::default);
-        let tree = usvg::Tree::from_data(bytes, &OPTIONS, &resolvers)?;
+        let tree = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            usvg::Tree::from_data(bytes, &OPTIONS, &resolvers)
+        }))
+        .unwrap_or(Err(usvg::Error::InvalidSize))?;
         Ok(ParsedSvg {
             tree,
             contains_raster_image: contains_raster_image.load(Ordering::Relaxed),
@@ -1549,5 +1553,26 @@ mod tests {
             (Some(first), Some(last)) => (last - first + 1) as f32,
             _ => 0.,
         })
+    }
+
+    #[test]
+    fn svg_that_panics_the_parser_is_refused() {
+        let renderer = test_renderer();
+        for content in [
+            r#"<mask id="m" width="1e30"><rect width="1" height="1"/></mask><rect width="1e10" height="10" mask="url(#m)"/>"#,
+            r#"<filter id="f" width="1e30"><feFlood/></filter><rect width="1e10" height="10" filter="url(#f)"/>"#,
+            r#"<pattern id="p" width="1e30" height="1"><rect width="1" height="1"/></pattern><rect width="1e10" height="10" fill="url(#p)"/>"#,
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{content}</svg>"#
+            );
+            assert!(
+                matches!(
+                    renderer.render_single_frame(svg.as_bytes(), 1.0),
+                    Err(usvg::Error::InvalidSize)
+                ),
+                "{svg}"
+            );
+        }
     }
 }
