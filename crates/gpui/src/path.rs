@@ -680,9 +680,7 @@ impl PathCurve {
             ctrl: lyon_path::math::point(ctrl.x, ctrl.y),
             to: lyon_path::math::point(p1.x, p1.y),
         };
-        // Unlike `split_range`, this also clamps each piece's control point
-        // back into its endpoint box when rounding pushes it out.
-        curve.for_each_monotonic(&mut |monotone| {
+        let mut push = |monotone: &QuadraticBezierSegment<f32>| {
             let from = point(monotone.from.x, monotone.from.y);
             let to = point(monotone.to.x, monotone.to.y);
             if from == to {
@@ -692,7 +690,19 @@ impl PathCurve {
             let (p0, p1, sign) = downward(from, to);
             let ctrl = point(monotone.ctrl.x, monotone.ctrl.y);
             curves.push(Self::new(p0, ctrl, p1, sign));
-        });
+        };
+        if curve.is_monotonic() {
+            // Постоянный диапазон упрощает расчёт. Даже на всём отрезке
+            // split_range округляет контрольную точку, и Lyon затем ограничивает
+            // её прямоугольником концов кривой.
+            let mut part = curve.split_range(0.0..1.0);
+            let clamp = |a: f32, c: f32, b: f32| c.max(a.min(b)).min(a.max(b));
+            part.ctrl.x = clamp(part.from.x, part.ctrl.x, part.to.x);
+            part.ctrl.y = clamp(part.from.y, part.ctrl.y, part.to.y);
+            push(&part);
+        } else {
+            curve.for_each_monotonic(&mut push);
+        }
     }
 }
 
@@ -856,6 +866,23 @@ mod tests {
 
     /// An arc that stops just short of the requested point leaves a tiny
     /// closing edge, whose joins stick out of the stroke.
+    #[test]
+    fn monotone_quadratics_keep_lyon_rounding() {
+        // При таком разбросе координат контрольная точка после split_range
+        // смещается с 0.25 до 0. Второй случай требует ограничить её снизу.
+        for (end, expected) in [(-4.0, 8.0), (0.125, 0.0)] {
+            let mut curves = Vec::new();
+            PathCurve::push_monotone(
+                &mut curves,
+                point(16_777_216.0, 2.0),
+                point(0.25, 1.0),
+                point(end, 0.0),
+            );
+            assert_eq!(curves.len(), 1);
+            assert_eq!(curves[0].b.x, expected);
+        }
+    }
+
     #[test]
     fn stroked_circle_closes_without_a_spike() {
         let (center_x, center_y, radius, width) = (640.0, 480.0, 24.0, 8.0);
