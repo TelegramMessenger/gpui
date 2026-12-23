@@ -196,6 +196,7 @@ pub struct MetalRenderer {
     offscreen_instance_pool: Option<Context>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    has_cached_surfaces: bool,
     drawable_damage: Vec<(usize, Option<Bounds<DevicePixels>>)>,
     last_drawable_size: Option<Size<DevicePixels>>,
     /// Offscreen render target reused across `render_scene` calls when
@@ -429,18 +430,7 @@ impl MetalRenderer {
         let command_queue = device.newCommandQueue().context("creating command queue")?;
         let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
         let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        let mut cache = ptr::null_mut();
-        // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
-        let status = unsafe {
-            CVMetalTextureCache::create(None, None, &device, None, ptr::NonNull::from(&mut cache))
-        };
-        anyhow::ensure!(
-            status == kCVReturnSuccess,
-            "creating CoreVideo Metal texture cache: status {status}"
-        );
-        let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
-        // SAFETY: The successful create call transfers ownership of this non-null cache.
-        let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
+        let core_video_texture_cache = new_core_video_texture_cache(&device)?;
 
         Ok(Self {
             observer: None,
@@ -473,6 +463,7 @@ impl MetalRenderer {
             offscreen_instance_pool: None,
             sprite_atlas,
             core_video_texture_cache,
+            has_cached_surfaces: false,
             drawable_damage: Vec::new(),
             last_drawable_size: None,
             #[cfg(any(test, feature = "headless-renderer"))]
@@ -749,6 +740,12 @@ impl MetalRenderer {
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.begin_blur_frame();
         self.effects.begin_frame();
+        if self.has_cached_surfaces && scene.surfaces.is_empty() {
+            // Core Video ages out textures only while new ones are created, and a flush skips
+            // recent ones, so the old cache would keep the last frames of a finished video.
+            self.core_video_texture_cache = new_core_video_texture_cache(&self.device)?;
+            self.has_cached_surfaces = false;
+        }
         let offscreen = self.offscreen.take();
         let has_offscreen = offscreen.is_some();
         if !has_offscreen {
@@ -1783,6 +1780,7 @@ impl MetalRenderer {
         if surfaces.is_empty() {
             return Ok(());
         }
+        self.has_cached_surfaces = true;
 
         let mut bound = false;
         for (index, surface) in surfaces.iter().enumerate() {
@@ -2245,6 +2243,23 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
+fn new_core_video_texture_cache(
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<CFRetained<CVMetalTextureCache>> {
+    let mut cache = ptr::null_mut();
+    // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
+    let status = unsafe {
+        CVMetalTextureCache::create(None, None, device, None, ptr::NonNull::from(&mut cache))
+    };
+    anyhow::ensure!(
+        status == kCVReturnSuccess,
+        "creating CoreVideo Metal texture cache: status {status}"
+    );
+    let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
+    // SAFETY: The successful create call transfers ownership of this non-null cache.
+    Ok(unsafe { CFRetained::from_raw(cache) })
+}
+
 fn write_instances(
     scene: &Scene,
     writer: &mut InstanceBufferWriter,
@@ -2616,7 +2631,7 @@ mod tests {
     use gpui::Point;
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFType};
     use objc2_core_video::{
-        CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
         CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
@@ -2729,8 +2744,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn render_core_video_surface() {
+    fn surface_pixel_buffer() -> CFRetained<CVPixelBuffer> {
         // SAFETY: Both keys are immutable CoreVideo constants available on our deployment targets.
         let keys = unsafe {
             [
@@ -2777,6 +2791,12 @@ mod tests {
                 kCVReturnSuccess
             );
         }
+        image_buffer
+    }
+
+    #[test]
+    fn render_core_video_surface() {
+        let image_buffer = surface_pixel_buffer();
 
         let bounds = Bounds {
             origin: Point::default(),
@@ -2849,6 +2869,51 @@ mod tests {
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image
         );
+    }
+
+    #[test]
+    fn surface_textures_are_released_once_no_frame_shows_them() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        let bounds = Bounds::new(Point::default(), viewport.map(|v| ScaledPixels(v.0 as f32)));
+        let cached = objc2::rc::autoreleasepool(|_| {
+            let image_buffer = surface_pixel_buffer();
+            let mut texture = ptr::null_mut();
+            // SAFETY: The buffer's first plane has this format and size, and the output pointer is writable.
+            let status = unsafe {
+                CVMetalTextureCache::create_texture_from_image(
+                    None,
+                    &renderer.core_video_texture_cache,
+                    &image_buffer,
+                    None,
+                    MTLPixelFormat::R8Unorm,
+                    16,
+                    16,
+                    0,
+                    ptr::NonNull::from(&mut texture),
+                )
+            };
+            assert_eq!(status, kCVReturnSuccess);
+            let texture = ptr::NonNull::new(texture).context("creating surface texture")?;
+            // SAFETY: The successful create call transfers ownership of this texture.
+            let texture = unsafe { CFRetained::from_raw(texture) };
+            let texture = CVMetalTextureGetTexture(&texture).context("no Metal texture")?;
+
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                image_buffer,
+            });
+            scene.finish();
+            renderer.render_scene_to_image(&scene, viewport)?;
+            anyhow::Ok(objc2::rc::Weak::from_retained(&texture))
+        })?;
+
+        renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        assert!(cached.load().is_none());
+        Ok(())
     }
 
     #[test]
