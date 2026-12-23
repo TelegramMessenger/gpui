@@ -5289,6 +5289,8 @@ impl Window {
                 x1: (self.viewport_size.width.0 * scale) as f64,
                 y1: (self.viewport_size.height.0 * scale) as f64,
             });
+        } else {
+            self.a11y.clear_frame();
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -9825,7 +9827,7 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        // Only an active frame clears the listeners.
+        // Nothing can call the listeners of an inactive frame.
         if self.a11y.is_active() {
             self.a11y
                 .add_action_listener(node_id, action, Box::new(listener));
@@ -13795,6 +13797,47 @@ mod tests {
 
         // Only this test and the view hold the value.
         assert_eq!(Rc::strong_count(&captured), 2);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_listeners_are_released_when_accessibility_is_deactivated(cx: &mut TestAppContext) {
+        struct SliderView {
+            captured: Rc<()>,
+        }
+
+        impl Render for SliderView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let captured = self.captured.clone();
+                div()
+                    .id("slider")
+                    .track_focus(&cx.focus_handle())
+                    .role(accesskit::Role::Slider)
+                    .on_a11y_action(accesskit::Action::Increment, move |_, _, _| {
+                        drop(captured.clone())
+                    })
+                    .size_full()
+            }
+        }
+
+        let captured = Rc::new(());
+        let (_, cx) = cx.add_window_view({
+            let captured = captured.clone();
+            move |_, _| SliderView { captured }
+        });
+        cx.simulate_accessibility_activation();
+        // The window keeps the listener for the next request.
+        assert_eq!(Rc::strong_count(&captured), 3);
+
+        cx.platform_window().simulate_accessibility_deactivation();
+        cx.run_until_parked();
+        assert_eq!(Rc::strong_count(&captured), 2);
+        cx.update(|window, _| {
+            assert!(window.a11y.focus_ids.is_empty());
+            assert!(window.a11y.node_bounds.is_empty());
+            assert!(window.a11y.node_content_masks.is_empty());
+            assert!(window.a11y.node_hitboxes.is_empty());
+        });
     }
 
     #[cfg(not(target_family = "wasm"))]
