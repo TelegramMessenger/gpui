@@ -20,7 +20,7 @@ use crate::{
     Window, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
+    scene::{GlyphRunBounds, GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation},
     text_system::LineLayoutIndex,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1471,18 +1471,22 @@ impl FrameRecords {
         true
     }
 
-    /// Records sprites into the current record and layer, which stay the same until it is dropped.
+    /// The glyphs of the current record. Whoever adds to them calls [`Self::end_glyph_run`].
     #[inline]
-    pub(crate) fn record_sprites<S: GlyphSprite>(
-        &mut self,
-    ) -> SpriteRecorder<'_, S, FrameRecordId> {
+    pub(crate) fn glyphs<S: GlyphSprite>(&mut self) -> &mut Vec<S> {
+        S::storage(&mut self.records[self.current].paint_operations)
+    }
+
+    /// Joins the last `count` glyphs to the paint order and the open layer of the current record.
+    #[inline]
+    pub(crate) fn end_glyph_run<S: GlyphSprite>(&mut self, count: usize, bounds: GlyphRunBounds) {
         let current = self.current;
-        let layer = self
-            .open_layers
-            .last_mut()
-            .filter(|(record_id, _)| *record_id == current)
-            .map(|(_, layer)| layer);
-        SpriteRecorder::new(&mut self.records[current].paint_operations, layer)
+        S::end_run(&mut self.records[current].paint_operations, count);
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.record_glyph_run::<S>(bounds);
+        }
     }
 
     pub(crate) fn insert_animated_sprite(

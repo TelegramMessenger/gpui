@@ -33,7 +33,6 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     hash::{Hash, Hasher},
-    marker::PhantomData,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -873,6 +872,26 @@ impl Scene {
     #[inline]
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         self.try_insert_primitive_owned(primitive.into(), None);
+    }
+
+    /// Whether primitives go straight to their lanes, to be ordered when the open layer ends.
+    #[inline]
+    pub(crate) fn is_in_direct_layer(&self) -> bool {
+        self.direct_layer.is_some()
+    }
+
+    /// Joins glyphs that were added to their lane to the open [`DirectLayer`].
+    #[inline]
+    pub(crate) fn end_glyph_run<S: GlyphSprite>(&mut self, bounds: GlyphRunBounds) {
+        let GlyphRunBounds {
+            left,
+            top,
+            right,
+            bottom,
+        } = bounds;
+        if let Some(layer) = &mut self.direct_layer {
+            layer.record_edges(S::KIND, left, top, right, bottom);
+        }
     }
 
     pub(crate) fn record_culled_primitive(&mut self) {
@@ -2047,7 +2066,7 @@ impl SpriteRun {
 pub(crate) trait GlyphSprite: Into<Primitive> {
     const KIND: PrimitiveKind;
 
-    fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
+    fn lane(scene: &mut Scene) -> &mut Vec<Self>;
 
     fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self>;
 
@@ -2061,9 +2080,8 @@ macro_rules! impl_glyph_sprite {
             const KIND: PrimitiveKind = PrimitiveKind::$sprite;
 
             #[inline(always)]
-            fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
-                debug_assert!(self.transformation.is_unit());
-                clip_bounds(&self.bounds, &self.content_mask.bounds)
+            fn lane(scene: &mut Scene) -> &mut Vec<Self> {
+                &mut scene.$sprites
             }
 
             #[inline(always)]
@@ -2090,52 +2108,51 @@ macro_rules! impl_glyph_sprite {
 impl_glyph_sprite!(MonochromeSprite, monochrome_sprites, MonochromeSprites);
 impl_glyph_sprite!(SubpixelSprite, subpixel_sprites, SubpixelSprites);
 
-/// Appends sprites to a record, and joins them to its paint order and open layer when dropped.
-pub(crate) struct SpriteRecorder<'a, S: GlyphSprite, C> {
-    operations: &'a mut PaintOperations<C>,
-    layer: Option<&'a mut OpenLayer>,
-    bounds: Bounds<ScaledPixels>,
-    count: usize,
-    sprite: PhantomData<S>,
+/// The edges around the visible glyphs of a run.
+#[derive(Clone, Copy)]
+pub(crate) struct GlyphRunBounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
 }
 
-impl<'a, S: GlyphSprite, C> SpriteRecorder<'a, S, C> {
-    pub(crate) fn new(
-        operations: &'a mut PaintOperations<C>,
-        layer: Option<&'a mut OpenLayer>,
-    ) -> Self {
-        Self {
-            operations,
-            layer,
-            bounds: Bounds::default(),
-            count: 0,
-            sprite: PhantomData,
-        }
-    }
+impl GlyphRunBounds {
+    pub(crate) const EMPTY: Self = Self {
+        left: f32::INFINITY,
+        top: f32::INFINITY,
+        right: f32::NEG_INFINITY,
+        bottom: f32::NEG_INFINITY,
+    };
 
+    // Compares without the care for NaN of `f32::min`, since this runs for each glyph and a
+    // visible one has a finite position.
     #[inline(always)]
-    pub(crate) fn push(&mut self, sprite: S) {
-        let clipped_bounds = sprite.clipped_bounds();
-        if clipped_bounds.size.width.0 <= 0. || clipped_bounds.size.height.0 <= 0. {
-            return;
-        }
-        self.bounds = if self.count == 0 {
-            clipped_bounds
+    pub(crate) fn include(&mut self, glyph: &Bounds<ScaledPixels>) {
+        let (left, top) = (glyph.left().0, glyph.top().0);
+        let (right, bottom) = (glyph.right().0, glyph.bottom().0);
+        self.left = if left < self.left { left } else { self.left };
+        self.top = if top < self.top { top } else { self.top };
+        self.right = if right > self.right {
+            right
         } else {
-            union_bounds(&self.bounds, &clipped_bounds)
+            self.right
         };
-        S::storage(self.operations).push(sprite);
-        self.count += 1;
+        self.bottom = if bottom > self.bottom {
+            bottom
+        } else {
+            self.bottom
+        };
     }
-}
 
-impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
-    fn drop(&mut self) {
-        if self.count > 0 {
-            S::end_run(self.operations, self.count);
-            if let Some(layer) = &mut self.layer {
-                layer.record_bounds(S::KIND, self.bounds);
-            }
+    /// The glyphs of a run share a content mask, so clipping all of them at once gives the
+    /// same edges as clipping each one.
+    pub(crate) fn clip(self, mask: &Bounds<ScaledPixels>) -> Self {
+        Self {
+            left: self.left.max(mask.left().0),
+            top: self.top.max(mask.top().0),
+            right: self.right.min(mask.right().0),
+            bottom: self.bottom.min(mask.bottom().0),
         }
     }
 }
@@ -2160,13 +2177,6 @@ fn clip_edges(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> (f3
     let right = bounds.right().0.min(clip.right().0);
     let bottom = bounds.bottom().0.min(clip.bottom().0);
     (left, top, right, bottom)
-}
-
-/// [`Bounds::intersect`] without its branches, which add up over every glyph.
-#[inline(always)]
-fn clip_bounds(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-    let (left, top, right, bottom) = clip_edges(bounds, clip);
-    bounds_from_edges(left, top, right.max(left), bottom.max(top))
 }
 
 /// [`Bounds::union`] without its branches.
@@ -2233,6 +2243,17 @@ impl OpenLayer {
             return;
         }
         self.record_bounds(primitive.kind(), clipped_bounds);
+    }
+
+    #[inline]
+    pub(crate) fn record_glyph_run<S: GlyphSprite>(&mut self, bounds: GlyphRunBounds) {
+        let GlyphRunBounds {
+            left,
+            top,
+            right,
+            bottom,
+        } = bounds;
+        self.record_bounds(S::KIND, bounds_from_edges(left, top, right, bottom));
     }
 
     /// Records primitives of one kind, none of which is a barrier.

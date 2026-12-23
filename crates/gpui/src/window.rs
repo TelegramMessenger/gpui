@@ -34,7 +34,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::{BufferRetention, GlyphSprite, SpriteAnimation, shrink_vec},
+    scene::{BufferRetention, GlyphRunBounds, GlyphSprite, SpriteAnimation, shrink_vec},
     size,
     svg_renderer::SvgContent,
     text_system::{GlyphKey, LineLayoutIndex},
@@ -1918,7 +1918,9 @@ impl WindowGlyphCache {
                     raster_origin,
                     tile: Some((tile_size, tile)),
                 };
-                paint(bounds, tile);
+                if is_visible(&bounds, &mask) {
+                    paint(bounds, tile);
+                }
             }
         }
         Ok(())
@@ -7061,8 +7063,9 @@ impl Window {
         glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
         sprite: impl Fn(Bounds<ScaledPixels>, AtlasTile) -> S,
     ) -> Result<()> {
-        if self.rendered_frame.records.is_at_root() {
-            let scene = &mut self.rendered_frame.scene;
+        let Frame { records, scene, .. } = &mut self.rendered_frame;
+        let at_root = records.is_at_root();
+        if at_root && !scene.is_in_direct_layer() {
             return self.glyph_cache.resolve_run(
                 run,
                 glyphs,
@@ -7071,14 +7074,34 @@ impl Window {
                 |bounds, tile| scene.insert_primitive(sprite(bounds, tile)),
             );
         }
-        let mut recorder = self.rendered_frame.records.record_sprites();
-        self.glyph_cache.resolve_run(
+
+        let sprites = if at_root {
+            S::lane(scene)
+        } else {
+            records.glyphs()
+        };
+        let start = sprites.len();
+        let mut bounds = GlyphRunBounds::EMPTY;
+        let result = self.glyph_cache.resolve_run(
             run,
             glyphs,
             &self.text_system,
             self.sprite_atlas.as_ref(),
-            |bounds, tile| recorder.push(sprite(bounds, tile)),
-        )
+            |glyph_bounds, tile| {
+                bounds.include(&glyph_bounds);
+                sprites.push(sprite(glyph_bounds, tile));
+            },
+        );
+        let count = sprites.len() - start;
+        if count > 0 {
+            let bounds = bounds.clip(&run.content_mask.bounds);
+            if at_root {
+                scene.end_glyph_run::<S>(bounds);
+            } else {
+                records.end_glyph_run::<S>(count, bounds);
+            }
+        }
+        result
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -12213,6 +12236,181 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    #[gpui::test]
+    fn glyph_runs_match_sprites_inserted_one_by_one(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, MonochromeSprite, Primitive, SubpixelSprite, fill};
+        use std::sync::Arc;
+
+        struct CachedChild(Entity<PaintTestView>);
+
+        impl Render for CachedChild {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size_full())
+            }
+        }
+
+        /// Paints glyphs at the given distances from the left, and with the given clip.
+        fn paint_glyphs<const N: usize>(
+            window: &mut Window,
+            glyphs: [(f32, u32); N],
+            y: f32,
+            clip: Bounds<Pixels>,
+            subpixel_rendering: bool,
+            as_run: bool,
+        ) {
+            let glyphs = glyphs.map(|(x, id)| (point(px(x), px(y)), GlyphId(id)));
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let mut state = window.glyph_paint_state();
+                state.resolved_font = Some((FontId(1), px(12.)));
+                state.subpixel_rendering = subpixel_rendering;
+                let run = window.prepare_glyph_run(&mut state, FontId(1), px(12.), crate::black());
+                if as_run {
+                    window.paint_glyph_run(&run, glyphs).unwrap();
+                    return;
+                }
+                let mut sprites = Vec::<Primitive>::new();
+                window
+                    .glyph_cache
+                    .resolve_run(
+                        &run,
+                        glyphs,
+                        &window.text_system,
+                        window.sprite_atlas.as_ref(),
+                        |bounds, tile| {
+                            let (content_mask, color) = (run.content_mask, run.color);
+                            let transformation = crate::TransformationMatrix::unit();
+                            sprites.push(if subpixel_rendering {
+                                SubpixelSprite {
+                                    order: 0,
+                                    pad: 0,
+                                    bounds,
+                                    content_mask,
+                                    color,
+                                    tile,
+                                    transformation,
+                                }
+                                .into()
+                            } else {
+                                MonochromeSprite {
+                                    order: 0,
+                                    animation: crate::SpriteAnimationId::NONE,
+                                    bounds,
+                                    content_mask,
+                                    color,
+                                    tile,
+                                    transformation,
+                                }
+                                .into()
+                            });
+                        },
+                    )
+                    .unwrap();
+                for sprite in sprites {
+                    window.rendered_frame.insert_primitive(sprite);
+                }
+            });
+        }
+
+        let as_runs = Rc::new(Cell::new(true));
+        let paint: Rc<dyn Fn(&mut Window)> = Rc::new({
+            let as_runs = as_runs.clone();
+            move |window| {
+                let as_run = as_runs.get();
+                let rect = |x: f32, y: f32, width: f32, height: f32| {
+                    Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+                };
+                // At two device pixels per pixel, a glyph at (x, y) covers 4 x 5 pixels
+                // from (x + 0.5, y + 1).
+                let some_hidden = |window: &mut Window, y: f32, subpixel_rendering| {
+                    let clip = rect(0., 0., 100., 1000.);
+                    let glyphs = [(20., 1), (28., 0), (36., 1), (200., 1)];
+                    paint_glyphs(window, glyphs, y, clip, subpixel_rendering, as_run);
+                };
+                let through_a_hole = |window: &mut Window, y: f32, subpixel_rendering| {
+                    let clip = rect(52., y + 3., 1., 1.);
+                    paint_glyphs(window, [(50., 1)], y, clip, subpixel_rendering, as_run);
+                };
+                // Before its tile exists, a glyph between two pixels counts as wider. Without a
+                // visible glyph, only the quad decides what may share a draw order.
+                let new_and_hidden = |window: &mut Window, y: f32, subpixel_rendering| {
+                    window.paint_quad(fill(rect(60., y + 2., 1., 1.), crate::black()));
+                    let clip = rect(8.5, y, 10., 10.);
+                    let glyphs = [(4.125, 10 + y as u32)];
+                    paint_glyphs(window, glyphs, y, clip, subpixel_rendering, as_run);
+                };
+                let runs: [&dyn Fn(&mut Window, f32, bool); 3] =
+                    [&some_hidden, &through_a_hole, &new_and_hidden];
+                // The draw order of these quads tells what the glyphs before them cover.
+                let cover = |window: &mut Window, y: f32| {
+                    for bounds in [
+                        rect(21., y + 2., 1., 1.),
+                        rect(37., y + 2., 1., 1.),
+                        rect(52., y + 3., 1., 1.),
+                        rect(50.5, y + 3., 1., 1.),
+                        rect(53.5, y + 3., 1., 1.),
+                        rect(52., y + 1., 1., 1.5),
+                        rect(52., y + 4.5, 1., 1.5),
+                        rect(4.5, y + 2., 1., 1.),
+                        rect(60., y + 2., 1., 1.),
+                    ] {
+                        window.paint_quad(fill(bounds, crate::red()));
+                    }
+                };
+                let mut y = 0.;
+                for subpixel_rendering in [false, true] {
+                    for run in runs {
+                        let run = |window: &mut Window, y| run(window, y, subpixel_rendering);
+                        run(window, y);
+                        cover(window, y);
+                        window.paint_layer(|window| run(window, y + 20.));
+                        cover(window, y + 20.);
+                        window.paint_layer(|window| {
+                            run(window, y + 40.);
+                            window.paint_layer(|window| run(window, y + 40.));
+                            run(window, y + 40.);
+                        });
+                        cover(window, y + 40.);
+                        y += 60.;
+                    }
+                }
+            }
+        });
+
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let root = cx.add_window(|_, _| PaintTestView(paint.clone())).into();
+        let cached = cx
+            .add_window(|_, cx| CachedChild(cx.new(|_| PaintTestView(paint.clone()))))
+            .into();
+        for window in [root, cached] {
+            let mut draw = |runs| {
+                as_runs.set(runs);
+                cx.update_window(window, |_, window, cx| {
+                    window.glyph_cache.clear();
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let scene = &window.rendered_frame.scene;
+                    (
+                        scene.monochrome_sprites.clone(),
+                        scene.subpixel_sprites.clone(),
+                        scene.quads.clone(),
+                    )
+                })
+                .unwrap()
+            };
+            let runs = draw(true);
+            assert_eq!((runs.0.len(), runs.1.len()), (15, 15));
+            assert!(runs == draw(false));
+        }
+        cx.quit();
     }
 
     #[test]
