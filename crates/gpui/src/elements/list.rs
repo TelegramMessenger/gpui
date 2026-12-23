@@ -1438,17 +1438,22 @@ impl StateInner {
         };
 
         // If none of the visible items are focused, check if an off-screen item is focused
-        // and include it to be rendered after the visible items so keyboard interaction continues
-        // to work for it.
+        // and include it so keyboard interaction continues to work for it. It takes its place
+        // in list order, which the accessibility tree and the tab order follow.
         if !rendered_focused_item && let Some(index) = self.focused_item_index(window, cx) {
             let mut element = render_item(index, window, cx);
             let size = element.layout_as_root(available_item_space, window, cx);
-            item_layouts.push_back(ItemLayout {
+            let item = ItemLayout {
                 index,
                 element,
                 size,
                 offscreen_focused: true,
-            });
+            };
+            if index < scroll_top.item_ix {
+                item_layouts.push_front(item);
+            } else {
+                item_layouts.push_back(item);
+            }
         }
 
         LayoutItemsResponse {
@@ -1503,15 +1508,24 @@ impl StateInner {
 
             // Only paint the visible items, if there is actually any space for them (taking padding into account)
             if bounds.size.height > padding.top + padding.bottom {
-                let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
+                let mut row_origin = bounds.origin + Point::new(padding.left, padding.top);
                 // Rows are whole device pixels tall, so snapping the scroll position
                 // rather than each row's keeps them from rounding apart.
-                item_origin.y -= window.pixel_snap(layout.scroll_top.offset_in_item);
+                row_origin.y -= window.pixel_snap(layout.scroll_top.offset_in_item);
+                let rows_bottom = layout
+                    .item_layouts
+                    .iter()
+                    .filter(|item| !item.offscreen_focused)
+                    .fold(row_origin.y, |bottom, item| bottom + item.size.height);
                 for item in &mut layout.item_layouts {
-                    if item.offscreen_focused {
+                    let item_origin = if item.offscreen_focused {
                         // The last visible row can end above the bottom padding.
-                        item_origin.y = item_origin.y.max(bounds.bottom());
-                    }
+                        point(row_origin.x, rows_bottom.max(bounds.bottom()))
+                    } else {
+                        let origin = row_origin;
+                        row_origin.y += item.size.height;
+                        origin
+                    };
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
@@ -1583,8 +1597,6 @@ impl StateInner {
                             });
                         }
                     }
-
-                    item_origin.y += item.size.height;
                 }
             } else {
                 layout.item_layouts.clear();
@@ -4741,6 +4753,92 @@ mod test {
 
         state.reset(12);
         assert!(draw_offscreen_rows(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn test_offscreen_focused_item_above_the_viewport_keeps_list_order(cx: &mut TestAppContext) {
+        struct Rows {
+            state: ListState,
+            rows: Vec<FocusHandle>,
+            before: FocusHandle,
+            after: FocusHandle,
+        }
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                div()
+                    .child(div().track_focus(&self.before).h(px(10.)))
+                    .child(
+                        div().id("list").role(Role::List).child(
+                            list(self.state.clone(), move |index, _, _| {
+                                div()
+                                    .id(index)
+                                    .role(Role::ListItem)
+                                    .aria_label(format!("row {index}"))
+                                    .track_focus(&rows[index])
+                                    .h(px(20.))
+                                    .into_any()
+                            })
+                            .w(px(100.))
+                            .h(px(60.)),
+                        ),
+                    )
+                    .child(div().track_focus(&self.after).h(px(10.)))
+            }
+        }
+
+        let (rows, before, after) = cx.update(|cx| {
+            let tab_stop = |cx: &mut crate::App| cx.focus_handle().tab_stop(true);
+            let rows = (0..10).map(|_| tab_stop(cx)).collect::<Vec<_>>();
+            (rows, tab_stop(cx), tab_stop(cx))
+        });
+        let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+        state.splice_focusable(0..0, rows.iter().cloned().map(Some));
+        let (_, cx) = cx.add_window_view(|_, _| Rows {
+            state: state.clone(),
+            rows: rows.clone(),
+            before: before.clone(),
+            after,
+        });
+        cx.simulate_accessibility_activation();
+        let focus_first_row = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus(&rows[0], cx);
+                window.draw(cx).clear(cx);
+            });
+        };
+
+        focus_first_row(cx);
+        state.scroll_to(ListOffset {
+            item_ix: 5,
+            offset_in_item: px(0.),
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = |id| &update.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+            let (_, list) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::List)
+                .unwrap();
+            let labels = list
+                .children()
+                .iter()
+                .map(|id| node(*id).label().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, ["row 0", "row 5", "row 6", "row 7"]);
+
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx), Some(rows[5].clone()), "Tab");
+        });
+
+        focus_first_row(cx);
+        cx.update(|window, cx| {
+            window.focus_prev(cx);
+            assert_eq!(window.focused(cx), Some(before), "Shift-Tab");
+        });
     }
 
     #[gpui::test]
