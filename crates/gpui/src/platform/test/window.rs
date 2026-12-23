@@ -322,7 +322,11 @@ impl TestWindow {
     pub fn simulate_move_to_display(&self, display_id: DisplayId) {
         let callback = {
             let mut state = self.0.lock();
-            state.display = Rc::new(TestDisplay::with_id(display_id));
+            state.display = state
+                .platform
+                .upgrade()
+                .and_then(|platform| platform.display_by_id(display_id))
+                .unwrap_or_else(|| Rc::new(TestDisplay::with_id(display_id)));
             state.display_changed_callback.take()
         };
         if let Some(mut callback) = callback {
@@ -673,9 +677,7 @@ impl PlatformWindow for TestWindow {
             }
             let platform = lock.platform.upgrade();
             let display_changed = if let Some(display_id) = display_id {
-                let Some(display) = platform
-                    .as_ref()
-                    .and_then(|p| p.displays().into_iter().find(|d| d.id() == display_id))
+                let Some(display) = platform.as_ref().and_then(|p| p.display_by_id(display_id))
                 else {
                     return;
                 };

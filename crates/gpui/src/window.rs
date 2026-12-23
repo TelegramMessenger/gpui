@@ -11519,7 +11519,7 @@ mod tests {
     /// and a window from the platform's report of which display it is on.
     #[gpui::test]
     fn test_display_tracking(cx: &mut TestAppContext) {
-        use crate::{DisplayChanges, DisplayEvent, DisplayId, Subscription};
+        use crate::{DisplayChanges, DisplayEvent, DisplayId, PlatformWindow as _, Subscription};
 
         let sixty_hertz = Duration::from_secs(1) / 60;
         let one_hundred_twenty_hertz = Duration::from_secs(1) / 120;
@@ -11563,6 +11563,10 @@ mod tests {
         cx.platform()
             .connect_display(DisplayId(2), Some(one_hundred_twenty_hertz));
         test_window.simulate_move_to_display(DisplayId(2));
+        assert_eq!(
+            test_window.display().unwrap().refresh_interval(),
+            Some(one_hundred_twenty_hertz)
+        );
         assert_eq!(
             window_notifications.take(),
             [(Some(DisplayId(2)), Some(one_hundred_twenty_hertz))]

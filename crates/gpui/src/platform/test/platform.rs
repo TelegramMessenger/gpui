@@ -378,6 +378,14 @@ impl TestPlatform {
         oneshot::channel().1
     }
 
+    pub(super) fn display_by_id(&self, id: crate::DisplayId) -> Option<Rc<dyn PlatformDisplay>> {
+        self.displays
+            .borrow()
+            .iter()
+            .find(|display| display.id() == id)
+            .map(|display| Rc::new(display.clone()) as Rc<dyn PlatformDisplay>)
+    }
+
     /// Looks up a window of this application without borrowing the app.
     /// Returns `None` after the window closes, even if an inspection handle remains.
     pub fn window(&self, handle: AnyWindowHandle) -> Option<TestWindow> {
@@ -657,11 +665,7 @@ impl Platform for TestPlatform {
         let window_bounds = params.window_bounds;
         let display = params
             .display_id
-            .and_then(|display_id| {
-                self.displays()
-                    .into_iter()
-                    .find(|display| display.id() == display_id)
-            })
+            .and_then(|display_id| self.display_by_id(display_id))
             .or_else(|| self.primary_display())
             .unwrap_or_else(|| Rc::new(TestDisplay::new()));
         let window = TestWindow::new(handle, params, self.weak.clone(), display, renderer);
