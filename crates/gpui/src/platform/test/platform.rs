@@ -583,9 +583,7 @@ impl Platform for TestPlatform {
     fn set_activation_policy(&self, _policy: crate::ActivationPolicy) {}
 
     #[cfg(target_os = "macos")]
-    fn hide(&self) {
-        unimplemented!()
-    }
+    fn hide(&self) {}
 
     #[cfg(target_os = "macos")]
     fn hide_other_apps(&self) {}

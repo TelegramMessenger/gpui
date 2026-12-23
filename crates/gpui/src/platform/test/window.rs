@@ -890,9 +890,7 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(target_os = "macos")]
-    fn show_character_palette(&self) {
-        unimplemented!()
-    }
+    fn show_character_palette(&self) {}
 
     fn minimize(&self) {}
 
