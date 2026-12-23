@@ -92,9 +92,9 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use crate::{
-        AvailableSpace, Bounds, ContentMask, Context, Entity, Modifiers, MouseButton,
-        StyleRefinement, TestAppContext, Window, anchored, canvas, deferred, div, point,
-        prelude::*, px, size,
+        AvailableSpace, Bounds, ContentMask, Context, Entity, ExternalPaths, FileDropEvent,
+        Modifiers, MouseButton, StyleRefinement, TestAppContext, Window, anchored, canvas,
+        deferred, div, point, prelude::*, px, size,
     };
     use crate::{ImageSource, RetainAllImageCache, img};
     use http_client::FakeHttpClient;
@@ -656,6 +656,105 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_event(scroll_event);
         assert_eq!(scrolls.get(), 1);
+    }
+
+    fn group_styled_square() -> crate::Stateful<crate::Div> {
+        div()
+            .id("square")
+            .size(px(20.))
+            .bg(crate::red())
+            .group_hover("row", |style| style.bg(crate::blue()))
+            .group_active("row", |style| style.bg(crate::green()))
+            .group_drag_over::<ExternalPaths>("row", |style| style.bg(crate::black()))
+    }
+
+    #[gpui::test]
+    fn deferred_children_follow_an_ancestor_group(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .group("row")
+                    .size(px(100.))
+                    .child(deferred(div().child(deferred(group_styled_square()))))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let square = point(px(10.), px(10.));
+        let row = point(px(50.), px(50.));
+        let colors = |window: &mut Window, _: &mut crate::App| painted_colors_at(window, square);
+
+        cx.simulate_mouse_move(row, None, Modifiers::none());
+        assert_eq!(cx.update(colors), [crate::blue()]);
+
+        cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::none());
+        assert_eq!(cx.update(colors), [crate::green()]);
+        cx.simulate_mouse_up(row, MouseButton::Left, Modifiers::none());
+
+        cx.simulate_mouse_move(point(px(200.), px(200.)), None, Modifiers::none());
+        assert_eq!(cx.update(colors), [crate::red()]);
+
+        cx.simulate_event(FileDropEvent::Entered {
+            position: row,
+            paths: ExternalPaths(Default::default()),
+        });
+        assert_eq!(cx.update(colors), [crate::black()]);
+    }
+
+    #[gpui::test]
+    fn deferred_children_of_a_reused_view_follow_an_outer_group(cx: &mut TestAppContext) {
+        struct Panel(Rc<Cell<usize>>);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().child(deferred(div().child(deferred(group_styled_square()))))
+            }
+        }
+
+        struct Row(Entity<Panel>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().group("row").size(px(100.)).child(
+                    self.0
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let (row_view, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            |_, cx| Row(cx.new(|_| Panel(renders)))
+        });
+        let square = point(px(10.), px(10.));
+        let row = point(px(50.), px(50.));
+        let outside = point(px(200.), px(200.));
+        let colors = |window: &mut Window, _: &mut crate::App| painted_colors_at(window, square);
+
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        let renders_before_reuse = renders.get();
+        for _ in 0..2 {
+            row_view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            renders.get(),
+            renders_before_reuse,
+            "panel should reuse its cache"
+        );
+
+        cx.simulate_mouse_move(row, None, Modifiers::none());
+        assert_eq!(cx.update(colors), [crate::blue()]);
+
+        row_view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        assert_eq!(cx.update(colors), [crate::red()]);
     }
 
     #[gpui::test]

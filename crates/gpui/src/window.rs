@@ -29,6 +29,7 @@ use crate::{
     app::Effect,
     arena::Arena,
     element::PathHash,
+    elements::{EnclosingGroup, GroupHitboxes},
     key_dispatch::{DispatchNodeId, DispatchTree, Replay},
     point,
     prelude::*,
@@ -852,6 +853,7 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     image_cache_stack: Vec<AnyImageCache>,
+    groups: SmallVec<[EnclosingGroup; 2]>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     opacity: f32,
@@ -1307,7 +1309,7 @@ pub struct Window {
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
-    pub(crate) prepaint_group_hover: SmallVec<[(SharedString, u32, bool); 2]>,
+    pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -4596,6 +4598,11 @@ impl Window {
                         self.a11y.nodes.focus_inherited = deferred_draw.a11y_focus_inherited;
                         self.image_cache_stack
                             .clone_from(&deferred_draw.image_cache_stack);
+                        self.prepaint_group_hover = deferred_draw
+                            .groups
+                            .iter()
+                            .map(EnclosingGroup::outside_records)
+                            .collect();
                         (
                             deferred_draw.parent_node,
                             deferred_draw.current_view,
@@ -4636,6 +4643,7 @@ impl Window {
                     self.element_id_stack.clear();
                     self.text_style_stack.clear();
                     self.image_cache_stack.clear();
+                    self.prepaint_group_hover.clear();
                 } else {
                     let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                     let record_id = deferred_draw
@@ -4643,8 +4651,14 @@ impl Window {
                         .expect("reused deferred draw must have a record");
                     let parent_node = deferred_draw.parent_node;
                     cx.replay_accessed_entities(&deferred_draw.accessed_entities);
+                    self.prepaint_group_hover = deferred_draw
+                        .groups
+                        .iter()
+                        .map(EnclosingGroup::outside_records)
+                        .collect();
                     self.rendered_frame.records.mark_used(record_id);
                     self.attach_reused_prepaint_subtree(record_id, Some(parent_node));
+                    self.prepaint_group_hover.clear();
                 }
             }
 
@@ -4674,6 +4688,10 @@ impl Window {
             let record_id = self.rendered_frame.deferred_draws[draw_id]
                 .record
                 .expect("prepainted deferred draw must have a record");
+            let groups = self.rendered_frame.deferred_draws[draw_id].groups.clone();
+            for group in &groups {
+                GroupHitboxes::push_enclosing(group, cx);
+            }
 
             if let Some(mut element) = element {
                 let (parent_node, current_view, content_mask, rem_size, opacity) = {
@@ -4715,7 +4733,15 @@ impl Window {
                 self.text_style_stack.clear();
                 self.image_cache_stack.clear();
             } else {
+                let current_view = self.rendered_frame.deferred_draws[draw_id].current_view;
                 self.reuse_paint_record(record_id);
+                self.with_rendered_view(current_view, |window| {
+                    window.rebind_reused_outer_groups(record_id, cx)
+                });
+            }
+
+            for group in &groups {
+                GroupHitboxes::pop(&group.name, cx);
             }
         }
     }
@@ -4781,9 +4807,17 @@ impl Window {
                 self.rendered_frame.focus = Some(focus_id);
             }
         }
+        let first_reused_draw = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame
             .records
             .deferred_draws_in(id, &mut self.rendered_frame.active_deferred_draws);
+        // Groups declared outside the reused subtree have new hitboxes in this frame.
+        let depth = self.rendered_frame.records.depth() as u32;
+        for &draw_id in &self.rendered_frame.active_deferred_draws[first_reused_draw..] {
+            let groups = &mut self.rendered_frame.deferred_draws[draw_id].groups;
+            groups.retain(|group| group.depth > depth);
+            groups.insert_many(0, self.prepaint_group_hover.iter().cloned());
+        }
     }
 
     pub(super) fn outer_groups_match(&self, id: FrameRecordId) -> bool {
@@ -4796,8 +4830,8 @@ impl Window {
                 self.prepaint_group_hover
                     .iter()
                     .rev()
-                    .find(|(group, _, _)| group == name)
-                    .map(|(_, depth, contains_mouse)| (*depth, *contains_mouse))
+                    .find(|group| group.name == *name)
+                    .map(|group| (group.depth, group.contains_mouse))
             },
         )
     }
@@ -4815,8 +4849,7 @@ impl Window {
                         Some(min_outer_depth.map_or(push_depth, |min| min.min(push_depth)));
                 }
                 if let Some(cell) = cell
-                    && let Some(hitbox_id) =
-                        crate::elements::GroupHitboxes::current_hitbox(name, cx)
+                    && let Some(hitbox_id) = GroupHitboxes::current_hitbox(name, cx)
                 {
                     cell.set(hitbox_id);
                     if hitbox_id.is_hovered(self) != was_hovered {
@@ -5306,6 +5339,7 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             image_cache_stack: self.image_cache_stack.clone(),
+            groups: self.prepaint_group_hover.clone(),
             content_mask,
             rem_size: self.rem_size(),
             opacity: self.element_opacity(),

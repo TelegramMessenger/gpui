@@ -2244,11 +2244,12 @@ impl Interactivity {
                                         .intersect(&hitbox.content_mask.bounds)
                                         .contains(&window.mouse_position());
                                     let depth = window.rendered_frame.records.depth() as u32;
-                                    window.prepaint_group_hover.push((
-                                        group.clone(),
+                                    window.prepaint_group_hover.push(EnclosingGroup {
+                                        name: group.clone(),
+                                        hitbox_id: hitbox.id,
                                         depth,
                                         contains_mouse,
-                                    ));
+                                    });
                                     true
                                 } else {
                                     false
@@ -3576,6 +3577,26 @@ impl GroupHitbox {
     }
 }
 
+/// A `.group()` hitbox around the element being prepainted, kept for draws deferred from it.
+#[derive(Clone)]
+pub(crate) struct EnclosingGroup {
+    pub(crate) name: SharedString,
+    pub(crate) hitbox_id: HitboxId,
+    /// The frame record depth at which the group was declared.
+    pub(crate) depth: u32,
+    pub(crate) contains_mouse: bool,
+}
+
+impl EnclosingGroup {
+    /// The group as seen by a deferred draw, whose frame record is not inside the group's.
+    pub(crate) fn outside_records(&self) -> Self {
+        Self {
+            depth: 0,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[(HitboxId, usize, bool); 1]>>);
 
@@ -3634,7 +3655,15 @@ impl GroupHitboxes {
             .push((hitbox.id, depth, contains_mouse));
     }
 
-    fn pop(name: &SharedString, cx: &mut App) {
+    pub(crate) fn push_enclosing(group: &EnclosingGroup, cx: &mut App) {
+        cx.default_global::<Self>()
+            .0
+            .entry(group.name.clone())
+            .or_default()
+            .push((group.hitbox_id, 0, group.contains_mouse));
+    }
+
+    pub(crate) fn pop(name: &SharedString, cx: &mut App) {
         cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
     }
 }
