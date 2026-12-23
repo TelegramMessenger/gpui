@@ -4885,6 +4885,8 @@ impl Window {
         self.rendered_frame.focus = None;
 
         #[cfg(any(feature = "inspector", debug_assertions))]
+        let was_inspector_picking = !cx.mode.skip_drawing() && self.is_inspector_picking(cx);
+        #[cfg(any(feature = "inspector", debug_assertions))]
         {
             self.rendered_frame.next_inspector_instance_ids.clear();
             self.rendered_frame.inspector_hitboxes.clear();
@@ -5067,6 +5069,10 @@ impl Window {
         // resulting focus events.
         if focus_missed_by_frame || self.focus != focus_before_listeners {
             self.refresh();
+        }
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if was_inspector_picking {
+            self.clear_missing_inspector_hover(cx);
         }
         self.needs_present.set(true);
 
@@ -10031,6 +10037,26 @@ impl Window {
         let instance_id = *next_instance_id;
         *next_instance_id += 1;
         crate::InspectorElementId { path, instance_id }
+    }
+
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn clear_missing_inspector_hover(&mut self, cx: &mut App) {
+        let Some(inspector) = self.inspector.as_ref() else {
+            return;
+        };
+        let state = inspector.read(cx);
+        if state.is_picking()
+            && let Some(id) = state.active_element_id()
+            && self
+                .rendered_frame
+                .next_inspector_instance_ids
+                .get(&id.path)
+                .is_none_or(|count| id.instance_id >= *count)
+        {
+            let inspector = inspector.clone();
+            inspector.update(cx, |inspector, _| inspector.clear_hovered_element());
+            self.refresh();
+        }
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -19721,6 +19747,61 @@ mod inspector_tests {
         cx.simulate_click(position, Modifiers::default());
         cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
         assert!(!highlighted(cx), "the picked element is not highlighted");
+    }
+
+    #[gpui::test]
+    fn removing_the_hovered_element_clears_inspector_state(cx: &mut TestAppContext) {
+        struct Target(bool);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if self.0 {
+                    div().id("target").size(px(40.)).into_any_element()
+                } else {
+                    crate::Empty.into_any_element()
+                }
+            }
+        }
+
+        let state_count = Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let state_count = state_count.clone();
+            cx.set_inspector_renderer(Box::new(move |inspector, window, cx| {
+                let states = inspector.render_inspector_states(window, cx);
+                state_count.set(states.len());
+                div().children(states).into_any_element()
+            }));
+            cx.register_inspector_element(|_, _| {
+                |_, _: &DivInspectorState, _: &mut Window, _: &mut App| div()
+            });
+        });
+
+        let (target, cx) = cx.add_window_view(|_, _| Target(true));
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+        assert_eq!(state_count.get(), 1);
+
+        cx.simulate_mouse_move(point(px(60.), px(20.)), None, Modifiers::none());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(state_count.get(), 1);
+
+        cx.simulate_mouse_move(point(px(20.), px(20.)), None, Modifiers::none());
+        cx.update(|_, cx| {
+            target.update(cx, |target, cx| {
+                target.0 = false;
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let inspector = window.inspector.as_ref().expect("open inspector").read(cx);
+            assert!(inspector.is_picking());
+            assert_eq!(inspector.active_element_id(), None);
+        });
+        assert_eq!(state_count.get(), 0);
     }
 
     #[gpui::test]
