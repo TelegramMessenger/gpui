@@ -41,6 +41,16 @@ pub(crate) fn input_method_handles_key(key_code: u32) -> bool {
     key_code == INPUT_METHOD_KEY_CODE
 }
 
+/// Outside macOS, browsers can report AltGr as Control+Alt.
+pub(crate) fn modifiers_allow_key_char(modifiers: Modifiers, is_mac: bool) -> bool {
+    !modifiers.platform && !modifiers.function && (!modifiers.control || (!is_mac && modifiers.alt))
+}
+
+/// Plain Alt outside macOS can name a character without inserting it.
+pub(crate) fn keystroke_inserts_text(modifiers: Modifiers, is_mac: bool) -> bool {
+    modifiers_allow_key_char(modifiers, is_mac) && (is_mac || !modifiers.alt || modifiers.control)
+}
+
 /// The text that a key with this DOM `key` value types. Named keys such as `Enter` are
 /// longer than one character. A non-ASCII character that an input method is composing
 /// with is left to the composition events.
@@ -347,6 +357,36 @@ pub(crate) fn held_button(buttons: u16) -> Option<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_modifiers_distinguish_alt_gr_from_shortcuts() {
+        let alt = Modifiers::alt();
+        let ctrl = Modifiers::control();
+        let meta = Modifiers::super_key();
+        let alt_gr = ctrl | alt;
+        for (mods, mac, key_char, insert) in [
+            (meta | alt_gr, false, false, false),
+            (meta | alt_gr, true, false, false),
+            (Modifiers::function() | alt_gr, false, false, false),
+            (alt_gr, false, true, true),
+            (Modifiers::shift() | alt_gr, false, true, true),
+            (alt_gr, true, false, false),
+            (alt, true, true, true),
+            (alt, false, true, false),
+            (ctrl, false, false, false),
+            (meta, false, false, false),
+            (Modifiers::shift(), false, true, true),
+        ] {
+            assert_eq!(
+                (
+                    modifiers_allow_key_char(mods, mac),
+                    keystroke_inserts_text(mods, mac)
+                ),
+                (key_char, insert),
+                "{mods:?}, mac={mac}"
+            );
+        }
+    }
 
     #[test]
     fn browser_pointer_id_reuse_gets_a_new_touch_id() {

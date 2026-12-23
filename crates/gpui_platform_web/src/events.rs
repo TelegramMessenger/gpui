@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
     clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
-    keystroke_modifiers, wheel_delta,
+    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
@@ -747,7 +747,7 @@ impl WebWindowInner {
             }
 
             let is_held = event.repeat();
-            let key_char = compute_key_char(&event, &key, &modifiers);
+            let key_char = compute_key_char(&event, &key, modifiers, this.is_mac);
             let key = crate::event_translation::name_option_key(
                 key,
                 event.key_code(),
@@ -795,7 +795,7 @@ impl WebWindowInner {
                 return;
             }
 
-            if keystroke_inserts_text(&modifiers, this.is_mac)
+            if keystroke_inserts_text(modifiers, this.is_mac)
                 && let Some(text) = key_char
             {
                 this.with_input_handler(|handler| {
@@ -830,7 +830,7 @@ impl WebWindowInner {
                 return;
             }
 
-            let key_char = compute_key_char(&event, &key, &modifiers);
+            let key_char = compute_key_char(&event, &key, modifiers, this.is_mac);
             let key = crate::event_translation::name_option_key(
                 key,
                 event.key_code(),
@@ -1389,32 +1389,13 @@ pub(crate) fn platform_info(browser_window: &web_sys::Window) -> gpui::PlatformI
     }
 }
 
-/// Whether a keystroke with these modifiers produces text to insert.
-///
-/// On macOS, Option participates in text entry (e.g. option-n composes "~"
-/// or accented characters), so only Command and Control disqualify. Elsewhere,
-/// plain Alt is a shortcut modifier, but AltGr is reported by browsers as
-/// control+alt and `event.key()` then carries the composed character.
-fn keystroke_inserts_text(modifiers: &Modifiers, is_mac: bool) -> bool {
-    if is_mac {
-        !modifiers.platform && !modifiers.control
-    } else {
-        modifiers.is_subset_of(&Modifiers::shift()) || (modifiers.control && modifiers.alt)
-    }
-}
-
 fn compute_key_char(
     event: &web_sys::KeyboardEvent,
     gpui_key: &str,
-    modifiers: &Modifiers,
+    modifiers: Modifiers,
+    is_mac: bool,
 ) -> Option<String> {
-    // AltGr arrives as control+alt with the composed character in
-    // `event.key()`; bare Command/Control combinations are not text.
-    if (modifiers.platform || modifiers.control) && !(modifiers.control && modifiers.alt) {
-        return None;
-    }
-
-    if is_modifier_only_key(gpui_key) {
+    if !modifiers_allow_key_char(modifiers, is_mac) || is_modifier_only_key(gpui_key) {
         return None;
     }
 
