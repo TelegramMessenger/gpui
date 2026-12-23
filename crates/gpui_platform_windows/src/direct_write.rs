@@ -141,6 +141,7 @@ struct DirectWriteState {
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
     measured: Mutex<Option<MeasuredGlyph>>,
+    color_scratch: Mutex<Option<(ColorGlyphBitmap, Vec<u8>)>>,
     tab_intervals_em: FxHashMap<FontId, f32>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -200,6 +201,7 @@ impl DirectWriteTextSystem {
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
                 measured: Mutex::new(None),
+                color_scratch: Mutex::new(None),
                 tab_intervals_em: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
@@ -1517,10 +1519,16 @@ impl DirectWriteState {
         layers: Vec<ColorLayer>,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
+        const MAX_PIXELS: usize = 2048;
+
+        let (mut bitmap, mut coverage) = self
+            .color_scratch
+            .try_lock()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_default();
+        bitmap.reset(glyph_bounds.size);
         let rendering_params = system_font_rendering_params();
-        let mut coverage = Vec::new();
-        for layer in layers {
+        for (layer_index, layer) in layers.into_iter().enumerate() {
             let layer_bounds = unsafe {
                 layer
                     .analysis
@@ -1534,7 +1542,14 @@ impl DirectWriteState {
                 continue;
             }
             coverage.clear();
-            coverage.resize((layer_size.width * layer_size.height) as usize, 0);
+            let len = (layer_size.width * layer_size.height) as usize;
+            if len > coverage.capacity()
+                && len <= MAX_PIXELS
+                && bitmap.data.capacity() <= MAX_PIXELS * 4
+            {
+                coverage.reserve_exact((coverage.capacity() * 2).clamp(len, MAX_PIXELS));
+            }
+            coverage.resize(len, 0);
             unsafe {
                 layer.analysis.CreateAlphaTexture(
                     DWRITE_TEXTURE_ALIASED_1x1,
@@ -1542,20 +1557,27 @@ impl DirectWriteState {
                     &mut coverage,
                 )?
             };
-            bitmap.composite(
-                layer.color,
-                bounds(
-                    point(
-                        layer_bounds.left - glyph_bounds.origin.x.0,
-                        layer_bounds.top - glyph_bounds.origin.y.0,
-                    ),
-                    layer_size,
+            let bounds = bounds(
+                point(
+                    layer_bounds.left - glyph_bounds.origin.x.0,
+                    layer_bounds.top - glyph_bounds.origin.y.0,
                 ),
-                &coverage,
-                rendering_params,
+                layer_size,
             );
+            if layer_index == 0 {
+                bitmap.composite::<true>(layer.color, bounds, &coverage, rendering_params);
+            } else {
+                bitmap.composite::<false>(layer.color, bounds, &coverage, rendering_params);
+            }
         }
-        Ok(bitmap.into_straight_bgra())
+        let pixels = bitmap.to_straight_bgra();
+        if bitmap.data.capacity() <= MAX_PIXELS * 4
+            && coverage.capacity() <= MAX_PIXELS
+            && let Some(mut slot) = self.color_scratch.try_lock()
+        {
+            *slot = Some((bitmap, coverage));
+        }
+        Ok(pixels)
     }
 
     fn get_typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
@@ -1643,31 +1665,24 @@ struct ColorLayer {
     analysis: IDWriteGlyphRunAnalysis,
 }
 
+#[derive(Default)]
 struct ColorGlyphBitmap {
     width: usize,
     height: usize,
-    blue: Vec<f32>,
-    green: Vec<f32>,
-    red: Vec<f32>,
-    alpha: Vec<f32>,
+    data: Vec<f32>,
 }
 
 impl ColorGlyphBitmap {
-    fn new(size: Size<DevicePixels>) -> Self {
-        let width = size.width.0.max(0) as usize;
-        let height = size.height.0.max(0) as usize;
-        let len = width * height;
-        Self {
-            width,
-            height,
-            blue: vec![0.0; len],
-            green: vec![0.0; len],
-            red: vec![0.0; len],
-            alpha: vec![0.0; len],
-        }
+    fn reset(&mut self, size: Size<DevicePixels>) {
+        self.width = size.width.0.max(0) as usize;
+        self.height = size.height.0.max(0) as usize;
+        let len = self.width * self.height;
+        self.data.clear();
+        self.data.reserve_exact(len * 4);
+        self.data.resize(len * 4, 0.0);
     }
 
-    fn composite(
+    fn composite<const FIRST_LAYER: bool>(
         &mut self,
         color: Rgba,
         bounds: Bounds<i32>,
@@ -1696,6 +1711,10 @@ impl ColorGlyphBitmap {
         let bottom = (bounds.origin.y + bounds.size.height).clamp(top, height);
         let len = (right - left) as usize;
         let skipped_columns = (left - bounds.origin.x) as usize;
+        let count = self.width * self.height;
+        let (blue_data, rest) = self.data.split_at_mut(count);
+        let (green_data, rest) = rest.split_at_mut(count);
+        let (red_data, alpha_data) = rest.split_at_mut(count);
         for y in top..bottom {
             let coverage_start =
                 (y - bounds.origin.y) as usize * bounds.size.width as usize + skipped_columns;
@@ -1710,10 +1729,10 @@ impl ColorGlyphBitmap {
                 Some(alpha_row),
             ) = (
                 coverage.get(coverage_start..coverage_start + len),
-                self.blue.get_mut(pixels.clone()),
-                self.green.get_mut(pixels.clone()),
-                self.red.get_mut(pixels.clone()),
-                self.alpha.get_mut(pixels),
+                blue_data.get_mut(pixels.clone()),
+                green_data.get_mut(pixels.clone()),
+                red_data.get_mut(pixels.clone()),
+                alpha_data.get_mut(pixels),
             )
             else {
                 log::error!("color glyph layer coverage is smaller than its bounds");
@@ -1726,6 +1745,13 @@ impl ColorGlyphBitmap {
                     gamma_ratios,
                 );
                 let alpha = (corrected * color_alpha).clamp(0.0, 1.0);
+                if FIRST_LAYER {
+                    blue_row[index] = blue * alpha;
+                    green_row[index] = green * alpha;
+                    red_row[index] = red * alpha;
+                    alpha_row[index] = alpha;
+                    continue;
+                }
                 let remaining = 1.0 - alpha;
                 blue_row[index] = blue * alpha + blue_row[index] * remaining;
                 green_row[index] = green * alpha + green_row[index] * remaining;
@@ -1735,15 +1761,12 @@ impl ColorGlyphBitmap {
         }
     }
 
-    fn into_straight_bgra(self) -> Vec<u8> {
-        let len = self.alpha.len();
+    fn to_straight_bgra(&self) -> Vec<u8> {
+        let len = self.width * self.height;
         let mut bytes = vec![0u8; len * 4];
-        let (blue, green, red, alpha) = (
-            &self.blue[..len],
-            &self.green[..len],
-            &self.red[..len],
-            &self.alpha[..len],
-        );
+        let (blue, rest) = self.data.split_at(len);
+        let (green, rest) = rest.split_at(len);
+        let (red, alpha) = rest.split_at(len);
         for (index, pixel) in bytes.chunks_exact_mut(4).enumerate() {
             let pixel_alpha = alpha[index].clamp(0.0, 1.0);
             let unpremultiply = if pixel_alpha > 0.0 {
@@ -2838,6 +2861,71 @@ mod tests {
         },
         core::{IUnknown, Interface},
     };
+
+    #[test]
+    fn color_glyph_reuse_clears_every_channel_after_resizing() {
+        use gpui::{DevicePixels, size};
+
+        let mut bitmap = super::ColorGlyphBitmap::default();
+        bitmap.reset(size(DevicePixels(8), DevicePixels(4)));
+        let buffer = bitmap.data.as_ptr();
+        for (width, height) in [(3, 2), (4, 8), (8, 4)] {
+            bitmap.data.fill(1.0);
+            bitmap.reset(size(DevicePixels(width), DevicePixels(height)));
+            assert_eq!(bitmap.data.as_ptr(), buffer);
+            assert_eq!(
+                (bitmap.width, bitmap.height),
+                (width as usize, height as usize)
+            );
+            assert_eq!(bitmap.data.len(), (width * height * 4) as usize);
+            assert!(bitmap.data.iter().all(|&value| value == 0.0));
+        }
+    }
+
+    #[test]
+    fn first_color_layer_matches_compositing_on_transparent_pixels() {
+        use gpui::{DevicePixels, Rgba, bounds, point, size};
+
+        let params = super::system_font_rendering_params();
+        let coverage: Vec<_> = (0u8..=255).collect();
+        let rect = bounds(point(0, 0), size(16, 16));
+        let dimensions = size(DevicePixels(16), DevicePixels(16));
+        let mut first = super::ColorGlyphBitmap::default();
+        let mut reference = super::ColorGlyphBitmap::default();
+        for a in [0.0, 0.5, 1.0] {
+            let color = Rgba {
+                r: 0.6,
+                g: 0.2,
+                b: 0.9,
+                a,
+            };
+            first.reset(dimensions);
+            reference.reset(dimensions);
+            first.composite::<true>(color, rect, &coverage, params);
+            reference.composite::<false>(color, rect, &coverage, params);
+            assert_eq!(first.data, reference.data);
+            assert_eq!(first.to_straight_bgra(), reference.to_straight_bgra());
+        }
+    }
+
+    #[test]
+    fn oversized_color_glyph_releases_cached_buffers() -> Result<()> {
+        use gpui::{DevicePixels, bounds, point, size};
+
+        let system = DirectWriteTextSystem::new()?;
+        let state = system.state.read();
+        for (side, retained) in [(42, true), (43, true), (46, false), (16, true)] {
+            let bounds = bounds(
+                point(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(side), DevicePixels(side)),
+            );
+            let pixels = state.rasterize_color(Vec::new(), bounds)?;
+            assert_eq!(pixels.len(), (side * side * 4) as usize);
+            assert!(pixels.iter().all(|&byte| byte == 0));
+            assert_eq!(state.color_scratch.lock().is_some(), retained);
+        }
+        Ok(())
+    }
 
     #[test]
     fn unshaped_lines_preserve_cursor_boundaries() -> Result<()> {
