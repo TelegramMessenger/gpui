@@ -41,7 +41,7 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
@@ -90,6 +90,7 @@ use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
     window::WaylandWindowStatePtr,
 };
+use touch::Touches;
 
 use crate::linux::{
     ClickState, ImeInput, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
@@ -121,6 +122,8 @@ use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
+
+mod touch;
 
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
@@ -483,6 +486,8 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touches: Touches,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
     primary_selection: Option<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1>,
@@ -1196,6 +1201,29 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        state.touches.forget_window(&closed_window);
+    }
+
+    /// Ends the composition before a press, which can move the caret.
+    fn end_composition(&self) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = state.keyboard_focused_window.clone() else {
+            return;
+        };
+        if state.composing && state.text_input.is_some() {
+            drop(state);
+            // text_input_v3 don't have something like a reset function
+            self.disable_ime();
+            self.enable_ime();
+            window.handle_ime(ImeInput::UnmarkText);
+        } else if let (Some(text), Some(compose)) =
+            (state.pre_edit_text.take(), state.compose_state.as_mut())
+        {
+            compose.reset();
+            drop(state);
+            window.handle_ime(ImeInput::CommitOnPointerPress(text));
+        }
     }
 }
 
@@ -1298,6 +1326,9 @@ impl Drop for WaylandConnection {
 
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
+        }
+        if let Some(wl_touch) = &state.wl_touch {
+            wl_touch.release();
         }
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
@@ -1468,6 +1499,8 @@ impl WaylandConnection {
             wl_seat_global: Some(seat_global),
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            touches: Touches::default(),
             pinch_gesture: None,
             pinch_scale: 1.0,
             cursor_shape_device: None,
@@ -2452,6 +2485,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_keyboard = Some(keyboard);
             }
+            if !capabilities.contains(wl_seat::Capability::Touch) {
+                if let Some(wl_touch) = state.wl_touch.take() {
+                    wl_touch.release();
+                    drop(state);
+                    this.cancel_touches();
+                    state = client.borrow_mut();
+                }
+            } else if state.wl_touch.is_none() {
+                state.wl_touch = Some(seat.get_touch(qh, ()));
+            }
             if !capabilities.contains(wl_seat::Capability::Pointer) {
                 if let Some(wl_pointer) = state.wl_pointer.take() {
                     if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
@@ -3158,23 +3201,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
                 match button_state {
                     wl_pointer::ButtonState::Pressed => {
-                        if let Some(window) = state.keyboard_focused_window.clone() {
-                            if state.composing && state.text_input.is_some() {
-                                drop(state);
-                                // text_input_v3 don't have something like a reset function
-                                this.disable_ime();
-                                this.enable_ime();
-                                window.handle_ime(ImeInput::UnmarkText);
-                                state = client.borrow_mut();
-                            } else if let (Some(text), Some(compose)) =
-                                (state.pre_edit_text.take(), state.compose_state.as_mut())
-                            {
-                                compose.reset();
-                                drop(state);
-                                window.handle_ime(ImeInput::CommitOnPointerPress(text));
-                                state = client.borrow_mut();
-                            }
-                        }
+                        drop(state);
+                        this.end_composition();
+                        state = client.borrow_mut();
                         state.held_buttons.press(button);
 
                         if let Some(window) = state.mouse_focused_window.clone() {

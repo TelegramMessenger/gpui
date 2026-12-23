@@ -40,9 +40,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FocusId, FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, TouchEvent, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     point,
     popup::PopupOptions,
@@ -1761,8 +1761,18 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
+        // The pointer can still leave a blocked window, which has to end its hover. A finger that
+        // was down before the window was blocked has to be let go.
+        if self.is_blocked()
+            && !matches!(
+                input,
+                PlatformInput::MouseExited(_)
+                    | PlatformInput::Touch(TouchEvent {
+                        phase: TouchPhase::Cancelled,
+                        ..
+                    })
+            )
+        {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
