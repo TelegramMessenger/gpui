@@ -999,6 +999,46 @@ fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
     Ok(())
 }
 
+/// A number or a word in the other script must not turn the order of the rows around.
+#[test]
+fn rows_of_a_mixed_paragraph_follow_its_text() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    for text in [
+        "מחיר המוצר הוא 100 שקלים בלבד עד סוף החודש",
+        "שלום עולם זה טקסט ארוך עם מילה English בתוך המשפט",
+        "Hello עולם הגדול והיפה שלנו world",
+    ] {
+        let runs = [TextRun {
+            len: text.len(),
+            font: Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Hebrew".into()])),
+                ..font("IBM Plex Sans")
+            },
+            ..Default::default()
+        }];
+        let width = px(120.);
+        let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+        assert!(lines[0].row_count() > 1);
+        let mut start = 0;
+        for row in lines[0].rows() {
+            assert!(row.width() <= width, "{text:?}");
+            let mut indices = row
+                .runs()
+                .flat_map(|(_, glyphs)| glyphs)
+                .map(|glyph| glyph.index)
+                .collect::<Vec<_>>();
+            indices.sort_unstable();
+            assert_eq!(indices.first(), Some(&start), "{text:?}");
+            let last = indices.last().context("a row without glyphs")?;
+            start = last + text[*last..].chars().next().map_or(0, char::len_utf8);
+        }
+        assert_eq!(start, text.len(), "{text:?}");
+    }
+    Ok(())
+}
+
 #[test]
 fn wrapped_hebrew_keeps_the_logical_start_on_the_first_row() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
