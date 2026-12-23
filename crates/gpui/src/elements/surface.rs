@@ -100,7 +100,11 @@ impl Element for Surface {
             allow(unused_variables)
         )]
         window: &mut Window,
-        _: &mut App,
+        #[cfg_attr(
+            not(any(target_os = "macos", target_os = "ios")),
+            allow(unused_variables)
+        )]
+        cx: &mut App,
     ) {
         match &self.source {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -118,8 +122,15 @@ impl Element for Surface {
                 );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
-                window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
-                    window.paint_surface(new_bounds, surface.clone())
+                window.with_element_opacity(style.opacity, |window| {
+                    style.paint(bounds, window, cx, |window, _| {
+                        let clip = window
+                            .overflow_clip(bounds, &style)
+                            .unwrap_or_else(|| bounds.into());
+                        window.with_content_clip(Some(clip), |window| {
+                            window.paint_surface(new_bounds, surface.clone())
+                        });
+                    });
                 });
             }
             #[allow(unreachable_patterns)]
@@ -136,7 +147,10 @@ impl Styled for Surface {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use crate::{ObjectFit, Styled as _, Surface, TestAppContext, point, px, size, surface};
+    use crate::{
+        Bounds, BoxShadow, ObjectFit, PrimitiveBatch, ScaledPixels, Styled as _, Surface,
+        TestAppContext, black, point, px, red, size, surface,
+    };
     use objc2_core_foundation::CFRetained;
     use objc2_core_video::{
         CVPixelBuffer, CVPixelBufferCreate, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
@@ -174,10 +188,90 @@ mod tests {
             let [painted] = window.rendered_frame.scene.surfaces.as_slice() else {
                 panic!("expected one surface");
             };
-            let element = crate::Bounds::new(point(px(0.), px(0.)), size(px(20.), px(20.)));
+            let element = Bounds::new(point(px(0.), px(0.)), size(px(20.), px(20.)));
             assert_eq!(
                 painted.content_mask.bounds,
                 element.scale(window.scale_factor())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn surface_paints_background_shadow_and_border_with_opacity(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            surface(wide_buffer())
+                .size(px(20.))
+                .bg(black())
+                .border_1()
+                .border_color(red())
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(2.), black()).blur_radius(px(4.)),
+                ])
+                .opacity(0.5)
+                .object_fit(ObjectFit::Fill)
+        });
+        cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            let [shadow] = scene.shadows.as_slice() else {
+                panic!("expected one shadow, got {}", scene.shadows.len());
+            };
+            assert_eq!(scene.surfaces.len(), 1);
+            let (background, borders) = scene
+                .quads
+                .split_first()
+                .expect("expected background and border quads");
+            assert_eq!(shadow.color, black().opacity(0.5));
+            assert_eq!(background.background, black().opacity(0.5).into());
+            assert!(!borders.is_empty());
+            assert!(
+                borders
+                    .iter()
+                    .all(|quad| quad.border_color == red().opacity(0.5))
+            );
+            let batches = scene
+                .batches()
+                .map(|batch| match batch {
+                    PrimitiveBatch::Shadows(range) => ("shadow", range.len()),
+                    PrimitiveBatch::Quads(range) => ("quad", range.len()),
+                    PrimitiveBatch::Surfaces(range) => ("surface", range.len()),
+                    _ => ("other", 0),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                batches,
+                [
+                    ("shadow", 1),
+                    ("quad", 1),
+                    ("surface", 1),
+                    ("quad", borders.len()),
+                ]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn surface_overflow_is_clipped_inside_a_border_rounded_to_device_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.75));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            surface(wide_buffer())
+                .size(px(100.))
+                .border_1()
+                .border_color(red())
+                .overflow_hidden()
+                .object_fit(ObjectFit::Cover)
+        });
+        cx.update(|window, _| {
+            let [painted] = window.rendered_frame.scene.surfaces.as_slice() else {
+                panic!("expected one surface");
+            };
+            // The border is 1.75 device pixels wide, painted as 2.
+            assert_eq!(
+                painted.content_mask.bounds,
+                Bounds::new(point(2., 2.), size(171., 171.)).map(ScaledPixels)
             );
         });
     }
@@ -193,10 +287,21 @@ mod tests {
                 restyle(
                     surface(wide_buffer())
                         .size(px(20.))
+                        .bg(black())
+                        .border_1()
+                        .border_color(red())
+                        .shadow(vec![
+                            BoxShadow::new(px(0.), px(2.), black()).blur_radius(px(4.)),
+                        ])
                         .object_fit(ObjectFit::None),
                 )
             });
-            cx.update(|window, _| assert!(window.rendered_frame.scene.surfaces.is_empty()));
+            cx.update(|window, _| {
+                let scene = &window.rendered_frame.scene;
+                assert!(scene.surfaces.is_empty());
+                assert!(scene.quads.is_empty());
+                assert!(scene.shadows.is_empty());
+            });
         }
     }
 }
