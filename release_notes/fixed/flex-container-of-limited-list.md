@@ -1,0 +1,1 @@
+gpui: Fit a flex container to the maximum size of a list in it. A `flex_col` popover with a `uniform_list` or `list` that has `ListSizingBehavior::Infer` and `max_h` was as tall as all rows together, with an empty area below the list.

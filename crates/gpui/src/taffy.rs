@@ -13,7 +13,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
+    MaybeMath as _, ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -787,6 +787,19 @@ impl TaffyLayoutEngine {
                             }
                         },
                     );
+                    // Taffy makes a flex container without a set size as large as the content of
+                    // its items. It limits an item with children to its maximum size, but not a
+                    // leaf such as a list: <https://github.com/DioxusLabs/taffy/issues/1424>
+                    if input.sizing_mode == taffy::SizingMode::ContentSize {
+                        let maximum =
+                            input
+                                .known_dimensions
+                                .zip_map(style.max_size, |known, maximum| match known {
+                                    Some(_) => None,
+                                    None => taffy::style::Dimension::from(maximum).into_option(),
+                                });
+                        output.size = output.size.maybe_min(maximum);
+                    }
                     // The measured content starts below the node's top padding and border.
                     let inset = |edge: taffy::style::LengthPercentage| {
                         edge.resolve_or_zero(input.parent_size.width, |_, _| 0.0)
@@ -1726,11 +1739,11 @@ mod tests {
     use super::*;
     use crate::{
         AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, container_query, div,
-        point, px,
+        InspectorElementId, InteractiveElement as _, IntoElement, ListSizingBehavior,
+        ParentElement as _, Render, Styled as _, StyledText, TestAppContext, TextAlign, TextLayout,
+        UniformList, container_query, div, point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
-        relative, rems,
+        relative, rems, uniform_list,
     };
     use proptest::prelude::*;
     use std::{
@@ -2114,6 +2127,66 @@ mod tests {
                 div()
             },
         );
+    }
+
+    #[crate::test]
+    fn flex_container_fits_the_maximum_size_of_a_list(cx: &mut TestAppContext) {
+        fn limited_list() -> UniformList {
+            uniform_list("rows", 50, |range, _, _| {
+                range
+                    .map(|_| div().w(px(40.)).h(px(10.)))
+                    .collect::<Vec<_>>()
+            })
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .max_w(px(30.))
+            .max_h(px(100.))
+        }
+
+        fn popovers(parent: &'static str) -> [crate::Div; 2] {
+            [("row", div().flex()), ("column", div().flex().flex_col())].map(|(name, popover)| {
+                popover
+                    .debug_selector(move || format!("{name} in {parent}"))
+                    .child(div().size(px(20.)))
+                    .child(limited_list())
+            })
+        }
+
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                let parent = || div().size(px(300.)).flex().items_start();
+                let minimum = |name: &'static str| {
+                    limited_list()
+                        .min_h(px(120.))
+                        .debug_selector(move || name.into())
+                };
+                div()
+                    .child(parent().children(popovers("row")))
+                    .child(parent().flex_col().children(popovers("column")))
+                    .child(parent().child(minimum("minimum in flex")))
+                    .child(div().child(minimum("minimum in block")))
+                    .into_any_element()
+            })]),
+        });
+        window
+            .update(cx, |_, window, _| {
+                let bounds = &window.rendered_frame.debug_bounds;
+                for parent in ["row", "column"] {
+                    assert_eq!(
+                        bounds[format!("row in {parent}").as_str()].size,
+                        size(px(50.), px(100.))
+                    );
+                    assert_eq!(
+                        bounds[format!("column in {parent}").as_str()].size,
+                        size(px(30.), px(120.))
+                    );
+                }
+                // A minimum wins over a smaller maximum.
+                for name in ["minimum in flex", "minimum in block"] {
+                    assert_eq!(bounds[name].size, size(px(30.), px(120.)));
+                }
+            })
+            .unwrap();
     }
 
     #[crate::test]
