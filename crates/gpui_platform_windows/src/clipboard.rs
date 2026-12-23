@@ -3,12 +3,13 @@ use std::{
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::Path,
     sync::LazyLock,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL, HWND, POINT},
+    Foundation::{E_ACCESSDENIED, HANDLE, HGLOBAL, HWND, POINT},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -499,13 +500,24 @@ fn log_unsupported_clipboard_formats() {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
+    /// Clipboard managers and remote desktop clients open the clipboard for a moment after
+    /// each change, so wait for them instead of losing the copy or paste.
     fn open(owner: Option<HWND>) -> Option<Self> {
-        // SAFETY: Writers supply the live platform HWND; readers need no owner.
-        match unsafe { OpenClipboard(owner) } {
-            Ok(()) => Some(Self),
-            Err(e) => {
-                log::error!("Failed to open clipboard: {e}");
-                None
+        const RETRY_FOR: Duration = Duration::from_millis(100);
+        const RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+        let started_at = Instant::now();
+        loop {
+            // SAFETY: Writers supply the live platform HWND; readers need no owner.
+            match unsafe { OpenClipboard(owner) } {
+                Ok(()) => return Some(Self),
+                Err(e) if e.code() == E_ACCESSDENIED && started_at.elapsed() < RETRY_FOR => {
+                    std::thread::sleep(RETRY_INTERVAL);
+                }
+                Err(e) => {
+                    log::error!("Failed to open clipboard: {e}");
+                    return None;
+                }
             }
         }
     }
@@ -714,6 +726,43 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(attempted, [CF_UNICODETEXT.0 as u32, CF_HDROP.0 as u32]);
         assert_eq!(freed.map(Cell::into_inner), [false, true, true]);
+    }
+
+    #[test]
+    fn clipboard_waits_for_another_program_to_close_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        // The clipboard is only opened. Nothing reads or changes it.
+        let (send, receive) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            // Without an owner window here, Windows would let the other thread in as well.
+            // SAFETY: The system class needs no instance. The window ends with this thread.
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let clipboard = ClipboardGuard::open(Some(owner.unwrap()));
+            send.send(clipboard.is_some()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        });
+        assert!(receive.recv().unwrap());
+        let clipboard = ClipboardGuard::open(None);
+        other.join().unwrap();
+        assert!(clipboard.is_some());
     }
 
     #[test]
