@@ -105,13 +105,22 @@ impl Element for Surface {
         match &self.source {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             SurfaceSource::Surface(surface) => {
+                let mut style = Style::default();
+                style.refine(&self.style);
+                if style.display == crate::Display::None
+                    || style.visibility == crate::Visibility::Hidden
+                {
+                    return;
+                }
                 let size = crate::size(
                     CVPixelBufferGetWidth(surface).into(),
                     CVPixelBufferGetHeight(surface).into(),
                 );
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 // TODO: Add support for corner_radii
-                window.paint_surface(new_bounds, surface.clone());
+                window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+                    window.paint_surface(new_bounds, surface.clone())
+                });
             }
             #[allow(unreachable_patterns)]
             _ => {}
@@ -122,5 +131,72 @@ impl Element for Surface {
 impl Styled for Surface {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use crate::{ObjectFit, Styled as _, Surface, TestAppContext, point, px, size, surface};
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::{
+        CVPixelBuffer, CVPixelBufferCreate, kCVPixelFormatType_32BGRA, kCVReturnSuccess,
+    };
+    use std::ptr::{self, NonNull};
+
+    fn wide_buffer() -> CFRetained<CVPixelBuffer> {
+        let mut buffer = ptr::null_mut();
+        // SAFETY: The output pointer is writable and there are no attributes.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                40,
+                10,
+                kCVPixelFormatType_32BGRA,
+                None,
+                NonNull::from(&mut buffer),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let buffer = NonNull::new(buffer).expect("pixel buffer should be created");
+        // SAFETY: The successful create call transfers ownership of the buffer.
+        unsafe { CFRetained::from_raw(buffer) }
+    }
+
+    #[gpui::test]
+    fn surface_is_clipped_to_its_element(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            surface(wide_buffer())
+                .size(px(20.))
+                .object_fit(ObjectFit::Cover)
+        });
+        cx.update(|window, _| {
+            let [painted] = window.rendered_frame.scene.surfaces.as_slice() else {
+                panic!("expected one surface");
+            };
+            let element = crate::Bounds::new(point(px(0.), px(0.)), size(px(20.), px(20.)));
+            assert_eq!(
+                painted.content_mask.bounds,
+                element.scale(window.scale_factor())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn hidden_and_invisible_surfaces_paint_nothing(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for restyle in [
+            crate::Styled::invisible as fn(Surface) -> Surface,
+            crate::Styled::hidden,
+        ] {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                restyle(
+                    surface(wide_buffer())
+                        .size(px(20.))
+                        .object_fit(ObjectFit::None),
+                )
+            });
+            cx.update(|window, _| assert!(window.rendered_frame.scene.surfaces.is_empty()));
+        }
     }
 }
