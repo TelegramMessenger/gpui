@@ -7662,12 +7662,42 @@ impl Window {
             .scrollbar_gutter(layout_id, self.scale_factor())
     }
 
+    pub(crate) fn mark_layout_anchored(&mut self, layout_id: LayoutId) {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .mark_anchored(layout_id);
+    }
+
+    /// Keeps an `anchored` element out of its parent's scroll range.
+    pub(crate) fn mark_layout_detached(&mut self, layout_id: LayoutId) {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .mark_detached(layout_id);
+    }
+
+    pub(crate) fn layout_is_detached_menu(&self, layout_id: LayoutId) -> bool {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .is_detached_menu(layout_id)
+    }
+
     pub(crate) fn layout_is_hidden(&self, layout_id: LayoutId) -> bool {
         self.invalidator.debug_assert_prepaint();
         self.layout_engine
             .as_ref()
             .expect("движок раскладки доступен во время prepaint")
             .layout_is_hidden(layout_id)
+    }
+
+    pub(crate) fn layout_is_absolute(&self, layout_id: LayoutId) -> bool {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine.as_ref().unwrap().is_absolute(layout_id)
     }
 
     /// How far the margins of a laid out element reach past its bottom right corner.

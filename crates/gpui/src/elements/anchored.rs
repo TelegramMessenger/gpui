@@ -141,6 +141,10 @@ impl Element for Anchored {
         };
 
         let layout_id = window.request_layout(anchored_style, child_layout_ids.iter().copied(), cx);
+        window.mark_layout_anchored(layout_id);
+        if !matches!(self.placement, Placement::InPlace) {
+            window.mark_layout_detached(layout_id);
+        }
 
         (layout_id, AnchoredState { child_layout_ids })
     }
@@ -395,7 +399,8 @@ impl AnchoredPositionMode {
 mod tests {
     use crate::{
         Anchor, AnchoredPositionMode, Bounds, Context, Edges, Pixels, PlatformInput, Point,
-        TestAppContext, Window, WindowHandle, deferred, div, point, prelude::*, px, size,
+        ScrollHandle, TestAppContext, Window, WindowHandle, deferred, div, point, prelude::*, px,
+        size,
     };
 
     fn menu() -> impl IntoElement {
@@ -502,6 +507,67 @@ mod tests {
             super::anchored().position(position).child(menu())
         });
         assert_eq!(cx.debug_bounds("MENU").unwrap().origin, position);
+    }
+
+    #[gpui::test]
+    fn only_a_menu_drawn_in_place_extends_the_scroll_range(cx: &mut TestAppContext) {
+        struct Menu {
+            handle: ScrollHandle,
+            open: bool,
+            deferred: bool,
+            placed: bool,
+        }
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let menu = super::anchored()
+                    .when(self.placed, |this| this.position(Point::default()))
+                    .child(menu());
+                let menu = if self.deferred {
+                    deferred(menu).into_any_element()
+                } else {
+                    menu.into_any_element()
+                };
+                div()
+                    .id("scroll-container")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().h(px(150.)))
+                    .when(self.open, |this| this.child(menu))
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let (view, cx) = cx.add_window_view(|_, _| Menu {
+            handle: handle.clone(),
+            open: false,
+            deferred: false,
+            placed: false,
+        });
+        for (open, deferred, placed, max) in [
+            (false, false, false, 50.),
+            (true, true, false, 50.),
+            // Clipped by the container, so scrolling has to reach it.
+            (true, false, false, 350.),
+            (true, false, true, 50.),
+            (true, true, true, 50.),
+            (false, true, false, 50.),
+        ] {
+            view.update(cx, |view, cx| {
+                view.open = open;
+                view.deferred = deferred;
+                view.placed = placed;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("MENU").is_some(), open);
+            assert_eq!(
+                handle.max_offset().y,
+                px(max),
+                "deferred: {deferred}, placed: {placed}"
+            );
+        }
     }
 
     #[gpui::test]

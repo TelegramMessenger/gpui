@@ -8129,6 +8129,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn padding_does_not_follow_absolute_children_in_the_scroll_range(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let overlay = || div().absolute().inset_0();
+        for (scale_factor, absolute, content, max) in [
+            (1., overlay(), 60., 0.),
+            (1.25, overlay(), 60., 0.),
+            (1.5, overlay(), 60., 0.),
+            (1., overlay(), 200., 128.),
+            (
+                1.,
+                div().absolute().top_0().left_0().size(px(150.)),
+                60.,
+                58.,
+            ),
+            (1., div().absolute().top_0().left_0().size(px(70.)), 60., 0.),
+        ] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            let handle = ScrollHandle::new();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .p(px(10.))
+                    .border(px(4.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().h(px(content)))
+                    .child(absolute);
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(handle.max_offset().y, px(max), "at scale {scale_factor}");
+        }
+    }
+
+    #[gpui::test]
     fn scroll_to_item_scrolls_a_hidden_overflow(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let handle = ScrollHandle::new();

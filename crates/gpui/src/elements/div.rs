@@ -224,8 +224,11 @@ impl Element for Div {
             // The content starts inside the border and padding and ends past the children's
             // margins, so that a margin before the first or after the last child is part
             // of it. Scrolling can't reach a child that starts earlier, such as a hidden
-            // one, which is laid out in the element's corner.
-            let insets = window.element_padding() + window.element_border();
+            // one, which is laid out in the element's corner. Padding follows the last child
+            // but not an absolute one, which can cover it.
+            let padding = window.element_padding();
+            let insets = padding + window.element_border();
+            let end_padding = point(padding.right, padding.bottom);
             let content_start = bounds.origin + point(insets.left, insets.top);
             let mut child_max = content_start;
             if report_bounds {
@@ -233,12 +236,20 @@ impl Element for Div {
             }
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
-                let margin = window.layout_end_margin(*child_layout_id);
-                child_max = child_max
-                    .max(&(child_bounds.bottom_right() + point(margin.width, margin.height)));
                 if report_bounds {
                     children_bounds.push(child_bounds);
                 }
+                // A menu that is deferred or placed elsewhere isn't reached by scrolling.
+                if window.layout_is_detached_menu(*child_layout_id) {
+                    continue;
+                }
+                let child_end = if window.layout_is_absolute(*child_layout_id) {
+                    child_bounds.bottom_right() - end_padding
+                } else {
+                    let margin = window.layout_end_margin(*child_layout_id);
+                    child_bounds.bottom_right() + point(margin.width, margin.height)
+                };
+                child_max = child_max.max(&child_end);
             }
             (child_max - content_start).into()
         };

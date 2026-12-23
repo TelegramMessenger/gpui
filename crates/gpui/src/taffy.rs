@@ -191,6 +191,8 @@ impl CachedNode {
     const IS_REPLACED: u8 = 1 << 0;
     const FRACTIONAL_X: u8 = 1 << 1;
     const FRACTIONAL_Y: u8 = 1 << 2;
+    const ANCHORED: u8 = 1 << 3;
+    const DETACHED: u8 = 1 << 4;
 
     fn flags_for(request: LayoutRequest<'_>) -> u8 {
         let mut flags = 0;
@@ -902,6 +904,20 @@ impl TaffyLayoutEngine {
         )
     }
 
+    pub(crate) fn mark_anchored(&mut self, id: LayoutId) {
+        self.cache.nodes[node_key(id.into())].flags |= CachedNode::ANCHORED;
+    }
+
+    /// Marks a node that is deferred or has a position of its own.
+    pub(crate) fn mark_detached(&mut self, id: LayoutId) {
+        self.cache.nodes[node_key(id.into())].flags |= CachedNode::DETACHED;
+    }
+
+    pub(crate) fn is_detached_menu(&self, id: LayoutId) -> bool {
+        let menu = CachedNode::ANCHORED | CachedNode::DETACHED;
+        self.cache.nodes[node_key(id.into())].flags & menu == menu
+    }
+
     pub(crate) fn layout_is_hidden(&self, id: LayoutId) -> bool {
         self.taffy.style(id.into()).expect(EXPECT_MESSAGE).display == taffy::Display::None
     }
@@ -925,8 +941,7 @@ impl TaffyLayoutEngine {
     /// The distance from the snapped bottom right corner to that of the margin box.
     /// Negative margins don't shrink it, and an absolute element's margins don't count.
     pub(crate) fn snapped_end_margin(&mut self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
-        let style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE);
-        if style.position == taffy::style::Position::Absolute {
+        if self.is_absolute(id) {
             return Size::default();
         }
         let origin = self.absolute_layout(id, scale_factor).outer_origin;
@@ -940,6 +955,11 @@ impl TaffyLayoutEngine {
             width: span(far.x, layout.margin.right),
             height: span(far.y, layout.margin.bottom),
         }
+    }
+
+    pub(crate) fn is_absolute(&self, id: LayoutId) -> bool {
+        let style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE);
+        style.position == taffy::style::Position::Absolute
     }
 
     /// Border widths are snapped to device pixels before layout, so they only need unscaling.
