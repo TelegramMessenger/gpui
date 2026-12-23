@@ -1153,6 +1153,8 @@ pub struct App {
 
     // below is plain data, the drop order is insignificant here
     pending_notifications: FxHashSet<EntityId>,
+    /// Atlas paths of the SVGs whose error has been logged.
+    pub(crate) failed_svgs: FxHashSet<SharedString>,
     pending_global_notifications: TypeIdHashSet,
     /// Every notification and effect so far, counted before any dedup, for [`App::changes_told`].
     changes_told: u64,
@@ -1266,6 +1268,7 @@ impl App {
                 global_action_listeners: Default::default(),
                 pending_effects: VecDeque::new(),
                 pending_notifications: FxHashSet::default(),
+                failed_svgs: FxHashSet::default(),
                 pending_global_notifications: Default::default(),
                 changes_told: 0,
                 observers: SubscriberSet::new(),

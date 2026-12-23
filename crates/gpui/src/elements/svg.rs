@@ -8,6 +8,9 @@ use crate::{
 };
 use gpui_util::ResultExt;
 
+/// How many broken SVGs an app remembers. One that generates SVGs can make any number of them.
+const MAX_FAILED_SVGS: usize = 1000;
+
 /// An SVG element.
 pub struct Svg {
     interactivity: ElementBox<Interactivity>,
@@ -159,6 +162,9 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
+                let Some(color) = style.text.color else {
+                    return;
+                };
                 let scale_factor = window.scale_factor();
                 let animation = self
                     .transformation
@@ -181,47 +187,35 @@ impl Element for Svg {
                     None => pose.map_or(1., |pose| pose.alpha_factor()),
                 };
 
-                if let Some(data) = self.data.as_deref() {
-                    if let Some(color) = style.text.color {
-                        window
-                            .paint_animated_svg(
-                                bounds,
-                                SvgContent::Bytes(data),
-                                transform,
-                                color.opacity(alpha),
-                                cx,
-                            )
-                            .log_err();
-                    }
-                } else if let Some((path, color)) =
-                    self.external_path.as_ref().zip(style.text.color)
-                {
+                let external;
+                let content = if let Some(data) = self.data.as_deref() {
+                    SvgContent::Bytes(data)
+                } else if let Some(path) = &self.external_path {
                     let Some(Ok(svg)) = window.use_asset::<AssetLogger<SvgAsset>>(path, cx) else {
                         return;
                     };
-
-                    window
-                        .paint_animated_svg(
-                            bounds,
-                            SvgContent::Parsed {
-                                document: &svg.document,
-                                atlas_path: &svg.atlas_path,
-                            },
-                            transform,
-                            color.opacity(alpha),
-                            cx,
-                        )
-                        .log_err();
-                } else if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
-                    window
-                        .paint_animated_svg(
-                            bounds,
-                            SvgContent::Embedded(path),
-                            transform,
-                            color.opacity(alpha),
-                            cx,
-                        )
-                        .log_err();
+                    external = svg;
+                    SvgContent::Parsed {
+                        document: &external.document,
+                        atlas_path: &external.atlas_path,
+                    }
+                } else if let Some(path) = &self.path {
+                    SvgContent::Embedded(path)
+                } else {
+                    return;
+                };
+                let result =
+                    window.paint_animated_svg(bounds, content, transform, color.opacity(alpha), cx);
+                if result.is_err() {
+                    // The next frame that draws this SVG fails the same way.
+                    let path = content.atlas_path();
+                    if !cx.failed_svgs.contains(&path) {
+                        if cx.failed_svgs.len() >= MAX_FAILED_SVGS {
+                            cx.failed_svgs.clear();
+                        }
+                        cx.failed_svgs.insert(path);
+                        result.log_err();
+                    }
                 }
             },
         )
@@ -271,7 +265,7 @@ impl Asset for SvgAsset {
 
 #[cfg(test)]
 mod tests {
-    use super::{SvgAsset, SvgContent};
+    use super::{MAX_FAILED_SVGS, SvgAsset, SvgContent};
     use crate::{
         Bounds, Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement,
         Render, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
@@ -387,7 +381,7 @@ mod tests {
     }
 
     #[crate::test]
-    fn failed_external_svg_is_reported_once(cx: &mut TestAppContext) {
+    fn failed_svg_is_reported_once(cx: &mut TestAppContext) {
         #[derive(Clone, Debug, Default)]
         struct Unreadable(Arc<AtomicUsize>);
 
@@ -406,26 +400,79 @@ mod tests {
             }
         }
 
-        struct Icon;
+        impl crate::AssetSource for Unreadable {
+            fn load(&self, _: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+                Err(self.clone().into())
+            }
 
-        impl Render for Icon {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                svg()
-                    .external_path("icon.svg")
-                    .size(px(16.))
-                    .text_color(red())
+            fn list(&self, _: &str) -> anyhow::Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
             }
         }
 
-        let error = Unreadable::default();
-        cx.set_file_system(Arc::new(error.clone()));
-        let (icon, cx) = cx.add_window_view(|_, _| Icon);
-        cx.run_until_parked();
-        for _ in 0..3 {
-            icon.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+        struct Icon {
+            embedded: bool,
         }
-        assert_eq!(error.0.load(Ordering::Relaxed), 1);
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let icon = svg().size(px(16.)).text_color(red());
+                if self.embedded {
+                    icon.path("icon.svg")
+                } else {
+                    icon.external_path("icon.svg")
+                }
+            }
+        }
+
+        for embedded in [false, true] {
+            let error = Unreadable::default();
+            cx.set_file_system(Arc::new(error.clone()));
+            cx.update(|cx| {
+                cx.svg_renderer =
+                    crate::SvgRenderer::new(Arc::new(error.clone()), cx.text_system().clone());
+            });
+            let (icon, cx) = cx.add_window_view(|_, _| Icon { embedded });
+            cx.run_until_parked();
+            for _ in 0..3 {
+                icon.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+            }
+            assert_eq!(error.0.load(Ordering::Relaxed), 1, "embedded: {embedded}");
+        }
+    }
+
+    #[crate::test]
+    fn failed_svgs_are_forgotten_above_the_limit(cx: &mut TestAppContext) {
+        const ICONS: usize = 100;
+
+        struct Icons {
+            generation: usize,
+        }
+
+        impl Render for Icons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children((0..ICONS).map(|icon| {
+                    svg()
+                        .data(format!("broken {} {icon}", self.generation).as_bytes())
+                        .absolute()
+                        .size(px(16.))
+                        .text_color(red())
+                }))
+            }
+        }
+
+        let (icons, cx) = cx.add_window_view(|_, _| Icons { generation: 0 });
+        let full = MAX_FAILED_SVGS / ICONS;
+        for generation in 0..=full {
+            icons.update(cx, |icons, cx| {
+                icons.generation = generation;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let failed = cx.update(|_, cx| cx.failed_svgs.len());
+            assert_eq!(failed, (generation % full + 1) * ICONS);
+        }
     }
 
     #[crate::test]
