@@ -195,9 +195,8 @@ impl TabStopMap {
                     group.pop();
                 }
                 TabStopOperation::Cover => {
-                    for node in &mut self.nodes {
-                        node.tab_stop = false;
-                    }
+                    self.nodes.clear();
+                    group.clear();
                 }
                 TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
                     let tab_index = match op {
@@ -329,7 +328,7 @@ pub(crate) enum TabStopSnapshot {
 mod tests {
     use itertools::Itertools as _;
 
-    use super::TabStopMap;
+    use super::{TabStopMap, TabStopOperation};
     use crate::{FocusHandle, FocusId, focus::FocusRegistry};
 
     #[test]
@@ -565,6 +564,49 @@ mod tests {
         assert_eq!(tab_index_map.tab_stop_count(), 1);
         assert_eq!(tab_index_map.next(None), Some(second));
         assert_eq!(tab_index_map.tab_stop_count(), 1);
+    }
+
+    #[test]
+    fn test_cover_removes_previous_tab_stops_from_navigation() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_index_map = TabStopMap::default();
+        let covered = focus_map.allocate().tab_stop(true).tab_index(1);
+        let first = focus_map.allocate().tab_stop(true).tab_index(0);
+        let last = focus_map.allocate().tab_stop(true).tab_index(2);
+
+        tab_index_map.begin_group(1);
+        tab_index_map.begin_group(2);
+        tab_index_map.insert(covered.clone());
+        tab_index_map.apply(&TabStopOperation::Cover);
+        tab_index_map.insert(first.clone());
+        tab_index_map.insert(last.clone());
+        tab_index_map.end_group();
+
+        assert_eq!(
+            tab_index_map
+                .next(Some(&covered.id))
+                .map(|handle| handle.id),
+            Some(first.id)
+        );
+        assert_eq!(
+            tab_index_map
+                .prev(Some(&covered.id))
+                .map(|handle| handle.id),
+            Some(last.id)
+        );
+    }
+
+    #[test]
+    fn test_cover_with_no_tab_stops_returns_none() {
+        let focus_map = FocusRegistry::default();
+        let mut tab_index_map = TabStopMap::default();
+        let covered = focus_map.allocate().tab_stop(true).tab_index(1);
+
+        tab_index_map.insert(covered.clone());
+        tab_index_map.apply(&TabStopOperation::Cover);
+
+        assert_eq!(tab_index_map.next(Some(&covered.id)), None);
+        assert_eq!(tab_index_map.prev(Some(&covered.id)), None);
     }
 
     #[test]
