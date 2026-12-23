@@ -1869,6 +1869,19 @@ impl PlatformWindow for MacWindow {
             }
             let _: () = msg_send![unarchiver, release];
         }
+
+        // Restoring can resize the window. GPUI is updating it during this call and
+        // can't handle the resize callback, so report the size again afterwards.
+        let window_state = self.0.clone();
+        let (executor, closed) = {
+            let lock = window_state.lock();
+            (lock.foreground_executor.clone(), lock.closed.clone())
+        };
+        executor
+            .spawn(async move {
+                if_window_not_closed(closed, || update_window_scale_factor(&window_state));
+            })
+            .detach();
     }
 
     fn set_native_titlebar_visibility(&self, visible: bool) {

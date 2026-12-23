@@ -381,6 +381,36 @@ async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut Asyn
     minimize_and_restore(handle, RestoreState::Zoomed, cx).await;
 }
 
+#[test]
+async fn restoring_native_state_updates_the_viewport(cx: &mut AsyncApp) {
+    use gpui::{px, size};
+
+    let source = open_window(false, cx).await;
+    source
+        .update(cx, |_, window, _| window.resize(size(px(500.), px(400.))))
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    let (state, viewport) = source
+        .update(cx, |_, window, _| {
+            (window.native_window_state(), window.viewport_size())
+        })
+        .unwrap();
+
+    let restored = open_window(false, cx).await;
+    restored
+        .update(cx, |_, window, _| {
+            assert_ne!(window.viewport_size(), viewport);
+            window.restore_native_window_state(&state.expect("the state is encoded"));
+        })
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    restored
+        .update(cx, |_, window, _| {
+            assert_eq!(window.viewport_size(), viewport);
+        })
+        .unwrap();
+}
+
 enum RestoreState {
     Windowed,
     Zoomed,
