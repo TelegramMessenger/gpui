@@ -285,9 +285,7 @@ pub struct SerializedHangIncident {
     /// See [`HangIncident::during_active_use`].
     pub during_active_use: bool,
     /// When the incident's active window started, in milliseconds since app
-    /// startup: the sealing frame's first invalidation, or the earliest
-    /// contributor's start when nothing was pending a repaint. Foreground
-    /// idle time between the previous frame and the cause is excluded.
+    /// startup. See [`HangIncident::active_window`] for how the start is chosen.
     pub start_ms: f64,
     /// Length of the active window in milliseconds: from the cause to the
     /// seal. Exceeds `stall_ms` when several stalls piled up on one frame.
@@ -596,20 +594,28 @@ impl SerializedHangContributor {
 
 impl HangIncident {
     /// The incident's reporting window: from its earliest cause — the
-    /// sealing frame's first invalidation, or the earliest contributor's
-    /// start when no repaint was pending — to the seal. This trims
-    /// foreground-idle time between the previous frame and the cause, and
-    /// may begin before the underlying snapshot when a contributor was
-    /// already running at the previous seal.
+    /// sealing frame's first invalidation, the signal for a late frame without
+    /// an invalidation timestamp, or the earliest contributor's start — to
+    /// the seal. The window excludes idle time before the cause and may
+    /// begin before the snapshot when a contributor was already running at
+    /// the previous seal.
     pub fn active_window(&self) -> (Instant, Instant) {
         let snapshot = &self.snapshot;
-        let dirty_at = snapshot.boundary.dirty_at();
+        let frame_start = snapshot.boundary.dirty_at().or_else(|| {
+            if let (HangTrigger::LateFrame, IntervalBoundary::Presented(presented)) =
+                (self.trigger, snapshot.boundary)
+            {
+                presented.frame.work_start()
+            } else {
+                None
+            }
+        });
         let earliest_contributor = self
             .contributors
             .iter()
             .map(|event| event.start_time())
             .min();
-        let start = [dirty_at, earliest_contributor]
+        let start = [frame_start, earliest_contributor]
             .into_iter()
             .flatten()
             .min()
@@ -1631,6 +1637,53 @@ mod tests {
         let three_hundred_sixty_hertz = Duration::from_secs(1) / 360;
         assert!(detect(three_hundred_sixty_hertz, Some(at(0)), 8).is_none());
         assert!(detect(three_hundred_sixty_hertz, Some(at(0)), 9).is_some());
+    }
+
+    #[test]
+    fn late_frame_report_includes_wait_after_signal_without_invalidation() {
+        let startup = gpui_scheduler::Instant::now();
+        let at = |ms| startup + Duration::from_millis(ms);
+        let window_id = WindowId::from(1);
+        let frame = FrameTiming {
+            window_id,
+            dirty_at: None,
+            invalidations: 0,
+            draw_start: at(27),
+            draw_end: at(32),
+            refresh_interval: Some(Duration::from_secs(1) / 60),
+            signal_at: Some(at(10)),
+            phases: Default::default(),
+        };
+        let presentation = PresentTiming {
+            window_id,
+            present_start: at(32),
+            present_end: at(33),
+            animation_interval: None,
+        };
+        let snapshots = IntervalSealer::new(startup).push_entries([
+            ForegroundJournalEntry::PlatformSignal(PlatformSignal {
+                window_id,
+                signal_at: frame.signal_at,
+                handled_at: frame.draw_start,
+                source: crate::FrameRequestSource::NativeCallback,
+            }),
+            ForegroundJournalEntry::Event(ForegroundEvent::Draw(frame)),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(PresentedFrame {
+                frame,
+                presentation,
+            })),
+        ]);
+        let [snapshot] = snapshots.as_slice() else {
+            panic!("expected one sealed frame, got {snapshots:?}");
+        };
+        let incident =
+            HangIncident::detect(snapshot.clone(), HANG_THRESHOLD, FRAME_BUDGET).unwrap();
+        assert_eq!(incident.trigger, HangTrigger::LateFrame);
+        let report = SerializedHangIncident::convert(startup, &incident, 8, None);
+        assert_eq!(report.start_ms, 10.0);
+        assert_eq!(report.active_ms, 23.0);
+        assert_eq!(report.busy_fraction, 0.261);
+        assert_eq!(report.dirty_to_present_ms, None);
     }
 
     /// Contributors serialize in start order with their nesting depth: an
