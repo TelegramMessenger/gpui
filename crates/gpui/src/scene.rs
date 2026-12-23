@@ -597,15 +597,24 @@ impl Scene {
     }
 
     fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
-        let Some(first) = primitives.first() else {
+        if primitives.is_empty() {
             return;
-        };
-        let mut bounds = first.clipped_bounds();
+        }
+        let mut bounds = Bounds::default();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
         for primitive in primitives {
             let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
+            let clipped_bounds = if let Primitive::MonochromeSprite(sprite) = primitive
+                && let Some(animation) = self.animations.get(sprite.animation.0 as usize)
+            {
+                animation
+                    .swept_bounds(sprite.bounds)
+                    .intersect(&sprite.content_mask.bounds)
+            } else {
+                primitive.clipped_bounds()
+            };
+            bounds = bounds.join(&clipped_bounds);
             max_kind = max_kind.max(kind);
             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
@@ -815,11 +824,7 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
-        let animated_bounds = animation.transformation.swept_bounds(
-            sprite.bounds,
-            animation.center,
-            animation.scale_factor,
-        );
+        let animated_bounds = animation.swept_bounds(sprite.bounds);
         if self.try_insert_primitive(Cow::Owned(sprite.into()), Some(animated_bounds)) {
             self.animations.push(animation);
         }
@@ -1990,6 +1995,11 @@ impl SpriteAnimation {
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
         }
+    }
+
+    fn swept_bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        self.transformation
+            .swept_bounds(bounds, self.center, self.scale_factor)
     }
 }
 
@@ -3948,6 +3958,40 @@ mod tests {
             background: crate::black().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn animated_sprite_stays_above_an_effect_it_moves_over_in_a_layer() {
+        use crate::{Transformation, px};
+
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(effect_primitive(50.));
+        let timed = TimedTransformation::new(Duration::from_secs(1))
+            .to(Transformation::translate(point(px(50.), px(0.))))
+            .alternate();
+        scene.insert_animated_sprite(
+            make_mono_at(0., 0., 0),
+            SpriteAnimation::new(timed, point(px(4.), px(4.)), 1.),
+        );
+        scene.pop_layer();
+        scene.finish();
+
+        scene.advance_animations(Duration::from_millis(500));
+        let sprite = &scene.monochrome_sprites[0];
+        let effect = &scene.customs[0];
+        assert!(
+            sprite
+                .transformation
+                .transform_bounds(sprite.bounds)
+                .intersects(&effect.bounds)
+        );
+        assert!(
+            effect.order < sprite.order,
+            "effect {}, sprite {}",
+            effect.order,
+            sprite.order
+        );
     }
 
     #[test]
