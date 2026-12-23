@@ -2112,6 +2112,8 @@ pub struct Window {
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
+    /// The focus generation in which each key last went down.
+    key_press_generations: FxHashMap<String, FocusGeneration>,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
@@ -3360,6 +3362,7 @@ impl Window {
             focus_generation: FocusGeneration::INITIAL,
             pending_input: None,
             pending_modifier: ModifierState::default(),
+            key_press_generations: FxHashMap::default(),
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
             client_inset: None,
@@ -8844,6 +8847,10 @@ impl Window {
                 self.pending_modifier.modifiers = event.modifiers
             }
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
+            if !key_down_event.is_held {
+                self.key_press_generations
+                    .insert(key_down_event.keystroke.key.clone(), self.focus_generation);
+            }
             keystroke = Some(key_down_event.keystroke.clone());
             if key_down_event.keystroke.key_char.is_some()
                 && CursorHideMode::hides_on_typing(cx.cursor_hide_mode)

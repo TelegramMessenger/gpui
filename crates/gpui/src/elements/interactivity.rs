@@ -3365,7 +3365,12 @@ impl Interactivity {
                             let click_listeners = click_listeners.clone();
                             let hitbox = hitbox.clone();
                             move |event: &KeyUpEvent, phase, window, cx| {
-                                let pending = if phase.bubble() {
+                                // The key that moved the focus here may come up only after Enter
+                                // or Space went down. It isn't part of that press.
+                                let key = event.keystroke.key.as_str();
+                                let ends_press = matches!(key, "enter" | "space")
+                                    || window.key_was_pressed_in_focus(key);
+                                let pending = if phase.bubble() && ends_press {
                                     pending_keyboard_down.take()
                                 } else {
                                     None
@@ -3373,7 +3378,7 @@ impl Interactivity {
                                 for listener in &up_listeners {
                                     listener(event, phase, window, cx);
                                     if !cx.is_propagating() {
-                                        if phase.capture() {
+                                        if phase.capture() && ends_press {
                                             pending_keyboard_down.set(None);
                                         }
                                         return;
@@ -10085,6 +10090,59 @@ mod tests {
         key_up(&mut cx, window, "space");
 
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+    }
+
+    /// The key that moved the focus to a button may come up only after Enter or Space
+    /// went down there. Pressed again on the button, it cancels like any other key.
+    #[test]
+    fn keyboard_activation_survives_the_release_of_the_key_that_moved_the_focus() {
+        crate::actions!(keyboard_activation_test, [Bound]);
+
+        let (mut cx, window, clicks, focus_a, focus_b) = setup_keyboard_activation_with(|button| {
+            button
+                .capture_key_up(|event, _, cx| {
+                    if event.keystroke.key == "right" {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_action(|_: &Bound, _, _| {})
+        });
+        cx.update(|cx| cx.bind_keys([crate::KeyBinding::new("x", Bound, None)]));
+
+        for activation in ["enter", "space"] {
+            for key in ["tab", "right", "x"] {
+                focus_and_draw(&mut cx, window, &focus_b);
+                key_down(&mut cx, window, key);
+                focus_and_draw(&mut cx, window, &focus_a);
+                cx.update_window(window, |_, window, cx| {
+                    let repeat = KeyDownEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                        is_held: true,
+                        prefer_character_input: false,
+                    };
+                    window.dispatch_event(repeat.to_platform_input(), cx);
+                })
+                .unwrap();
+                key_down(&mut cx, window, activation);
+                key_up(&mut cx, window, key);
+                assert!(clicks.borrow().is_empty());
+                key_up(&mut cx, window, activation);
+                assert_eq!(clicks.take(), ["a"], "{key}, {activation}");
+
+                key_down(&mut cx, window, key);
+                key_down(&mut cx, window, activation);
+                key_up(&mut cx, window, key);
+                key_up(&mut cx, window, activation);
+                assert!(clicks.borrow().is_empty(), "{key}, {activation}");
+            }
+
+            // The binding takes the press, so the button only sees the release.
+            key_down(&mut cx, window, activation);
+            key_down(&mut cx, window, "x");
+            key_up(&mut cx, window, "x");
+            key_up(&mut cx, window, activation);
+            assert!(clicks.borrow().is_empty(), "{activation}");
+        }
     }
 
     /// The flag is a single activation marker, not keyed by which activation
