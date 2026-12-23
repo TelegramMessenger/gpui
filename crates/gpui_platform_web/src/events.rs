@@ -9,9 +9,7 @@ use gpui::{
 };
 use wasm_bindgen::prelude::*;
 
-use crate::event_translation::{
-    chorded_press, held_button, is_modifier_only_key, keystroke_modifiers, wheel_delta,
-};
+use crate::event_translation::{is_modifier_only_key, keystroke_modifiers, wheel_delta};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
@@ -583,12 +581,16 @@ impl WebWindowInner {
         modifiers: Modifiers,
     ) {
         let buttons = event.buttons();
-        let Some(pressed) = chorded_press(self.held_buttons.get(), event.button(), buttons) else {
+        let Some(pressed) = crate::event_translation::chorded_press(
+            self.held_buttons.get(),
+            event.button(),
+            buttons,
+        ) else {
             return;
         };
         self.held_buttons.set(buttons);
         self.pressed_button
-            .set(held_button(buttons).map(dom_mouse_button_to_gpui));
+            .set(crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui));
 
         let button = dom_mouse_button_to_gpui(event.button());
         if pressed {
