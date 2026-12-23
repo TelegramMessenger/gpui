@@ -478,7 +478,13 @@ impl KeyBindingContextPredicate {
         }
 
         match other {
-            KeyBindingContextPredicate::Descendant(_, child) => {
+            KeyBindingContextPredicate::Descendant(parent, child) => {
+                if let KeyBindingContextPredicate::Descendant(self_parent, self_child) = self
+                    && self_parent.is_superset(parent)
+                    && self_child.is_superset(child)
+                {
+                    return true;
+                }
                 // The child only sees the contexts below its parent, but a negation in
                 // `self` also sees the ones above it.
                 !self.can_match_in_narrower_scope() && self.is_superset(child)
@@ -487,7 +493,17 @@ impl KeyBindingContextPredicate {
                 self.is_superset(left) || self.is_superset(right)
             }
             KeyBindingContextPredicate::Identifier(_) => false,
-            KeyBindingContextPredicate::Equal(_, _) => false,
+            KeyBindingContextPredicate::Equal(key, value) => match self {
+                KeyBindingContextPredicate::Identifier(name) => name == key,
+                KeyBindingContextPredicate::NotEqual(name, excluded) => {
+                    name == key && excluded != value
+                }
+                KeyBindingContextPredicate::Equal(_, _)
+                | KeyBindingContextPredicate::Descendant(_, _)
+                | KeyBindingContextPredicate::Not(_)
+                | KeyBindingContextPredicate::And(_, _)
+                | KeyBindingContextPredicate::Or(_, _) => false,
+            },
             KeyBindingContextPredicate::NotEqual(_, _) => false,
             KeyBindingContextPredicate::Not(_) => false,
             KeyBindingContextPredicate::Or(_, _) => false,
@@ -867,6 +883,19 @@ mod tests {
         assert_is_superset("foo && bar", "bar && foo", true);
         assert_is_superset("foo && bar", "bar && baz && foo", true);
         assert_is_superset("foo && bar", "bar && baz", false);
+
+        assert_is_superset("pane > editor", "pane > editor && mode == full", true);
+        assert_is_superset("pane > editor", "pane && split > editor", true);
+        assert_is_superset("pane > !editor", "pane > !editor && menu", true);
+        assert_is_superset("pane > editor", "dock > editor && mode == full", false);
+        assert_is_superset("pane > editor && menu", "pane > editor", false);
+
+        assert_is_superset("mode", "mode == full", true);
+        assert_is_superset("full", "mode == full", false);
+        assert_is_superset("mode == full", "mode", false);
+        assert_is_superset("mode != full", "mode == partial", true);
+        assert_is_superset("mode != full", "mode == full", false);
+        assert_is_superset("mode != full", "size == partial", false);
 
         #[track_caller]
         fn assert_is_superset(a: &str, b: &str, result: bool) {

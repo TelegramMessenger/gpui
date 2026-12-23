@@ -1391,6 +1391,31 @@ mod tests {
     }
 
     #[test]
+    fn test_bindings_for_action_leaves_out_binding_disabled_in_a_wider_context() {
+        let contexts = ["Pane", "Editor mode=full"].map(|name| KeyContext::parse(name).unwrap());
+        for (context, disabled) in [
+            ("mode == full", "mode"),
+            ("mode == full", "mode != partial"),
+            ("Pane > Editor && mode == full", "Pane > Editor"),
+        ] {
+            let mut keymap = Keymap::default();
+            keymap.add_bindings([
+                KeyBinding::new("tab", ActionAlpha {}, Some(context)),
+                KeyBinding::new("tab", NoAction {}, Some(disabled)),
+            ]);
+
+            let (dispatched, _) =
+                keymap.bindings_for_input(&[Keystroke::parse("tab").unwrap()], &contexts);
+            assert!(dispatched.is_empty(), "{disabled}");
+            assert_eq!(
+                keymap.bindings_for_action(&ActionAlpha {}).count(),
+                0,
+                "{disabled}"
+            );
+        }
+    }
+
+    #[test]
     fn test_unbind_accepts_a_deprecated_action_name() {
         #[derive(Clone, Debug, Default, PartialEq, Action)]
         #[action(namespace = test_only, deprecated_aliases = ["test_only::OldName"])]
