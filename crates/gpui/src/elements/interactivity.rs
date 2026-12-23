@@ -2491,14 +2491,19 @@ impl Interactivity {
                 this.active = Some(false);
             }
 
+            // The borders clip the contents, but they still belong to the element.
+            let hitbox_clip = window.content_clip();
             let result = window.with_text_style(style.text_style().cloned(), |window| {
                 window.with_content_clip(
                     // Учитываем точные края рамки при проверке попадания указателя.
                     window.overflow_clip(bounds, style),
                     |window| {
                         let hitbox = if this.should_insert_hitbox(style, window, cx) {
-                            let recorded =
-                                window.insert_recorded_hitbox(bounds, this.hitbox_behavior);
+                            let recorded = window.insert_recorded_hitbox(
+                                bounds,
+                                hitbox_clip,
+                                this.hitbox_behavior,
+                            );
                             // The listeners share this hitbox. Keep it until they register at paint.
                             if let Some(first) = this.mouse_listeners.first_mut() {
                                 first.hitbox = Some(recorded);
@@ -2536,7 +2541,7 @@ impl Interactivity {
                             if let (Some(group), Some(hitbox)) = (&this.group, &hitbox) {
                                 let position = window.mouse_position();
                                 let contains_mouse = hitbox.bounds.contains(&position)
-                                    && window.content_clip().contains(position);
+                                    && hitbox_clip.contains(position);
                                 this.prepaint_group_contains_mouse = contains_mouse;
                                 let depth = window.rendered_frame.records.depth() as u32;
                                 window.prepaint_group_hover.push(EnclosingGroup {
@@ -5388,6 +5393,114 @@ mod tests {
     }
 
     #[gpui::test]
+    fn borders_of_clipping_elements_receive_the_pointer(cx: &mut TestAppContext) {
+        struct View {
+            behind: Rc<Cell<usize>>,
+            popover: Rc<Cell<usize>>,
+            outside: Rc<Cell<usize>>,
+            scroll: ScrollHandle,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [behind, popover, outside] =
+                    [&self.behind, &self.popover, &self.outside].map(|clicks| {
+                        let clicks = clicks.clone();
+                        move || clicks.set(clicks.get() + 1)
+                    });
+                div()
+                    .id("behind")
+                    .size(px(100.))
+                    .overflow_hidden()
+                    .on_click(move |_, _, _| behind())
+                    .child(
+                        div()
+                            .id("popover")
+                            .absolute()
+                            .top(px(20.))
+                            .left(px(20.))
+                            .size(px(100.))
+                            .border(px(10.))
+                            .border_color(crate::red())
+                            .occlude()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .on_click(move |_, _, _| popover())
+                            .on_mouse_down_out(move |_, _, _| outside())
+                            .child(div().h(px(500.))),
+                    )
+            }
+        }
+
+        let view = View {
+            behind: Rc::default(),
+            popover: Rc::default(),
+            outside: Rc::default(),
+            scroll: ScrollHandle::new(),
+        };
+        let [behind, popover, outside] =
+            [&view.behind, &view.popover, &view.outside].map(Rc::clone);
+        let scroll = view.scroll.clone();
+        let (_, window) = cx.add_window_view(|_, _| view);
+
+        for (x, y, clicks, scrolled) in [
+            (60., 60., (0, 1, 0), px(-30.)),
+            (25., 60., (0, 1, 0), px(-30.)),
+            (60., 25., (0, 1, 0), px(-30.)),
+            (10., 60., (1, 0, 1), px(0.)),
+            // The parent clips this border.
+            (115., 60., (0, 0, 1), px(0.)),
+        ] {
+            scroll.set_offset(Point::default());
+            window.simulate_click(point(px(x), px(y)), Modifiers::default());
+            window.simulate_event(ScrollEvent {
+                position: point(px(x), px(y)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-30.))),
+                ..Default::default()
+            });
+            assert_eq!(
+                (behind.take(), popover.take(), outside.take()),
+                clicks,
+                "click at {x},{y}"
+            );
+            assert_eq!(scroll.offset().y, scrolled, "scroll at {x},{y}");
+        }
+    }
+
+    #[gpui::test]
+    fn hover_style_that_shows_a_border_stays_on_the_border(cx: &mut TestAppContext) {
+        struct Card;
+
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("card")
+                    .size(px(100.))
+                    .border(px(10.))
+                    .border_color(crate::transparent_black())
+                    .overflow_hidden()
+                    .hover(|style| style.border_color(crate::red()))
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| Card);
+        for (x, hovered) in [
+            (50., true),
+            (8., true),
+            (7., true),
+            (6., true),
+            (101., false),
+        ] {
+            window.simulate_mouse_move(point(px(x), px(50.)), None, Modifiers::default());
+            let red_border = window.update(|window, _| {
+                let quads = window.painted_quads();
+                quads.iter().any(|quad| quad.border_color == crate::red())
+            });
+            assert_eq!(red_border, hovered, "{x}");
+        }
+    }
+
+    #[gpui::test]
     fn releasing_another_button_keeps_the_click_pending(cx: &mut TestAppContext) {
         struct Button(Rc<Cell<usize>>);
 
@@ -6581,7 +6694,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn cached_group_hover_stops_at_the_painted_border(cx: &mut TestAppContext) {
+    fn cached_group_hover_stops_after_the_painted_border(cx: &mut TestAppContext) {
         struct CachedTile(Rc<Cell<usize>>);
 
         impl Render for CachedTile {
@@ -6594,19 +6707,22 @@ mod tests {
             }
         }
 
-        struct BorderedView(crate::Entity<CachedTile>);
+        struct BorderedView {
+            tile: crate::Entity<CachedTile>,
+            border: Pixels,
+        }
 
         impl Render for BorderedView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div()
                     .group("border")
                     .overflow_hidden()
-                    .w(px(42.4))
+                    .w(px(41.6) + self.border)
                     .h(px(50.))
-                    .border_r(px(0.8))
+                    .border_r(self.border)
                     .border_color(crate::white())
                     .child(
-                        self.0
+                        self.tile
                             .clone()
                             .cached(StyleRefinement::default().size_full()),
                     )
@@ -6614,30 +6730,42 @@ mod tests {
         }
 
         let renders = Rc::new(Cell::new(0));
-        let (_, window) =
-            cx.add_window_view(|_, cx| BorderedView(cx.new(|_| CachedTile(renders.clone()))));
+        let (view, window) = cx.add_window_view(|_, cx| BorderedView {
+            tile: cx.new(|_| CachedTile(renders.clone())),
+            border: px(0.8),
+        });
+        let paints = |window: &Window, color| {
+            let mut quads = window.rendered_frame.scene.quads.iter();
+            quads.any(|quad| quad.background.solid == color)
+        };
         window.update(|window, cx| {
             window.set_scale_factor(1.25);
             window.draw(cx).clear(cx);
         });
-        for (x, expected) in [(51.75, crate::red()), (52., crate::blue())] {
+        for (x, expected) in [
+            (51.75, crate::red()),
+            // On the border.
+            (52., crate::red()),
+            (53.25, crate::blue()),
+        ] {
             window.simulate_mouse_move(point(px(x / 1.25), px(20.)), None, Modifiers::none());
             window.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let count = renders.get();
                 window.draw(cx).clear(cx);
                 assert_eq!(renders.get(), count);
-                assert!(
-                    window
-                        .rendered_frame
-                        .scene
-                        .quads
-                        .iter()
-                        .any(|quad| quad.background.solid == expected),
-                    "{x}"
-                );
+                assert!(paints(window, expected), "{x}");
             });
         }
+        // The border grows under the pointer. The same frame has to show it.
+        window.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.border = px(1.6);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            assert!(paints(window, crate::red()));
+        });
     }
 
     #[gpui::test]

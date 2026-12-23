@@ -7705,18 +7705,18 @@ impl Window {
     ///
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
-        self.insert_recorded_hitbox(bounds, behavior)
+        self.insert_recorded_hitbox(bounds, self.content_clip(), behavior)
             .public_hitbox()
     }
 
     pub(crate) fn insert_recorded_hitbox(
         &mut self,
         bounds: Bounds<Pixels>,
+        clip: ClipBounds,
         behavior: HitboxBehavior,
     ) -> RecordedHitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let clip = self.content_clip();
         let id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = RecordedHitbox {
