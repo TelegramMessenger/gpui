@@ -4044,7 +4044,7 @@ impl HttpClient for NullHttpClient {
 
 /// A mutable reference to an entity owned by GPUI
 pub struct GpuiBorrow<'a, T> {
-    guard: DropGuard<(Lease<T>, &'a mut App), fn((Lease<T>, &'a mut App))>,
+    guard: DropGuard<(Lease<T>, Entity<T>, &'a mut App), fn((Lease<T>, Entity<T>, &'a mut App))>,
 }
 
 impl<'a, T: 'static> GpuiBorrow<'a, T> {
@@ -4052,9 +4052,10 @@ impl<'a, T: 'static> GpuiBorrow<'a, T> {
         app.start_update();
         let lease = app.entities.lease(&inner);
         Self {
-            guard: DropGuard::new((lease, app), |(lease, app)| {
+            guard: DropGuard::new((lease, inner, app), |(lease, entity, app)| {
                 app.notify(lease.id);
                 app.entities.end_lease(lease);
+                drop(entity);
                 app.finish_update();
             }),
         }
@@ -4769,6 +4770,30 @@ mod test {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         assert_eq!(observed.take(), [(active.window_id(), None)]);
+    }
+
+    #[gpui::test]
+    fn mutable_entity_borrow_keeps_entity_alive_until_drop(cx: &mut TestAppContext) {
+        let entity = cx.new(|_| 0);
+        let weak = entity.downgrade();
+        let released = Rc::new(Cell::new(None));
+
+        cx.update(|cx| {
+            let released = released.clone();
+            cx.observe_release(&entity, move |value, _| released.set(Some(*value)))
+                .detach();
+        });
+
+        cx.update(|cx| {
+            let mut borrowed = entity.as_mut(cx);
+            drop(entity);
+            assert!(weak.upgrade().is_some());
+            *borrowed = 42;
+            drop(borrowed);
+            assert!(weak.upgrade().is_none());
+        });
+
+        assert_eq!(released.get(), Some(42));
     }
 
     #[gpui::test]
