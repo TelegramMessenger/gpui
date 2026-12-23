@@ -1685,7 +1685,7 @@ mod tests {
     #[test]
     fn advertised_images_find_known_and_preferred_atoms_past_the_lookup_limit() {
         let preferred = ImageFormat::from_mime_type("image/jxl").unwrap();
-        let preferences = ClipboardImagePreferences::new(std::slice::from_ref(&preferred));
+        let preferences = ClipboardImagePreferences::new(&[preferred.clone(), ImageFormat::BMP]);
         let known = [
             (1, ImageFormat::JPEG),
             (2, ImageFormat::JPEG),
@@ -1710,6 +1710,7 @@ mod tests {
                     1000 => Some(b"image/JPG; quality=high".to_vec()),
                     1001 => Some(b"image/custom-z".to_vec()),
                     1002 => Some(b"image/custom-a".to_vec()),
+                    1003 => Some(b"image/x-MS-bmp".to_vec()),
                     _ => None,
                 })
             },
@@ -1723,6 +1724,7 @@ mod tests {
             candidates,
             [
                 (3, preferred),
+                (1003, ImageFormat::BMP),
                 (1000, ImageFormat::JPEG),
                 (2, ImageFormat::JPEG),
                 (1, ImageFormat::JPEG),

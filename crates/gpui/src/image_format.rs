@@ -49,7 +49,8 @@ impl ImageFormat {
             Cow::Borrowed(essence)
         };
         Some(match mime.as_ref() {
-            "image/jpg" => Self::JPEG,
+            "image/jpg" | "image/pjpeg" => Self::JPEG,
+            "image/x-bmp" | "image/x-ms-bmp" => Self::BMP,
             "image/tif" => Self::TIFF,
             "image/x-icon" | "image/vnd.microsoft.icon" => Self::ICO,
             _ => Self(mime.into()),
@@ -237,6 +238,20 @@ mod tests {
         let image = Image::from_bytes(ImageFormat::PNG, bytes.clone());
         let other = Image::from_bytes(ImageFormat::from_mime_type("image/jxl").unwrap(), bytes);
         assert_ne!(image.id(), other.id());
+    }
+
+    #[test]
+    fn clipboard_aliases_use_the_canonical_format_preference() {
+        for (offered, expected) in [
+            ("image/x-bmp", ImageFormat::BMP),
+            ("image/x-MS-bmp", ImageFormat::BMP),
+            ("image/pjpeg", ImageFormat::JPEG),
+        ] {
+            let preferences = ClipboardImagePreferences::new(std::slice::from_ref(&expected));
+            let format = ImageFormat::from_mime_type(offered).unwrap();
+            assert_eq!(format, expected);
+            assert!(preferences.rank(&format) < preferences.rank(&ImageFormat::PNG));
+        }
     }
 
     #[test]
