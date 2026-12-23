@@ -586,7 +586,7 @@ impl WindowsWindowInner {
             position: logical_point(x as f32, y as f32, scale_factor),
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse: self.state.activated_by_press.take(),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -1001,6 +1001,9 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        self.state
+            .activated_by_press
+            .set(u32::from(wparam.loword()) == WA_CLICKACTIVE);
 
         let this = self.clone();
 
@@ -1029,6 +1032,9 @@ impl WindowsWindowInner {
         self.resources
             .executor
             .spawn(async move {
+                // Windows delivers the press right after the activation, before this task.
+                // Without one, as after a touch, a later press is an ordinary one.
+                this.state.activated_by_press.set(false);
                 if !this.is_registered() {
                     return;
                 }
@@ -1473,7 +1479,7 @@ impl WindowsWindowInner {
                 position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
                 modifiers: current_modifiers(),
                 click_count,
-                first_mouse: false,
+                first_mouse: self.state.activated_by_press.take(),
             });
             let handled = !func(input).propagate;
             self.state.callbacks.input.set(Some(func));

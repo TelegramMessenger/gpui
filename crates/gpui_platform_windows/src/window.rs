@@ -192,6 +192,8 @@ struct WindowsWindowState {
     force_render_pending: Cell<bool>,
 
     click_state: ClickState,
+    /// The next mouse press is the one that activated the window.
+    activated_by_press: Cell<bool>,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
     resizing_cursor: Cell<bool>,
     caption_button_press: Cell<CaptionButtonPress>,
@@ -288,6 +290,7 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
+            activated_by_press: Cell::new(false),
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),
             pending_caption_cancel: Cell::new(None),

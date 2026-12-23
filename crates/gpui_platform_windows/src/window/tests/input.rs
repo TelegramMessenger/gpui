@@ -586,6 +586,67 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
 }
 
 #[test]
+fn only_the_press_that_activates_a_window_is_its_first() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let presses = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let presses = Rc::new(RefCell::new(Vec::new()));
+            let inner = platform.window_for_test(hwnd).unwrap();
+            inner.state.callbacks.input.set(Some(Box::new({
+                let presses = presses.clone();
+                move |event| {
+                    if let PlatformInput::MouseDown(event) = event {
+                        presses.borrow_mut().push(event.first_mouse);
+                    }
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: false,
+                    }
+                }
+            })));
+            // Windows makes a window active before it sends `WM_ACTIVATE`. In an inactive one,
+            // `DefWindowProc` would answer the message with another activation.
+            // SAFETY: The test window is live and belongs to this thread.
+            let _ = unsafe { SetActiveWindow(hwnd) };
+            let activate = |how: u32| {
+                // SAFETY: The message targets the live test window and carries only integers.
+                unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(how as usize)), None) };
+            };
+            let click = |down, up, hit: u32| {
+                let position = Some(LPARAM(0x0010_0010));
+                // SAFETY: As above.
+                unsafe {
+                    SendMessageW(hwnd, down, Some(WPARAM(hit as usize)), position);
+                    SendMessageW(hwnd, up, Some(WPARAM(hit as usize)), position);
+                }
+            };
+
+            activate(WA_CLICKACTIVE);
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 0);
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 0);
+            activate(WA_CLICKACTIVE);
+            click(WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, HTCAPTION);
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 0);
+            // Activated from the keyboard or by an application.
+            activate(WA_ACTIVE);
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 0);
+            // A touch can activate the window without a mouse press.
+            activate(WA_CLICKACTIVE);
+            cx.spawn(async |_| {}).await;
+            click(WM_LBUTTONDOWN, WM_LBUTTONUP, 0);
+            presses.take()
+        },
+    )?;
+    assert_eq!(presses, [true, false, true, false, false, false]);
+    Ok(())
+}
+
+#[test]
 fn character_messages_honor_the_repeat_count() -> anyhow::Result<()> {
     let platform = Rc::new(WindowsPlatform::for_window_tests()?);
     let text = inspect_window_on(
