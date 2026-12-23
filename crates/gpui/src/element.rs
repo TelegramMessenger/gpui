@@ -745,7 +745,7 @@ impl<T: ?Sized> std::ops::DerefMut for ElementBox<T> {
 }
 
 /// A dynamically typed element that can be used to store any element type.
-pub struct AnyElement(ArenaBox<dyn ElementObject>);
+pub struct AnyElement(ElementBox<dyn ElementObject>);
 
 impl AnyElement {
     /// Boxes `element` into an `AnyElement`, erasing its concrete type.
@@ -758,9 +758,7 @@ impl AnyElement {
         E: 'static + Element,
         E::RequestLayoutState: Any,
     {
-        let element = with_element_arena(|arena| arena.alloc(|| Drawable::new(element)))
-            .map(|element| element as &mut dyn ElementObject);
-        AnyElement(element)
+        AnyElement(element_box!(Drawable::new(element), dyn ElementObject))
     }
 
     /// Attempt to downcast a reference to the boxed element to a specific type.
@@ -1243,5 +1241,223 @@ mod a11y_info_tests {
                 ]
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod any_element_storage_tests {
+    use super::*;
+    use crate::{Context, Render, TestAppContext, div};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    struct DropTrackingElement<const N: usize = 0> {
+        _payload: [u8; N],
+        painted: Option<Rc<Cell<bool>>>,
+        dropped: Rc<Cell<bool>>,
+    }
+
+    impl<const N: usize> DropTrackingElement<N> {
+        fn new(dropped: Rc<Cell<bool>>) -> Self {
+            Self {
+                _payload: [0; N],
+                painted: None,
+                dropped,
+            }
+        }
+    }
+
+    impl DropTrackingElement {
+        fn with_paint_flag(painted: Rc<Cell<bool>>, dropped: Rc<Cell<bool>>) -> Self {
+            Self {
+                _payload: [],
+                painted: Some(painted),
+                dropped,
+            }
+        }
+    }
+
+    impl<const N: usize> Drop for DropTrackingElement<N> {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+
+    impl<const N: usize> Element for DropTrackingElement<N> {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (LayoutId, Self::RequestLayoutState) {
+            (window.request_layout(Style::default(), None, cx), ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            _bounds: Bounds<Pixels>,
+            _request_layout: &mut Self::RequestLayoutState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Self::PrepaintState {
+        }
+
+        fn paint(
+            &mut self,
+            _id: Option<&GlobalElementId>,
+            _inspector_id: Option<&InspectorElementId>,
+            _bounds: Bounds<Pixels>,
+            _request_layout: &mut Self::RequestLayoutState,
+            _prepaint: &mut Self::PrepaintState,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) {
+            if let Some(painted) = &self.painted {
+                painted.set(true);
+            }
+        }
+    }
+
+    fn arena_state(arena: &RefCell<crate::arena::Arena>) -> (usize, bool) {
+        let arena = arena.borrow();
+        (arena.capacity(), arena.is_empty())
+    }
+
+    fn thread_local_arena_state() -> (usize, bool) {
+        crate::window::ELEMENT_ARENA.with(arena_state)
+    }
+
+    #[test]
+    fn any_element_preserves_arena_box_size() {
+        assert_eq!(
+            size_of::<AnyElement>(),
+            size_of::<ArenaBox<dyn ElementObject>>()
+        );
+    }
+
+    #[test]
+    fn any_element_outside_draw_drops_without_retaining_thread_local_arena() {
+        assert!(!crate::window::draw_in_progress());
+        let arena_before = thread_local_arena_state();
+
+        let direct_dropped = Rc::new(Cell::new(false));
+        {
+            let mut element =
+                DropTrackingElement::<0>::new(direct_dropped.clone()).into_any_element();
+            assert!(element.downcast_mut::<DropTrackingElement>().is_some());
+            assert!(!direct_dropped.get());
+        }
+        assert!(
+            direct_dropped.get(),
+            "off-draw AnyElement must drop its wrapped element immediately"
+        );
+
+        let child_dropped = Rc::new(Cell::new(false));
+        {
+            let _parent = div().child(DropTrackingElement::<0>::new(child_dropped.clone()));
+            assert!(!child_dropped.get());
+        }
+        assert!(
+            child_dropped.get(),
+            "off-draw child AnyElement must drop when its parent drops"
+        );
+
+        assert_eq!(thread_local_arena_state(), arena_before);
+    }
+
+    #[test]
+    fn oversized_any_element_during_draw_spills_to_heap_while_normal_uses_arena() {
+        const CHUNK_SIZE: usize = 1024;
+        assert!(size_of::<Drawable<DropTrackingElement>>() < CHUNK_SIZE);
+        assert!(size_of::<Drawable<DropTrackingElement<2048>>>() > CHUNK_SIZE);
+
+        let arena = RefCell::new(crate::arena::Arena::new(CHUNK_SIZE));
+        let scope = crate::window::ElementArenaScope::enter(&arena);
+
+        let oversized_dropped = Rc::new(Cell::new(false));
+        {
+            let mut oversized =
+                DropTrackingElement::<2048>::new(oversized_dropped.clone()).into_any_element();
+            assert!(
+                oversized
+                    .downcast_mut::<DropTrackingElement<2048>>()
+                    .is_some()
+            );
+            assert_eq!(
+                arena_state(&arena),
+                (0, true),
+                "oversized AnyElement must spill to heap instead of allocating an oversized arena chunk"
+            );
+        }
+        assert!(
+            oversized_dropped.get(),
+            "heap-spilled oversized AnyElement must drop immediately"
+        );
+
+        let small_dropped = Rc::new(Cell::new(false));
+        {
+            let mut small = DropTrackingElement::<0>::new(small_dropped.clone()).into_any_element();
+            assert!(small.downcast_mut::<DropTrackingElement>().is_some());
+            assert_eq!(arena_state(&arena), (CHUNK_SIZE, false));
+        }
+        assert!(
+            !small_dropped.get(),
+            "arena-backed AnyElement stays alive until the frame arena clears"
+        );
+
+        let _clear = scope.exit(&arena);
+        arena.borrow_mut().clear();
+        assert!(small_dropped.get());
+    }
+
+    struct PrebuiltElementView {
+        element: Option<AnyElement>,
+    }
+
+    impl Render for PrebuiltElementView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.element.take().unwrap_or_else(|| Empty.into_any())
+        }
+    }
+
+    #[crate::test]
+    fn off_draw_any_element_renders_and_drops_cleanly(cx: &mut TestAppContext) {
+        assert!(!crate::window::draw_in_progress());
+        let arena_before = thread_local_arena_state();
+
+        let painted = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let prebuilt = DropTrackingElement::with_paint_flag(painted.clone(), dropped.clone())
+            .into_any_element();
+
+        assert_eq!(thread_local_arena_state(), arena_before);
+
+        let (_, cx) = cx.add_window_view(|_, _| PrebuiltElementView {
+            element: Some(prebuilt),
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+
+        assert!(painted.get());
+        assert!(dropped.get());
+        assert_eq!(thread_local_arena_state(), arena_before);
     }
 }
