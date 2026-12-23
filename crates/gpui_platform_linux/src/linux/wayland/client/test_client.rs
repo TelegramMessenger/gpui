@@ -36,7 +36,7 @@ struct Request {
 
 /// What the compositor tells about its globals. The name of a global is a number.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum RegistryEvent {
+pub(in crate::linux::wayland) enum RegistryEvent {
     Global(u32, &'static str, u32),
     GlobalRemove(u32),
 }
@@ -58,7 +58,7 @@ impl TestClient {
 
     /// Connects to a compositor that announces more globals `at_start`, and sends the events in
     /// `later` once the client has bound the globals.
-    pub(super) fn connect_with(
+    pub(in crate::linux::wayland) fn connect_with(
         at_start: &'static [RegistryEvent],
         later: &'static [RegistryEvent],
     ) -> Self {
@@ -122,7 +122,7 @@ impl TestClient {
     }
 
     /// Like `open_window`, for example for a popup, which needs a parent.
-    pub(super) fn open_window_of_kind(
+    pub(in crate::linux::wayland) fn open_window_of_kind(
         &self,
         kind: WindowKind,
         parent: Option<&WaylandWindow>,

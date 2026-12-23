@@ -191,7 +191,10 @@ impl WaylandSurfaceState {
 
             layer_surface.set_anchor(super::layer_shell::wayland_anchor(options.anchor));
             layer_surface.set_keyboard_interactivity(
-                super::layer_shell::wayland_keyboard_interactivity(options.keyboard_interactivity),
+                super::layer_shell::wayland_keyboard_interactivity(
+                    options.keyboard_interactivity,
+                    layer_surface.version(),
+                ),
             );
 
             if let Some(margin) = options.margin {
