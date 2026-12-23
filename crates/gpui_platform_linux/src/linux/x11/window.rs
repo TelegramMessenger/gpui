@@ -1623,6 +1623,9 @@ impl PlatformWindow for X11Window {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let state = self.0.state.borrow();
+        if state.wm_state.fullscreen || state.wm_state.is_maximized() {
+            return;
+        }
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
@@ -2524,6 +2527,50 @@ mod tests {
         xcb.delete_property(id, atom)?.check()?;
         read()?;
         assert!(state.state.borrow().edge_constraints.is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn resize_keeps_the_size_of_maximized_and_fullscreen_windows() -> anyhow::Result<()> {
+        let (mut window, state) = x11_window();
+        let mut resize = |edge: f32| -> anyhow::Result<_> {
+            Rc::get_mut(&mut window)
+                .unwrap()
+                .resize(size(px(edge), px(edge)));
+            let geometry = state.xcb.get_geometry(state.x_window)?.reply()?;
+            Ok((geometry.width, geometry.height))
+        };
+        let (vertical, horizontal, fullscreen) = {
+            let atoms = state.state.borrow().atoms;
+            (
+                atoms._NET_WM_STATE_MAXIMIZED_VERT,
+                atoms._NET_WM_STATE_MAXIMIZED_HORZ,
+                atoms._NET_WM_STATE_FULLSCREEN,
+            )
+        };
+        let set_wm_state = |values: &[xproto::Atom]| -> anyhow::Result<()> {
+            state
+                .xcb
+                .change_property32(
+                    xproto::PropMode::REPLACE,
+                    state.x_window,
+                    state.state.borrow().atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    values,
+                )?
+                .check()?;
+            state.set_wm_properties(state.state.borrow_mut())
+        };
+
+        let restored = resize(200.)?;
+        for values in [&[vertical, horizontal][..], &[fullscreen]] {
+            set_wm_state(values)?;
+            assert_eq!(resize(300.)?, restored);
+            set_wm_state(&[])?;
+            assert_eq!(resize(200.)?, restored);
+        }
+        assert_ne!(resize(300.)?, restored);
         Ok(())
     }
 
