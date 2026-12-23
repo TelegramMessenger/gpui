@@ -996,10 +996,11 @@ impl WindowTextSystem {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
         }
+        let split = text.split_once('\n');
         if let [run] = runs
             && run.len == text.len()
             && !text.is_empty()
-            && !text.contains('\n')
+            && split.is_none()
         {
             let layout = self.line_layout_cache.layout_wrapped_line(
                 &text,
@@ -1014,19 +1015,53 @@ impl WindowTextSystem {
                 decoration_runs: SmallVec::from_buf([run.decoration(run.len)]),
             }]));
         }
-        let mut runs = runs.iter().filter(|run| run.len > 0);
-        let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
-        let mut font_runs = self.font_runs_buffer.take();
-
-        let split = text.split_once('\n');
         let mut lines = match (split, line_clamp) {
             (Some((_, rest)), None) => {
-                let remaining_breaks = rest.as_bytes().iter().filter(|&&b| b == b'\n').count();
+                let remaining_breaks = rest.matches('\n').count();
                 SmallVec::with_capacity(2 + remaining_breaks)
             }
             _ => SmallVec::new(),
         };
         let mut remaining = line_clamp;
+
+        if let Some((first, rest)) = split
+            && let [run] = runs
+            && run.len == text.len()
+        {
+            for part in std::iter::once(first).chain(rest.split('\n')) {
+                let mut decoration_runs = SmallVec::new();
+                let font_run = if part.is_empty() {
+                    None
+                } else {
+                    decoration_runs.push(run.decoration(part.len()));
+                    Some(FontRun {
+                        len: part.len(),
+                        font_id: self.resolve_font(&run.font),
+                    })
+                };
+                let (layout, text) = self.line_layout_cache.layout_wrapped_line_and_text(
+                    part,
+                    font_size,
+                    font_run.as_slice(),
+                    wrap_width,
+                    remaining,
+                    SharedString::clone,
+                );
+                remaining = remaining.map(|rows| rows - layout.row_count());
+                lines.push(WrappedLine {
+                    layout,
+                    decoration_runs,
+                    text,
+                });
+                if remaining == Some(0) {
+                    break;
+                }
+            }
+            return Ok(lines);
+        }
+        let mut runs = runs.iter().filter(|run| run.len > 0);
+        let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
+        let mut font_runs = self.font_runs_buffer.take();
 
         let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();

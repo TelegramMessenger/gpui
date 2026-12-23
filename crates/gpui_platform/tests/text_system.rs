@@ -593,6 +593,34 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn single_run_and_split_runs_clamp_the_same_soft_and_hard_rows() -> Result<()> {
+    let window = WindowTextSystem::new(Arc::new(TextSystem::new(text_system_with_ibm_plex()?)));
+    let text: SharedString = "one two three four five six\n\ncafé au lait\n".into();
+    let run = |len| TextRun {
+        len,
+        font: font("IBM Plex Sans"),
+        ..Default::default()
+    };
+    for limit in [None, Some(1), Some(2), Some(3), Some(6), Some(20)] {
+        let shape =
+            |runs: &[TextRun]| window.shape_text(text.clone(), px(14.), runs, Some(px(45.)), limit);
+        let split = shape(&[run(3), run(text.len() - 3)])?;
+        let single = shape(&[run(text.len())])?;
+        assert_eq!(single.len(), split.len());
+        if limit.is_none() {
+            assert!(single[0].row_count() > 1);
+            assert_eq!(single.len(), 4);
+        }
+        for (a, b) in single.iter().zip(&split) {
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.wrap_boundaries(), b.wrap_boundaries());
+            assert!(Arc::ptr_eq(&a.unwrapped_layout, &b.unwrapped_layout));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn shape_text_shapes_across_a_background_change() -> Result<()> {
     let text_system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
     text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;

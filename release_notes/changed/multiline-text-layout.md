@@ -1,1 +1,1 @@
-gpui: Reserve the output of multiline text layout once when there is no line clamp.
+gpui: Lay out multiline text with a single style faster and reserve space for all hard lines once when there is no line clamp.
