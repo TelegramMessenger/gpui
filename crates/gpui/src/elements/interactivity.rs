@@ -2158,26 +2158,24 @@ impl Interactivity {
             }
         }
 
-        if self.report_active_descendant_focus && window.a11y.is_active() {
-            if let Some(global_id) = global_id {
-                window
-                    .a11y
-                    .set_active_descendant(global_id.accesskit_node_id());
-            }
-        }
         window.with_optional_state_mut::<InteractiveElementState, _>(
             global_id,
             |mut element_state, window| {
                 let style = self.compute_style_internal(None, element_state.as_deref(), window, cx);
 
-                if style.display == Display::None
-                    && window.a11y.is_active()
+                if window.a11y.is_active()
                     && let Some(global_id) = global_id
                 {
-                    window
-                        .a11y
-                        .nodes
-                        .hide_if_current(global_id.accesskit_node_id());
+                    if style.display == Display::None {
+                        window
+                            .a11y
+                            .nodes
+                            .hide_if_current(global_id.accesskit_node_id());
+                    } else if self.report_active_descendant_focus {
+                        window
+                            .a11y
+                            .set_active_descendant(global_id.accesskit_node_id());
+                    }
                 }
 
                 if let Some(element_state) = element_state.as_mut() {
@@ -7160,6 +7158,82 @@ mod tests {
                 assert_eq!(node.live(), live, "{label:?}");
             }
         });
+    }
+
+    #[gpui::test]
+    fn hidden_active_descendant_returns_accessibility_focus_to_combobox(cx: &mut TestAppContext) {
+        struct ComboBox {
+            focus: FocusHandle,
+            expanded: bool,
+            filtered: bool,
+        }
+
+        impl Render for ComboBox {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("cities")
+                    .role(accesskit::Role::ComboBox)
+                    .aria_label("City")
+                    .aria_expanded(self.expanded)
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        match event.keystroke.key.as_str() {
+                            "down" => this.expanded = true,
+                            "escape" => this.expanded = false,
+                            "x" => this.filtered = true,
+                            "backspace" => this.filtered = false,
+                            _ => return,
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("options")
+                            .role(accesskit::Role::ListBox)
+                            .when(!self.expanded, |list| list.hidden())
+                            .child(
+                                div()
+                                    .id("oslo")
+                                    .role(accesskit::Role::ListBoxOption)
+                                    .aria_label("Oslo")
+                                    .aria_active_descendant()
+                                    .when(self.filtered, |option| option.hidden()),
+                            ),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| ComboBox {
+            focus: cx.focus_handle(),
+            expanded: false,
+            filtered: false,
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.focus(&view.read(cx).focus.clone(), cx);
+            window.draw(cx).clear(cx);
+        });
+        for (key, expected) in [
+            ("down", "Oslo"),
+            ("escape", "City"),
+            ("down", "Oslo"),
+            ("x", "City"),
+            ("backspace", "Oslo"),
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(view.read(cx).focus.is_focused(window));
+                let update = window.last_a11y_tree_update().unwrap();
+                let (_, focused) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == update.focus)
+                    .unwrap();
+                assert_eq!(focused.label(), Some(expected), "after {key}");
+                assert!(!focused.is_hidden());
+            });
+        }
     }
 
     #[gpui::test]
