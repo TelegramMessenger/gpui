@@ -1150,6 +1150,65 @@ fn kerning_moves_right_to_left_letters_towards_each_other() -> Result<()> {
     Ok(())
 }
 
+/// The caret of a Hebrew or Arabic line is on its left once the first letter is typed. It must not
+/// wait there for a second letter to show the direction.
+#[test]
+fn single_right_to_left_letters_have_carets_on_the_correct_side() -> Result<()> {
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW), Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans Hebrew".into(),
+            "Noto Sans Arabic".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    };
+    let height = px(20.);
+    for (text, right_to_left) in [
+        ("א", true),
+        ("א\u{5b8}", true),
+        ("م", true),
+        ("אב", true),
+        ("a", false),
+        ("1", false),
+        ("\u{663}", false),
+        ("!", false),
+    ] {
+        let runs = [TextRun {
+            len: text.len(),
+            font: font.clone(),
+            ..Default::default()
+        }];
+        let line = system.shape_line(text.into(), px(16.), &runs, None);
+        let (start, end) = if right_to_left {
+            (line.width(), px(0.))
+        } else {
+            (px(0.), line.width())
+        };
+        for (index, expected) in [(0, start), (text.len(), end)] {
+            let caret = line
+                .caret_bounds_for_index(index, height)
+                .context("missing caret")?;
+            assert!(
+                (caret.origin.x - expected).abs() < px(0.01),
+                "the caret at {index} of {text:?} is at {:?} in {:?}",
+                caret.origin.x,
+                line.width(),
+            );
+            let beside = expected.clamp(px(1.), line.width() - px(1.));
+            assert_eq!(line.closest_index_for_x(beside), index, "{text:?}");
+        }
+        let direction = if right_to_left {
+            gpui::WritingDirection::RightToLeft
+        } else {
+            gpui::WritingDirection::LeftToRight
+        };
+        assert_eq!(line.run_direction_for_index(0), Some(direction), "{text:?}");
+    }
+    Ok(())
+}
+
 /// The wrapped paragraph from the text_scripts visual scene.
 #[test]
 fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {

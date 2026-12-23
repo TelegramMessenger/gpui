@@ -84,7 +84,8 @@ enum GlyphIndexOrder {
     Constant,
     /// Indices never decrease, and at least one pair increases.
     Ascending,
-    /// Indices never increase, and at least one pair decreases.
+    /// Indices never increase, and at least one pair decreases. Also the order of a single
+    /// right-to-left cluster, see [`LineLayout::find_lone_direction`].
     Descending,
     /// Indices both increase and decrease.
     Unordered,
@@ -483,6 +484,41 @@ impl LineLayout {
             last = run.glyphs.last().unwrap().index;
         }
         true
+    }
+
+    /// Record that the only character of a line reads from right to left, which the order of its
+    /// glyphs can't show. Core Text gives a letter and its marks indices of their own, so make
+    /// them one cluster that starts with the letter, whose left edge is where the caret goes.
+    fn find_lone_direction(&mut self, text: &str) {
+        let indices = || {
+            let glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
+            glyphs.map(|glyph| glyph.index)
+        };
+        let Some(start) = indices().min() else {
+            return;
+        };
+        let Some(text) = text.get(start..) else {
+            return;
+        };
+        if !text.starts_with(is_right_to_left_letter) {
+            return;
+        }
+        let len = text.graphemes(true).next().map_or(0, str::len);
+        if indices().any(|index| index >= start + len) {
+            return;
+        }
+        for run in &mut self.runs {
+            run.glyphs.glyphs.sort_by_key(|glyph| glyph.index);
+        }
+        self.runs
+            .sort_by_key(|run| run.glyphs.first().map(|glyph| glyph.index));
+        for run in &mut self.runs {
+            for glyph in &mut run.glyphs.glyphs {
+                glyph.index = start;
+            }
+            run.glyphs.order = GlyphIndexOrder::Descending;
+            run.glyphs.refresh_position_order();
+        }
     }
 
     fn is_rtl(&self) -> bool {
@@ -968,8 +1004,12 @@ impl LineLayout {
                 start = end;
             }
             drop((prefix, suffix));
+            let rtl = self.is_rtl();
             for run in left.runs.iter_mut().chain(&mut right.runs) {
                 run.glyphs.refresh_position_order();
+                if rtl {
+                    run.glyphs.order = GlyphIndexOrder::Descending;
+                }
             }
         }
         (left, right)
@@ -2366,7 +2406,7 @@ impl<'a> VisualRow<'a> {
                 last_index = last.index;
             }
         }
-        (last_index < first_index? && last_x <= self.layout.width)
+        ((last_index < first_index? || self.layout.is_rtl()) && last_x <= self.layout.width)
             .then_some((self.layout.len, last_index))
     }
 
@@ -4503,6 +4543,7 @@ impl LineLayoutCache {
             constraint: LineConstraint::Unwrapped { force_width },
             used: AtomicBool::new(false),
         };
+        layout.find_lone_direction(&key.text);
         for run in &mut layout.runs {
             run.glyphs.find_space(&key.text);
             // Shapers push glyphs one at a time, leaving up to half of a buffer unused.
@@ -4605,6 +4646,19 @@ impl LineLayoutCache {
             .store(font_generation, Ordering::Release);
         font_generation
     }
+}
+
+/// Whether `c` is a letter from one of the blocks that Unicode reserves for right-to-left scripts.
+fn is_right_to_left_letter(c: char) -> bool {
+    let is_reserved = matches!(
+        c,
+        '\u{590}'..='\u{8ff}'
+            | '\u{fb1d}'..='\u{fdff}'
+            | '\u{fe70}'..='\u{fefc}'
+            | '\u{10800}'..='\u{10fff}'
+            | '\u{1e800}'..='\u{1efff}'
+    );
+    is_reserved && c.is_alphabetic()
 }
 
 /// Whether `text` has only characters of left-to-right scripts that are shaped word by word, and
@@ -5505,6 +5559,41 @@ mod tests {
                 glyphs: ShapedGlyphs::from_vec(glyphs),
             }],
             len: 0,
+        }
+    }
+
+    /// Core Text gives a letter and each of its marks an index of their own, in either order.
+    #[test]
+    fn single_right_to_left_letter_with_marks_is_one_cluster() {
+        let letter = "\u{5d0}\u{5b8}\u{5bc}";
+        for (text, indices, is_rtl) in [
+            (letter, vec![0], true),
+            (letter, vec![0, 0, 0], true),
+            (letter, vec![0, 2, 4], true),
+            (letter, vec![4, 2, 0], true),
+            (letter, vec![2, 0, 4], true),
+            ("a\u{5b8}", vec![0, 1], false),
+            ("\u{5d0}1", vec![0, 2], false),
+        ] {
+            let x = |index| if index == 0 { 0. } else { 3. };
+            let glyphs = indices.iter().map(|&index| glyph_at(x(index), index));
+            let glyphs = glyphs.collect();
+            let mut layout = LineLayout {
+                len: text.len(),
+                ..make_layout(glyphs)
+            };
+            layout.find_lone_direction(text);
+            assert_eq!(layout.is_rtl(), is_rtl, "{text:?} {indices:?}");
+            if is_rtl {
+                let caret = |index| {
+                    let bounds = layout.caret_bounds_for_index(index, px(20.)).unwrap();
+                    bounds.origin.x
+                };
+                assert_eq!(caret(0), layout.width, "{indices:?}");
+                assert_eq!(caret(text.len()), px(0.), "{indices:?}");
+                assert_eq!(layout.closest_index_for_x(px(1.)), text.len());
+                assert_eq!(layout.closest_index_for_x(px(99.)), 0);
+            }
         }
     }
 

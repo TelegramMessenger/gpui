@@ -2628,8 +2628,14 @@ mod tests {
             40.0,
             &[],
         );
-        let (left, right) = line.split_at(4);
         let line_height = px(16.0);
+        let (first, rest) = line.split_at(2);
+        assert_eq!(rest.len(), 6);
+        for (index, x) in [(0, 10.0), (2, 0.0)] {
+            let caret = first.caret_bounds_for_index(index, line_height).unwrap();
+            assert_eq!(caret.origin.x, px(x), "{:?} at {index}", first.text);
+        }
+        let (left, right) = line.split_at(4);
         for piece in [left, right] {
             for (index, x) in [(0, 20.0), (2, 10.0), (4, 0.0)] {
                 assert_eq!(
