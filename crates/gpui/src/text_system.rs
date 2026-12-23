@@ -880,29 +880,35 @@ impl WindowTextSystem {
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
         let generation = self.font_generation();
+        let mut cache = self.font_cache.borrow_mut();
+        Self::sync_font_cache(&mut cache, generation);
+        self.resolve_font_in_cache(&mut cache, font)
+    }
+
+    #[inline]
+    fn sync_font_cache(cache: &mut WindowFontCache, generation: usize) {
+        if cache.font_generation != generation {
+            cache.last_fonts = [None, None];
+            cache.font_ids_by_font = FxHashMap::default();
+            cache.font_generation = generation;
+        }
+    }
+
+    #[inline]
+    fn resolve_font_in_cache(&self, cache: &mut WindowFontCache, font: &Font) -> FontId {
         // Keep emphasis from evicting the regular face between runs.
         let slot =
             usize::from(font.weight != FontWeight::NORMAL || font.style != FontStyle::Normal);
+        if let Some((last_font, font_id)) = &cache.last_fonts[slot]
+            && last_font == font
         {
-            let mut cache = self.font_cache.borrow_mut();
-            if cache.font_generation != generation {
-                cache.last_fonts = [None, None];
-                cache.font_ids_by_font = FxHashMap::default();
-                cache.font_generation = generation;
-            }
-            if let Some((last_font, font_id)) = &cache.last_fonts[slot]
-                && last_font == font
-            {
-                return *font_id;
-            }
-            if let Some(&font_id) = cache.font_ids_by_font.get(font) {
-                cache.last_fonts[slot] = Some((font.clone(), font_id));
-                return font_id;
-            }
+            return *font_id;
         }
-
+        if let Some(&font_id) = cache.font_ids_by_font.get(font) {
+            cache.last_fonts[slot] = Some((font.clone(), font_id));
+            return font_id;
+        }
         let font_id = self.text_system.resolve_font(font);
-        let mut cache = self.font_cache.borrow_mut();
         if cache.font_generation == self.font_generation() {
             cache.last_fonts[slot] = Some((font.clone(), font_id));
             cache.font_ids_by_font.insert(font.clone(), font_id);
@@ -1076,55 +1082,60 @@ impl WindowTextSystem {
         let mut runs = runs.iter().filter(|run| run.len > 0);
         let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
         let mut font_runs = self.font_runs_buffer.take();
+        let font_generation = self.font_generation();
 
         let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();
 
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
             let mut run_start = line_start;
-            while run_start < line_end {
-                let Some((run, run_remaining)) = current_run.as_mut() else {
-                    log::warn!("`TextRun`s do not cover the entire to be shaped text");
-                    break;
-                };
+            {
+                let mut font_cache = self.font_cache.borrow_mut();
+                Self::sync_font_cache(&mut font_cache, font_generation);
+                while run_start < line_end {
+                    let Some((run, run_remaining)) = current_run.as_mut() else {
+                        log::warn!("`TextRun`s do not cover the entire to be shaped text");
+                        break;
+                    };
 
-                let run_len_within_line = cmp::min(line_end - run_start, *run_remaining);
+                    let run_len_within_line = cmp::min(line_end - run_start, *run_remaining);
 
-                // A background doesn't affect glyphs, so it splits decorations but not
-                // shaping, as in `font_runs`.
-                let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
-                    last_run.color != run.color
-                        || last_run.underline != run.underline
-                        || last_run.strikethrough != run.strikethrough
-                });
-                if !decoration_changed
-                    && let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.background_color == run.background_color
-                {
-                    last_run.len += run_len_within_line as u32;
-                } else {
-                    decoration_runs.push(run.decoration(run_len_within_line));
-                }
-
-                let font_id = self.resolve_font(&run.font);
-                if let Some(font_run) = font_runs.last_mut()
-                    && font_id == font_run.font_id
-                    && !decoration_changed
-                {
-                    font_run.len += run_len_within_line;
-                } else {
-                    font_runs.push(FontRun {
-                        len: run_len_within_line,
-                        font_id,
+                    // A background doesn't affect glyphs, so it splits decorations but not
+                    // shaping, as in `font_runs`.
+                    let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
+                        last_run.color != run.color
+                            || last_run.underline != run.underline
+                            || last_run.strikethrough != run.strikethrough
                     });
-                }
+                    if !decoration_changed
+                        && let Some(last_run) = decoration_runs.last_mut()
+                        && last_run.background_color == run.background_color
+                    {
+                        last_run.len += run_len_within_line as u32;
+                    } else {
+                        decoration_runs.push(run.decoration(run_len_within_line));
+                    }
 
-                // Preserve the remainder of the run for the next line
-                *run_remaining -= run_len_within_line;
-                if *run_remaining == 0 {
-                    current_run = runs.next().map(|next| (next, next.len));
+                    let font_id = self.resolve_font_in_cache(&mut font_cache, &run.font);
+                    if let Some(font_run) = font_runs.last_mut()
+                        && font_id == font_run.font_id
+                        && !decoration_changed
+                    {
+                        font_run.len += run_len_within_line;
+                    } else {
+                        font_runs.push(FontRun {
+                            len: run_len_within_line,
+                            font_id,
+                        });
+                    }
+
+                    // Preserve the remainder of the run for the next line
+                    *run_remaining -= run_len_within_line;
+                    if *run_remaining == 0 {
+                        current_run = runs.next().map(|next| (next, next.len));
+                    }
+                    run_start += run_len_within_line;
                 }
-                run_start += run_len_within_line;
             }
 
             self.track_font_runs(font_runs.len());
@@ -1239,9 +1250,12 @@ impl WindowTextSystem {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
+        let generation = self.font_generation();
+        let mut font_cache = self.font_cache.borrow_mut();
+        Self::sync_font_cache(&mut font_cache, generation);
 
         for run in runs.iter() {
-            let font_id = self.resolve_font(&run.font);
+            let font_id = self.resolve_font_in_cache(&mut font_cache, &run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && last_run.is_some_and(|last_run| run.same_shaping_style(last_run))

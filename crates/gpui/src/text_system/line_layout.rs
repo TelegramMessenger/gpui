@@ -1566,15 +1566,19 @@ impl LineLayout {
         if self.is_rtl() {
             return self.wrap_rtl(plan, wrap_width, max_lines);
         }
-        if let [run] = self.runs.as_slice() {
-            let glyphs = &run.glyphs;
-            if let Some(last) = glyphs.last()
-                && glyphs.position_order == GlyphPositionOrder::NonDecreasing
-                && wrap_width.0.is_finite()
-                && self.width.0.is_finite()
-                && self.width >= last.position.x
+        if wrap_width.0.is_finite() && self.width.0.is_finite() {
+            if let [run] = self.runs.as_slice() {
+                let glyphs = &run.glyphs;
+                if let Some(last) = glyphs.last()
+                    && glyphs.position_order == GlyphPositionOrder::NonDecreasing
+                    && self.width >= last.position.x
+                {
+                    return self.wrap_monotonic_single_run(glyphs, plan, wrap_width, max_lines);
+                }
+            } else if self.runs.len() > 1
+                && let Some(boundaries) = self.try_wrap_monotonic_runs(plan, wrap_width, max_lines)
             {
-                return self.wrap_monotonic_single_run(glyphs, plan, wrap_width, max_lines);
+                return boundaries;
             }
         }
         self.wrap_linear(plan, wrap_width, max_lines)
@@ -1747,6 +1751,50 @@ impl LineLayout {
     }
 
     #[inline]
+    fn find_overflow_in_slice(
+        glyphs: &[ShapedGlyph],
+        slice_end_x: Pixels,
+        search_from: usize,
+        start_x: Pixels,
+        wrap_width: Pixels,
+    ) -> usize {
+        let len = glyphs.len();
+        if search_from + 1 >= len {
+            return if slice_end_x - start_x > wrap_width {
+                search_from
+            } else {
+                len
+            };
+        }
+        // `tail[k].position.x` is the end of glyph `search_from + k`.
+        let tail = &glyphs[search_from + 1..];
+        if tail[0].position.x - start_x > wrap_width {
+            return search_from;
+        }
+        let mut lo = 1usize;
+        let mut step = 4usize;
+        let hi = loop {
+            if lo >= tail.len() {
+                break tail.len();
+            }
+            let probe = lo.saturating_add(step - 1).min(tail.len() - 1);
+            if tail[probe].position.x - start_x > wrap_width {
+                break probe;
+            }
+            lo = probe + 1;
+            step = step.saturating_mul(2);
+        };
+        let rel = lo + tail[lo..hi].partition_point(|g| g.position.x - start_x <= wrap_width);
+        if rel < tail.len() {
+            search_from + rel
+        } else if slice_end_x - start_x > wrap_width {
+            len - 1
+        } else {
+            len
+        }
+    }
+
+    #[inline]
     fn find_overflow_no_continuations(
         &self,
         glyphs: &[ShapedGlyph],
@@ -1754,38 +1802,328 @@ impl LineLayout {
         start_x: Pixels,
         wrap_width: Pixels,
     ) -> usize {
-        let len = glyphs.len();
-        let cluster_end = |ix: usize| -> Pixels {
-            if ix + 1 < len {
-                glyphs[ix + 1].position.x
+        Self::find_overflow_in_slice(glyphs, self.width, search_from, start_x, wrap_width)
+    }
+
+    fn try_wrap_monotonic_runs(
+        &self,
+        plan: &WrapPlan,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> Option<SmallVec<[WrapBoundary; 1]>> {
+        #[derive(Clone, Copy)]
+        struct MonotonicRun {
+            run_ix: u32,
+            flat_start: u32,
+            start_x: Pixels,
+        }
+
+        if self.runs.first().is_none_or(|run| run.glyphs.is_empty()) {
+            return None;
+        }
+
+        let mut mono_runs = SmallVec::<[MonotonicRun; 32]>::with_capacity(self.runs.len());
+        let mut flat_offset = 0usize;
+        let mut prev_last_x: Option<Pixels> = None;
+        for (run_ix, run) in self.runs.iter().enumerate() {
+            let glyphs = &run.glyphs;
+            let Some(first) = glyphs.first() else {
+                continue;
+            };
+            if glyphs.position_order != GlyphPositionOrder::NonDecreasing {
+                return None;
+            }
+            let first_x = first.position.x;
+            let last_x = glyphs[glyphs.len() - 1].position.x;
+            if !first_x.0.is_finite() || !last_x.0.is_finite() {
+                return None;
+            }
+            if prev_last_x.is_some_and(|prev| first_x < prev) {
+                return None;
+            }
+            prev_last_x = Some(last_x);
+            mono_runs.push(MonotonicRun {
+                run_ix: run_ix as u32,
+                flat_start: flat_offset as u32,
+                start_x: first_x,
+            });
+            flat_offset += glyphs.len();
+        }
+        let total_glyphs = flat_offset;
+        let last_x = prev_last_x?;
+        if self.width < last_x {
+            return None;
+        }
+
+        let bitsets = plan.bitsets();
+        let (preferred, continuation) = bitsets.slices();
+        if preferred.is_empty() {
+            return Some(SmallVec::new());
+        }
+
+        let max_boundaries = max_lines.map_or(usize::MAX, |limit| limit.saturating_sub(1));
+        if max_boundaries == 0 {
+            return Some(SmallVec::new());
+        }
+        let mut boundaries = SmallVec::new();
+        let mut row_start_flat = 0usize;
+        let mut start_x = Pixels::ZERO;
+
+        if let Some(cont) = continuation {
+            let locate_flat = |flat: usize| -> (usize, usize) {
+                let mono_ix =
+                    mono_runs.partition_point(|run| (run.flat_start as usize) <= flat) - 1;
+                (mono_ix, flat - mono_runs[mono_ix].flat_start as usize)
+            };
+            let flat_x = |flat: usize| -> Pixels {
+                if flat < total_glyphs {
+                    let (mono_ix, glyph_ix) = locate_flat(flat);
+                    self.runs[mono_runs[mono_ix].run_ix as usize].glyphs[glyph_ix]
+                        .position
+                        .x
+                } else {
+                    self.width
+                }
+            };
+            let cluster_end = |cluster_start: usize| -> (usize, Pixels) {
+                let next = WrapPlan::next_non_continuation(cont, cluster_start + 1, total_glyphs);
+                (next, flat_x(next))
+            };
+            let mut search_from = WrapPlan::next_non_continuation(cont, 1, total_glyphs);
+
+            while search_from < total_glyphs && self.width - start_x > wrap_width {
+                let overflow_flat = {
+                    let (mut lo, first_end) = cluster_end(search_from);
+                    if first_end - start_x > wrap_width {
+                        search_from
+                    } else {
+                        let mut step = 1usize;
+                        let mut hi = total_glyphs;
+                        while lo < total_glyphs {
+                            let probe = lo.saturating_add(step - 1).min(total_glyphs - 1);
+                            let cluster_start =
+                                WrapPlan::prev_non_continuation(cont, probe).unwrap_or(lo);
+                            let (next_cluster, end) = cluster_end(cluster_start);
+                            if end - start_x > wrap_width {
+                                hi = cluster_start;
+                                break;
+                            }
+                            lo = next_cluster;
+                            step = step.saturating_mul(2);
+                        }
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            let cluster_start =
+                                WrapPlan::prev_non_continuation(cont, mid).unwrap_or(lo);
+                            let (next_cluster, end) = cluster_end(cluster_start);
+                            if end - start_x > wrap_width {
+                                hi = cluster_start;
+                            } else {
+                                lo = next_cluster.min(hi);
+                            }
+                        }
+                        lo
+                    }
+                };
+                if overflow_flat >= total_glyphs {
+                    break;
+                }
+
+                let emergency_flat =
+                    match WrapPlan::last_preferred(preferred, row_start_flat + 1, overflow_flat) {
+                        Some(pref_flat) => {
+                            if boundaries.len() >= max_boundaries {
+                                return Some(boundaries);
+                            }
+                            let (pref_mono_ix, pref_glyph_ix) = locate_flat(pref_flat);
+                            let pref_run_ix = mono_runs[pref_mono_ix].run_ix as usize;
+                            boundaries.push(WrapBoundary {
+                                run_ix: pref_run_ix,
+                                glyph_ix: pref_glyph_ix,
+                            });
+                            row_start_flat = pref_flat;
+                            start_x = self.runs[pref_run_ix].glyphs[pref_glyph_ix].position.x;
+                            if pref_flat < overflow_flat {
+                                let (_, end) = cluster_end(overflow_flat);
+                                (end - start_x > wrap_width).then_some(overflow_flat)
+                            } else {
+                                None
+                            }
+                        }
+                        None => Some(overflow_flat),
+                    };
+
+                if let Some(em_flat) = emergency_flat {
+                    if boundaries.len() >= max_boundaries {
+                        return Some(boundaries);
+                    }
+                    let (em_mono_ix, em_glyph_ix) = locate_flat(em_flat);
+                    let em_run_ix = mono_runs[em_mono_ix].run_ix as usize;
+                    boundaries.push(WrapBoundary {
+                        run_ix: em_run_ix,
+                        glyph_ix: em_glyph_ix,
+                    });
+                    row_start_flat = em_flat;
+                    start_x = self.runs[em_run_ix].glyphs[em_glyph_ix].position.x;
+                }
+
+                search_from =
+                    WrapPlan::next_non_continuation(cont, overflow_flat + 1, total_glyphs);
+            }
+            return Some(boundaries);
+        }
+
+        let run_end_x = |mono_ix: usize| -> Pixels {
+            if mono_ix + 1 < mono_runs.len() {
+                mono_runs[mono_ix + 1].start_x
             } else {
                 self.width
             }
         };
-        if cluster_end(search_from) - start_x > wrap_width {
-            return search_from;
-        }
-        let mut lo = search_from + 1;
-        let mut step = 1usize;
-        let mut hi = len;
-        while lo < len {
-            let probe = lo.saturating_add(step - 1).min(len - 1);
-            if cluster_end(probe) - start_x > wrap_width {
-                hi = probe;
-                break;
-            }
-            lo = probe + 1;
-            step = step.saturating_mul(2);
-        }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if cluster_end(mid) - start_x > wrap_width {
-                hi = mid;
+
+        let (mut search_mono_ix, mut search_glyph_ix) =
+            if self.runs[mono_runs[0].run_ix as usize].glyphs.len() > 1 {
+                (0usize, 1usize)
             } else {
-                lo = mid + 1;
+                (1usize, 0usize)
+            };
+
+        if search_mono_ix >= mono_runs.len() {
+            return Some(boundaries);
+        }
+        let mut cur_run_ix = mono_runs[search_mono_ix].run_ix as usize;
+        let mut cur_flat_start = mono_runs[search_mono_ix].flat_start as usize;
+        let mut cur_glyphs = &*self.runs[cur_run_ix].glyphs;
+        let mut cur_end_x = run_end_x(search_mono_ix);
+
+        while self.width - start_x > wrap_width {
+            if cur_end_x - start_x <= wrap_width {
+                if search_mono_ix + 1 >= mono_runs.len() {
+                    break;
+                }
+                // `next_starts[k].start_x` is the end of run `search_mono_ix + 1 + k`.
+                let next_starts = &mono_runs[search_mono_ix + 2..];
+                let rel = if next_starts.len() <= 32 {
+                    next_starts.partition_point(|run| run.start_x - start_x <= wrap_width)
+                } else {
+                    let mut lo = 0usize;
+                    let mut step = 4usize;
+                    let hi = loop {
+                        if lo >= next_starts.len() {
+                            break next_starts.len();
+                        }
+                        let probe = lo.saturating_add(step - 1).min(next_starts.len() - 1);
+                        if next_starts[probe].start_x - start_x > wrap_width {
+                            break probe;
+                        }
+                        lo = probe + 1;
+                        step = step.saturating_mul(2);
+                    };
+                    lo + next_starts[lo..hi]
+                        .partition_point(|run| run.start_x - start_x <= wrap_width)
+                };
+                search_mono_ix = search_mono_ix + 1 + rel;
+                search_glyph_ix = 0;
+                let mono = mono_runs[search_mono_ix];
+                cur_run_ix = mono.run_ix as usize;
+                cur_flat_start = mono.flat_start as usize;
+                cur_glyphs = &*self.runs[cur_run_ix].glyphs;
+                cur_end_x = run_end_x(search_mono_ix);
+            }
+
+            let overflow_glyph_ix = Self::find_overflow_in_slice(
+                cur_glyphs,
+                cur_end_x,
+                search_glyph_ix,
+                start_x,
+                wrap_width,
+            );
+            if overflow_glyph_ix >= cur_glyphs.len() {
+                search_mono_ix += 1;
+                if search_mono_ix >= mono_runs.len() {
+                    break;
+                }
+                search_glyph_ix = 0;
+                let mono = mono_runs[search_mono_ix];
+                cur_run_ix = mono.run_ix as usize;
+                cur_flat_start = mono.flat_start as usize;
+                cur_glyphs = &*self.runs[cur_run_ix].glyphs;
+                cur_end_x = run_end_x(search_mono_ix);
+                continue;
+            }
+            let overflow_flat = cur_flat_start + overflow_glyph_ix;
+
+            let emergency =
+                match WrapPlan::last_preferred(preferred, row_start_flat + 1, overflow_flat) {
+                    Some(pref_flat) => {
+                        if boundaries.len() >= max_boundaries {
+                            return Some(boundaries);
+                        }
+                        let (pref_run_ix, pref_glyph_ix, pref_x) = if pref_flat >= cur_flat_start {
+                            let glyph_ix = pref_flat - cur_flat_start;
+                            (cur_run_ix, glyph_ix, cur_glyphs[glyph_ix].position.x)
+                        } else {
+                            let m = mono_runs[..search_mono_ix]
+                                .partition_point(|run| (run.flat_start as usize) <= pref_flat)
+                                - 1;
+                            let run_ix = mono_runs[m].run_ix as usize;
+                            let glyph_ix = pref_flat - mono_runs[m].flat_start as usize;
+                            (
+                                run_ix,
+                                glyph_ix,
+                                self.runs[run_ix].glyphs[glyph_ix].position.x,
+                            )
+                        };
+                        boundaries.push(WrapBoundary {
+                            run_ix: pref_run_ix,
+                            glyph_ix: pref_glyph_ix,
+                        });
+                        row_start_flat = pref_flat;
+                        start_x = pref_x;
+
+                        if pref_flat < overflow_flat {
+                            let overflow_end_x = if overflow_glyph_ix + 1 < cur_glyphs.len() {
+                                cur_glyphs[overflow_glyph_ix + 1].position.x
+                            } else {
+                                cur_end_x
+                            };
+                            (overflow_end_x - start_x > wrap_width).then_some(())
+                        } else {
+                            None
+                        }
+                    }
+                    None => Some(()),
+                };
+
+            if emergency.is_some() {
+                if boundaries.len() >= max_boundaries {
+                    return Some(boundaries);
+                }
+                boundaries.push(WrapBoundary {
+                    run_ix: cur_run_ix,
+                    glyph_ix: overflow_glyph_ix,
+                });
+                row_start_flat = overflow_flat;
+                start_x = cur_glyphs[overflow_glyph_ix].position.x;
+            }
+
+            if overflow_glyph_ix + 1 < cur_glyphs.len() {
+                search_glyph_ix = overflow_glyph_ix + 1;
+            } else {
+                search_mono_ix += 1;
+                if search_mono_ix >= mono_runs.len() {
+                    break;
+                }
+                search_glyph_ix = 0;
+                let mono = mono_runs[search_mono_ix];
+                cur_run_ix = mono.run_ix as usize;
+                cur_flat_start = mono.flat_start as usize;
+                cur_glyphs = &*self.runs[cur_run_ix].glyphs;
+                cur_end_x = run_end_x(search_mono_ix);
             }
         }
-        lo
+
+        Some(boundaries)
     }
 
     #[inline]
@@ -10333,5 +10671,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn multi_run_monotonic_wrap_matches_wrap_linear_oracle() {
+        fn build_multi_run_line(chunks: &[&str], with_empty_runs: bool) -> (String, LineLayout) {
+            let mut text = String::new();
+            let mut runs = Vec::new();
+            let mut x = 0.0f32;
+            for (chunk_ix, &chunk) in chunks.iter().enumerate() {
+                if with_empty_runs && chunk_ix > 0 && chunk_ix % 3 == 0 {
+                    runs.push(ShapedRun {
+                        font_id: FontId(chunk_ix),
+                        glyphs: ShapedGlyphs::from_vec(Vec::new()),
+                    });
+                }
+                let mut glyphs = Vec::new();
+                let mut cluster_start = text.len();
+                for ch in chunk.chars() {
+                    let start = text.len();
+                    text.push(ch);
+                    if ch == '\u{301}' {
+                        // Combining mark attached to previous cluster with zero advance.
+                        glyphs.push(glyph_at(x, cluster_start));
+                    } else {
+                        cluster_start = start;
+                        let advance = if ch == ' ' { 4.0 } else { 8.0 };
+                        glyphs.push(glyph_at(x, start));
+                        x += advance;
+                    }
+                }
+                runs.push(ShapedRun {
+                    font_id: FontId(chunk_ix % 4),
+                    glyphs: ShapedGlyphs::from_vec(glyphs),
+                });
+            }
+            let layout = LineLayout {
+                font_size: px(14.),
+                width: px(x),
+                ascent: px(10.),
+                descent: px(4.),
+                runs,
+                len: text.len(),
+            };
+            (text, layout)
+        }
+
+        let cases: &[(&[&str], bool)] = &[
+            (&["word ", "alpha ", "beta ", "gamma"], false),
+            (
+                &[
+                    "superlongunbreakableword",
+                    "nextpiece",
+                    " ",
+                    "a",
+                    "b",
+                    " ",
+                    "short",
+                ],
+                true,
+            ),
+            (
+                &["cafe\u{301} ", "au ", "lait\u{301} ", "extra\u{301}"],
+                false,
+            ),
+            // Continuation mark split across a run boundary.
+            (&["cafe", "\u{301} ", "word ", "end"], false),
+        ];
+
+        let many_chunks: Vec<&str> = (0..64)
+            .map(|i| if i % 7 == 0 { "longword" } else { "word " })
+            .collect();
+
+        for (chunks, with_empty_runs) in cases
+            .iter()
+            .copied()
+            .chain(std::iter::once((many_chunks.as_slice(), true)))
+        {
+            let (text, layout) = build_multi_run_line(chunks, with_empty_runs);
+            let plan = layout.wrap_plan(&text);
+            for width in [-4.0f32, 0.0, 6.0, 16.0, 32.0, 48.0, 96.0, 200.0, 10_000.0] {
+                for max_lines in [None, Some(0), Some(1), Some(2), Some(5)] {
+                    let fast = layout
+                        .try_wrap_monotonic_runs(&plan, px(width), max_lines)
+                        .expect("monotonic multi-run line should take fast path");
+                    let oracle = layout.wrap_linear(&plan, px(width), max_lines);
+                    assert_eq!(
+                        fast, oracle,
+                        "mismatch for width={width}, max_lines={max_lines:?}, text={text:?}"
+                    );
+                }
+            }
+        }
+
+        // Non-monotonic across runs falls back to None.
+        let non_monotonic = LineLayout {
+            font_size: px(14.),
+            width: px(20.),
+            ascent: px(10.),
+            descent: px(4.),
+            runs: vec![
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(10., 0)]),
+                },
+                ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(5., 1)]),
+                },
+            ],
+            len: 2,
+        };
+        let plan = non_monotonic.wrap_plan("ab");
+        assert!(
+            non_monotonic
+                .try_wrap_monotonic_runs(&plan, px(12.), None)
+                .is_none()
+        );
     }
 }
