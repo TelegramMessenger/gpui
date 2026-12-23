@@ -31,7 +31,7 @@ use x11rb::{
     protocol::xkb::ConnectionExt as _,
     protocol::xproto::{
         AtomEnum, ChangeWindowAttributesAux, ClientMessageData, ClientMessageEvent,
-        ConnectionExt as _, EventMask, NotifyMode, Visibility,
+        ConnectionExt as _, EventMask, KeymapNotifyEvent, NotifyMode, Visibility,
     },
     protocol::{Event, dri3, randr, render, xinput, xkb, xproto},
     resource_manager::Database,
@@ -278,6 +278,8 @@ pub(crate) struct X11ClientState {
     monitor_refresh_rates: Vec<(Bounds<i32>, Duration)>,
     /// The last pressed key, until its release. Another press of it is an auto-repeat.
     held_key: Option<xproto::Keycode>,
+    /// The keys that were already down when a window got the focus. Each leaves with its next event.
+    keys_down_at_focus: KeymapNotifyEvent,
     pub(crate) cursor_handle: cursor::Handle,
     pub(crate) cursor_styles: FxHashMap<xproto::Window, CursorStyle>,
     pub(crate) cursor_cache: FxHashMap<CursorStyle, Option<xproto::Cursor>>,
@@ -641,6 +643,7 @@ impl X11Connection {
                 pre_key_char_down: None,
                 monitor_refresh_rates: Vec::new(),
                 held_key: None,
+                keys_down_at_focus: KeymapNotifyEvent::default(),
                 composing: false,
 
                 cursor_handle,
@@ -1405,6 +1408,8 @@ impl X11Client {
                 self.enable_ime();
                 self.report_modifiers_change();
             }
+            // The server sends this right after each `FocusIn`, and when the pointer enters a window.
+            Event::KeymapNotify(event) => self.0.borrow_mut().keys_down_at_focus = event,
             Event::FocusOut(event) => {
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
@@ -1492,7 +1497,10 @@ impl X11Client {
                     }
                     keystroke
                 };
-                let is_held = state.held_key.replace(event.detail) == Some(event.detail);
+                // A key that was down before the window got the focus repeats here.
+                let was_down = take_key(&mut state.keys_down_at_focus, event.detail);
+                let is_held =
+                    state.held_key.replace(event.detail) == Some(event.detail) || was_down;
                 drop(state);
                 window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
                     keystroke,
@@ -1520,6 +1528,7 @@ impl X11Client {
                     keystroke
                 };
                 state.held_key.take_if(|held| *held == event.detail);
+                take_key(&mut state.keys_down_at_focus, event.detail);
                 drop(state);
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
@@ -2811,6 +2820,19 @@ fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {
     } else {
         gpui::TouchPhase::Ended
     }
+}
+
+/// Removes a key from the keys that are down and returns whether it was one of them.
+fn take_key(keymap: &mut KeymapNotifyEvent, key: xproto::Keycode) -> bool {
+    // The event leaves out the first byte of the bit field, because no key has a code below 8.
+    let byte = usize::from(key / 8).checked_sub(1);
+    let Some(byte) = byte.and_then(|byte| keymap.keys.get_mut(byte)) else {
+        return false;
+    };
+    let bit = 1 << (key % 8);
+    let was_down = *byte & bit != 0;
+    *byte &= !bit;
+    was_down
 }
 
 fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {

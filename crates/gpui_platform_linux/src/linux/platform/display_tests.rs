@@ -252,6 +252,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
+        check_held_key_across_windows(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
         check_incremental_paste(cx).await;
         #[cfg(feature = "x11")]
         check_attention(handle, &mut received, cx).await;
@@ -492,6 +494,83 @@ async fn check_held_key(
     assert_eq!(events.next().await, Some(Event::Up("a".into())));
     assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
     assert_eq!(events.next().await, Some(Event::Up("b".into())));
+}
+
+// The server goes on repeating a held key in the window that gets the focus, for example in a dialog
+// that the key opened. There it must not look like a new press, which could confirm the dialog.
+#[cfg(feature = "x11")]
+async fn check_held_key_across_windows(
+    first: WindowHandle<Probe>,
+    first_events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+
+    let press = |is_held| Some(Event::Down("f8".into(), is_held));
+    let (send, mut events) = mpsc::unbounded();
+    let second = open_window(cx, point(px(440.), px(40.)), move |focus| Probe {
+        focus,
+        events: send,
+        copy: None,
+    })
+    .await;
+    let (first_id, second_id) = (x11_window(first, cx), x11_window(second, cx));
+    let xdotool = async |args: &[&str]| {
+        let status = Command::new("xdotool").args(args).status().await.unwrap();
+        assert!(status.success());
+    };
+    let released = async |events: &mut mpsc::UnboundedReceiver<Event>| {
+        let mut event = events.next().await;
+        while event == press(true) {
+            event = events.next().await;
+        }
+        assert_eq!(event, Some(Event::Up("f8".into())));
+    };
+
+    xdotool(&["windowfocus", &first_id, "keydown", "F8"]).await;
+    assert_eq!(first_events.next().await, press(false));
+    xdotool(&["windowfocus", &second_id]).await;
+    assert_eq!(events.next().await, press(true));
+    while first_events.try_recv().is_ok() {}
+    xdotool(&["keyup", "F8"]).await;
+    released(&mut events).await;
+
+    // Another app had the focus when the key went down, such as a launcher.
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let unfocus = || {
+        connection
+            .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    unfocus();
+    xdotool(&["keydown", "F8", "windowfocus", &second_id]).await;
+    assert_eq!(events.next().await, press(true));
+    xdotool(&["keyup", "F8"]).await;
+    released(&mut events).await;
+
+    // Released in this window before it repeats, so the next press is new.
+    unfocus();
+    xdotool(&["keydown", "F8", "windowfocus", &second_id, "keyup", "F8"]).await;
+    released(&mut events).await;
+    xdotool(&["keydown", "F8"]).await;
+    assert_eq!(events.next().await, press(false));
+
+    // Released while another app has the focus, so the next press is new too.
+    unfocus();
+    xdotool(&["keyup", "F8"]).await;
+    press_keys(second, &["F8"], cx).await;
+    let mut event = events.next().await;
+    while event == press(true) {
+        event = events.next().await;
+    }
+    assert_eq!(event, press(false));
+    released(&mut events).await;
+
+    second
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 // Window managers and launchers grab the keyboard for their shortcuts. The focus only moves if
