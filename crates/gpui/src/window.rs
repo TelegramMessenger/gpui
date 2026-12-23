@@ -213,7 +213,7 @@ impl WindowInvalidator {
         self.invalidate_view_locally(entity, cx)
     }
 
-    fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
+    pub(crate) fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -1512,6 +1512,8 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     refreshing: bool,
+    /// Whether every view on screen was drawn during the active drag.
+    drag_drawn: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2757,6 +2759,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            drag_drawn: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -2999,6 +3002,11 @@ impl Window {
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
         self.refreshing = true;
+        self.mark_dirty();
+    }
+
+    /// Schedules a frame that keeps cached views unless they were notified.
+    fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -4247,6 +4255,7 @@ impl Window {
         }
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
         let prev_root = self.rendered_frame.records.begin_frame();
         let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
@@ -7763,6 +7772,7 @@ impl Window {
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
         self.dispatch_mouse_listeners_capture(root, event, cx);
+        let captured = !cx.is_propagating();
 
         // Bubble phase, where most normal handlers do their work.
         if cx.is_propagating() {
@@ -7778,7 +7788,13 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
-            self.refresh();
+            // The preview is drawn outside the views, and drag-over styles notify theirs. A capture
+            // listener that stopped the event may have kept it from them.
+            if self.drag_drawn && !captured {
+                self.mark_dirty();
+            } else {
+                self.refresh();
+            }
         }
 
         // Runs after the listeners, which check whether they were hovered.
