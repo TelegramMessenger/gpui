@@ -648,7 +648,12 @@ mod tests {
             let (cleared, drawn) =
                 renderer.cleared_and_drawn_quads(&scene(&quads.collect::<Vec<_>>()))?;
             assert!(cleared.pixels().iter().any(|pixel| pixel[3] == 255));
-            assert!(cleared == drawn, "{fraction}");
+            if renderer.is_software() {
+                assert!(cleared == drawn, "{fraction}");
+            } else {
+                // Only WARP clears quads. A GPU can round a cleared color differently.
+                assert_nearly_equal(&cleared, &drawn, &fraction.to_string());
+            }
         }
         Ok(())
     }
