@@ -3027,6 +3027,51 @@ mod tests {
     }
 
     #[crate::test]
+    fn opening_an_app_menu_types_a_waiting_character(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("j k", TestAction, None),
+                KeyBinding::new("ctrl-x k", TestAction, None),
+            ]);
+        });
+        let open_menu = |cx: &mut VisualTestContext| {
+            cx.platform()
+                .will_open_app_menu
+                .borrow_mut()
+                .as_mut()
+                .unwrap()();
+            cx.run_until_parked();
+        };
+
+        cx.simulate_keystrokes("j");
+        open_menu(cx);
+        cx.simulate_keystrokes("k");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "jk");
+            assert_eq!(test.action_count.get(), 0);
+        });
+
+        cx.simulate_keystrokes("j");
+        test.update_in(cx, |_, window, cx| {
+            assert!(window.set_pending_input_timeout_paused(&cx.entity(), true, cx));
+        });
+        open_menu(cx);
+        test.read_with(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "jkj"));
+
+        // A shortcut that types nothing on its own is dropped.
+        cx.simulate_keystrokes("ctrl-x");
+        open_menu(cx);
+        cx.simulate_keystrokes("k");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "jkjk");
+            assert_eq!(test.action_count.get(), 0);
+        });
+    }
+
+    #[crate::test]
     fn mouse_press_types_a_waiting_character_first(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         let painted_when_pressed = Rc::new(RefCell::new(String::new()));

@@ -3446,11 +3446,11 @@ impl App {
         self.window_closed_observers.insert(Box::new(on_closed))
     }
 
-    pub(crate) fn clear_pending_keystrokes(&mut self) {
+    pub(crate) fn finish_pending_keystrokes(&mut self) {
         for window in self.windows() {
             window
                 .update(self, |_, window, cx| {
-                    window.clear_pending_keystrokes(cx);
+                    window.finish_pending_keystrokes(cx);
                 })
                 .ok();
         }

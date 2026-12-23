@@ -277,11 +277,11 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         move || {
             if let Some(app) = cx.app.upgrade() {
                 match app.try_borrow_mut() {
-                    Ok(mut app) => app.update(|cx| cx.clear_pending_keystrokes()),
+                    Ok(mut app) => app.update(|cx| cx.finish_pending_keystrokes()),
                     Err(_) => cx
                         .spawn(async move |cx| {
                             if let Some(app) = cx.app.upgrade() {
-                                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
+                                app.borrow_mut().update(|cx| cx.finish_pending_keystrokes());
                             }
                         })
                         .detach(),

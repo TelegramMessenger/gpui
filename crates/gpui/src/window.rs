@@ -9055,6 +9055,16 @@ impl Window {
         (started_at, task)
     }
 
+    /// Ends a pending multi-key binding before an app menu opens.
+    pub(crate) fn finish_pending_keystrokes(&mut self, cx: &mut App) {
+        let pending = self.pending_input.as_ref();
+        if pending.is_some_and(|pending| pending.timeout.is_some()) {
+            self.flush_pending_input(cx);
+        } else {
+            self.clear_pending_keystrokes(cx);
+        }
+    }
+
     /// Ends a pending multi-key binding as its timeout does, dispatching what
     /// the keys pressed so far are bound to on their own.
     fn flush_pending_input(&mut self, cx: &mut App) {
