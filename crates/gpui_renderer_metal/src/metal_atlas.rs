@@ -325,10 +325,11 @@ impl MetalAtlasTextures {
                 .flatten()
                 .filter(|texture| !texture.dedicated && texture.is_image);
             let full = DEFAULT_ATLAS_SIZE.height.0;
-            let height = match pages.next() {
-                None => DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE,
-                Some(page) if pages.next().is_none() && page.allocator.size().height < full => {
-                    full - page.allocator.size().height
+            let first = DEDICATED_TEXTURE_THRESHOLD + SMALL_IMAGE_SIDE;
+            let height = match pages.next().map(|page| page.allocator.size().height) {
+                None => first,
+                Some(used) if (used == first || used == full - first) && pages.next().is_none() => {
+                    full - used
                 }
                 _ => full,
             };
@@ -630,6 +631,23 @@ mod tests {
         for i in 9..12 {
             assert_eq!(insert(i), third);
         }
+    }
+
+    #[test]
+    fn an_avatar_after_a_full_thumbnail_grid_has_room_for_a_whole_row() {
+        let atlas = create_atlas();
+        let thumbnail = size(DevicePixels(356), DevicePixels(112));
+        for i in 0..36 {
+            insert_tile(&atlas, make_image_key(i, 0), thumbnail);
+        }
+        for i in 0..18 {
+            atlas.remove(&make_image_key(i, 0));
+        }
+        let avatar = size(DevicePixels(64), DevicePixels(64));
+        let tile = insert_tile(&atlas, make_image_key(36, 0), avatar);
+        assert_eq!(tile.bounds.size, avatar);
+        let texture = atlas.metal_texture(tile.texture_id).unwrap();
+        assert!(texture.height() >= 64);
     }
 
     #[test]
