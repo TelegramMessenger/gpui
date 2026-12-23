@@ -1411,6 +1411,7 @@ impl Scene {
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
+        let mut increasing_area = true;
         'quads: for (quad_index, quad) in self.quads.iter().enumerate().rev() {
             if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
@@ -1438,15 +1439,26 @@ impl Scene {
                 if blocks_read(quad) {
                     continue;
                 }
-                if occluders
-                    .iter()
-                    .any(|existing| existing.contains(&occluder))
+                // Вложенные панели обходим изнутри наружу. Пока площади строго растут,
+                // ни одна предыдущая область не вмещает новую, а минимум всегда первый.
+                increasing_area = increasing_area
+                    && occluders
+                        .last()
+                        .is_none_or(|last| last.area < occluder.area);
+                if !increasing_area
+                    && occluders
+                        .iter()
+                        .any(|existing| existing.contains(&occluder))
                 {
                     continue;
                 }
                 if occluders.len() == MAX_OCCLUDERS {
                     occluders.remove(smallest_index);
                     occluders.push(occluder);
+                    if increasing_area {
+                        smallest_area = occluders[0].area;
+                        continue;
+                    }
                     let (idx, occ) = occluders
                         .iter()
                         .enumerate()
@@ -4237,6 +4249,23 @@ mod tests {
         assert_eq!(scene.quads.len(), 2);
         assert!(scene.underlines.is_empty());
         assert!(scene.quads[0].order < scene.quads[1].order);
+    }
+
+    #[test]
+    fn growing_occluders_preserve_draw_order_after_an_area_inversion() {
+        let mut scene = Scene::default();
+        // Обратный обход начнётся с вложенных панелей 100..190 и вытеснит 100 и 110.
+        // Дубликат 190 отбрасывается. Панель 125 вытеснит 120, затем её саму вытеснит 135.
+        for (x, side) in [(600., 135.), (300., 125.), (0., 190.)] {
+            scene.insert_primitive(test_quad(x, 0., side, side, 1.));
+        }
+        for step in (0..10).rev() {
+            let side = 100. + step as f32 * 10.;
+            scene.insert_primitive(test_quad(0., 0., side, side, 1.));
+        }
+        let occluders = scene.collect_occluders(|_| false);
+        let indices: Vec<_> = occluders.iter().map(|occ| occ.quad_index).collect();
+        assert_eq!(indices, [9, 8, 7, 6, 5, 4, 3, 0]);
     }
 
     #[test]
