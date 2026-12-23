@@ -500,13 +500,6 @@ impl Element for UniformList {
 
                 if self.item_count > 0 {
                     let mut scroll_offset = shared_scroll_offset.borrow_mut();
-                    let content_width = content_size.width + padding.left + padding.right;
-                    let is_scrolled_horizontally =
-                        can_scroll_horizontally && scroll_offset.x != PrecisePixels::ZERO;
-                    if is_scrolled_horizontally && content_width <= padded_bounds.size.width {
-                        scroll_offset.x = PrecisePixels::ZERO;
-                    }
-
                     if let Some(DeferredScrollToItem {
                         mut item_index,
                         strategy,
@@ -1124,12 +1117,15 @@ mod test {
 
         struct Columns {
             handle: UniformListScrollHandle,
+            width: Pixels,
+            left: Pixels,
             ends: Rc<RefCell<Vec<Pixels>>>,
         }
 
         impl Render for Columns {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let ends = self.ends.clone();
+                let width = self.width;
                 uniform_list("columns", 2, move |range, _, _| {
                     range
                         .map(|index| {
@@ -1142,7 +1138,7 @@ mod test {
                                 .size(px(10.)),
                             );
                             if index == 1 {
-                                row.w(px(300.))
+                                row.w(width)
                             } else {
                                 row.w_full()
                             }
@@ -1152,6 +1148,7 @@ mod test {
                 .with_width_from_item(Some(1))
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .track_scroll(&self.handle)
+                .pl(self.left)
                 .size_full()
             }
         }
@@ -1162,6 +1159,8 @@ mod test {
         let ends = Rc::new(RefCell::new(Vec::new()));
         let view = cx.new(|_| Columns {
             handle,
+            width: px(300.),
+            left: px(0.),
             ends: ends.clone(),
         });
         for offset in [0., -80., -200.] {
@@ -1171,6 +1170,19 @@ mod test {
             });
             assert_eq!(base.max_offset().x, px(200.));
             assert_eq!(ends.take(), [px(300. + offset); 2]);
+        }
+
+        for (width, overflow) in [(115., 5.), (110., 0.)] {
+            view.update(cx, |view, _| {
+                view.left = px(-10.);
+                view.width = px(width);
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(40.)), |_, _| {
+                view.clone().into_any_element()
+            });
+            assert_eq!(base.max_offset().x, px(overflow));
+            assert_eq!(base.offset().x, px(-overflow));
+            assert_eq!(ends.take(), [px(100.); 2]);
         }
     }
 
