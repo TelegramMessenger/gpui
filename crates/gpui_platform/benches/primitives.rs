@@ -741,26 +741,37 @@ fn frame_damage_paths(criterion: &mut criterion::Criterion<gpui::BenchMeasuremen
 }
 
 fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
-    let mut group = criterion.benchmark_group("Primitives/scene");
-    for case in cases() {
-        let mut fixture = None;
-        let report = bench_metrics::MetricReport::new();
-        group.bench_function(case.to_string(), |bencher| {
-            // Criterion invokes this closure only for selected cases. In particular,
-            // --list and a paint-only filter must not build every scene.
-            let (rectangles, scene) =
-                fixture.get_or_insert_with(|| (rectangles(&case, 512.), Scene::default()));
-            report.iter(bencher, || {
-                build_scene(scene, rectangles);
-                std::hint::black_box(&*scene);
+    // A scene takes over the draw orders of what stays where it was, so also measure scenes
+    // where everything moves by a pixel.
+    for (name, step) in [("Primitives/scene", 0.), ("Primitives/moving-scene", 1.)] {
+        let mut group = criterion.benchmark_group(name);
+        for case in cases() {
+            let mut fixture = None;
+            let report = bench_metrics::MetricReport::new();
+            group.bench_function(case.to_string(), |bencher| {
+                // Criterion invokes this closure only for selected cases. In particular,
+                // --list and a paint-only filter must not build every scene.
+                let (frames, scene) = fixture.get_or_insert_with(|| {
+                    let rectangles = rectangles(&case, 512.);
+                    let mut moved = rectangles.to_vec();
+                    for rectangle in &mut moved {
+                        rectangle.bounds.origin.x += px(step);
+                    }
+                    let frames = [rectangles, moved.into()];
+                    (frames.into_iter().cycle(), Scene::default())
+                });
+                report.iter(bencher, || {
+                    build_scene(scene, &frames.next().unwrap());
+                    std::hint::black_box(&*scene);
+                });
             });
-        });
-        report.print("  ");
-        if let Some((_, scene)) = &fixture {
-            scene.report_scene_stats(format_args!("Primitives/scene/{case}"));
+            report.print("  ");
+            if let Some((_, scene)) = &fixture {
+                scene.report_scene_stats(format_args!("{name}/{case}"));
+            }
         }
+        group.finish();
     }
-    group.finish();
     scene_backdrop(criterion);
     frame_damage_advance(criterion);
     frame_damage_paths(criterion);

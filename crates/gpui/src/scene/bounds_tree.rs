@@ -27,6 +27,17 @@ const MAX_PAINT_ORDER_VISITS: usize = 8;
 /// Enough levels of a [`PaintOrderIndex`] for more bounds than fit in memory.
 const MAX_PAINT_ORDER_LEVELS: usize = 16;
 
+/// How many bounds the queries of a frame may look at, for each bounds in it, before the
+/// bounds go to an index.
+const MAX_SCANS: usize = 8;
+
+/// How many areas of a frame that changed are told apart.
+const MAX_CHANGED_AREAS: usize = 8;
+
+/// How many bounds a frame may search for, besides one for every two bounds in it, before it
+/// stops looking for them in the last frame.
+const MAX_SEARCHES: usize = 64;
+
 /// Maps between `f32` bits and integers ordered exactly like
 /// [`f32::total_cmp`]. The mapping is its own inverse.
 ///
@@ -71,6 +82,9 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 /// Each bounds has an ordering and a kind; bounds sharing an ordering are drawn in
 /// the order of their kinds.
 ///
+/// A bounds that was there in the last frame keeps its ordering, unless it intersects
+/// something that has changed since. See [`OrderHistory`].
+///
 /// Bounds go to a [`PaintOrderIndex`], which is cheap to fill. If queries have to
 /// visit many of its pages, a paged R-tree replaces it for the rest of the frame.
 ///
@@ -95,6 +109,12 @@ pub(super) struct BoundsTree {
     pending_kind: PrimitiveKind,
     /// The next expected bounds once a second pass over the same geometry starts.
     next_repeat: Option<usize>,
+    /// Every bounds that didn't stay in `pending`.
+    history: OrderHistory,
+    /// How many bounds of the history are in `paint_order` or `tiers`, or never decide a query.
+    indexed: usize,
+    /// How many bounds of the history the queries looked at without an index.
+    scanned: usize,
     paint_order: PaintOrderIndex,
     /// Whether the bounds are in `tiers` and not in `paint_order`.
     uses_tiers: bool,
@@ -563,9 +583,171 @@ fn highest_slot(mask: u8) -> usize {
     7 - mask.leading_zeros() as usize
 }
 
+/// A bounds and what is known about it in its frame.
+#[derive(Clone, Copy, Debug)]
+struct OrderedBounds {
+    bounds: NodeBounds,
+    ordering: u32,
+    kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+    /// Whether an earlier bounds with a key at least as great contains this one. Any query
+    /// that intersects this one also intersects the other, so this one decides nothing.
+    is_covered: bool,
+}
+
+impl OrderedBounds {
+    fn key(&self) -> Key {
+        Key::new(self.ordering, self.kind)
+    }
+
+    #[inline(always)]
+    fn is_same(
+        &self,
+        bounds: &NodeBounds,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> bool {
+        let edges = |bounds: &NodeBounds| [bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y];
+        edges(&self.bounds) == edges(bounds)
+            && self.kind == kind
+            && self.max_shared_kind == max_shared_kind
+    }
+}
+
+/// The bounds of the last frame and of this one, in the order they were inserted.
+///
+/// An ordering depends only on the earlier bounds that intersect the new one. Most of a
+/// window looks the same from one frame to the next, so most orderings are known without
+/// a search.
+#[derive(Debug, Default)]
+struct OrderHistory {
+    last_frame: Vec<OrderedBounds>,
+    this_frame: Vec<OrderedBounds>,
+    /// The place in `last_frame` after the bounds that was found there last.
+    next: usize,
+    /// How many bounds of this frame weren't found since then.
+    missed: usize,
+    /// Areas that cover every bounds before `next` that was added, removed or reordered.
+    changed: Vec<NodeBounds>,
+    /// The place in `this_frame` after the bounds in the last of these areas.
+    changed_until: usize,
+    /// How many bounds of this frame were searched for.
+    searched: usize,
+    retention: BufferRetention,
+}
+
+impl OrderHistory {
+    fn start_frame(&mut self) {
+        std::mem::swap(&mut self.last_frame, &mut self.this_frame);
+        self.this_frame.clear();
+        self.next = 0;
+        self.missed = 0;
+        self.searched = 0;
+        self.changed.clear();
+
+        let used = self.last_frame.len();
+        let capacity = self.last_frame.capacity().max(self.this_frame.capacity());
+        let item_size = size_of::<OrderedBounds>();
+        if let Some(target) = self.retention.shrink_target(used, capacity, item_size) {
+            self.last_frame.shrink_to(target);
+            self.this_frame.shrink_to(target);
+        }
+    }
+
+    /// Finds the place of the next bounds of this frame in the last one.
+    #[inline(always)]
+    fn find(
+        &mut self,
+        bounds: &NodeBounds,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> Option<usize> {
+        let place = self.next;
+        let expected = self.last_frame.get(place)?;
+        if self.missed == 0 && expected.is_same(bounds, kind, max_shared_kind) {
+            self.next += 1;
+            return Some(place);
+        }
+        self.find_moved(bounds, kind, max_shared_kind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_moved(
+        &mut self,
+        bounds: &NodeBounds,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> Option<usize> {
+        // Bounds were added before the next one, or removed, or others took their place.
+        // The longer nothing is found, the less it is worth to look at every bounds.
+        let reach = match self.missed {
+            0..4 => 4,
+            missed if missed % 8 == 4 => 32,
+            _ => 0,
+        };
+        let start = self.next + self.missed.saturating_sub(reach / 2);
+        let Some(found) = std::iter::once(self.next)
+            .chain(start..start + reach)
+            .take_while(|index| *index < self.last_frame.len())
+            .find(|index| self.last_frame[*index].is_same(bounds, kind, max_shared_kind))
+        else {
+            self.missed += 1;
+            return None;
+        };
+
+        let first_added = self.this_frame.len() - self.missed;
+        let mut added = &self.this_frame[first_added..];
+        let mut removed = &self.last_frame[self.next..found];
+        // Leave out what was the same but wasn't looked for.
+        while let ([other_added @ .., new], [other_removed @ .., old]) = (added, removed)
+            && old.is_same(&new.bounds, new.kind, new.max_shared_kind)
+            && old.ordering == new.ordering
+        {
+            (added, removed) = (other_added, other_removed);
+        }
+        let changed = added.iter().chain(removed).map(|inserted| inserted.bounds);
+        if let Some(area) = changed.reduce(|a, b| a.union(&b)) {
+            self.mark_changed(area, first_added);
+        }
+        self.next = found + 1;
+        self.missed = 0;
+        Some(found)
+    }
+
+    #[inline(always)]
+    fn is_changed(&self, bounds: &NodeBounds) -> bool {
+        self.changed.iter().any(|area| area.intersects(bounds))
+    }
+
+    /// Adds the area of the bounds of this frame from `first` on.
+    fn mark_changed(&mut self, area: NodeBounds, first: usize) {
+        let is_full = self.changed.len() == MAX_CHANGED_AREAS;
+        match self.changed.last_mut() {
+            Some(last) if is_full || first <= self.changed_until => *last = last.union(&area),
+            _ => self.changed.push(area),
+        }
+        self.changed_until = self.this_frame.len();
+    }
+
+    /// The greatest key among the bounds of this frame that intersect with the query.
+    fn find_max_key(&self, query: &NodeBounds) -> Option<(Key, WinnerLocation)> {
+        let intersecting = self
+            .this_frame
+            .iter()
+            .enumerate()
+            .filter(|(_, inserted)| inserted.bounds.intersects(query));
+        let (index, winner) = intersecting.max_by_key(|(_, inserted)| inserted.key())?;
+        Some((winner.key(), WinnerLocation::History { index }))
+    }
+}
+
 /// Where the bounds with the greatest intersecting key is stored.
 #[derive(Clone, Copy, Debug)]
 enum WinnerLocation {
+    History {
+        index: usize,
+    },
     MaxLeaf,
     Backdrop,
     PaintOrder {
@@ -660,6 +842,7 @@ impl PaintOrderIndex {
         self.visits > (self.len + PAGE_CAPACITY) * MAX_PAINT_ORDER_VISITS
     }
 
+    #[inline(always)]
     fn push(&mut self, bounds: NodeBounds, key: Key) {
         // Every query that intersects the old backdrop also intersects a bounds
         // that contains it, and that has a key at least as great.
@@ -1017,9 +1200,12 @@ impl PageTree {
 impl BoundsTree {
     /// Clears all bounds from the tree.
     pub(super) fn clear(&mut self) {
-        if self.max_leaf.is_none() {
+        if self.history.this_frame.is_empty() {
             self.clear_pending();
         }
+        self.history.start_frame();
+        self.indexed = 0;
+        self.scanned = 0;
         self.paint_order.clear();
         self.uses_tiers = false;
         for tier in &mut self.tiers {
@@ -1052,6 +1238,8 @@ impl BoundsTree {
             .map(PageTree::allocated_bytes)
             .sum::<usize>()
             + self.paint_order.allocated_bytes()
+            + (self.history.last_frame.capacity() + self.history.this_frame.capacity())
+                * size_of::<OrderedBounds>()
             + self.insert_path.capacity() * size_of::<PathStep>()
             + self.search_stack.capacity() * size_of::<(usize, u8)>()
     }
@@ -1084,10 +1272,10 @@ impl BoundsTree {
         if new_bounds.is_empty() {
             return 1;
         }
-        if self.max_leaf.is_some() {
-            self.insert_indexed(new_bounds, kind, max_shared_kind)
-        } else {
+        if self.history.this_frame.is_empty() {
             self.insert_initial(new_bounds, kind, max_shared_kind)
+        } else {
+            self.insert_ordered(new_bounds, kind, max_shared_kind)
         }
     }
 
@@ -1101,10 +1289,10 @@ impl BoundsTree {
             return 1;
         }
         for index in 0..self.pending.len() {
-            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind);
+            self.insert_ordered(self.pending[index], self.pending_kind, self.pending_kind);
         }
         self.clear_pending();
-        self.insert_indexed(new_bounds, kind, max_shared_kind)
+        self.insert_ordered(new_bounds, kind, max_shared_kind)
     }
 
     fn defer(
@@ -1158,13 +1346,35 @@ impl BoundsTree {
         true
     }
 
-    fn insert_indexed(
+    fn insert_ordered(
         &mut self,
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let history = &mut self.history;
+        let place = history.find(&new_bounds, kind, max_shared_kind);
+        if let Some(place) = place
+            && !history.is_changed(&new_bounds)
+        {
+            let last = history.last_frame[place];
+            history.this_frame.push(last);
+            return last.ordering;
+        }
+        self.insert_searched(new_bounds, kind, max_shared_kind, place)
+    }
+
+    /// Inserts bounds that aren't known from the last frame, or that have a `place` there but
+    /// touch something that changed.
+    #[inline(never)]
+    fn insert_searched(
+        &mut self,
+        new_bounds: NodeBounds,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+        place: Option<usize>,
+    ) -> u32 {
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
             None => 1,
@@ -1176,16 +1386,53 @@ impl BoundsTree {
         let key = Key::new(ordering, kind);
 
         // Any query intersecting the new bounds would also intersect the winner,
-        // whose key is at least as great, so storing the new bounds changes nothing.
+        // whose key is at least as great, so indexing the new bounds changes nothing.
         // This holds later too: the winner is only overwritten by bounds that
         // contain it with a key at least as great.
-        if let Some((max_key, winner)) = max_intersecting
-            && key <= max_key
-            && self.winner_contains(winner, &new_bounds)
-        {
-            return ordering;
+        let is_covered = match max_intersecting {
+            Some((max_key, winner)) => key <= max_key && self.winner_contains(winner, &new_bounds),
+            None => false,
+        };
+        let index = self.history.this_frame.len();
+        self.history.this_frame.push(OrderedBounds {
+            bounds: new_bounds,
+            ordering,
+            kind,
+            max_shared_kind,
+            is_covered,
+        });
+        if self.indexed == index {
+            self.indexed += 1;
+            if !is_covered {
+                self.store(new_bounds, key);
+            }
         }
+        if let Some(place) = place
+            && self.history.last_frame[place].ordering != ordering
+        {
+            self.history.mark_changed(new_bounds, index);
+        }
+        self.history.searched += 1;
+        if self.history.searched > index / 2 + MAX_SEARCHES {
+            self.history.last_frame.clear();
+        }
+        ordering
+    }
 
+    /// Adds the bounds that the queries didn't need until now to the index.
+    #[inline(never)]
+    fn index_history(&mut self) {
+        for index in self.indexed..self.history.this_frame.len() {
+            let inserted = self.history.this_frame[index];
+            if !inserted.is_covered {
+                self.store(inserted.bounds, inserted.key());
+            }
+        }
+        self.indexed = self.history.this_frame.len();
+    }
+
+    #[inline(always)]
+    fn store(&mut self, new_bounds: NodeBounds, key: Key) {
         let is_new_max = match &self.max_leaf {
             None => true,
             Some((_, max_key)) => key >= *max_key,
@@ -1201,8 +1448,6 @@ impl BoundsTree {
                 self.move_to_tiers();
             }
         }
-
-        ordering
     }
 
     #[cold]
@@ -1243,6 +1488,9 @@ impl BoundsTree {
 
     fn winner_contains(&self, winner: WinnerLocation, inner: &NodeBounds) -> bool {
         match winner {
+            WinnerLocation::History { index } => {
+                self.history.this_frame[index].bounds.contains(inner)
+            }
             WinnerLocation::MaxLeaf => self
                 .max_leaf
                 .as_ref()
@@ -1269,6 +1517,15 @@ impl BoundsTree {
     /// Finds the maximum key among all bounds that intersect with the query,
     /// along with where the bounds that has it is stored.
     fn find_max_key(&mut self, query: &NodeBounds) -> Option<(Key, WinnerLocation)> {
+        let inserted = self.history.this_frame.len();
+        if self.indexed < inserted {
+            // A frame that changed little has few queries, which cost less than an index.
+            if self.indexed == 0 && self.scanned <= inserted * MAX_SCANS {
+                self.scanned += inserted;
+                return self.history.find_max_key(query);
+            }
+            self.index_history();
+        }
         let (global_max_bounds, global_max_key) = self.max_leaf.as_ref()?;
         if global_max_bounds.intersects(query) {
             return Some((*global_max_key, WinnerLocation::MaxLeaf));
@@ -1303,6 +1560,7 @@ mod tests {
     use super::*;
     use crate::{Bounds, Point, ScaledPixels, Size};
     use rand::{Rng, SeedableRng};
+    use std::ops::Range;
 
     #[test]
     fn test_insert() {
@@ -1639,7 +1897,8 @@ mod tests {
         }
     }
 
-    fn stored_count(tree: &BoundsTree) -> usize {
+    fn stored_count(tree: &mut BoundsTree) -> usize {
+        tree.index_history();
         tree.tiers
             .iter()
             .flat_map(|tier| &tier.leaf_pages)
@@ -1941,14 +2200,14 @@ mod tests {
         for item in nested_shrinking_scenario() {
             assert_eq!(shrinking.insert(item, quad, quad), 1);
         }
-        assert_eq!(stored_count(&shrinking), 1);
+        assert_eq!(stored_count(&mut shrinking), 1);
         assert_invariants(&shrinking, ITEM_COUNT, "shrinking");
 
         let mut growing = BoundsTree::default();
         for item in nested_growing_scenario() {
             assert_eq!(growing.insert(item, quad, quad), 1);
         }
-        assert_eq!(stored_count(&growing), 1);
+        assert_eq!(stored_count(&mut growing), 1);
         assert_invariants(&growing, ITEM_COUNT, "growing");
 
         // Each bounds needs a new ordering, so it can never be dropped in favor
@@ -1960,14 +2219,14 @@ mod tests {
                 item_index as u32 + 1
             );
         }
-        assert_eq!(stored_count(&incrementing), 1);
+        assert_eq!(stored_count(&mut incrementing), 1);
 
         let mut disjoint = tree_with_tiers();
         for item_index in 0..ITEM_COUNT {
             let item = bounds(item_index as f32 * 10.0, 0.0, 5.0, 5.0);
             assert_eq!(disjoint.insert(item, quad, shadow), 1);
         }
-        assert_eq!(stored_count(&disjoint), ITEM_COUNT);
+        assert_eq!(stored_count(&mut disjoint), ITEM_COUNT);
         assert_invariants(&disjoint, ITEM_COUNT, "disjoint");
         assert!(
             tree_height(&disjoint) <= 6,
@@ -2112,10 +2371,10 @@ mod tests {
                 assert_eq!(tree.insert(item(index % count), quad, quad), 1);
             }
             assert_eq!(tree.pending.len(), count);
-            assert!(tree.max_leaf.is_none());
+            assert!(tree.history.this_frame.is_empty());
 
             assert_eq!(tree.insert(item(count), quad, quad), 1);
-            assert!(tree.max_leaf.is_some());
+            assert_eq!(tree.history.this_frame.len(), count + 1);
             assert_eq!(tree.insert(item(count), shadow, shadow), 2);
             assert_eq!(tree.insert(item(count - 1), shadow, shadow), 2);
         }
@@ -2125,7 +2384,7 @@ mod tests {
             for index in [0, 1, 0] {
                 assert_eq!(tree.insert(item(index), quad, quad), 1);
             }
-            assert!(tree.max_leaf.is_none());
+            assert!(tree.history.this_frame.is_empty());
         }
         assert_eq!(tree.insert(item(1), quad, shadow), 2);
     }
@@ -2140,6 +2399,140 @@ mod tests {
             assert_invariants(&tree, 0, "cleared");
             assert_matches_oracle(&mut tree, &items, &format!("clear reuse seed {seed}"));
         }
+    }
+
+    type Item = (Bounds<ScaledPixels>, PrimitiveKind, PrimitiveKind);
+
+    /// Moves, adds, removes, swaps or replaces a few items or many.
+    fn change_frame(items: &mut Vec<Item>, others: &[Item], rng: &mut impl Rng) {
+        let start = rng.random_range(0..=items.len());
+        let max_count = [1, 4, 40, 200][rng.random_range(0..4)];
+        let end = (start + rng.random_range(1..=max_count)).min(items.len());
+        let first_other = rng.random_range(0..others.len() - max_count);
+        let others = &others[first_other..first_other + rng.random_range(1..=max_count)];
+        match rng.random_range(0..6) {
+            0 => {
+                items.drain(start..end);
+            }
+            1 => {
+                items.splice(start..start, others.iter().copied());
+            }
+            2 => {
+                items.splice(start..end, others.iter().copied());
+            }
+            3 => {
+                let (x, y) = (rng.random_range(-9..=9), rng.random_range(-9..=9));
+                for (bounds, ..) in &mut items[start..end] {
+                    bounds.origin.x += ScaledPixels(x as f32);
+                    bounds.origin.y += ScaledPixels(y as f32);
+                }
+            }
+            4 => items[start..end].reverse(),
+            _ => {
+                for (item, other) in items[start..end].iter_mut().zip(others) {
+                    (item.1, item.2) = (other.1, other.2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orderings_kept_from_the_last_frame_match_the_oracle() {
+        for seed in 21..29 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            for mode in KIND_MODES {
+                let mut others = with_kinds(&panes_scenario(&mut rng), mode, &mut rng);
+                others.extend(with_kinds(&overlap_scenario(&mut rng), mode, &mut rng));
+                let mut items = others[..rng.random_range(1..400)].to_vec();
+                let mut trees = [BoundsTree::default(), tree_with_tiers()];
+                for frame in 0..24 {
+                    for tree in &mut trees {
+                        tree.clear();
+                        let label = format!("{mode:?} seed {seed} frame {frame}");
+                        assert_matches_oracle(tree, &items, &label);
+                    }
+                    for _ in 0..rng.random_range(0..4) {
+                        change_frame(&mut items, &others, &mut rng);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_bounds_that_touch_a_change_are_searched() {
+        let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
+        // A background and rows of separate bounds, each with a smaller one on top.
+        let cell = |index: usize| {
+            let (x, y) = ((index % 10) as f32 * 20.0, (index / 10) as f32 * 20.0);
+            [bounds(x, y, 10.0, 10.0), bounds(x + 2.0, y + 2.0, 5.0, 5.0)]
+        };
+        let background = bounds(-10.0, -10.0, 1_000.0, 1_000.0);
+        let cells = |range: Range<usize>| range.flat_map(cell).collect::<Vec<_>>();
+        // The places of the bounds that the frame searched for.
+        let searched = |tree: &mut BoundsTree, items: &[Bounds<ScaledPixels>]| -> Vec<usize> {
+            tree.clear();
+            tree.insert(background, quad, shadow);
+            let mut searched = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let before = (tree.scanned, tree.indexed);
+                tree.insert(*item, quad, shadow);
+                if (tree.scanned, tree.indexed) != before {
+                    searched.push(index);
+                }
+            }
+            searched
+        };
+
+        let mut tree = BoundsTree::default();
+        let first = cells(0..100);
+        assert_eq!(searched(&mut tree, &first).len(), first.len());
+        assert!(searched(&mut tree, &first).is_empty());
+
+        // The bounds that was replaced, and the one on top of it.
+        let mut replaced = first.clone();
+        replaced[60].origin.x += ScaledPixels(1.0);
+        assert_eq!(searched(&mut tree, &replaced), [60, 61]);
+        assert_eq!(tree.indexed, 0);
+        assert_eq!(searched(&mut tree, &first), [60, 61]);
+
+        // Two that were removed, then added again.
+        let mut removed = first.clone();
+        removed.drain(60..62);
+        assert!(searched(&mut tree, &removed).is_empty());
+        assert_eq!(searched(&mut tree, &first), [60, 61]);
+
+        // Something below the last two rows.
+        let mut covered = first.clone();
+        covered.insert(120, bounds(-5.0, 165.0, 220.0, 40.0));
+        let last_rows = 161..=200;
+        assert_eq!(
+            searched(&mut tree, &covered),
+            std::iter::once(120).chain(last_rows).collect::<Vec<_>>()
+        );
+
+        // Seven rows that moved, with one bounds less. The first bounds after them is searched
+        // too, because not every one is looked for by then. Still, it didn't change.
+        let mut scrolled = first.clone();
+        for item in &mut scrolled[20..160] {
+            item.origin.y += ScaledPixels(1.0);
+        }
+        scrolled.remove(159);
+        searched(&mut tree, &first);
+        assert_eq!(
+            searched(&mut tree, &scrolled),
+            (20..160).collect::<Vec<_>>()
+        );
+        // The index took over before these searches had to look at too much.
+        assert!(tree.scanned <= (MAX_SCANS + 1) * scrolled.len());
+
+        // Nothing is where it was, so the frame soon stops looking for the rest.
+        let mut moved = first;
+        for item in &mut moved {
+            item.origin.x += ScaledPixels(1.0);
+        }
+        assert_eq!(searched(&mut tree, &moved).len(), moved.len());
+        assert!(tree.history.last_frame.is_empty());
     }
 
     #[test]
@@ -2188,11 +2581,15 @@ mod tests {
         let mut tree = BoundsTree::default();
         let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
 
-        // Populate enough disjoint bounds to grow page storage well past 16 KiB.
-        for i in 0..2_000 {
-            let x = (i % 50) as f32 * 20.0;
-            let y = (i / 50) as f32 * 20.0;
-            tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
+        // Populate enough disjoint bounds to grow page storage well past 16 KiB. The second
+        // frame has to be another one, or it would do without the pages.
+        for offset in [0.0, 1.0] {
+            tree.clear();
+            for i in 0..2_000 {
+                let x = (i % 50) as f32 * 20.0 + offset;
+                let y = (i / 50) as f32 * 20.0;
+                tree.insert(bounds(x, y, 10.0, 10.0), quad, shadow);
+            }
         }
         let peak_bytes = tree.allocated_bytes();
         assert!(peak_bytes > crate::scene::MAX_IDLE_SCENE_BUFFER_BYTES * 2);
