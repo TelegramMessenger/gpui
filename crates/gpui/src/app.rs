@@ -722,7 +722,7 @@ impl SystemWindowTabController {
         &self.tab_groups
     }
 
-    /// Get the next tab group window handle.
+    /// Get the next tab group window handle, in the order the groups were created.
     pub fn get_next_tab_group_window(cx: &mut App, id: WindowId) -> Option<&AnyWindowHandle> {
         let controller = cx.global::<SystemWindowTabController>();
         let current_group = controller
@@ -731,8 +731,7 @@ impl SystemWindowTabController {
             .find_map(|(group, tabs)| tabs.iter().find(|tab| tab.id == id).map(|_| group));
 
         let current_group = current_group?;
-        // TODO: `.keys()` returns arbitrary order, what does "next" mean?
-        let group_ids: Vec<_> = controller.tab_groups.keys().collect();
+        let group_ids: Vec<_> = controller.tab_groups.keys().sorted().collect();
         let idx = group_ids.iter().position(|g| *g == current_group)?;
         let next_idx = (idx + 1) % group_ids.len();
 
@@ -747,7 +746,7 @@ impl SystemWindowTabController {
             })
     }
 
-    /// Get the previous tab group window handle.
+    /// Get the previous tab group window handle, in the order the groups were created.
     pub fn get_prev_tab_group_window(cx: &mut App, id: WindowId) -> Option<&AnyWindowHandle> {
         let controller = cx.global::<SystemWindowTabController>();
         let current_group = controller
@@ -756,8 +755,7 @@ impl SystemWindowTabController {
             .find_map(|(group, tabs)| tabs.iter().find(|tab| tab.id == id).map(|_| group));
 
         let current_group = current_group?;
-        // TODO: `.keys()` returns arbitrary order, what does "previous" mean?
-        let group_ids: Vec<_> = controller.tab_groups.keys().collect();
+        let group_ids: Vec<_> = controller.tab_groups.keys().sorted().collect();
         let idx = group_ids.iter().position(|g| *g == current_group)?;
         let prev_idx = if idx == 0 {
             group_ids.len() - 1
@@ -998,7 +996,7 @@ impl SystemWindowTabController {
         let initial_tabs_len = initial_tabs.len();
         let mut all_tabs = initial_tabs.clone();
 
-        for (_, mut tabs) in controller.tab_groups.drain() {
+        for (_, mut tabs) in controller.tab_groups.drain().sorted_by_key(|(id, _)| *id) {
             tabs.retain(|tab| !all_tabs[..initial_tabs_len].contains(tab));
             all_tabs.extend(tabs);
         }
@@ -4966,6 +4964,62 @@ mod test {
             assert_eq!(tab_ids(controller, ids[0]), vec![ids[0], ids[1]]);
             assert_eq!(tab_ids(controller, ids[2]), vec![ids[2]]);
             assert_eq!(tab_ids(controller, ids[3]), vec![ids[3]]);
+        });
+    }
+
+    #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+    #[gpui::test]
+    fn tab_groups_cycle_in_creation_order(cx: &mut TestAppContext) {
+        use crate::{AnyWindowHandle, SystemWindowTab, SystemWindowTabController};
+
+        let windows: Vec<AnyWindowHandle> =
+            (0..6).map(|_| cx.add_window(|_, _| Empty).into()).collect();
+
+        cx.update(|cx| {
+            for window in &windows {
+                let tab = SystemWindowTab::new("tab".into(), *window);
+                SystemWindowTabController::add_tab(cx, window.window_id(), vec![tab]);
+            }
+
+            for (ix, window) in windows.iter().enumerate() {
+                let next = windows[(ix + 1) % windows.len()];
+                assert_eq!(
+                    SystemWindowTabController::get_next_tab_group_window(cx, window.window_id()),
+                    Some(&next)
+                );
+                assert_eq!(
+                    SystemWindowTabController::get_prev_tab_group_window(cx, next.window_id()),
+                    Some(window)
+                );
+            }
+        });
+    }
+
+    #[cfg_attr(not(target_os = "macos"), expect(deprecated))]
+    #[gpui::test]
+    fn merged_tab_groups_keep_their_creation_order(cx: &mut TestAppContext) {
+        use crate::{AnyWindowHandle, SystemWindowTab, SystemWindowTabController};
+
+        let windows: Vec<AnyWindowHandle> =
+            (0..6).map(|_| cx.add_window(|_, _| Empty).into()).collect();
+
+        cx.update(|cx| {
+            for window in &windows {
+                let tab = SystemWindowTab::new("tab".into(), *window);
+                SystemWindowTabController::add_tab(cx, window.window_id(), vec![tab]);
+            }
+
+            let first = windows[0].window_id();
+            SystemWindowTabController::merge_all_windows(cx, first);
+
+            let controller = cx.global::<SystemWindowTabController>();
+            let merged: Vec<_> = controller
+                .tabs(first)
+                .expect("the windows should share a tab group")
+                .iter()
+                .map(|tab| tab.handle)
+                .collect();
+            assert_eq!(merged, windows);
         });
     }
 
