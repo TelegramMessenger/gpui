@@ -344,6 +344,17 @@ impl MetalAtlasTextures {
                 .flatten()
                 .find_map(|texture| texture.page_for_grid(min_size))
                 .unwrap_or(DEFAULT_ATLAS_SIZE)
+        } else if kind == AtlasTextureKind::Polychrome
+            && texture_list
+                .textures
+                .iter()
+                .flatten()
+                .all(|texture| texture.dedicated || texture.is_image)
+        {
+            Size {
+                width: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+                height: DevicePixels(DEDICATED_TEXTURE_THRESHOLD),
+            }
         } else if min_size.width.0 > ITEM_SPLIT_THRESHOLD
             && DEFAULT_ATLAS_SIZE.width.0 / min_size.width.0 % 2 == 0
             && texture_list
@@ -748,7 +759,7 @@ mod tests {
             dilation: 0,
         });
         let emoji_tile = insert_tile(&atlas, emoji, size(DevicePixels(24), DevicePixels(24)));
-        assert_eq!(dimensions(emoji_tile), (512, 1024));
+        assert_eq!(dimensions(emoji_tile), (512, 512));
 
         for index in 0..5 {
             let tile = insert_tile(&atlas, svg(index), square);
