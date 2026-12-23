@@ -105,6 +105,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_incremental_paste(cx).await;
         #[cfg(feature = "x11")]
+        check_attention(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
         check_keyboard_grab(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
@@ -343,6 +345,60 @@ async fn check_keyboard_grab(
         let changes: Vec<_> = std::iter::from_fn(|| activations.try_recv().ok()).collect();
         assert_eq!(changes, expected, "focus moved: {move_focus}");
     }
+}
+
+// Many window managers, such as Openbox, don't report the focus in `_NET_WM_STATE`. The display
+// has no window manager here, so nothing reports it.
+#[cfg(feature = "x11")]
+async fn check_attention(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let id = x11_window(handle, cx).parse().unwrap();
+    let request_attention = |cx: &mut AsyncApp| {
+        handle
+            .update(cx, |_, window, _| window.request_attention())
+            .unwrap();
+    };
+    let is_urgent = || {
+        let hints = x11rb::properties::WmHints::get(&connection, id).unwrap();
+        hints.reply().unwrap().is_some_and(|hints| hints.urgent)
+    };
+
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+    request_attention(cx);
+    assert!(!is_urgent(), "a focused window has the user's attention");
+
+    connection
+        .set_input_focus(InputFocus::NONE, x11rb::NONE, x11rb::CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    let (send, unfocused) = oneshot::channel();
+    let mut send = Some(send);
+    let subscription = handle
+        .update(cx, |_, window, cx| {
+            cx.observe_window_activation(window, move |_, _, _| {
+                if let Some(send) = send.take() {
+                    let _ = send.send(());
+                }
+            })
+        })
+        .unwrap();
+    unfocused.await.unwrap();
+    drop(subscription);
+    request_attention(cx);
+    assert!(is_urgent());
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+    assert!(!is_urgent(), "the focus did not withdraw the request");
 }
 
 const TEXT: &str = "GPUI\n世界 🦀";

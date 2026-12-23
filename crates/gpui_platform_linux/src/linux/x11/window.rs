@@ -67,7 +67,6 @@ x11rb::atom_manager! {
         _NET_WM_STATE_MAXIMIZED_HORZ,
         _NET_WM_STATE_HIDDEN,
         _NET_WM_STATE_FULLSCREEN,
-        _NET_WM_STATE_FOCUSED,
         _NET_ACTIVE_WINDOW,
         _NET_WM_SYNC_REQUEST,
         _NET_WM_SYNC_REQUEST_COUNTER,
@@ -283,7 +282,6 @@ pub(crate) struct Callbacks {
 
 #[derive(Default)]
 struct WmState {
-    active: bool,
     fullscreen: bool,
     hidden: bool,
     maximized_vertical: bool,
@@ -294,9 +292,7 @@ impl WmState {
     fn from_atoms(atoms: &XcbAtoms, values: impl IntoIterator<Item = xproto::Atom>) -> Self {
         let mut state = Self::default();
         for atom in values {
-            if atom == atoms._NET_WM_STATE_FOCUSED {
-                state.active = true;
-            } else if atom == atoms._NET_WM_STATE_FULLSCREEN {
+            if atom == atoms._NET_WM_STATE_FULLSCREEN {
                 state.fullscreen = true;
             } else if atom == atoms._NET_WM_STATE_HIDDEN {
                 state.hidden = true;
@@ -363,6 +359,9 @@ pub(crate) struct X11WindowState {
     /// Mirrors `WindowRef::is_mapped` so `set_bounds` only sends EWMH
     /// `_NET_MOVERESIZE_WINDOW` messages while the window manager manages it.
     is_mapped: bool,
+    /// Whether the window has the keyboard focus. Not every window manager reports it in
+    /// `_NET_WM_STATE`.
+    focused: bool,
     /// The window was opened with `show: false` and is mapped when it is activated.
     hidden_until_activated: bool,
     hovered: bool,
@@ -950,6 +949,7 @@ impl X11WindowState {
                 // The window is not mapped until the client sees `MapNotify`.
                 visibility: WindowVisibility::Hidden,
                 is_mapped: false,
+                focused: false,
                 hidden_until_activated: !params.show,
                 hovered: false,
                 redraw_requested: false,
@@ -1251,15 +1251,8 @@ impl X11WindowStatePtr {
         mut state: std::cell::RefMut<X11WindowState>,
     ) -> anyhow::Result<()> {
         let wm_state = Self::read_wm_state(self.request_wm_state(&state.atoms), &state.atoms)?;
-        let was_active = state.wm_state.active;
         let was_maximized = state.wm_state.is_maximized();
         state.wm_state = wm_state;
-
-        // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
-        // the client, and focus is the conventional means for the user to zero it.
-        if state.wm_state.active && !was_active {
-            set_wm_hints_urgency(&self.xcb, self.x_window, false);
-        }
 
         // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
         let maximized_changed = state.wm_state.is_maximized() != was_maximized;
@@ -1468,6 +1461,12 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_active(&self, focus: bool) {
+        self.state.borrow_mut().focused = focus;
+        // The urgency hint has no withdrawal signal of its own; ICCCM leaves that to
+        // the client, and focus is the conventional means for the user to zero it.
+        if focus {
+            set_wm_hints_urgency(&self.xcb, self.x_window, false);
+        }
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1774,7 +1773,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn is_active(&self) -> bool {
-        self.0.state.borrow().wm_state.active
+        self.0.state.borrow().focused
     }
 
     fn visibility(&self) -> WindowVisibility {
