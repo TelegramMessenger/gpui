@@ -71,6 +71,8 @@ criterion.workspace = true
 gpui = { workspace = true, features = ["bench-support"] }
 # Validate shaders with the same Naga version that wgpu uses at runtime.
 naga = { version = "31.0.1", features = ["wgsl-in"] }
+# Test surfaces without a display.
+wgpu = { workspace = true, features = ["noop"] }
 
 [[bench]]
 name = "layout_line"

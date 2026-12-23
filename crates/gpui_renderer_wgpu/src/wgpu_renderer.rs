@@ -930,7 +930,10 @@ impl WgpuRenderer {
         };
 
         let mut ctx_ref = gpu_context.borrow_mut();
-        let surface_configured = new_context.is_some();
+        // Adapter selection configures the surface with this same configuration when it creates
+        // the context.
+        let configure_surface =
+            new_context.is_none() && !appears_with_first_frame(raw_window_handle);
         let context = match new_context {
             Some(new_context) => ctx_ref.insert(new_context),
             None => {
@@ -947,7 +950,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
-            surface_configured,
+            configure_surface,
             compositor_gpu,
             atlas,
         )
@@ -973,7 +976,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Rc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(None, context, surface, config, true, None, atlas)
     }
 
     /// Returns the desired swapchain latency for `device_type`.
@@ -1091,15 +1094,13 @@ impl WgpuRenderer {
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
         config: WgpuSurfaceConfig,
-        surface_configured: bool,
+        configure_surface: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
-        // Adapter selection configures the surface with this same configuration when it
-        // creates the context, so only configure it here when that did not happen.
-        if !surface_configured {
+        if configure_surface {
             surface.configure(&context.device, &surface_config);
         }
 
@@ -1791,7 +1792,7 @@ impl WgpuPipelines {
 }
 
 impl WgpuRenderer {
-    /// Records the new drawable size and reconfigures the surface when one is present.
+    /// Records the new drawable size and reconfigures the surface when one is in use.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
         let width = size.width.0 as u32;
@@ -1822,7 +1823,9 @@ impl WgpuRenderer {
             if size_changed {
                 core.depth_texture = None;
             }
-            surface.configure(&core.resources.device, &self.surface_config);
+            if surface.get_configuration().is_some() {
+                surface.configure(&core.resources.device, &self.surface_config);
+            }
         }
     }
 
@@ -1852,7 +1855,9 @@ impl WgpuRenderer {
         };
         core.rebuild_pipelines(format, new_alpha_mode);
 
-        if let RendererState::Ready { surface, core } = &self.state {
+        if let RendererState::Ready { surface, core } = &self.state
+            && surface.get_configuration().is_some()
+        {
             surface.configure(&core.resources.device, &self.surface_config);
         }
     }
@@ -1910,6 +1915,14 @@ impl WgpuRenderer {
                 .is_some_and(|shown| shown.matches(scene))
     }
 
+    fn configure_new_surface(&self) {
+        if let RendererState::Ready { surface, core } = &self.state
+            && surface.get_configuration().is_none()
+        {
+            surface.configure(&core.resources.device, &self.surface_config);
+        }
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
         let mut shown = self.shown.take().unwrap_or_default();
         #[cfg(target_family = "wasm")]
@@ -1922,6 +1935,8 @@ impl WgpuRenderer {
             }
             return false;
         }
+
+        self.configure_new_surface();
 
         // Bail out early if the surface has been unconfigured (e.g. during
         // Android background/rotation transitions).  Attempting to acquire
@@ -3949,7 +3964,7 @@ impl WgpuRenderer {
             context,
             surface,
             config,
-            needs_new_context,
+            !needs_new_context,
             self.compositor_gpu,
             self.atlas.clone(),
         )?;
@@ -4619,6 +4634,15 @@ fn is_non_solid_quad(quad: &gpui::Quad) -> bool {
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
+}
+
+/// Whether a window stays invisible until its first frame. Until then, its size and transparency
+/// can still change, and each configuration of its surface makes a swapchain. So that frame
+/// configures the surface. An X11 window shows up without a frame, and would stay empty for
+/// longer if its first frame had to make the swapchain.
+#[cfg(not(target_family = "wasm"))]
+fn appears_with_first_frame(window: raw_window_handle::RawWindowHandle) -> bool {
+    matches!(window, raw_window_handle::RawWindowHandle::Wayland(_))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -7538,6 +7562,97 @@ fn fs_main() -> @location(0) vec4<f32> {
         let recovered = renderer.render_scene_to_image(&scene, device_size(64, 48))?;
         assert_eq!(recovered.size(), device_size(64, 48));
         assert_eq!(renderer.depth_texture_bytes(), 64 * 48 * 2);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn only_wayland_windows_appear_with_their_first_frame() {
+        use raw_window_handle::{RawWindowHandle, WaylandWindowHandle, XcbWindowHandle};
+
+        let wayland = WaylandWindowHandle::new(std::ptr::NonNull::dangling());
+        assert!(appears_with_first_frame(RawWindowHandle::Wayland(wayland)));
+        let xcb = XcbWindowHandle::new(std::num::NonZeroU32::MIN);
+        assert!(!appears_with_first_frame(RawWindowHandle::Xcb(xcb)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_new_surface_is_configured_once() -> anyhow::Result<()> {
+        use raw_window_handle::{DisplayHandle, HandleError, RawWindowHandle, WebWindowHandle};
+        use wgpu::CompositeAlphaMode::{Opaque, PreMultiplied};
+
+        #[derive(Debug)]
+        struct NoDisplay;
+        impl HasDisplayHandle for NoDisplay {
+            fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+                Ok(DisplayHandle::web())
+            }
+        }
+
+        // The surfaces of this backend need no window, but no device can draw to them.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions {
+                noop: wgpu::NoopBackendOptions::enabled(),
+                ..Default::default()
+            },
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: Some(Box::new(NoDisplay)),
+        });
+        let surface = create_surface(&instance, RawWindowHandle::Web(WebWindowHandle::new(1)))?;
+        let (context, format) = WgpuContext::create_headless()?;
+        let atlas = Rc::new(WgpuAtlas::from_context(&context));
+        let mut renderer = WgpuRenderer {
+            context: None,
+            compositor_gpu: None,
+            state: RendererState::Ready {
+                surface,
+                core: WgpuRendererCore::new(&context, atlas.clone(), format, Opaque),
+            },
+            surface_config: wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                width: 8,
+                height: 8,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: Opaque,
+                view_formats: Vec::new(),
+            },
+            atlas,
+            transparent_alpha_mode: PreMultiplied,
+            opaque_alpha_mode: Opaque,
+            max_texture_size: 64,
+            is_bgr: false,
+            failed_frame_count: 0,
+            device_errors: Arc::clone(context.errors()),
+            observed_error_generation: 0,
+            last_surface_error: None,
+            needs_redraw: false,
+            shown: None,
+        };
+        let configured = |renderer: &WgpuRenderer| {
+            let RendererState::Ready { surface, .. } = &renderer.state else {
+                return None;
+            };
+            let config = surface.get_configuration()?;
+            Some((config.width, config.height, config.alpha_mode))
+        };
+
+        renderer.update_transparency(true);
+        renderer.update_drawable_size(device_size(16, 24));
+        assert_eq!(configured(&renderer), None);
+        renderer.configure_new_surface();
+        assert_eq!(configured(&renderer), Some((16, 24, PreMultiplied)));
+
+        // From then on, each change applies at once.
+        renderer.update_drawable_size(device_size(32, 48));
+        assert_eq!(configured(&renderer), Some((32, 48, PreMultiplied)));
+        renderer.update_transparency(false);
+        assert_eq!(configured(&renderer), Some((32, 48, Opaque)));
         Ok(())
     }
 
