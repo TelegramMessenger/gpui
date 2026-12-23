@@ -2631,6 +2631,47 @@ mod display_mode_tests {
         });
     }
 
+    #[test]
+    fn fullscreen_headless_window_preserves_bounds_after_open() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        run_app(platform, |cx| {
+            Box::pin(async move {
+                use gpui::{AppContext as _, WindowBounds, WindowOptions};
+
+                let bounds = gpui::Bounds::default();
+                let window = cx
+                    .update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                                ..WindowOptions::default()
+                            },
+                            |_, cx| cx.new(|_| gpui::Empty),
+                        )
+                    })
+                    .await
+                    .expect("open a fullscreen headless window");
+
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(!window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Windowed(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+                    })
+                })
+                .expect("inspect fullscreen headless window");
+            })
+        });
+    }
+
     #[cfg(feature = "wayland")]
     struct Blank;
 
