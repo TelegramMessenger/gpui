@@ -451,3 +451,131 @@ async fn appkit_preserves_utf16_ranges_and_unmarks_without_a_commit(cx: &mut Asy
         "unmark must not also commit text"
     );
 }
+
+#[test]
+async fn display_link_rebuild_handles_reentrant_state_changes(cx: &mut AsyncApp) {
+    use gpui_platform_apple::display_link::{CADisplayLink, DisplayLinkFrames};
+    use objc2::Message;
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+    use std::cell::RefCell;
+
+    if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+        majorVersion: 14,
+        minorVersion: 0,
+        patchVersion: 0,
+    }) {
+        return;
+    }
+
+    let main = MainThreadMarker::new().expect("native tests must run on the main thread");
+    let handle = open_window(false, cx).await;
+    let view = handle
+        .update(cx, |_, window, _| native_view(window))
+        .unwrap();
+
+    // SAFETY: `view` is a live `NSView` on the main thread, and `DisplayLinkFrames`
+    // supplies a target implementing `selector`.
+    let make_link = |target: &objc2::runtime::AnyObject, selector| unsafe {
+        view.displayLinkWithTarget_selector(target, selector)
+    };
+
+    // Re-entrant wake during rebuild must neither panic on a RefCell borrow nor
+    // be overwritten by the pre-rebuild paused state.
+    let frames = DisplayLinkFrames::new(main, make_link, || {});
+    frames.resume();
+    frames.begin_frame();
+    assert!(frames.end_frame(), "idle tick pauses the display link");
+    assert!(frames.debug_state().paused);
+    frames.rebuild(|target, selector| {
+        frames.wake();
+        make_link(target, selector)
+    });
+    let state = frames.debug_state();
+    assert!(state.attached);
+    assert!(state.active);
+    assert!(
+        !state.paused,
+        "wake during rebuild must keep the new link running"
+    );
+    assert!(state.woken);
+
+    // Re-entrant stop during rebuild must keep the new link paused.
+    frames.rebuild(|target, selector| {
+        frames.stop();
+        make_link(target, selector)
+    });
+    let state = frames.debug_state();
+    assert!(state.attached);
+    assert!(!state.active);
+    assert!(
+        state.paused,
+        "stop during rebuild must leave the new link paused"
+    );
+
+    // A nested rebuild must win over the outer one and preserve its resumed state.
+    let inner_link: RefCell<Option<Retained<CADisplayLink>>> = RefCell::new(None);
+    let outer_link: RefCell<Option<Retained<CADisplayLink>>> = RefCell::new(None);
+    frames.rebuild(|target, selector| {
+        frames.rebuild(|inner_target, inner_selector| {
+            let link = make_link(inner_target, inner_selector);
+            *inner_link.borrow_mut() = Some(link.retain());
+            link
+        });
+        frames.resume();
+        let link = make_link(target, selector);
+        link.setPaused(true);
+        *outer_link.borrow_mut() = Some(link.retain());
+        link
+    });
+    let inner_link = inner_link.into_inner().expect("inner rebuild ran");
+    let outer_link = outer_link.into_inner().expect("outer rebuild ran");
+    let state = frames.debug_state();
+    assert!(state.attached);
+    assert!(state.active);
+    assert!(
+        !state.paused,
+        "outer rebuild must not overwrite state from a nested rebuild"
+    );
+    assert!(!inner_link.isPaused());
+    assert!(
+        outer_link.isPaused(),
+        "stale outer link must not be resumed over the nested rebuild"
+    );
+    frames.stop();
+    assert!(
+        inner_link.isPaused(),
+        "stopping frames must control the link installed by the nested rebuild"
+    );
+    frames.resume();
+    assert!(
+        !inner_link.isPaused(),
+        "resuming frames must control the link installed by the nested rebuild"
+    );
+    assert!(outer_link.isPaused());
+
+    // Re-entrant invalidation during rebuild must discard the newly created link
+    // and prevent a subsequent resume from reactivating it.
+    let discarded_link: RefCell<Option<Retained<CADisplayLink>>> = RefCell::new(None);
+    frames.rebuild(|target, selector| {
+        frames.invalidate();
+        let link = make_link(target, selector);
+        link.setPaused(true);
+        *discarded_link.borrow_mut() = Some(link.retain());
+        link
+    });
+    let discarded_link = discarded_link.into_inner().expect("create ran");
+    frames.resume();
+    let state = frames.debug_state();
+    assert!(
+        !state.attached,
+        "invalidation during rebuild must remain invalidated"
+    );
+    assert!(
+        !state.active,
+        "resume must not reactivate an invalidated link"
+    );
+    assert!(
+        discarded_link.isPaused(),
+        "discarded link created during invalidation must not be unpaused"
+    );
+}
