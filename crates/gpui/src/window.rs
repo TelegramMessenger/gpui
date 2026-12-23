@@ -8798,6 +8798,12 @@ impl Window {
         }
     }
 
+    /// An input method can use a key without the window seeing it, so the text it sends is
+    /// the only sign that a held modifier was not pressed on its own.
+    pub(crate) fn cancel_modifier_tap(&mut self) {
+        self.pending_modifier.saw_other_input = true;
+    }
+
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);

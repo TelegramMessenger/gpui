@@ -688,6 +688,60 @@ mod tests {
     }
 
     #[gpui::test]
+    fn text_from_an_input_method_ends_a_modifier_tap(cx: &mut TestAppContext) {
+        use crate::{Modifiers, ModifiersChangedEvent, PlatformInput, PlatformWindow as _};
+        use std::{cell::RefCell, rc::Rc};
+
+        let (_, handler) = bounded_text_input(cx);
+        let window = cx.windows()[0];
+        let mut test_window = cx.platform().expect_window(window);
+        test_window.set_input_handler(handler);
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let keys = keys.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                keys.borrow_mut().push(event.keystroke.key.clone());
+            })
+        });
+        cx.update_window(window, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        // `composing` is the text an input method sends for a key that it takes for itself.
+        let mut hold_shift = |composing: Option<bool>| {
+            for shift in [true, false] {
+                cx.update_window(window, |_, window, cx| {
+                    let event = ModifiersChangedEvent {
+                        modifiers: Modifiers {
+                            shift,
+                            ..Default::default()
+                        },
+                        capslock: window.capslock(),
+                    };
+                    window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+                })
+                .unwrap();
+                if shift && let Some(composing) = composing {
+                    let mut handler = test_window.take_input_handler().unwrap();
+                    if composing {
+                        handler.replace_and_mark_text_in_range(None, "A", None);
+                    } else {
+                        handler.replace_text_in_range(None, "A");
+                    }
+                    test_window.set_input_handler(handler);
+                }
+            }
+        };
+
+        hold_shift(Some(false));
+        hold_shift(Some(true));
+        assert_eq!(*keys.borrow(), Vec::<String>::new());
+
+        hold_shift(None);
+        assert_eq!(*keys.borrow(), ["shift"]);
+    }
+
+    #[gpui::test]
     fn paste_skips_empty_text_and_combines_string_entries(cx: &mut TestAppContext) {
         let (view, mut handler) = bounded_text_input(cx);
         view.update(cx, |view, _| view.selection = 1..4);
