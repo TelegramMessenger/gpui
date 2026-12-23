@@ -3477,12 +3477,11 @@ fn split_words_at_scripts(
                     word.blank,
                     cosmic_text::Shaping::Advanced,
                 );
-                // ShapeSpan does this with each word.
-                if line.rtl {
-                    part.glyphs.reverse();
-                }
                 word.glyphs.append(&mut part.glyphs);
                 part_start = part_end;
+            }
+            if line.rtl {
+                word.glyphs.reverse();
             }
         }
     }
@@ -3614,13 +3613,38 @@ mod tests {
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
     const NOTO_HEBREW: &[u8] =
         include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+    const NOTO_DEVANAGARI: &[u8] =
+        include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
+
+    #[test]
+    fn ltr_word_keeps_script_order_on_an_rtl_line() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(NOTO_DEVANAGARI),
+        ])?;
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let text = "של PDFकिताब";
+        let len = text.len();
+        let layout = system.layout_line(text, gpui::px(16.), &[FontRun { len, font_id }]);
+        let positions = |range: std::ops::Range<usize>| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(move |glyph| range.contains(&glyph.index))
+                .map(|glyph| glyph.position.x)
+        };
+        let pdf_right = positions("של ".len().."של PDF".len()).max().unwrap();
+        let deva_left = positions("של PDF".len()..len).min().unwrap();
+        assert!(pdf_right < deva_left, "{pdf_right:?} >= {deva_left:?}");
+        Ok(())
+    }
 
     #[test]
     fn letters_after_another_script_keep_their_shapes() -> Result<()> {
         const NOTO_ARABIC: &[u8] =
             include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
-        const NOTO_DEVANAGARI: &[u8] =
-            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
         let text_system = text_system()?;
         text_system.add_fonts(vec![
             Cow::Borrowed(IBM_PLEX),
