@@ -451,12 +451,26 @@ pub mod perf {
                         counter,
                         scale_for_multiplexing,
                     }),
-                    // The thread exited between enumeration and open.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(Self::open_error(event, target, error)),
+                    Err(error) => Self::handle_open_error(event, target, error)?,
                 }
             }
             Ok(())
+        }
+
+        fn handle_open_error(
+            event: HardwareEvent,
+            target: CounterTarget,
+            error: std::io::Error,
+        ) -> Result<()> {
+            // `perf_event_open` returns `ENOENT` for unsupported events and
+            // `ESRCH` when an enumerated thread exits before open.
+            if error.kind() == std::io::ErrorKind::NotFound
+                || (matches!(target, CounterTarget::ThreadAndDescendants(_))
+                    && error.raw_os_error() == Some(libc::ESRCH))
+            {
+                return Ok(());
+            }
+            Err(Self::open_error(event, target, error))
         }
 
         fn open_error(
@@ -719,6 +733,49 @@ pub mod perf {
                 "", "8-", "8--9", "20-15", "64", "0-64", "8-15,", "8,,9", "8,+9", "8,x",
             ] {
                 assert!(encode_config_bits(bits, 1).is_err(), "{bits:?}");
+            }
+        }
+
+        #[test]
+        fn open_error_ignores_exited_thread_and_missing_event() {
+            let esrch = std::io::Error::from_raw_os_error(libc::ESRCH);
+            assert_ne!(esrch.kind(), std::io::ErrorKind::NotFound);
+            assert!(
+                Counter::handle_open_error(
+                    HardwareEvent::Instructions,
+                    CounterTarget::ThreadAndDescendants(42),
+                    esrch,
+                )
+                .is_ok()
+            );
+            assert!(
+                Counter::handle_open_error(
+                    HardwareEvent::Instructions,
+                    CounterTarget::CallingThread,
+                    std::io::Error::from_raw_os_error(libc::ESRCH),
+                )
+                .is_err()
+            );
+            for target in [
+                CounterTarget::CallingThread,
+                CounterTarget::ThreadAndDescendants(42),
+            ] {
+                assert!(
+                    Counter::handle_open_error(
+                        HardwareEvent::CacheMisses,
+                        target,
+                        std::io::Error::from_raw_os_error(libc::ENOENT),
+                    )
+                    .is_ok()
+                );
+                assert!(
+                    Counter::handle_open_error(
+                        HardwareEvent::Instructions,
+                        target,
+                        std::io::Error::from_raw_os_error(libc::EACCES),
+                    )
+                    .is_err()
+                );
             }
         }
 
