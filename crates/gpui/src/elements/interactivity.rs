@@ -2428,7 +2428,7 @@ impl Interactivity {
 
         self.with_interactivity_state_mut(global_id, window, |this, mut element_state, window| {
             let conditions = this.style_conditions(None, element_state.as_deref(), window, cx);
-            let resolved = this.take_resolved_style(conditions, cx);
+            let resolved = this.take_resolved_style(conditions, None, cx);
             let computed;
             let style = if let Some(resolved) = &resolved {
                 &resolved.style
@@ -2762,7 +2762,7 @@ impl Interactivity {
                     }
                 });
             }
-            let resolved = this.take_resolved_style(conditions, cx);
+            let resolved = this.take_resolved_style(conditions, hitbox, cx);
             let computed;
             let style = if let Some(resolved) = &resolved {
                 &resolved.style
@@ -4012,15 +4012,28 @@ impl Interactivity {
     }
 
     /// Takes the style kept from an earlier phase if it is what `conditions` resolve to.
-    /// Drag-over styles are built by callbacks, so nothing is reused during a drag.
     fn take_resolved_style(
         &mut self,
         conditions: StyleConditions,
+        hitbox: Option<&Hitbox>,
         cx: &App,
     ) -> Option<ElementBox<ResolvedStyle>> {
-        self.resolved_style
+        let mut resolved = self
+            .resolved_style
             .take()
-            .filter(|resolved| resolved.conditions == conditions && !cx.has_active_drag())
+            .filter(|resolved| resolved.conditions == conditions)?;
+        if hitbox.is_some() && cx.has_active_drag() {
+            let built_by_callbacks = self.drag_drop.as_ref().is_some_and(|drag| {
+                drag.can_drop_predicate.is_some()
+                    || !drag.drag_over_styles.is_empty()
+                    || !drag.group_drag_over_styles.is_empty()
+            });
+            if built_by_callbacks || conditions.active || conditions.group_active {
+                return None;
+            }
+            resolved.style.mouse_cursor = cx.active_drag_cursor_style();
+        }
+        Some(resolved)
     }
 
     /// Decides which conditional styles apply.
@@ -5112,6 +5125,143 @@ mod tests {
             outside.interactivity().hover_style,
             Some(ElementBox::Heap(_))
         ));
+    }
+
+    #[gpui::test]
+    fn a_drag_keeps_the_style_unless_callbacks_build_it(cx: &mut TestAppContext) {
+        struct Kept {
+            interactivity: Interactivity,
+            kept: Rc<Cell<bool>>,
+        }
+
+        impl Element for Kept {
+            type RequestLayoutState = ();
+            type PrepaintState = Option<Hitbox>;
+
+            fn id(&self) -> Option<ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, Self::RequestLayoutState) {
+                let layout_id = self.interactivity.request_layout_keeping_style(
+                    id,
+                    inspector_id,
+                    window,
+                    cx,
+                    |style, window, cx| window.request_layout(style.clone(), None, cx),
+                );
+                (layout_id, ())
+            }
+
+            fn prepaint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                _: &mut Self::RequestLayoutState,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> Self::PrepaintState {
+                let hitbox = self.interactivity.prepaint(
+                    id,
+                    inspector_id,
+                    bounds,
+                    bounds.size,
+                    window,
+                    cx,
+                    |_, _, hitbox, _, _| hitbox,
+                );
+                self.kept.set(self.interactivity.resolved_style.is_some());
+                hitbox
+            }
+
+            fn paint(
+                &mut self,
+                id: Option<&GlobalElementId>,
+                inspector_id: Option<&InspectorElementId>,
+                bounds: Bounds<Pixels>,
+                _: &mut Self::RequestLayoutState,
+                hitbox: &mut Self::PrepaintState,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                self.interactivity.paint(
+                    id,
+                    inspector_id,
+                    bounds,
+                    hitbox.as_ref(),
+                    window,
+                    cx,
+                    |_, _, _| {},
+                );
+            }
+        }
+
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        struct Page(Rc<Cell<bool>>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let half = || div().w(px(40.)).h(px(20.));
+                div()
+                    .size_full()
+                    .child(
+                        half()
+                            .id("source")
+                            .on_drag(ExternalPaths(Default::default()), |_, _, _, cx| {
+                                cx.new(|_| Preview)
+                            }),
+                    )
+                    .child(
+                        half()
+                            .bg(crate::white())
+                            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(crate::red())),
+                    )
+                    .child(Kept {
+                        interactivity: Interactivity::new(),
+                        kept: self.0.clone(),
+                    })
+            }
+        }
+
+        let kept = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| Page(kept.clone()));
+        let target = point(px(10.), px(30.));
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, _| {
+            let quads = &window.rendered_frame.scene.quads;
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.background == crate::red().into())
+            );
+        });
+        assert!(kept.get(), "the style was resolved again during the drag");
     }
 
     #[gpui::test]
