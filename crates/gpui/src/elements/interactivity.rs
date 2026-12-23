@@ -4449,7 +4449,12 @@ impl GroupHitboxes {
     }
 
     pub(crate) fn pop(name: &SharedString, cx: &mut App) {
-        cx.default_global::<Self>().0.get_mut(name).unwrap().pop();
+        let map = &mut cx.default_global::<Self>().0;
+        let stack = map.get_mut(name).unwrap();
+        stack.pop();
+        if stack.is_empty() {
+            map.remove(name);
+        }
     }
 }
 
@@ -12799,5 +12804,39 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(active_tooltip_present.get(), Some(false));
+    }
+
+    #[gpui::test]
+    fn group_hitboxes_pop_removes_empty_entries(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let mut next_id = HitboxId::FIRST;
+            for ix in 0..1_000usize {
+                let name = SharedString::from(format!("dynamic-group-{ix}"));
+                next_id = next_id.next();
+                let id = next_id;
+                GroupHitboxes::push(name.clone(), id, false, window, cx);
+                assert_eq!(GroupHitboxes::current_hitbox(&name, cx), Some(id));
+                GroupHitboxes::pop(&name, cx);
+                assert_eq!(GroupHitboxes::current_hitbox(&name, cx), None);
+            }
+            assert_eq!(cx.default_global::<GroupHitboxes>().0.len(), 0);
+
+            let nested = SharedString::from("nested-group");
+            let outer_id = next_id.next();
+            let inner_id = outer_id.next();
+            GroupHitboxes::push(nested.clone(), outer_id, false, window, cx);
+            GroupHitboxes::push(nested.clone(), inner_id, true, window, cx);
+            assert_eq!(GroupHitboxes::current_hitbox(&nested, cx), Some(inner_id));
+            assert_eq!(cx.default_global::<GroupHitboxes>().0.len(), 1);
+
+            GroupHitboxes::pop(&nested, cx);
+            assert_eq!(GroupHitboxes::current_hitbox(&nested, cx), Some(outer_id));
+            assert_eq!(cx.default_global::<GroupHitboxes>().0.len(), 1);
+
+            GroupHitboxes::pop(&nested, cx);
+            assert_eq!(GroupHitboxes::current_hitbox(&nested, cx), None);
+            assert_eq!(cx.default_global::<GroupHitboxes>().0.len(), 0);
+        });
     }
 }

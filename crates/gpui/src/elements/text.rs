@@ -7,6 +7,7 @@ use crate::{
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window,
     WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
+    util::round_to_device_pixel,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1316,12 +1317,35 @@ impl TextLayout {
             .placement
             .context("prepaint has not been performed")?;
 
+        let mask = window.snapped_content_mask().bounds;
+        if mask.is_empty() {
+            return Ok(());
+        }
         let line_height = element_state.line_height;
+        if matches!(pass, TextPaintPass::Background) && line_height <= Pixels::ZERO {
+            return Ok(());
+        }
+        let scale_factor = window.scale_factor();
+        let mask_top = mask.top().0;
+        let mask_bottom = mask.bottom().0;
         let mut line_origin = bounds.origin;
         for line in &element_state.lines {
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
-                line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
-                    .log_err();
+            if matches!(pass, TextPaintPass::All | TextPaintPass::Background)
+                && line_height > Pixels::ZERO
+                && let Some(last_ix) = line.row_count().checked_sub(1)
+            {
+                let line_top = round_to_device_pixel(line_origin.y.0, scale_factor);
+                let last_bottom = round_to_device_pixel(
+                    (line_origin.y + line_height * last_ix + line_height).0,
+                    scale_factor,
+                );
+                if matches!(pass, TextPaintPass::Background) && line_top >= mask_bottom {
+                    break;
+                }
+                if last_bottom > mask_top && line_top < mask_bottom {
+                    line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
+                        .log_err();
+                }
             }
             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
                 line.paint(line_origin, line_height, align, Some(bounds), window, cx)
@@ -4386,5 +4410,152 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*observed.borrow(), Some((true, false)));
+    }
+
+    #[gpui::test]
+    fn text_layout_paint_lines_culls_offscreen_backgrounds(cx: &mut crate::TestAppContext) {
+        use crate::{ContentMask, black, canvas, hsla, point, px, size};
+
+        struct View;
+        impl Render for View {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl IntoElement {
+                canvas(
+                    |_, _, _| {},
+                    |_, _, window, cx| {
+                        let line_count = 12usize;
+                        let text = SharedString::from(
+                            (0..line_count)
+                                .map(|ix| format!("line-{ix:02}-background"))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                        let runs: Vec<TextRun> = (0..line_count)
+                            .flat_map(|ix| {
+                                let line_len = "line-00-background".len();
+                                let color = hsla(ix as f32 / line_count as f32, 0.7, 0.5, 1.0);
+                                let mut out = vec![TextRun {
+                                    len: line_len,
+                                    color: black(),
+                                    background_color: Some(color),
+                                    ..TextRun::default()
+                                }];
+                                if ix + 1 < line_count {
+                                    out.push(TextRun {
+                                        len: 1,
+                                        color: black(),
+                                        ..TextRun::default()
+                                    });
+                                }
+                                out
+                            })
+                            .collect();
+
+                        let layout = TextLayout::default();
+                        let style = TextStyle {
+                            font_size: px(15.).into(),
+                            line_height: px(20.).into(),
+                            ..TextStyle::default()
+                        };
+                        let measure = layout.measurement_with_style(
+                            text.clone(),
+                            Some(MeasuredRuns::Explicit(runs)),
+                            style,
+                            window,
+                        );
+                        let space = Size {
+                            width: crate::AvailableSpace::Definite(px(300.)),
+                            height: crate::AvailableSpace::MinContent,
+                        };
+                        let measured = measure.measure(Size::default(), space, true, window, cx);
+                        let bounds = Bounds::new(point(px(10.), px(100.)), measured.size);
+                        layout.prepaint(bounds, &text, window);
+
+                        let line_height = layout.0.borrow().as_ref().unwrap().line_height;
+                        let quads = |window: &mut Window| {
+                            window
+                                .flatten_painted_scene()
+                                .quads
+                                .iter()
+                                .map(|quad| (quad.bounds, quad.background.solid))
+                                .collect::<Vec<_>>()
+                        };
+
+                        let empty_mask = Some(ContentMask {
+                            bounds: Bounds::new(point(px(10.), px(120.)), size(px(300.), px(0.))),
+                        });
+                        window.clear_painted_scene();
+                        window.with_content_mask(empty_mask, |window| {
+                            layout.paint_background(window, cx).unwrap();
+                            layout.paint(&text, window, cx);
+                        });
+                        let empty_scene = window.flatten_painted_scene();
+                        assert!(empty_scene.quads.is_empty());
+                        assert!(empty_scene.monochrome_sprites.is_empty());
+
+                        for offset in [px(-400.), px(600.)] {
+                            let mask = Some(ContentMask {
+                                bounds: Bounds::new(
+                                    point(px(0.), bounds.top() + offset),
+                                    size(px(400.), line_height * 2.),
+                                ),
+                            });
+                            window.clear_painted_scene();
+                            window.with_content_mask(mask, |window| {
+                                layout.paint_background(window, cx).unwrap();
+                            });
+                            assert!(window.flatten_painted_scene().quads.is_empty());
+                        }
+
+                        let mid_mask = Some(ContentMask {
+                            bounds: Bounds::new(
+                                point(px(0.), bounds.top() + line_height * 3.2),
+                                size(px(400.), line_height * 2.5),
+                            ),
+                        });
+                        window.clear_painted_scene();
+                        let snapped_mask = window.with_content_mask(mid_mask, |window| {
+                            layout.paint_background(window, cx).unwrap();
+                            window.snapped_content_mask().bounds
+                        });
+                        let actual = quads(window);
+
+                        window.clear_painted_scene();
+                        window.with_content_mask(mid_mask, |window| {
+                            let state = layout.0.borrow();
+                            let state = state.as_ref().unwrap();
+                            let mut line_origin = bounds.origin;
+                            for line in &state.lines {
+                                line.paint_background(
+                                    line_origin,
+                                    line_height,
+                                    TextAlign::Left,
+                                    Some(bounds),
+                                    window,
+                                    cx,
+                                )
+                                .unwrap();
+                                line_origin.y += line.size(line_height).height;
+                            }
+                        });
+                        let expected: Vec<_> = quads(window)
+                            .into_iter()
+                            .filter(|(quad_bounds, _)| {
+                                quad_bounds.bottom() > snapped_mask.top()
+                                    && quad_bounds.top() < snapped_mask.bottom()
+                            })
+                            .collect();
+                        assert_eq!(actual, expected);
+                        assert!(expected.len() >= 2 && expected.len() <= 4, "{expected:?}");
+                    },
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.run_until_parked();
     }
 }

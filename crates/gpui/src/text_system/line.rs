@@ -824,11 +824,36 @@ fn paint_line_background(
     decoration_runs: &[DecorationRun],
     window: &mut Window,
 ) -> Result<()> {
+    let line_height = line.line_height;
+    let mask = window.snapped_content_mask().bounds;
+    if mask.is_empty() || line_height <= Pixels::ZERO {
+        return Ok(());
+    }
+    let rows = line.rows();
+    let Some(last_ix) = rows.len().checked_sub(1) else {
+        return Ok(());
+    };
+    let scale_factor = window.scale_factor();
+    let mask_top = mask.top().0;
+    let mask_bottom = mask.bottom().0;
+    let line_top = round_to_device_pixel(line.origin.y.0, scale_factor);
+    let last_bottom = round_to_device_pixel(
+        (line.origin.y + line_height * last_ix + line_height).0,
+        scale_factor,
+    );
+    if last_bottom <= mask_top || line_top >= mask_bottom {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
-        let line_height = line.line_height;
-        for placed in line.rows() {
+        for placed in rows {
             let row_y = placed.origin.y;
+            if round_to_device_pixel((row_y + line_height).0, scale_factor) <= mask_top {
+                continue;
+            }
+            if round_to_device_pixel(row_y.0, scale_factor) >= mask_bottom {
+                break;
+            }
             let mut active = 0..0;
             let mut background = None;
             let mut start = Pixels::ZERO;
@@ -2310,6 +2335,206 @@ mod tests {
                 painted.1 += expected.1.len();
             }
             assert!(painted.0 > 100 && painted.1 > 10, "{painted:?}");
+        });
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn background_rows_outside_the_mask_match_visible_quads(cx: &mut TestAppContext) {
+        let mut test_cx = cx.clone();
+        test_underline_handler_at_scales(&mut test_cx, move |window, cx| {
+            let colors = [
+                hsla(0.0, 0.8, 0.5, 1.0),
+                hsla(0.3, 0.8, 0.5, 1.0),
+                hsla(0.6, 0.8, 0.5, 1.0),
+            ];
+            let chunk = "ab cd ef gh ";
+            let text = SharedString::from(chunk.repeat(24));
+            let runs: Vec<TextRun> = (0..24)
+                .map(|ix| TextRun {
+                    len: chunk.len(),
+                    color: black(),
+                    background_color: if ix % 2 == 0 {
+                        Some(colors[ix % colors.len()])
+                    } else {
+                        None
+                    },
+                    ..TextRun::default()
+                })
+                .collect();
+            let line = window
+                .text_system()
+                .shape_text(text, px(15.), &runs, Some(px(100.)), None)
+                .unwrap()
+                .remove(0);
+            assert!(line.row_count() > 8);
+
+            let line_height = px(20.);
+            let bounds = Bounds::new(point(px(10.), px(300.6)), size(px(200.), px(44.8)));
+            let mask = Some(crate::ContentMask { bounds });
+            let empty_masks = [
+                Bounds::new(point(px(10.), px(300.)), size(px(0.), px(45.))),
+                Bounds::new(point(px(10.), px(300.)), size(px(200.), px(0.))),
+            ];
+            for empty_bounds in empty_masks {
+                window.clear_painted_scene();
+                window.with_content_mask(
+                    Some(crate::ContentMask {
+                        bounds: empty_bounds,
+                    }),
+                    |window| {
+                        line.paint_background(
+                            point(px(4.3), px(305.)),
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                    },
+                );
+                assert!(window.flatten_painted_scene().quads.is_empty());
+            }
+
+            for y in [px(-1000.), px(700.)] {
+                window.clear_painted_scene();
+                window.with_content_mask(mask, |window| {
+                    line.paint_background(
+                        point(px(4.3), y),
+                        line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                });
+                assert!(window.flatten_painted_scene().quads.is_empty());
+            }
+
+            let quads = |window: &mut Window| {
+                window
+                    .flatten_painted_scene()
+                    .quads
+                    .iter()
+                    .map(|quad| (quad.bounds, quad.background.solid))
+                    .collect::<Vec<_>>()
+            };
+            let mut total_quads = 0;
+            for step in 0..50 {
+                let origin = point(px(4.3), px(step as f32 * -13.7) + px(380.));
+                window.clear_painted_scene();
+                let snapped_mask = window.with_content_mask(mask, |window| {
+                    line.paint_background(origin, line_height, TextAlign::Left, None, window, cx)
+                        .unwrap();
+                    window.snapped_content_mask().bounds
+                });
+                let actual = quads(window);
+
+                window.clear_painted_scene();
+                window.with_content_mask(mask, |window| {
+                    window.paint_layer(|window| {
+                        let placed = line.placement(origin, line_height, TextAlign::Left, None);
+                        let mut decorations = DecorationCursor::default();
+                        for row in placed.rows() {
+                            let row_y = row.origin.y;
+                            let mut active = 0..0;
+                            let mut background = None;
+                            let mut start = Pixels::ZERO;
+                            for (_, glyphs, _) in row.row.runs_with_monotonicity() {
+                                for glyph in glyphs {
+                                    if active.contains(&glyph.index) {
+                                        continue;
+                                    }
+                                    let (range, style_run) =
+                                        decorations.seek(&line.decoration_runs, glyph.index);
+                                    active = range;
+                                    let next = style_run.and_then(|run| run.background_color);
+                                    if background == next {
+                                        continue;
+                                    }
+                                    let glyph_x = row.glyph_x(glyph);
+                                    if let Some(background_color) = background {
+                                        let start = decoration_start(
+                                            start,
+                                            glyph_x,
+                                            line.layout.font_size(),
+                                        );
+                                        window.paint_quad(fill(
+                                            Bounds {
+                                                origin: point(start, row_y),
+                                                size: size(glyph_x - start, line_height),
+                                            },
+                                            background_color,
+                                        ));
+                                    }
+                                    start = glyph_x;
+                                    background = next;
+                                }
+                            }
+                            if let Some(background_color) = background {
+                                let end = row.end_x();
+                                let start = decoration_start(start, end, line.layout.font_size());
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: point(start, row_y),
+                                        size: size(end - start, line_height),
+                                    },
+                                    background_color,
+                                ));
+                            }
+                        }
+                    })
+                });
+                let expected: Vec<_> = quads(window)
+                    .into_iter()
+                    .filter(|(quad_bounds, _)| {
+                        quad_bounds.bottom() > snapped_mask.top()
+                            && quad_bounds.top() < snapped_mask.bottom()
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "step {step}");
+                total_quads += expected.len();
+            }
+            assert!(total_quads > 20, "{total_quads}");
+
+            let boundary_origin = point(px(4.3), px(300.) - line_height);
+            window.clear_painted_scene();
+            window.with_content_mask(
+                Some(crate::ContentMask {
+                    bounds: Bounds::new(point(px(10.), px(300.)), size(px(200.), px(20.))),
+                }),
+                |window| {
+                    let single_line = window
+                        .text_system()
+                        .shape_text(
+                            SharedString::from("hello world"),
+                            px(15.),
+                            &[TextRun {
+                                len: 11,
+                                color: black(),
+                                background_color: Some(colors[0]),
+                                ..TextRun::default()
+                            }],
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                        .remove(0);
+                    single_line
+                        .paint_background(
+                            boundary_origin,
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .unwrap();
+                },
+            );
+            assert!(window.flatten_painted_scene().quads.is_empty());
         });
         test_cx.quit();
     }
