@@ -57,12 +57,17 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
         if let TraitItem::Fn(method) = item {
             let method_name = &method.sig.ident;
 
-            // Check if method has self or mut self receiver
-            let has_valid_self_receiver = method
-                .sig
-                .inputs
-                .iter()
-                .any(|arg| matches!(arg, FnArg::Receiver(r) if r.reference.is_none()));
+            // Check if method has a by-value `self`, `mut self`, or `self: Self` receiver
+            let has_valid_self_receiver = matches!(
+                method.sig.inputs.first(),
+                Some(FnArg::Receiver(r))
+                    if r.reference.is_none()
+                        && (r.colon_token.is_none()
+                            || matches!(
+                                &*r.ty,
+                                Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self")
+                            ))
+            );
 
             // Check if method returns Self
             let returns_self = match &method.sig.output {
@@ -79,12 +84,15 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
             let needs_generic_arguments = method.sig.generics.type_params().next().is_some()
                 || method.sig.generics.const_params().next().is_some();
 
+            let is_sync_and_safe = method.sig.asyncness.is_none() && method.sig.unsafety.is_none();
+
             // Include methods of form fn name(self) -> Self or fn name(mut self) -> Self
             // This includes methods with default implementations
             if has_valid_self_receiver
                 && returns_self
                 && param_count == 1
                 && !needs_generic_arguments
+                && is_sync_and_safe
             {
                 // Extract documentation and cfg attributes
                 let doc = extract_doc_comment(&method.attrs);

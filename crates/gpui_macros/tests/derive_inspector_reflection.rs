@@ -179,3 +179,63 @@ fn methods_that_need_type_or_const_arguments_are_not_reflected() {
     let method_names: Vec<_> = methods.iter().map(|m| m.name).collect();
     assert_eq!(method_names, ["tagged"]);
 }
+
+#[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
+trait FilteredSignatures: Clone {
+    fn by_value(self) -> Self {
+        self
+    }
+    #[allow(clippy::needless_arbitrary_self_type)]
+    fn explicit_self(self: Self) -> Self {
+        self
+    }
+    #[allow(async_fn_in_trait, dead_code)]
+    async fn async_method(self) -> Self {
+        self
+    }
+    #[allow(dead_code, clippy::needless_arbitrary_self_type)]
+    fn borrowed_self(self: &Self) -> Self {
+        self.clone()
+    }
+    #[allow(dead_code, clippy::needless_arbitrary_self_type)]
+    fn mut_borrowed_self(self: &mut Self) -> Self {
+        self.clone()
+    }
+    #[allow(dead_code)]
+    fn boxed_self(self: Box<Self>) -> Self {
+        *self
+    }
+    #[allow(dead_code)]
+    fn arc_self(self: std::sync::Arc<Self>) -> Self {
+        (*self).clone()
+    }
+    #[allow(dead_code)]
+    fn rc_self(self: std::rc::Rc<Self>) -> Self {
+        (*self).clone()
+    }
+    #[allow(dead_code)]
+    fn pinned_self(self: std::pin::Pin<&mut Self>) -> Self {
+        (*self).clone()
+    }
+}
+
+impl FilteredSignatures for Number {}
+
+#[test]
+fn async_and_non_self_typed_receivers_are_not_reflected() {
+    let methods = filtered_signatures_reflection::methods::<Number>();
+    let method_names: Vec<_> = methods.iter().map(|m| m.name).collect();
+    assert_eq!(method_names, ["by_value", "explicit_self"]);
+    assert_eq!(
+        filtered_signatures_reflection::find_method::<Number>("by_value")
+            .unwrap()
+            .invoke(Number(1)),
+        Number(1)
+    );
+    assert_eq!(
+        filtered_signatures_reflection::find_method::<Number>("explicit_self")
+            .unwrap()
+            .invoke(Number(1)),
+        Number(1)
+    );
+}
