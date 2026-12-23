@@ -506,9 +506,7 @@ impl ListState {
         if summary.has_unknown_height {
             return None;
         }
-        let padding = state.last_padding.unwrap_or_default();
-        let content_height = summary.height + padding.top + padding.bottom;
-        let scroll_max = (content_height - bounds.size.height).max(px(0.));
+        let scroll_max = state.scroll_extent(summary.height, bounds.size.height);
         if scroll_max <= px(0.) {
             return None;
         }
@@ -1016,11 +1014,18 @@ fn replace_item_range(
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
-        let padding = self.last_padding.unwrap_or_default();
         let height = self
             .scrollbar_drag_start_height
             .unwrap_or_else(|| self.items.summary().height);
-        (height + padding.top + padding.bottom - bounds.size.height).max(px(0.))
+        self.scroll_extent(height, bounds.size.height)
+    }
+
+    /// How far rows of `items_height` in total can scroll in a viewport. Rows that fit can add
+    /// up to a tiny fraction of a pixel more than the viewport, which is nothing to scroll.
+    fn scroll_extent(&self, items_height: Pixels, viewport_height: Pixels) -> Pixels {
+        let padding = self.last_padding.unwrap_or_default();
+        let extent = items_height + padding.top + padding.bottom - viewport_height;
+        if extent < px(0.01) { px(0.) } else { extent }
     }
 
     fn visible_range(
@@ -1069,8 +1074,7 @@ impl StateInner {
         }
 
         let padding = self.last_padding.unwrap_or_default();
-        let scroll_max =
-            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let scroll_max = self.scroll_extent(self.items.summary().height, height);
         // `scroll_to` or `splice` may have moved the list since it was painted.
         let current = self.viewport_scroll_top();
         let mut cursor = self.items.cursor::<ListItemSummary>(());
@@ -4144,6 +4148,32 @@ mod test {
                 state.scroll_to_end();
                 draw(cx);
                 assert_eq!(state.is_scrolled_to_end(), Some(true), "{message}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_list_that_fits_is_not_scrollable_at_fractional_scale_factors(cx: &mut TestAppContext) {
+        struct FittingList(ListState);
+        impl Render for FittingList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(21.)).into_any())
+                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                    .w_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        for scale_factor in [1.25, 1.5, 1.75] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            for count in 1..40 {
+                let state = ListState::new(count, crate::ListAlignment::Top, px(0.));
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(1000.)), |_, cx| {
+                    cx.new(|_| FittingList(state.clone())).into_any_element()
+                });
+                let message = format!("{count} rows at {scale_factor}x");
+                assert_eq!(state.is_scrolled_to_end(), None, "{message}");
+                assert_eq!(state.max_offset_for_scrollbar().y, px(0.), "{message}");
             }
         }
     }
