@@ -1970,14 +1970,14 @@ impl CosmicTextSystemState {
         }) {
             let glyph = &group[0];
             let mut font_id = span_font_id(glyph.metadata);
-            let mut loaded_font = self.loaded_font(font_id);
-            if loaded_font.font.id() != glyph.font_id
-                || (loaded_font.weight_axis.is_some() && loaded_font.weight != glyph.font_weight)
-            {
+            if self.loaded_fonts.get(font_id.0).is_none_or(|loaded_font| {
+                loaded_font.font.id() != glyph.font_id
+                    || (loaded_font.weight_axis.is_some()
+                        && loaded_font.weight != glyph.font_weight)
+            }) {
                 match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
                     std::result::Result::Ok(resolved_id) => {
                         font_id = resolved_id;
-                        loaded_font = self.loaded_font(font_id);
                     }
                     Err(error) => {
                         log::warn!(
@@ -1988,6 +1988,7 @@ impl CosmicTextSystemState {
                     }
                 }
             }
+            let loaded_font = self.loaded_font(font_id);
             // Neighboring spans can fall back to the same face.
             let run = if let Some(last_run) = runs
                 .last_mut()
@@ -5900,6 +5901,143 @@ mod tests {
         assert!(!bytes.is_empty());
         assert_eq!(text_system.1.lock().fonts.len(), 2);
         let _ = text_system.typographic_bounds(fallback_font_id, fallback_glyph)?;
+        Ok(())
+    }
+
+    #[test]
+    fn layout_line_with_empty_font_runs_resolves_default_font() -> Result<()> {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(IBM_PLEX.to_vec());
+        system_db.set_sans_serif_family("IBM Plex Sans");
+
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+        assert!(system.0.read().loaded_fonts.is_empty());
+        assert!(system.0.read().font_system.db().is_empty());
+
+        let layout = system.layout_line("abc", gpui::px(14.), &[]);
+        assert_eq!(layout.len, 3);
+        assert!(layout.width > Pixels::ZERO);
+        assert!(layout.ascent > Pixels::ZERO);
+        assert_eq!(layout.runs.len(), 1);
+        assert_eq!(layout.runs[0].glyphs.len(), 3);
+        assert!(layout.runs[0].glyphs.iter().all(|g| g.id != GlyphId(0)));
+        assert_eq!(
+            run_family_at(&system, &layout, 0).as_deref(),
+            Some("IBM Plex Sans")
+        );
+        let font_id = layout.runs[0].font_id;
+        assert_eq!(system.0.read().loaded_fonts.len(), 1);
+        assert!(system.font_metrics(font_id).units_per_em > 0);
+        let bounds = system.glyph_raster_bounds(&RenderGlyphParams {
+            font_id,
+            glyph_id: layout.runs[0].glyphs[0].id,
+            font_size: gpui::px(14.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        })?;
+        assert!(!bounds.is_zero());
+
+        let no_system_db = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        no_system_db.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        assert!(no_system_db.0.read().loaded_fonts.is_empty());
+
+        let added_layout = no_system_db.layout_line("abc", gpui::px(14.), &[]);
+        assert_eq!(added_layout.len, 3);
+        assert_eq!(added_layout.runs.len(), 1);
+        assert_eq!(added_layout.runs[0].glyphs.len(), 3);
+        assert_eq!(
+            run_family_at(&no_system_db, &added_layout, 0).as_deref(),
+            Some("IBM Plex Sans")
+        );
+        assert_eq!(no_system_db.0.read().loaded_fonts.len(), 1);
+
+        let mut sep_db = cosmic_text::fontdb::Database::new();
+        sep_db.load_font_data(IBM_PLEX.to_vec());
+        sep_db.set_sans_serif_family("IBM Plex Sans");
+        let sep_system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            sep_db,
+            "IBM Plex Sans",
+        );
+        let sep_layout = sep_system.layout_line("ab\ncd", gpui::px(14.), &[]);
+        assert_eq!(sep_layout.len, "ab\ncd".len());
+        assert!(sep_layout.width > Pixels::ZERO);
+        let sep_glyphs: usize = sep_layout.runs.iter().map(|run| run.glyphs.len()).sum();
+        assert_eq!(sep_glyphs, 4);
+        assert_eq!(
+            run_family_at(&sep_system, &sep_layout, 0).as_deref(),
+            Some("IBM Plex Sans")
+        );
+        assert_eq!(
+            run_family_at(&sep_system, &sep_layout, 3).as_deref(),
+            Some("IBM Plex Sans")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layout_line_with_partial_font_runs_resolves_uncovered_tail() -> Result<()> {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(IBM_PLEX.to_vec());
+        system_db.load_font_data(LILEX.to_vec());
+        system_db.set_sans_serif_family("IBM Plex Sans");
+
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+        let lilex_id = system.font_id(&gpui::font("Lilex"))?;
+        assert_eq!(system.0.read().loaded_fonts.len(), 1);
+
+        let layout = system.layout_line(
+            "ab cd",
+            gpui::px(14.),
+            &[FontRun {
+                len: 2,
+                font_id: lilex_id,
+            }],
+        );
+        assert_eq!(layout.len, 5);
+        assert!(layout.width > Pixels::ZERO);
+        let total_glyphs: usize = layout.runs.iter().map(|run| run.glyphs.len()).sum();
+        assert_eq!(total_glyphs, 5);
+        assert_eq!(run_family_at(&system, &layout, 0).as_deref(), Some("Lilex"));
+        assert_eq!(
+            run_family_at(&system, &layout, 3).as_deref(),
+            Some("IBM Plex Sans")
+        );
+        let tail_run = layout
+            .runs
+            .iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.index == 3))
+            .context("missing run for uncovered tail")?;
+        assert_ne!(tail_run.font_id, lilex_id);
+        assert_eq!(system.0.read().loaded_fonts.len(), 2);
+        let tail_glyph = tail_run
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.index == 3)
+            .context("missing glyph for uncovered tail")?;
+        assert_ne!(tail_glyph.id, GlyphId(0));
+        let bounds = system.glyph_raster_bounds(&RenderGlyphParams {
+            font_id: tail_run.font_id,
+            glyph_id: tail_glyph.id,
+            font_size: gpui::px(14.),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        })?;
+        assert!(!bounds.is_zero());
         Ok(())
     }
 }
