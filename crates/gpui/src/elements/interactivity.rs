@@ -2654,6 +2654,20 @@ impl Interactivity {
             return Point::default();
         }
 
+        // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
+        // reach past it too. A uniform list lays out its own rows and doesn't use the gutter.
+        let scrollbar_gutter = if style.overflow.x == Overflow::Scroll
+            && style.overflow.y == Overflow::Scroll
+            && self.uniform_scroll_max_y.is_none()
+        {
+            window.element_scrollbar_gutter()
+        } else {
+            Size::default()
+        };
+        if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
+            scroll_handle.0.borrow_mut().scrollbar_gutter = scrollbar_gutter;
+        }
+
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
@@ -2675,15 +2689,8 @@ impl Interactivity {
                 .map(|handle| handle.0.borrow_mut());
 
             let insets = window.element_padding() + window.element_border();
-            let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
-            // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
-            // reach past it too. A uniform list lays out its own rows and doesn't use the gutter.
-            if style.overflow.x == Overflow::Scroll
-                && style.overflow.y == Overflow::Scroll
-                && self.uniform_scroll_max_y.is_none()
-            {
-                insets = insets + window.element_scrollbar_gutter();
-            }
+            let insets =
+                size(insets.left + insets.right, insets.top + insets.bottom) + scrollbar_gutter;
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -4619,6 +4626,7 @@ struct ScrollHandleState {
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
     bounds: Bounds<Pixels>,
     border: Edges<Pixels>,
+    scrollbar_gutter: Size<Pixels>,
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
@@ -4734,11 +4742,13 @@ fn allows_programmatic_scroll(overflow: Overflow) -> bool {
 }
 
 impl ScrollHandleState {
-    /// The bounds without the border, which covers the children under it.
+    /// The bounds without the border and the scrollbars, which cover the children under them.
     fn inner_bounds(&self) -> Bounds<Pixels> {
         Bounds::from_corners(
             self.bounds.origin + point(self.border.left, self.border.top),
-            self.bounds.bottom_right() - point(self.border.right, self.border.bottom),
+            self.bounds.bottom_right()
+                - point(self.border.right, self.border.bottom)
+                - Point::from(self.scrollbar_gutter),
         )
     }
 
@@ -10994,6 +11004,46 @@ mod tests {
                 ScrollView::wrap(container, cx)
             });
             assert_eq!(handle.max_offset(), point(max, max));
+        }
+    }
+
+    #[gpui::test]
+    fn scrolling_to_an_item_keeps_it_clear_of_the_scrollbars(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for axis in [Axis::Vertical, Axis::Horizontal] {
+            let handle = ScrollHandle::new();
+            for (item, offset, visible) in [
+                (4, px(-110.), (2, 4)),
+                (9, px(-310.), (7, 9)),
+                (1, px(-40.), (1, 3)),
+            ] {
+                handle.scroll_to_item(item);
+                cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                    let container = div()
+                        .id("container")
+                        .size_full()
+                        .flex()
+                        .overflow_scroll()
+                        .scrollbar_width(px(10.))
+                        .track_scroll(&handle);
+                    let items = (0..10).map(|_| div().flex_none());
+                    let container = match axis {
+                        Axis::Vertical => container
+                            .flex_col()
+                            .children(items.map(|item| item.w(px(300.)).h(px(40.)))),
+                        Axis::Horizontal => {
+                            container.children(items.map(|item| item.w(px(40.)).h(px(300.))))
+                        }
+                    };
+                    ScrollView::wrap(container, cx)
+                });
+                let expected = match axis {
+                    Axis::Vertical => point(px(0.), offset),
+                    Axis::Horizontal => point(offset, px(0.)),
+                };
+                assert_eq!(handle.offset(), expected);
+                assert_eq!((handle.top_item(), handle.bottom_item()), visible);
+            }
         }
     }
 
