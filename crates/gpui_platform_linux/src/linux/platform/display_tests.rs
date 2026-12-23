@@ -104,6 +104,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
         #[cfg(feature = "x11")]
+        check_display_resize(handle, cx);
+        #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
         check_held_key(handle, &mut received, cx).await;
@@ -194,6 +196,64 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+// A smaller mode, a rotation or another monitor resizes the X screen while the app runs.
+#[cfg(feature = "x11")]
+fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::randr::{ConnectionExt as _, SetConfig},
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+    let resources = connection
+        .randr_get_screen_resources_current(screen.root)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let crtc = resources.crtcs[0];
+    let timestamp = resources.config_timestamp;
+    let monitor = connection
+        .randr_get_crtc_info(crtc, timestamp)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let show = |mode, outputs: &[u32]| {
+        let rotation = monitor.rotation;
+        let reply = connection
+            .randr_set_crtc_config(crtc, 0, timestamp, 0, 0, mode, rotation, outputs)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.status, SetConfig::SUCCESS);
+    };
+    let resize = |width, height| {
+        connection
+            .randr_set_screen_size(screen.root, width, height, 270, 200)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let reported = |cx: &mut AsyncApp| {
+        let size = handle.update(cx, |_, window, cx| {
+            let bounds = window.display(cx).unwrap().bounds();
+            bounds.size.to_device_pixels(window.scale_factor())
+        });
+        let size = size.unwrap();
+        (size.width.0 as u16, size.height.0 as u16)
+    };
+
+    assert_eq!(reported(cx), (width, height));
+    // The screen can't be smaller than what a monitor shows of it.
+    show(x11rb::NONE, &[]);
+    resize(width - 100, height - 60);
+    let resized = reported(cx);
+    resize(width, height);
+    show(monitor.mode, &monitor.outputs);
+    assert_eq!(resized, (width - 100, height - 60));
 }
 
 #[cfg(feature = "x11")]
