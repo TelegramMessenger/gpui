@@ -140,6 +140,12 @@ impl AppCell {
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow(&self) -> AppRef<'_> {
+        self.try_borrow().unwrap()
+    }
+
+    #[doc(hidden)]
+    #[track_caller]
+    pub(crate) fn try_borrow(&self) -> Result<AppRef<'_>> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
@@ -148,20 +154,22 @@ impl AppCell {
         // origin may remain after release; the next group replaces it.
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
         let attempted = std::panic::Location::caller();
-        let borrow = self
-            .app
-            .try_borrow()
-            .map_err(|_error| AppBorrowError {
-                attempted,
-                kind: "shared",
-                origin: self.borrow_origin.get(),
-            })
-            .unwrap();
+        let borrow = match self.app.try_borrow() {
+            Ok(borrow) => borrow,
+            Err(_error) => {
+                return Err(AppBorrowError {
+                    attempted,
+                    kind: "shared",
+                    origin: self.borrow_origin.get(),
+                }
+                .into());
+            }
+        };
         if starts_borrow_group {
             self.borrow_origin
                 .set(Some((std::panic::Location::caller(), "shared")));
         }
-        AppRef(borrow)
+        Ok(AppRef(borrow))
     }
 
     #[doc(hidden)]
