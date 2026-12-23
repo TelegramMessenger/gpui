@@ -367,9 +367,14 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
+        FileDragPaths, FileDropEvent, InteractiveElement, ParentElement,
+        StatefulInteractiveElement, Styled, TestAppContext, div, point, px,
     };
-    use std::path::PathBuf;
+    use std::{
+        cell::{Cell, RefCell},
+        path::PathBuf,
+        rc::Rc,
+    };
 
     #[gpui::test]
     fn closing_source_during_drag_over_discards_restored_drag(cx: &mut TestAppContext) {
@@ -453,5 +458,65 @@ mod tests {
         source.simulate_event(FileDropEvent::Exited);
         target.simulate_event(FileDropEvent::Submit { position });
         target.update(|_, cx| assert_eq!(view.read(cx).0.as_ref(), Some(&paths)));
+    }
+
+    #[gpui::test]
+    fn successive_local_drags_only_check_compatible_payloads(cx: &mut TestAppContext) {
+        struct TypedDragPage {
+            styled: Rc<Cell<Option<u32>>>,
+            dropped: Rc<RefCell<Vec<u32>>>,
+        }
+
+        impl Render for TypedDragPage {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let source = |id| div().id(id).size(px(40.));
+                let styled = self.styled.clone();
+                let dropped = self.dropped.clone();
+                div()
+                    .flex()
+                    .child(source("first").on_drag(7_u32, |_, _, _, cx| cx.new(|_| Empty)))
+                    .child(source("other").on_drag("text", |_, _, _, cx| cx.new(|_| Empty)))
+                    .child(source("last").on_drag(9_u32, |_, _, _, cx| cx.new(|_| Empty)))
+                    .child(
+                        div()
+                            .size(px(80.))
+                            .drag_over::<u32>(move |style, value, _, _| {
+                                styled.set(Some(*value));
+                                style.bg(crate::green())
+                            })
+                            .can_drop(|value, _, _| {
+                                assert!(
+                                    value.is::<u32>(),
+                                    "predicate received an incompatible payload"
+                                );
+                                true
+                            })
+                            .on_drop(move |value: &u32, _, _| dropped.borrow_mut().push(*value)),
+                    )
+            }
+        }
+
+        let styled = Rc::new(Cell::new(None));
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| TypedDragPage {
+            styled: styled.clone(),
+            dropped: dropped.clone(),
+        });
+        let target = point(px(150.), px(20.));
+        let modifiers = crate::Modifiers::none();
+        for (source_x, expected) in [(20., Some(7)), (60., None), (100., Some(9))] {
+            styled.set(None);
+            cx.simulate_mouse_down(
+                point(px(source_x), px(20.)),
+                crate::MouseButton::Left,
+                modifiers,
+            );
+            cx.simulate_mouse_move(target, Some(crate::MouseButton::Left), modifiers);
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(styled.get(), expected);
+            cx.simulate_mouse_up(target, crate::MouseButton::Left, modifiers);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        }
+        assert_eq!(*dropped.borrow(), [7, 9]);
     }
 }

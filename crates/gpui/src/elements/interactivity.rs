@@ -4131,17 +4131,26 @@ impl Interactivity {
                     return;
                 };
                 let dragged_type = value.type_id();
-                if drag
+                let styles_element = drag
                     .drag_over_styles
                     .iter()
-                    .any(|(state_type, _)| *state_type == dragged_type)
-                {
+                    .any(|(state_type, _)| *state_type == dragged_type);
+                if styles_element {
                     window.record_drag_over_hover(hitbox.id, dragged_type);
                 }
-                if let Some(predicate) = &drag.can_drop_predicate
-                    && !predicate(value, window, cx)
-                {
-                    return;
+                if let Some(predicate) = &drag.can_drop_predicate {
+                    let handles_type = styles_element
+                        || drag
+                            .group_drag_over_styles
+                            .iter()
+                            .any(|(state_type, _)| *state_type == dragged_type)
+                        || drag
+                            .drop_listeners
+                            .iter()
+                            .any(|(state_type, _)| *state_type == dragged_type);
+                    if !handles_type || !predicate(value, window, cx) {
+                        return;
+                    }
                 }
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox) =
