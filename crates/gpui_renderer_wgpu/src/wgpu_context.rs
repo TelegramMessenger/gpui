@@ -908,6 +908,13 @@ fn required_limits(base_limits: wgpu::Limits, adapter_limits: &wgpu::Limits) -> 
     limits.max_color_attachments = limits
         .max_color_attachments
         .min(adapter_limits.max_color_attachments);
+    limits.max_color_attachment_bytes_per_sample = limits
+        .max_color_attachment_bytes_per_sample
+        .min(adapter_limits.max_color_attachment_bytes_per_sample);
+    // GPUI does not use dynamic storage buffer offsets.
+    limits.max_dynamic_storage_buffers_per_pipeline_layout = limits
+        .max_dynamic_storage_buffers_per_pipeline_layout
+        .min(adapter_limits.max_dynamic_storage_buffers_per_pipeline_layout);
     let storage_buffers = adapter_limits
         .max_storage_buffers_per_shader_stage
         .max(MIN_STORAGE_BUFFERS);
@@ -1089,6 +1096,7 @@ mod tests {
         // which wgpu divides between color attachments, storage buffers and storage textures.
         let old_lavapipe = |storage_buffers| wgpu::Limits {
             max_color_attachments: 2,
+            max_dynamic_storage_buffers_per_pipeline_layout: storage_buffers,
             max_storage_buffers_per_shader_stage: storage_buffers,
             max_storage_buffers_in_vertex_stage: storage_buffers,
             max_storage_buffers_in_fragment_stage: storage_buffers,
@@ -1110,6 +1118,19 @@ mod tests {
         // The path shader reads three storage buffers, so no device is created without them.
         let adapter = old_lavapipe(2);
         assert!(!request(&adapter).check_limits(&adapter));
+
+        let single_attachment = wgpu::Limits {
+            max_color_attachments: 1,
+            max_color_attachment_bytes_per_sample: 16,
+            max_dynamic_storage_buffers_per_pipeline_layout: 0,
+            ..wgpu::Limits::defaults()
+        };
+        assert!(request(&single_attachment).check_limits(&single_attachment));
+        let webgl = required_limits(
+            wgpu::Limits::downlevel_webgl2_defaults(),
+            &single_attachment,
+        );
+        assert!(webgl.check_limits(&single_attachment));
 
         // Other adapters still get the defaults.
         let adapter = wgpu::Limits::defaults();
