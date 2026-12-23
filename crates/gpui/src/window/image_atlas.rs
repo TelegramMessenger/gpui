@@ -2454,10 +2454,10 @@ mod tests {
             window.draw(cx).clear(cx);
 
             let mask = Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(64.)));
-            let run = super::super::PreparedGlyphRun {
-                content_mask: crate::ContentMask { bounds: mask },
-                color: crate::black(),
-                params: RenderGlyphParams {
+            let run = super::super::PreparedGlyphRun::new(
+                crate::ContentMask { bounds: mask },
+                crate::black(),
+                RenderGlyphParams {
                     font_id: FontId(1),
                     glyph_id: GlyphId(0),
                     font_size: px(16.),
@@ -2467,7 +2467,7 @@ mod tests {
                     subpixel_rendering: false,
                     dilation: 0,
                 },
-            };
+            );
 
             let mut painted = Vec::new();
             window

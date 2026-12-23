@@ -17,8 +17,8 @@ use gpui::{
     App, AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext,
     Bounds, BoxShadow, ContentMask, Context, Corners, DamageRegion, DevicePixels, FrameDamage,
     FrameTarget, Hitbox, HitboxBehavior, Hsla, IntoElement, PaintCustom, PaintedPath, Path,
-    PathBuilder, Pixels, Quad, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
-    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    PathBuilder, Pixels, Quad, Render, Scene, ShapedLine, SharedString, Styled, TextAlign, TextRun,
+    TileId, TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -1021,6 +1021,76 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
 }
 
+const LINE_HEIGHT: f32 = 16.;
+
+/// Text that an application laid out itself and paints with a call for each glyph.
+struct GlyphsView {
+    lines: Rc<[ShapedLine]>,
+}
+
+impl Render for GlyphsView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let lines = self.lines.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                for (row, line) in lines.iter().enumerate() {
+                    let top = px(row as f32 * LINE_HEIGHT);
+                    let baseline = point(px(0.), top + line.ascent);
+                    window.paint_layer(|window| {
+                        for run in &line.runs {
+                            for glyph in run.glyphs.iter() {
+                                window
+                                    .paint_glyph(
+                                        baseline + glyph.position,
+                                        run.font_id,
+                                        glyph.id,
+                                        line.font_size,
+                                        gpui::black(),
+                                    )
+                                    .expect("benchmark glyphs must paint");
+                            }
+                        }
+                    });
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = [8usize, 32], input_name = "lines", group = "Primitives/glyphs", fps = 120)]
+fn paint_glyphs(lines: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let lines: Rc<[ShapedLine]> = window.update(|window, _| {
+        let text = SharedString::from("The quick brown fox jumps over the lazy dog. ".repeat(2));
+        let run = TextRun {
+            len: text.len(),
+            font: window.text_style().font(),
+            ..Default::default()
+        };
+        let line = window.text_system().shape_line(text, px(13.), &[run], None);
+        std::iter::repeat_n(line, *lines).collect()
+    });
+    let root = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| GlyphsView {
+            lines: lines.clone(),
+        })
+    });
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        let counts = window.rendered_scene().primitive_counts();
+        assert_eq!(
+            counts.monochrome_sprites + counts.subpixel_sprites,
+            // Two sentences of 35 letters and a full stop. Spaces have no ink.
+            lines.len() * 72,
+        );
+        window.remove_window();
+    });
+    cx.run_until_idle();
+}
+
 #[derive(Clone, Copy)]
 enum Repaint {
     Recolor(usize),
@@ -1348,6 +1418,6 @@ gpui::bench_group!(
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
+    targets = paint_rectangles, paint_glyphs, scene_ordering, scene_finish, text_lines, repaint_paths, bin_winding_paths, hover_hitbox_query
 );
 gpui::bench_main!(benches);

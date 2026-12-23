@@ -1601,11 +1601,41 @@ pub(crate) struct GlyphPaintState {
 }
 
 /// The resolved rendering parameters shared by a span of glyphs with one font and color.
+#[derive(Clone)]
 pub(crate) struct PreparedGlyphRun {
     content_mask: ContentMask<ScaledPixels>,
     color: Hsla,
     /// Without a glyph and its subpixel variant.
     params: RenderGlyphParams,
+    key: GlyphKey,
+    key_hash: usize,
+}
+
+impl PreparedGlyphRun {
+    fn new(
+        content_mask: ContentMask<ScaledPixels>,
+        color: Hsla,
+        params: RenderGlyphParams,
+    ) -> Self {
+        let key = params.key();
+        Self {
+            content_mask,
+            color,
+            params,
+            key,
+            key_hash: key.run_hash(),
+        }
+    }
+}
+
+/// Everything that decides the [`PreparedGlyphRun`] of a glyph and can change within a frame.
+#[derive(PartialEq)]
+struct GlyphRunInputs {
+    /// The bits of the clip, scale factor, opacity, font size and color. Comparing them takes
+    /// a few instructions, and telling `0.0` from `-0.0` only prepares a run once more.
+    numbers: [u32; 11],
+    font_id: FontId,
+    text_rendering_mode: TextRenderingMode,
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
@@ -1841,8 +1871,11 @@ impl WindowGlyphCache {
         if self.hot_entries.is_none() {
             self.hot_entries = Some(alloc_hot_glyph_entries());
         }
-        let run_key = run.params.key();
-        let run_hash = run_key.run_hash();
+        let PreparedGlyphRun {
+            key: run_key,
+            key_hash: run_hash,
+            ..
+        } = *run;
         let scale_factor = run.params.scale_factor;
         let mut last_raw_y = f32::NAN;
         let mut last_origin_y = ScaledPixels(0.0);
@@ -2013,6 +2046,8 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
+    /// The run of the last [`Self::paint_glyph`] call in the current frame, for the next glyph.
+    last_glyph_run: Option<(GlyphRunInputs, PreparedGlyphRun)>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     /// Whether the platform window can show subpixel text, read once per frame because some
     /// platforms borrow or lock the window to answer.
@@ -3281,6 +3316,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             glyph_cache: WindowGlyphCache::new(),
+            last_glyph_run: None,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             can_use_subpixel_rendering,
             corner_curve: CornerCurve::default(),
@@ -4851,6 +4887,7 @@ impl Window {
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering;
         self.drawn_text_rendering_mode = text_rendering_mode;
+        self.last_glyph_run = None;
         self.invalidate_entities();
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
@@ -6919,8 +6956,34 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let mut state = self.glyph_paint_state();
-        let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
+        let clip = self.content_clip();
+        let inputs = GlyphRunInputs {
+            numbers: [
+                clip.min.x.0,
+                clip.min.y.0,
+                clip.max.x.0,
+                clip.max.y.0,
+                self.scale_factor,
+                self.element_opacity,
+                font_size.0,
+                color.h,
+                color.s,
+                color.l,
+                color.a,
+            ]
+            .map(f32::to_bits),
+            font_id,
+            text_rendering_mode: self.text_rendering_mode.get(),
+        };
+        let run = match &self.last_glyph_run {
+            Some((last_inputs, run)) if *last_inputs == inputs => run.clone(),
+            _ => {
+                let mut state = self.glyph_paint_state();
+                let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
+                self.last_glyph_run = Some((inputs, run.clone()));
+                run
+            }
+        };
         self.paint_glyph_run(&run, [(origin, glyph_id)])
     }
 
@@ -6959,10 +7022,10 @@ impl Window {
             state.dilation = self.text_system().glyph_dilation_for_color(color);
             state.color = color.opacity(self.element_opacity);
         }
-        PreparedGlyphRun {
-            content_mask: state.content_mask,
-            color: state.color,
-            params: RenderGlyphParams {
+        PreparedGlyphRun::new(
+            state.content_mask,
+            state.color,
+            RenderGlyphParams {
                 font_id,
                 glyph_id: GlyphId(0),
                 font_size,
@@ -6972,7 +7035,7 @@ impl Window {
                 subpixel_rendering: state.subpixel_rendering,
                 dilation: state.dilation,
             },
-        }
+        )
     }
 
     /// Narrows a non-decreasing-x glyph slice to the range whose ink can intersect the
@@ -12070,6 +12133,138 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn glyphs_painted_one_by_one_follow_every_change_of_their_run(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId, TextRenderingMode};
+        use std::sync::Arc;
+
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let reuse = Rc::new(Cell::new(true));
+        let window = cx.add_window(|_, _| {
+            let reuse = reuse.clone();
+            PaintTestView(Rc::new(move |window| {
+                let glyph = |window: &mut Window, font_id, font_size, color| {
+                    if !reuse.get() {
+                        window.last_glyph_run = None;
+                    }
+                    window
+                        .paint_glyph(
+                            point(px(4.), px(12.)),
+                            FontId(font_id),
+                            GlyphId(1),
+                            px(font_size),
+                            color,
+                        )
+                        .unwrap();
+                };
+                // Every glyph changes one input of the glyph before it.
+                let mode = window.text_rendering_mode.clone();
+                mode.set(TextRenderingMode::Grayscale);
+                glyph(window, 1, 12., crate::black());
+                glyph(window, 2, 12., crate::black());
+                glyph(window, 2, 14., crate::black());
+                for (h, s, l, a) in [
+                    (0.1, 0.5, 0.5, 1.),
+                    (0.2, 0.5, 0.5, 1.),
+                    (0.2, 0.6, 0.5, 1.),
+                    (0.2, 0.6, 0.6, 1.),
+                    (0.2, 0.6, 0.6, 0.9),
+                ] {
+                    glyph(window, 2, 14., crate::hsla(h, s, l, a));
+                }
+                let color = crate::hsla(0.2, 0.6, 0.6, 0.9);
+                window.with_element_opacity(Some(0.5), |window| glyph(window, 2, 14., color));
+                for (left, top, right, bottom) in [
+                    (0., 0., 30., 50.),
+                    (0., 0., 40., 50.),
+                    (0., 0., 40., 60.),
+                    (5., 0., 40., 60.),
+                    (5., 5., 40., 60.),
+                ] {
+                    let bounds = Bounds::from_corners(
+                        point(px(left), px(top)),
+                        point(px(right), px(bottom)),
+                    );
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        glyph(window, 2, 14., color)
+                    });
+                }
+                glyph(window, 2, 14., color);
+                mode.set(TextRenderingMode::Subpixel);
+                glyph(window, 2, 14., color);
+                let scale_factor = std::mem::replace(&mut window.scale_factor, 3.);
+                glyph(window, 2, 14., color);
+                window.scale_factor = scale_factor;
+            }))
+        });
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_subpixel_rendering_support(true);
+        let mut paint = |reused| {
+            reuse.set(reused);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                (
+                    scene.monochrome_sprites.clone(),
+                    scene.subpixel_sprites.clone(),
+                )
+            })
+            .unwrap()
+        };
+        let expected = paint(false);
+        assert!(expected.0.windows(2).all(|pair| pair[0] != pair[1]));
+        assert!(expected.1.windows(2).all(|pair| pair[0] != pair[1]));
+        assert_eq!((expected.0.len(), expected.1.len()), (15, 2));
+        assert_eq!(paint(true), expected);
+        cx.quit();
+    }
+
+    #[gpui::test]
+    fn glyphs_painted_one_by_one_share_a_run_within_a_frame(cx: &mut TestAppContext) {
+        use crate::{FontId, GlyphId};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let text_system =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let window = cx.add_window(|_, _| {
+            PaintTestView(Rc::new(|window| {
+                for x in 0..10 {
+                    let origin = point(px(x as f32), px(12.));
+                    window
+                        .paint_glyph(origin, FontId(1), GlyphId(1), px(12.), crate::black())
+                        .unwrap();
+                }
+            }))
+        });
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_subpixel_rendering_support(true);
+        for _ in 0..2 {
+            let calls = &text_system.recommended_rendering_mode_calls;
+            calls.store(0, Ordering::SeqCst);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            // Asked again in the next frame, since the platform's answer can change.
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        cx.quit();
+    }
+
     #[test]
     fn glyph_cache_reuses_tiles_until_cleared() {
         use crate::{
@@ -12365,12 +12560,12 @@ mod tests {
         let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
         let atlas = HeadlessAtlas::default();
         let mut cache = super::WindowGlyphCache::new();
-        let run = super::PreparedGlyphRun {
-            content_mask: ContentMask {
+        let run = super::PreparedGlyphRun::new(
+            ContentMask {
                 bounds: Bounds::new(Point::default(), size(ScaledPixels(64.), ScaledPixels(64.))),
             },
-            color: crate::black(),
-            params: RenderGlyphParams {
+            crate::black(),
+            RenderGlyphParams {
                 font_id: FontId(1),
                 glyph_id: GlyphId(0),
                 font_size: px(14.),
@@ -12380,7 +12575,7 @@ mod tests {
                 subpixel_rendering: false,
                 dilation: 0,
             },
-        };
+        );
 
         // First call populates L1 for both visible glyph (42) and zero-ink glyph (0),
         // while keeping an offscreen unrasterized glyph (43) out of L1.
