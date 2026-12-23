@@ -6614,19 +6614,36 @@ impl Window {
         &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
-        self.invalidator.debug_assert_paint();
+        self.on_mouse_input(move |event, phase, window, cx| {
+            if let Some(event) = event.downcast_ref() {
+                listener(event, phase, window, cx)
+            }
+        });
+    }
 
+    pub(crate) fn on_hover_input(&mut self, listener: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_mouse_input(move |event, phase, window, cx| {
+            if phase == DispatchPhase::Capture
+                && (event.is::<MouseMoveEvent>()
+                    || event
+                        .downcast_ref::<crate::ScrollEvent>()
+                        .is_some_and(|scroll| scroll.source == crate::ScrollSource::Pointer))
+            {
+                listener(window, cx);
+            }
+        });
+    }
+
+    fn on_mouse_input(
+        &mut self,
+        listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
         self.rendered_frame
             .records
             .current()
             .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(
-                move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
-                    if let Some(event) = event.downcast_ref() {
-                        listener(event, phase, window, cx)
-                    }
-                },
-            )));
+            .push(AnyMouseListener::Window(Box::new(listener)));
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -15039,6 +15056,36 @@ mod tests {
         cx.run_until_parked();
         cx.dispatch_action(Ping);
         assert_eq!(pings.get(), 2);
+    }
+
+    #[gpui::test]
+    fn cached_hover_follows_a_scroll_event_without_a_mouse_move(cx: &mut TestAppContext) {
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let row = fn_view(cx, |_, _| {
+                div()
+                    .size_full()
+                    .bg(crate::red())
+                    .hover(|style| style.bg(crate::blue()))
+                    .into_any_element()
+            });
+            FnView(Box::new(move |_, _| cached_box(&row, 100.)))
+        });
+        cx.simulate_mouse_move(point(px(120.), px(120.)), None, crate::Modifiers::default());
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::red().into()
+        );
+
+        root.update(cx, |_, cx| cx.notify());
+        cx.simulate_event(crate::ScrollEvent {
+            position: point(px(48.), px(48.)),
+            delta: crate::ScrollDelta::Pixels(point(px(0.), px(-32.5))),
+            ..Default::default()
+        });
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::blue().into()
+        );
     }
 
     #[gpui::test]

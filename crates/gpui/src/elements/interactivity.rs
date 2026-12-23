@@ -2687,10 +2687,7 @@ impl Interactivity {
             let painted_hovered = hitbox_id.is_hovered(window);
             let current_view = window.current_view();
 
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
+            window.on_hover_input(move |window, cx| {
                 let hovered = hitbox_id.is_hovered(window);
                 let state_changed = hover_state.as_ref().is_some_and(|state| {
                     mem::replace(&mut state.borrow_mut().element, hovered) != hovered
@@ -2709,12 +2706,12 @@ impl Interactivity {
                     .cloned();
                 let current_view = window.current_view();
 
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                window.on_hover_input(move |window, cx| {
                     let group_hovered = group_hitbox_id.is_hovered(window);
                     let was_group_hovered = hover_state
                         .as_ref()
                         .is_some_and(|state| state.borrow().group);
-                    if phase == DispatchPhase::Capture && group_hovered != was_group_hovered {
+                    if group_hovered != was_group_hovered {
                         if let Some(hover_state) = &hover_state {
                             hover_state.borrow_mut().group = group_hovered;
                             cx.notify(current_view);
@@ -3186,9 +3183,9 @@ impl Interactivity {
         if let Some(group_hitbox) = group_hitbox {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+            window.on_hover_input(move |window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
-                if phase == DispatchPhase::Capture && hovered != was_hovered {
+                if hovered != was_hovered {
                     cx.notify(current_view);
                 }
             });
@@ -4912,6 +4909,25 @@ mod tests {
         assert_eq!(render_count.get(), initial_render_count + 2);
         assert_eq!(anonymous_paint_count.get(), 1);
         assert_eq!(stateful_width.get(), px(10.));
+
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let scroll = ScrollEvent {
+            position: point(px(25.), px(25.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+            ..Default::default()
+        };
+        cx.simulate_event(ScrollEvent {
+            source: ScrollSource::Touch,
+            ..scroll
+        });
+        assert_eq!(render_count.get(), initial_render_count + 2);
+
+        cx.simulate_event(scroll.clone());
+        assert_eq!(anonymous_paint_count.get(), 2);
+        assert_eq!(stateful_width.get(), px(20.));
+
+        cx.simulate_event(scroll);
+        assert_eq!(render_count.get(), initial_render_count + 3);
     }
 
     #[gpui::test]
@@ -4995,16 +5011,20 @@ mod tests {
         cx.simulate_mouse_move(pointer, None, Modifiers::none());
         assert_eq!(painted_red(), [false, true, false]);
 
-        cx.simulate_event(ScrollEvent {
+        let scroll = ScrollEvent {
             position: pointer,
             delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
             ..Default::default()
-        });
+        };
+        cx.simulate_event(scroll.clone());
         assert_eq!(painted_red(), [false, false, true]);
 
         // The second row moved up with the content.
         cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
         assert_eq!(painted_red(), [false, true, false]);
+
+        cx.simulate_event(scroll);
+        assert_eq!(painted_red(), [false, false, true]);
     }
 
     struct HoverListenerLayoutTestView {
