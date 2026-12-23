@@ -539,8 +539,8 @@ struct Momentum {
     duration: Duration,
     /// Distance already emitted along `direction`, in pixels.
     emitted_distance: f32,
-    /// Whether the last step scrolled anything. The curve runs on after the
-    /// content reached its end.
+    /// Whether the last nonzero step scrolled anything. Until the first
+    /// such step, a touch catches the fling.
     moves_content: bool,
     /// How far the last step went, in pixels.
     last_step: f32,
@@ -1074,9 +1074,9 @@ impl TouchGestureRecognizer {
     /// after it dispatched a step from [`Self::tick_momentum_at`], with whether
     /// that step moved anything.
     ///
-    /// The curve runs its whole duration whether the content under it moves or
-    /// not, and a touch that lands while it runs catches it. A list flung into
-    /// its end is at rest long before the curve ends, so [`MOMENTUM_IDLE_STEPS`]
+    /// A zero step, as when the curve catches up with a prediction, leaves
+    /// the catch decision unchanged. Even a fraction of a pixel can tell us
+    /// that the content reached its end. Only [`MOMENTUM_IDLE_STEPS`]
     /// steps in a row of at least [`MOMENTUM_REAL_STEP`] pixels that moved
     /// nothing end the fling. The zero-distance [`TouchPhase::Ended`] that closes
     /// its scroll is returned for the window to dispatch, as a catch closes it.
@@ -1084,6 +1084,9 @@ impl TouchGestureRecognizer {
     /// nor starts it again.
     pub(crate) fn end_idle_momentum(&mut self, moved: bool) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
+        if momentum.last_step <= 0. {
+            return None;
+        }
         momentum.moves_content = moved;
         if momentum.last_step < MOMENTUM_REAL_STEP {
             return None;
@@ -1944,6 +1947,40 @@ mod tests {
             assert!(recognizer.end_idle_momentum(moved).is_none());
         }
         assert!(recognizer.has_momentum());
+    }
+
+    #[test]
+    fn a_zero_step_preserves_the_fling_catch_but_a_blocked_subpixel_step_does_not() {
+        let released = Instant::now();
+        let at = released + Duration::from_micros(400);
+        for overshoot in [0., 25.] {
+            let mut recognizer = recognizer_flung_up(released);
+            recognizer.momentum.as_mut().unwrap().emitted_distance = overshoot;
+            recognizer.tick_momentum_at(at);
+            assert!(recognizer.end_idle_momentum(false).is_none());
+            let momentum = recognizer.momentum.as_ref().unwrap();
+            assert_eq!(momentum.idle_steps, 0);
+            if overshoot > 0. {
+                assert_eq!(momentum.last_step, 0.);
+            } else {
+                assert!(momentum.last_step > 0. && momentum.last_step < MOMENTUM_REAL_STEP);
+            }
+
+            let touch = |phase| touch_event(TouchId(2), phase, 100., 200.);
+            recognizer.handle_event_at(&touch(TouchPhase::Started), at);
+            let gestures = recognizer.handle_event_at(&touch(TouchPhase::Ended), at);
+            if overshoot > 0. {
+                let [RecognizedTouchGesture::Scroll(scroll)] = gestures.as_slice() else {
+                    panic!("expected a catch, got {gestures:?}");
+                };
+                assert_eq!(scroll.touch_phase, TouchPhase::Ended);
+            } else {
+                assert!(matches!(
+                    gestures.as_slice(),
+                    [RecognizedTouchGesture::Tap { .. }]
+                ));
+            }
+        }
     }
 
     #[test]
