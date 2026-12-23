@@ -6816,9 +6816,9 @@ impl Window {
     }
 
     /// Like [`Self::request_layout`], for callers that go on using the style.
-    pub(crate) fn request_layout_with_style(
+    pub(crate) fn request_layout_with_style<'a>(
         &mut self,
-        style: &Style,
+        style: impl Into<crate::taffy::LayoutRequest<'a>>,
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
@@ -6837,7 +6837,7 @@ impl Window {
         let scopes_before = layout_engine.requested_scope_count();
         let id = layout_engine.request_layout(
             scope,
-            style,
+            style.into(),
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,

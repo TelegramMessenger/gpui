@@ -230,6 +230,7 @@ fn request_intrinsic_image_layout(
         LayoutRequest {
             style,
             is_replaced: true,
+            sides_follow_ratio: false,
         },
         (intrinsic, ratio, by_width),
         // В ComputeSize Taffy сравнивает только ширину родителя. Одинаковая
@@ -478,7 +479,15 @@ impl Element for Img {
                                 layout_style.aspect_ratio = aspect_ratio;
                                 layout_style.size.width = width;
                                 layout_style.size.height = height;
-                                return window.request_layout_with_style(&layout_style, None, cx);
+                                return window.request_layout_with_style(
+                                    crate::taffy::LayoutRequest {
+                                        style: &layout_style,
+                                        is_replaced: false,
+                                        sides_follow_ratio: true,
+                                    },
+                                    None,
+                                    cx,
+                                );
                             }
                         }
                         Some(_) => {
@@ -1583,6 +1592,39 @@ mod tests {
                 assert_eq!(
                     sprite.bounds.size,
                     size(px(120.), px(90.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn image_without_set_sides_keeps_its_ratio_at_its_minimum_width(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(100, 50);
+        let wide = || img(ImageSource::Render(image.clone()));
+        for (case, element) in [
+            ("minimum width", wide().min_w(px(200.))),
+            (
+                "minimum width over a set width",
+                wide().w(px(100.)).min_w(px(200.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(200.), px(200.)), |_, _| {
+                div()
+                    .child(element.object_fit(ObjectFit::Fill))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("loaded image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(200.), px(100.)).scale(window.scale_factor()),
+                    "{case}"
                 );
             });
         }

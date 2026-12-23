@@ -444,12 +444,12 @@ impl TaffyLayoutEngine {
     pub(crate) fn request_layout(
         &mut self,
         scope: PathHash,
-        style: &Style,
+        style: LayoutRequest<'_>,
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
     ) -> LayoutId {
-        let id = self.acquire_node(scope, style.into(), rem_size, scale_factor, children);
+        let id = self.acquire_node(scope, style, rem_size, scale_factor, children);
         if self.contexts.remove(node_key(id)).is_some() {
             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
         }
@@ -1227,6 +1227,9 @@ pub(crate) struct LayoutRequest<'a> {
     pub style: &'a Style,
     /// Измерять внешнюю рамку и брать размер автоматической стороны из содержимого.
     pub is_replaced: bool,
+    /// Whether the caller computed the sides from the ratio, so that it still applies when
+    /// layout changes one of them.
+    pub sides_follow_ratio: bool,
 }
 
 impl<'a> From<&'a Style> for LayoutRequest<'a> {
@@ -1234,6 +1237,7 @@ impl<'a> From<&'a Style> for LayoutRequest<'a> {
         Self {
             style,
             is_replaced: false,
+            sides_follow_ratio: false,
         }
     }
 }
@@ -1347,6 +1351,20 @@ fn is_fractional_along(style: &Style, axis: Axis) -> bool {
     .any(|length| matches!(length, Length::Definite(DefiniteLength::Fraction(_))))
 }
 
+/// As in CSS, a ratio that isn't a positive number behaves as `auto`, and a ratio only
+/// sizes an `auto` side. Taffy would still grow the height of a childless node to fit it
+/// when both sides are set. Percentages keep it, since they can behave as `auto`.
+fn used_aspect_ratio(request: LayoutRequest<'_>) -> Option<f32> {
+    let style = request.style;
+    let is_length = |side: Length| matches!(side, Length::Definite(DefiniteLength::Absolute(_)));
+    if !request.sides_follow_ratio && is_length(style.size.width) && is_length(style.size.height) {
+        return None;
+    }
+    style
+        .aspect_ratio
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+}
+
 // Single source of truth for building and comparing `taffy::style::Style` so no
 // field can affect layout without also being compared against the cached Taffy style.
 macro_rules! taffy_style_fields {
@@ -1403,10 +1421,7 @@ taffy_style_fields! {
         size: resolved_taffy_size(request, rem_size, scale_factor),
         min_size: style.min_size.to_taffy(rem_size, scale_factor),
         max_size: style.max_size.to_taffy(rem_size, scale_factor),
-        // As in CSS, a ratio that isn't a positive number behaves as `auto`.
-        aspect_ratio: style
-            .aspect_ratio
-            .filter(|ratio| ratio.is_finite() && *ratio > 0.0),
+        aspect_ratio: used_aspect_ratio(request),
         margin: style.margin.to_taffy(rem_size, scale_factor),
         padding: style.padding.to_taffy(rem_size, scale_factor),
         border: border_widths_to_taffy(&style.border_widths, rem_size, scale_factor),
@@ -2105,6 +2120,28 @@ mod tests {
             cx.debug_bounds("below").map(|bounds| bounds.origin.y)
         });
         assert_eq!(following_sibling_tops, [Some(px(20.)); 4]);
+    }
+
+    #[crate::test]
+    fn aspect_ratio_yields_to_two_set_lengths(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.draw(
+            Default::default(),
+            crate::size(px(400.), px(400.)),
+            |_, _| {
+                div().child(
+                    div()
+                        .w(px(200.))
+                        .h(px(50.))
+                        .aspect_square()
+                        .debug_selector(|| "leaf".into()),
+                )
+            },
+        );
+        assert_eq!(
+            cx.debug_bounds("leaf").map(|bounds| bounds.size),
+            Some(crate::size(px(200.), px(50.)))
+        );
     }
 
     #[crate::test]
@@ -2991,6 +3028,7 @@ mod tests {
                     LayoutRequest {
                         style: &style,
                         is_replaced: self.is_replaced.get(),
+                        sides_follow_ratio: false,
                     },
                     (),
                     |_, _| true,
