@@ -2423,6 +2423,12 @@ fn apply_background_appearance(
 ) -> Result<()> {
     use WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
 
+    // Nothing draws Mica before build 22621, and a window that isn't opaque is
+    // cleared to transparent, which would show black.
+    let next = match next {
+        MicaBackdrop | MicaAltBackdrop if build_number < 22621 => Opaque,
+        next => next,
+    };
     if build_number >= 22621
         && let Some(backdrop) = system_backdrop(current.get(), next)
     {
@@ -5374,6 +5380,18 @@ pub(crate) mod tests {
                 Ok(())
             },
         )?
+    }
+
+    #[test]
+    fn mica_is_opaque_before_windows_11_22h2() {
+        use gpui::WindowBackgroundAppearance::{MicaAltBackdrop, MicaBackdrop, Opaque};
+        use windows::Win32::Foundation::HWND;
+
+        for mica in [MicaBackdrop, MicaAltBackdrop] {
+            let current = Cell::new(Opaque);
+            super::apply_background_appearance(HWND::default(), 19045, &current, mica).unwrap();
+            assert_eq!(current.get(), Opaque);
+        }
     }
 
     #[test]
