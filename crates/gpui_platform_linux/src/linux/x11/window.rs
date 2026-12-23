@@ -209,7 +209,10 @@ struct VisualSet {
 }
 
 fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
-    let screen = &xcb.setup().roots[screen_index];
+    find_visuals_in_screen(&xcb.setup().roots[screen_index])
+}
+
+fn find_visuals_in_screen(screen: &xproto::Screen) -> VisualSet {
     let mut set = VisualSet {
         inherit: Visual {
             id: screen.root_visual,
@@ -240,25 +243,19 @@ fn find_visuals(xcb: &XCBConnection, screen_index: usize) -> VisualSet {
                 visual_type.blue_mask,
             );
 
-            if (
-                visual_type.red_mask,
-                visual_type.green_mask,
-                visual_type.blue_mask,
-            ) != (0xFF0000, 0xFF00, 0xFF)
+            if visual_type.class != xproto::VisualClass::TRUE_COLOR
+                || (
+                    visual_type.red_mask,
+                    visual_type.green_mask,
+                    visual_type.blue_mask,
+                ) != (0xFF0000, 0xFF00, 0xFF)
             {
                 continue;
             }
-            let color_mask = visual_type.red_mask | visual_type.green_mask | visual_type.blue_mask;
-            let alpha_mask = color_mask as usize ^ ((1usize << depth_info.depth) - 1);
-
-            if alpha_mask == 0 {
-                if set.opaque.is_none() {
-                    set.opaque = Some(visual);
-                }
-            } else {
-                if set.transparent.is_none() {
-                    set.transparent = Some(visual);
-                }
+            match depth_info.depth {
+                24 if set.opaque.is_none() => set.opaque = Some(visual),
+                32 if set.transparent.is_none() => set.transparent = Some(visual),
+                _ => {}
             }
         }
     }
@@ -3051,5 +3048,61 @@ mod tests {
         assert_eq!(returned_first, Some(first_bounds));
         assert_eq!(returned_second, Some(second_bounds));
         assert_eq!(*events.borrow(), ["first:bounds", "second:bounds"]);
+    }
+
+    #[test]
+    fn find_visuals_selects_only_true_color_visuals() {
+        let visual_type = |visual_id, class| xproto::Visualtype {
+            visual_id,
+            class,
+            bits_per_rgb_value: 8,
+            red_mask: 0xFF0000,
+            green_mask: 0xFF00,
+            blue_mask: 0xFF,
+            ..Default::default()
+        };
+        let screen = xproto::Screen {
+            root_visual: 1,
+            default_colormap: 2,
+            root_depth: 24,
+            allowed_depths: vec![
+                xproto::Depth {
+                    depth: 24,
+                    visuals: vec![
+                        visual_type(10, xproto::VisualClass::DIRECT_COLOR),
+                        visual_type(11, xproto::VisualClass::TRUE_COLOR),
+                    ],
+                },
+                xproto::Depth {
+                    depth: 32,
+                    visuals: vec![
+                        visual_type(20, xproto::VisualClass::DIRECT_COLOR),
+                        visual_type(21, xproto::VisualClass::TRUE_COLOR),
+                    ],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let visuals = find_visuals_in_screen(&screen);
+        assert_eq!(visuals.transparent.map(|v| (v.id, v.depth)), Some((21, 32)));
+        assert_eq!(visuals.opaque.map(|v| (v.id, v.depth)), Some((11, 24)));
+
+        let direct_only_32 = xproto::Screen {
+            allowed_depths: vec![
+                xproto::Depth {
+                    depth: 24,
+                    visuals: vec![visual_type(11, xproto::VisualClass::TRUE_COLOR)],
+                },
+                xproto::Depth {
+                    depth: 32,
+                    visuals: vec![visual_type(20, xproto::VisualClass::DIRECT_COLOR)],
+                },
+            ],
+            ..screen
+        };
+        let visuals = find_visuals_in_screen(&direct_only_32);
+        assert!(visuals.transparent.is_none());
+        assert_eq!(visuals.opaque.map(|v| (v.id, v.depth)), Some((11, 24)));
     }
 }
