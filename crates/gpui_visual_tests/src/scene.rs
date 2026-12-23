@@ -355,9 +355,11 @@ impl FrameContext<'_> {
         }))
     }
 
-    /// Presses and releases the key `keystroke`, such as `tab`.
+    /// Presses and releases a key such as `tab` or `secondary-a`, resolving `secondary-`
+    /// using the host OS.
     pub fn press_key(&mut self, keystroke: &'static str) -> Result<()> {
-        let keystroke = Keystroke::parse(keystroke).map_err(|error| anyhow::anyhow!("{error}"))?;
+        let os = self.cx.app.borrow().platform_info().os;
+        let keystroke = Keystroke::parse_with_os(keystroke, os)?;
         self.dispatch(PlatformInput::KeyDown(gpui::KeyDownEvent {
             keystroke: keystroke.clone(),
             is_held: false,
