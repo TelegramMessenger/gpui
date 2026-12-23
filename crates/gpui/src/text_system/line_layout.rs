@@ -1171,6 +1171,7 @@ impl LineLayout {
         text: &str,
         mut clusters: Vec<LineCluster>,
         row_starts: &[usize],
+        repeated_offsets: bool,
     ) -> (Self, SmallVec<[WrapBoundary; 1]>) {
         let row_of = |index: usize| row_starts.partition_point(|&start| start <= index);
         let mut row_start = 0;
@@ -1184,8 +1185,9 @@ impl LineLayout {
         let from_the_right = self.starts_from_the_right();
         let is_trailing =
             |row: usize, index: usize| text_ends.get(row).is_some_and(|&end| index >= end);
-        let line_clusters = line_clusters(self);
-        for cluster in &mut clusters {
+        let deduplicated = repeated_offsets.then(|| line_clusters(self));
+        for paint_ix in 0..clusters.len() {
+            let cluster = &clusters[paint_ix];
             let row = row_of(cluster.index);
             let direction = if is_trailing(row, cluster.index) {
                 if from_the_right {
@@ -1193,15 +1195,23 @@ impl LineLayout {
                 } else {
                     WritingDirection::LeftToRight
                 }
-            } else {
-                // The neighbors of a cluster can be in other rows.
-                cluster_writing_direction(&line_clusters, cluster.index)
+            } else if let Some(unique) = &deduplicated {
+                cluster_writing_direction(unique, cluster.index)
                     .unwrap_or(WritingDirection::LeftToRight)
+            } else {
+                direction_in_paint_order(
+                    self.runs[cluster.start.run_ix].glyphs.order,
+                    paint_ix,
+                    cluster.index,
+                    |ix| clusters.get(ix).map(|c| c.index),
+                )
             };
-            cluster.placement = Some((row, direction));
+            clusters[paint_ix].placement = Some((row, direction));
         }
         clusters.sort_by_key(|cluster| {
-            let row = row_of(cluster.index);
+            let row = cluster
+                .placement
+                .map_or_else(|| row_of(cluster.index), |(row, _)| row);
             match (is_trailing(row, cluster.index), from_the_right) {
                 (false, _) => (row, 1, 0),
                 (true, false) => (row, 2, cluster.index),
@@ -1214,7 +1224,10 @@ impl LineLayout {
         for (run_ix, run) in line.runs.iter_mut().enumerate() {
             run.glyphs.find_space(text);
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                if row_of(glyph.index) > boundaries.len() {
+                if row_starts
+                    .get(boundaries.len())
+                    .is_some_and(|&next| glyph.index >= next)
+                {
                     boundaries.push(WrapBoundary { run_ix, glyph_ix });
                 }
             }
@@ -1237,6 +1250,20 @@ impl LineLayout {
         if !self.is_byte_ordered() {
             return self.indexed_wrap_plan(text);
         }
+        Self::ordered_wrap_plan(
+            text,
+            self.runs.iter().map(|run| run.glyphs.len()).sum(),
+            self.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
+        )
+    }
+
+    fn ordered_wrap_plan(
+        text: &str,
+        count: usize,
+        indices: impl Iterator<Item = usize>,
+    ) -> WrapPlan {
         fn at(
             indices: &mut std::iter::Peekable<impl Iterator<Item = usize>>,
             index: usize,
@@ -1251,7 +1278,9 @@ impl LineLayout {
         let mut cluster = 0;
         let mut segment = 0;
         let mut previous_segment = None;
-        self.build_wrap_plan(
+        Self::build_wrap_plan(
+            count,
+            indices,
             |index| {
                 if ascii || at(&mut graphemes, index) {
                     cluster = index;
@@ -1291,7 +1320,11 @@ impl LineLayout {
             .collect();
         let mut current_segment: Option<Range<usize>> = None;
         let rtl = self.is_rtl();
-        self.build_wrap_plan(
+        Self::build_wrap_plan(
+            self.runs.iter().map(|run| run.glyphs.len()).sum(),
+            self.runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index)),
             |index| cluster_starts[index],
             |index| {
                 if rtl {
@@ -1323,11 +1356,11 @@ impl LineLayout {
     }
 
     fn build_wrap_plan(
-        &self,
+        glyph_count: usize,
+        indices: impl Iterator<Item = usize>,
         mut cluster_start: impl FnMut(usize) -> usize,
         mut preferred: impl FnMut(usize) -> bool,
     ) -> WrapPlan {
-        let glyph_count: usize = self.runs.iter().map(|run| run.glyphs.len()).sum();
         let word_count = glyph_count.div_ceil(64);
         let inline = glyph_count <= 64;
         let mut inline_preferred = 0u64;
@@ -1346,8 +1379,8 @@ impl LineLayout {
         };
 
         let mut previous = None;
-        for (glyph_ix, glyph) in self.runs.iter().flat_map(|run| &run.glyphs).enumerate() {
-            let index = cluster_start(glyph.index);
+        for (glyph_ix, offset) in indices.enumerate() {
+            let index = cluster_start(offset);
             if previous.replace(index) == Some(index) {
                 if !has_continuation {
                     if !inline {
@@ -2062,15 +2095,12 @@ fn snap_cluster_index(indices: &[usize], index: usize, len: usize) -> Option<usi
 
 fn cluster_writing_direction(clusters: &CaretClusters, index: usize) -> Option<WritingDirection> {
     let paint_ix = clusters.paint_index(index)?;
-    let paint_clusters = &clusters.paint;
-    let cluster = paint_clusters[paint_ix];
-    match cluster.run_order {
-        GlyphIndexOrder::Descending => Some(WritingDirection::RightToLeft),
-        GlyphIndexOrder::Ascending => Some(WritingDirection::LeftToRight),
-        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {
-            Some(direction_from_paint_neighbors(paint_clusters, paint_ix))
-        }
-    }
+    Some(direction_in_paint_order(
+        clusters.paint[paint_ix].run_order,
+        paint_ix,
+        index,
+        |ix| clusters.paint.get(ix).map(|c| c.index),
+    ))
 }
 
 /// Direction of a mixed or single-cluster run, taken from neighboring paint-order indices.
@@ -2080,29 +2110,34 @@ fn cluster_writing_direction(clusters: &CaretClusters, index: usize) -> Option<W
 /// only when the drop continues into a longer right-to-left stretch, as with European
 /// digits before Arabic letters. Otherwise the peak is the first painted cluster of a
 /// right-to-left run.
-fn direction_from_paint_neighbors(
-    paint_clusters: &[ShapedCluster],
+fn direction_in_paint_order(
+    order: GlyphIndexOrder,
     paint_ix: usize,
+    index: usize,
+    index_at: impl Fn(usize) -> Option<usize>,
 ) -> WritingDirection {
-    let index = paint_clusters[paint_ix].index;
+    match order {
+        GlyphIndexOrder::Descending => return WritingDirection::RightToLeft,
+        GlyphIndexOrder::Ascending => return WritingDirection::LeftToRight,
+        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {}
+    }
     let incoming_decreases = paint_ix
         .checked_sub(1)
-        .is_some_and(|previous| paint_clusters[previous].index > index);
+        .and_then(&index_at)
+        .is_some_and(|previous| previous > index);
     if incoming_decreases {
         return WritingDirection::RightToLeft;
     }
-    let Some(next) = paint_clusters.get(paint_ix + 1) else {
+    let Some(next) = index_at(paint_ix + 1) else {
         return WritingDirection::LeftToRight;
     };
-    if next.index >= index {
+    if next >= index {
         return WritingDirection::LeftToRight;
     }
     if paint_ix == 0 {
         return WritingDirection::RightToLeft;
     }
-    let decrease_continues = paint_clusters
-        .get(paint_ix + 2)
-        .is_some_and(|after_next| after_next.index < next.index);
+    let decrease_continues = index_at(paint_ix + 2).is_some_and(|after_next| after_next < next);
     if decrease_continues {
         WritingDirection::LeftToRight
     } else {
@@ -4032,6 +4067,44 @@ impl WrapPlan {
         }
     }
 
+    fn row_starts(
+        &self,
+        clusters: &[&LineCluster],
+        width: Pixels,
+        max_lines: Option<usize>,
+    ) -> SmallVec<[usize; 8]> {
+        use super::line_wrapper::WrapState;
+
+        let mut starts = SmallVec::new();
+        let bitsets = self.bitsets();
+        let (preferred, continuation) = bitsets.slices();
+        let mut wrapping = WrapState::new(0);
+        let mut x = Pixels::ZERO;
+        let mut i = 0;
+        while i < clusters.len() {
+            let item = (i, x);
+            if preferred[i / 64] & (1 << (i % 64)) != 0 {
+                wrapping.prefer(item);
+            }
+            loop {
+                x += clusters[i].advance;
+                i += 1;
+                if i == clusters.len()
+                    || continuation.is_none_or(|bits| bits[i / 64] & (1 << (i % 64)) == 0)
+                {
+                    break;
+                }
+            }
+            while let Some((at, _)) = wrapping.next_break(item, x, width) {
+                starts.push(clusters[at].index);
+                if max_lines == Some(starts.len() + 1) {
+                    return starts;
+                }
+            }
+        }
+        starts
+    }
+
     #[inline]
     const fn highest_bit(bits: u64) -> usize {
         63 - bits.leading_zeros() as usize
@@ -4181,17 +4254,23 @@ impl CachedLine {
         // Each row holds consecutive text, which a line with parts in both directions doesn't
         // paint side by side. Find the rows in the order of the text first.
         let clusters = line.clusters();
-        let text_order = line.with_clusters(clusters.iter().sorted_by_key(|cluster| cluster.index));
-        let plan = self.plan.get_or_init(|| text_order.wrap_plan(text));
-        let row_starts: SmallVec<[usize; 8]> = text_order
-            .wrap(plan, width, max_lines)
-            .into_iter()
-            .map(|at| text_order.glyph(at).index)
-            .collect();
+        let mut logical = clusters.iter().collect_vec();
+        logical.sort_by_key(|cluster| cluster.index);
+        let repeated_offsets = logical
+            .windows(2)
+            .any(|pair| pair[0].index == pair[1].index);
+        let plan = self.plan.get_or_init(|| {
+            LineLayout::ordered_wrap_plan(
+                text,
+                logical.len(),
+                logical.iter().map(|cluster| cluster.index),
+            )
+        });
+        let row_starts = plan.row_starts(&logical, width, max_lines);
         if row_starts.is_empty() {
             return (line.clone(), SmallVec::new());
         }
-        let (line, boundaries) = line.in_rows(text, clusters, &row_starts);
+        let (line, boundaries) = line.in_rows(text, clusters, &row_starts, repeated_offsets);
         (Arc::new(line), boundaries)
     }
 }
@@ -6316,6 +6395,94 @@ mod tests {
                 [0, 2, 4, 10, 9, 8, 7, 6, 5]
             );
         }
+    }
+
+    #[test]
+    fn mixed_wrap_plan_counts_one_position_per_cluster() {
+        let text = "a".repeat(32);
+        let mut layout = make_layout(
+            std::iter::once(0)
+                .chain((1..32).rev())
+                .enumerate()
+                .flat_map(|(i, index)| {
+                    let x = i as f32 * 10.;
+                    [glyph_at(x, index), glyph_at(x + 2., index)]
+                })
+                .collect(),
+        );
+        layout.width = px(320.);
+        layout.len = text.len();
+        let line = CachedLine {
+            layout: Arc::new(layout),
+            plan: Default::default(),
+        };
+        let narrow = line.wrapped_layout(&text, Some(px(40.)), Some(3));
+        assert_eq!(narrow.source_breaks().collect_vec(), [4, 8]);
+        let wide = line.wrapped_layout(&text, Some(px(80.)), None);
+        assert_eq!(wide.source_breaks().collect_vec(), [8, 16, 24]);
+        assert_eq!(line.plan.get().unwrap().heap_bytes(), 0);
+    }
+
+    #[test]
+    fn row_directions_use_the_first_cluster_at_an_offset() {
+        for indices in [&[0, 3, 2, 1][..], &[0, 3, 2, 3, 1]] {
+            let layout = wrap_fixture("abcd", indices, 10., None);
+            assert_eq!(layout.source_breaks().collect_vec(), [1, 2, 3]);
+            let painted = layout
+                .unwrapped_layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+                .collect_vec();
+            assert_eq!(painted, indices.iter().copied().sorted().collect_vec());
+            for (index, direction) in [
+                (0, WritingDirection::LeftToRight),
+                (1, WritingDirection::RightToLeft),
+                (2, WritingDirection::RightToLeft),
+                (3, WritingDirection::LeftToRight),
+            ] {
+                assert_eq!(layout.run_direction_for_index(index), Some(direction));
+            }
+        }
+    }
+
+    #[test]
+    fn row_directions_use_the_first_font_of_a_split_cluster() {
+        let line = LineLayout {
+            len: 4,
+            width: px(40.),
+            runs: vec![
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(vec![glyph_at(0., 0), glyph_at(10., 3)]),
+                },
+                ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![
+                        glyph_at(10., 3),
+                        glyph_at(20., 2),
+                        glyph_at(30., 1),
+                    ]),
+                },
+            ],
+            ..Default::default()
+        };
+        let layout = wrapped(line, "abcd", px(10.), None);
+        assert_eq!(layout.source_breaks().collect_vec(), [1, 2, 3]);
+        let last = layout
+            .unwrapped_layout
+            .runs
+            .iter()
+            .filter(|run| run.glyphs[0].index == 3)
+            .map(|run| (run.font_id, run.glyphs.order))
+            .collect_vec();
+        assert_eq!(
+            last,
+            [
+                (FontId(0), GlyphIndexOrder::Ascending),
+                (FontId(1), GlyphIndexOrder::Ascending)
+            ]
+        );
     }
 
     #[test]
