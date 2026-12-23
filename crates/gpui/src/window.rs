@@ -85,6 +85,7 @@ mod focus;
 mod frame_records;
 mod image_atlas;
 mod native_view;
+mod painted_lines;
 mod prompts;
 mod replay;
 mod style;
@@ -1188,6 +1189,16 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         slot.value.as_mut()
     }
 
+    /// Returns the values of two different keys, the second one mutably.
+    pub(crate) fn get_pair(&mut self, key: K, other: K) -> Option<(&V, &mut V)> {
+        let indices = [key.index() as usize, other.index() as usize];
+        let [slot, other_slot] = self.slots.get_disjoint_mut(indices).ok()?;
+        if slot.generation != key.generation() || other_slot.generation != other.generation() {
+            return None;
+        }
+        Some((slot.value.as_ref()?, other_slot.value.as_mut()?))
+    }
+
     pub(crate) fn remove(&mut self, key: K) -> Option<V> {
         let slot = self.slots.get_mut(key.index() as usize)?;
         if slot.generation != key.generation() {
@@ -1717,6 +1728,8 @@ struct WindowGlyphCache {
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
     max_added_tile_bytes: usize,
+    /// Counts calls of [`Self::clear`]. Tiles painted before the last one may be gone.
+    clears: u32,
 }
 
 impl WindowGlyphCache {
@@ -1728,10 +1741,12 @@ impl WindowGlyphCache {
             font_margins: FxHashMap::default(),
             added_tile_bytes: 0,
             max_added_tile_bytes: image_atlas::MIN_SPRITE_EVICTION_BYTES,
+            clears: 0,
         }
     }
 
     fn clear(&mut self) {
+        self.clears = self.clears.wrapping_add(1);
         self.entries = FxHashMap::default();
         self.hot_entries = None;
         self.hot_generation = 1;
@@ -19405,6 +19420,13 @@ mod tests {
         assert!(map.get_mut(stale_tail_key).is_none());
         assert!(map.remove(stale_tail_key).is_none());
         assert_eq!(map.get(replacement), Some(&[255u8; 64]));
+        assert!(map.get_pair(keys[0], stale_tail_key).is_none());
+        assert!(map.get_pair(stale_tail_key, keys[0]).is_none());
+        assert!(map.get_pair(replacement, replacement).is_none());
+        assert_eq!(
+            map.get_pair(keys[0], replacement),
+            Some((&[0u8; 64], &mut [255u8; 64]))
+        );
     }
 
     #[gpui::test]

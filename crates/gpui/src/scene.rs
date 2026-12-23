@@ -2021,6 +2021,47 @@ impl<C> PaintOperations<C> {
         self.operations.push(PaintOperation::EndLayer);
     }
 
+    /// Whether the operations from `start` on are a layer with one run of glyphs and nothing else.
+    pub(crate) fn ends_with_glyph_layer(&self, start: usize) -> bool {
+        matches!(
+            self.operations[start..],
+            [
+                PaintOperation::FlatLayer(_),
+                PaintOperation::MonochromeSprites(_) | PaintOperation::SubpixelSprites(_),
+                PaintOperation::EndLayer,
+            ]
+        )
+    }
+
+    /// Appends the layer with a run of glyphs that starts at `start` in `from`.
+    pub(crate) fn repeat_glyph_layer(&mut self, from: &Self, start: usize) -> Option<()> {
+        match from.operations.get(start..)? {
+            [
+                PaintOperation::FlatLayer(header),
+                PaintOperation::MonochromeSprites(run),
+                ..,
+            ] => {
+                self.operations.push(PaintOperation::FlatLayer(*header));
+                let sprites = &from.monochrome_sprites[run.as_range()];
+                self.monochrome_sprites.extend_from_slice(sprites);
+                MonochromeSprite::end_run(self, sprites.len());
+            }
+            [
+                PaintOperation::FlatLayer(header),
+                PaintOperation::SubpixelSprites(run),
+                ..,
+            ] => {
+                self.operations.push(PaintOperation::FlatLayer(*header));
+                let sprites = &from.subpixel_sprites[run.as_range()];
+                self.subpixel_sprites.extend_from_slice(sprites);
+                SubpixelSprite::end_run(self, sprites.len());
+            }
+            _ => return None,
+        }
+        self.operations.push(PaintOperation::EndLayer);
+        Some(())
+    }
+
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.operations.capacity()

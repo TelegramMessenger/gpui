@@ -3204,10 +3204,10 @@ impl WrappedLineLayout {
 #[derive(Clone, Copy, Debug)]
 pub struct PlacedLine<'a> {
     pub(super) layout: &'a LineLayout,
-    boundaries: &'a [WrapBoundary],
+    pub(crate) boundaries: &'a [WrapBoundary],
     wrapped_rtl: bool,
-    pub(super) origin: Point<Pixels>,
-    pub(super) line_height: Pixels,
+    pub(crate) origin: Point<Pixels>,
+    pub(crate) line_height: Pixels,
     align: TextAlign,
     available_width: Pixels,
 }
@@ -3234,6 +3234,14 @@ impl<'a> PlacedLine<'a> {
     pub(crate) fn at(mut self, origin: Point<Pixels>) -> Self {
         self.origin = origin;
         self
+    }
+
+    /// The alignment, and the width that the rows are aligned in if they depend on it.
+    pub(crate) fn alignment(self) -> (TextAlign, Pixels) {
+        match self.align {
+            TextAlign::Left => (self.align, Pixels::ZERO),
+            TextAlign::Center | TextAlign::Right => (self.align, self.available_width),
+        }
     }
 
     fn row_y(self, ix: usize) -> Pixels {

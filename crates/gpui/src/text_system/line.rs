@@ -137,13 +137,13 @@ impl ShapedLine {
             &mut Window,
         ),
     ) -> Result<()> {
-        paint_line(
-            self.layout
-                .placement(origin, line_height, align, align_width),
-            &self.decoration_runs,
-            window,
-            &mut paint_underline,
-        )
+        let runs = &self.decoration_runs;
+        let line = self
+            .layout
+            .placement(origin, line_height, align, align_width);
+        window.repeat_or_paint_line(&self.layout, line, runs, |window| {
+            paint_line(line, runs, window, &mut paint_underline)
+        })
     }
 
     /// Paint the background of the line to the window.
@@ -473,12 +473,16 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        paint_line(
-            self.placement(origin, line_height, align, bounds),
-            &self.decoration_runs,
-            window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
-        )
+        let runs = &self.decoration_runs;
+        let line = self.placement(origin, line_height, align, bounds);
+        window.repeat_or_paint_line(&self.layout.unwrapped_layout, line, runs, |window| {
+            paint_line(
+                line,
+                runs,
+                window,
+                &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            )
+        })
     }
 
     /// Paint the background of line of text to the window.
