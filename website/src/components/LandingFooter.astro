@@ -1,4 +1,5 @@
 ---
+import { siteHref } from "@/lib/site-href";
 import { communityChannels } from "@/lib/community";
 import ExternalLinkIcon from "./ExternalLinkIcon.astro";
 import GpuiLogo from "./GpuiLogo.astro";
@@ -13,7 +14,7 @@ import ContentWidth from "./home/ContentWidth.astro";
   >
     <div class="flex items-center gap-4 sm:min-w-0 sm:flex-1">
       <a
-        href="/"
+        href={siteHref("/")}
         class="inline-flex min-h-6 items-center"
         aria-label="GPUI home"
       >

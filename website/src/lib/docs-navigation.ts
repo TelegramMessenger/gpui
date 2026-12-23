@@ -4,8 +4,9 @@ import {
   introductionChapter,
   parseSummary,
 } from "./gpui-docs.mjs";
+import { siteHref } from "./site-href";
 
-export const introductionHref = chapterHref(introductionChapter.id);
+export const introductionHref = siteHref(chapterHref(introductionChapter.id));
 
 const sourceGroups = parseSummary(summary);
 const gettingStartedChapterIds = new Set([
@@ -40,8 +41,8 @@ export const chapterGroups = sourceGroups
   .filter(({ chapters }) => chapters.length > 0);
 
 export const docsGuides = {
-  examples: { href: chapterHref("examples"), label: "Examples" },
-  community: { href: "/community/", label: "Community" },
+  examples: { href: siteHref(chapterHref("examples")), label: "Examples" },
+  community: { href: siteHref("/community/"), label: "Community" },
   apiDocs: { href: "https://docs.rs/gpui", label: "API Docs", external: true },
 };
 
@@ -50,7 +51,7 @@ export const docsNavigationGroups = chapterGroups.map(
     title,
     links: [
       ...chapters.map(({ id, title }) => ({
-        href: chapterHref(id),
+        href: siteHref(chapterHref(id)),
         label: title,
       })),
       ...(chapters.some(({ id }) => id === introductionChapter.id)

@@ -1,4 +1,5 @@
 ---
+import { siteHref } from "@/lib/site-href";
 import type { MarkdownHeading } from "astro";
 import ExternalLinkIcon from "@/components/ExternalLinkIcon.astro";
 import TextLink from "@/components/TextLink.astro";
@@ -46,7 +47,7 @@ for (const heading of headings) {
     <TextLink href={examplesDirectory}
       >See all examples on GitHub <ExternalLinkIcon /></TextLink
     >
-    <TextLink href="/examples/patterns/"
+    <TextLink href={siteHref("/examples/patterns/")}
       >Read the GPUI patterns guide &rarr;</TextLink
     >
   </div>

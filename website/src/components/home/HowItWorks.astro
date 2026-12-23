@@ -1,4 +1,5 @@
 ---
+import { siteHref } from "@/lib/site-href";
 import Eyebrow from "@/components/Eyebrow.astro";
 import Section from "@/components/Section.astro";
 import TextLink from "@/components/TextLink.astro";
@@ -94,7 +95,7 @@ const layoutCss = `.card {
           when you call <code>cx.notify()</code> and draws it directly on the GPU,
           without Virtual DOM diffing.
         </p>
-        <TextLink href="/docs/concepts/views-elements/"
+        <TextLink href={siteHref("/docs/concepts/views-elements/")}
           >Views and Elements &rarr;</TextLink
         >
       </ContentWidth>
@@ -110,7 +111,7 @@ const layoutCss = `.card {
           Flexbox layout alongside spacing, colors, borders, and hover states,
           written as Rust method calls that read like Tailwind classes.
         </p>
-        <TextLink href="/docs/concepts/views-elements/#style-a-div"
+        <TextLink href={siteHref("/docs/concepts/views-elements/#style-a-div")}
           >Layout and styling &rarr;</TextLink
         >
       </ContentWidth>
@@ -131,7 +132,7 @@ const layoutCss = `.card {
           way users expect. Define an action once, then bind it to a shortcut, a
           menu item, or a button.
         </p>
-        <TextLink href="/docs/concepts/actions/"
+        <TextLink href={siteHref("/docs/concepts/actions/")}
           >Actions and Key Bindings &rarr;</TextLink
         >
       </ContentWidth>
@@ -149,7 +150,7 @@ const layoutCss = `.card {
           can announce your controls, and activating one runs the same handler as
           a click.
         </p>
-        <TextLink href="/docs/app/accessibility/"
+        <TextLink href={siteHref("/docs/app/accessibility/")}
           >Roles, labels, and actions &rarr;</TextLink
         >
       </ContentWidth>

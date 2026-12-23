@@ -1,5 +1,5 @@
 ---
-import { docsGuides } from "@/lib/docs-navigation";
+import { docsGuides, introductionHref } from "@/lib/docs-navigation";
 import ExternalLinkIcon from "./ExternalLinkIcon.astro";
 
 interface Props {
@@ -8,7 +8,7 @@ interface Props {
 
 const { class: className } = Astro.props;
 const links = [
-  { href: "/docs/", label: "Docs" },
+  { href: introductionHref, label: "Docs" },
   docsGuides.examples,
   docsGuides.community,
 ];

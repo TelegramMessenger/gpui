@@ -2,10 +2,11 @@
 import Eyebrow from "@/components/Eyebrow.astro";
 import ExternalLinkIcon from "@/components/ExternalLinkIcon.astro";
 import { docsGuides, docsNavigationGroups } from "@/lib/docs-navigation";
+import { siteHref } from "@/lib/site-href";
 
 const path = `${Astro.url.pathname.replace(/\/$/, "")}/`;
 const activeHref =
-  path === "/examples/patterns/" ? docsGuides.examples.href : path;
+  path === siteHref("/examples/patterns/") ? docsGuides.examples.href : path;
 ---
 
 <nav aria-label="Chapters" class="space-y-6 p-4">

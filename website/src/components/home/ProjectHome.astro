@@ -1,4 +1,5 @@
 ---
+import { siteHref } from "@/lib/site-href";
 import ContributorAvatars from "@/components/ContributorAvatars.astro";
 import Section from "@/components/Section.astro";
 import TextLink from "@/components/TextLink.astro";
@@ -40,7 +41,7 @@ const contributors = [
     <CommunityLinks />
     <div class="space-y-3 pt-3">
       <ContributorAvatars {contributors} />
-      <TextLink href="/community/">Meet the community &rarr;</TextLink>
+      <TextLink href={siteHref("/community/")}>Meet the community &rarr;</TextLink>
     </div>
   </ContentWidth>
 </Section>

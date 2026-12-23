@@ -1,4 +1,5 @@
 ---
+import { siteHref } from "@/lib/site-href";
 import GpuiLogo from "@/components/GpuiLogo.astro";
 import ChapterList from "./ChapterList.astro";
 import DocsSearch from "./DocsSearch.astro";
@@ -8,7 +9,7 @@ import DocsSearch from "./DocsSearch.astro";
   class="min-w-0 lg:sticky lg:top-0 lg:flex lg:h-dvh lg:flex-col lg:border-r"
 >
   <div class="flex shrink-0 items-center justify-between gap-3 border-b p-2">
-    <a href="/" aria-label="GPUI home">
+    <a href={siteHref("/")} aria-label="GPUI home">
       <GpuiLogo />
     </a>
     <DocsSearch />
