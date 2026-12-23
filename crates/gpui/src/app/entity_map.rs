@@ -880,7 +880,7 @@ impl AnyWeakEntity {
         if let Some(ref_counts) = self.entity_ref_counts.upgrade() {
             #[cfg(any(test, gpui_leak_detection))]
             ref_counts
-                .write()
+                .read()
                 .leak_detector
                 .assert_released(self.entity_id);
 
@@ -1234,13 +1234,14 @@ impl LeakDetector {
     /// Panics if any handles to the entity are still alive. The panic message
     /// includes backtraces for each leaked handle if `LEAK_BACKTRACE` is set,
     /// otherwise it suggests setting the environment variable to get more info.
-    fn assert_released(&mut self, entity_id: EntityId) {
+    fn assert_released(&self, entity_id: EntityId) {
         use std::fmt::Write as _;
 
-        if let Some(data) = self.entity_handles.remove(&entity_id) {
+        if let Some(data) = self.entity_handles.get(&entity_id) {
             let mut out = String::new();
-            for (_, backtrace) in data.handles {
-                if let Some(mut backtrace) = backtrace {
+            for backtrace in data.handles.values() {
+                if let Some(backtrace) = backtrace {
+                    let mut backtrace = backtrace.clone();
                     backtrace.resolve();
                     let backtrace = BacktraceFormatter(backtrace);
                     writeln!(out, "Leaked handle:\n{:?}", backtrace).unwrap();
@@ -1679,5 +1680,94 @@ mod test {
 
         drop(pre_existing);
         drop(leaked);
+    }
+
+    #[test]
+    fn test_assert_released_preserves_live_handle_tracking() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let panic_message = |result: std::thread::Result<()>| -> String {
+            let payload = result.expect_err("expected panic");
+            if let Some(message) = payload.downcast_ref::<String>() {
+                message.clone()
+            } else if let Some(message) = payload.downcast_ref::<&str>() {
+                (*message).to_owned()
+            } else {
+                panic!("unexpected panic payload");
+            }
+        };
+
+        let mut entity_map = EntityMap::new();
+        let snapshot = entity_map.leak_detector_snapshot();
+
+        let slot = entity_map.reserve::<TestEntity>();
+        let entity = entity_map.insert(slot, TestEntity { i: 1 });
+        let weak = entity.downgrade();
+
+        let first_panic = panic_message(catch_unwind(AssertUnwindSafe(|| weak.assert_released())));
+        assert!(
+            first_panic.contains("Handles for") && first_panic.contains("TestEntity"),
+            "unexpected first panic: {first_panic}"
+        );
+
+        let second_panic = panic_message(catch_unwind(AssertUnwindSafe(|| weak.assert_released())));
+        assert!(
+            second_panic.contains("Handles for") && second_panic.contains("TestEntity"),
+            "unexpected second panic: {second_panic}"
+        );
+
+        let snapshot_panic = panic_message(catch_unwind(AssertUnwindSafe(|| {
+            entity_map.assert_no_new_leaks(&snapshot);
+        })));
+        assert!(
+            snapshot_panic.contains("New entity leaks detected since snapshot")
+                && snapshot_panic.contains("TestEntity"),
+            "unexpected snapshot panic: {snapshot_panic}"
+        );
+
+        let cloned = entity.clone();
+        let clone_panic = panic_message(catch_unwind(AssertUnwindSafe(|| weak.assert_released())));
+        assert!(
+            clone_panic.contains("Handles for")
+                && clone_panic.contains("TestEntity")
+                && !clone_panic.contains("<unknown>"),
+            "unexpected clone panic: {clone_panic}"
+        );
+        assert_eq!(
+            clone_panic.matches("Leaked handle:").count(),
+            2,
+            "expected both live handles to remain tracked: {clone_panic}"
+        );
+
+        drop(cloned);
+        let remaining_panic =
+            panic_message(catch_unwind(AssertUnwindSafe(|| weak.assert_released())));
+        assert!(
+            remaining_panic.contains("Handles for") && remaining_panic.contains("TestEntity"),
+            "unexpected panic after dropping clone: {remaining_panic}"
+        );
+        assert_eq!(
+            remaining_panic.matches("Leaked handle:").count(),
+            1,
+            "expected original handle to remain tracked: {remaining_panic}"
+        );
+
+        drop(entity);
+        entity_map.take_dropped();
+
+        weak.assert_released();
+        entity_map.assert_no_new_leaks(&snapshot);
+
+        let mut leaked_map = EntityMap::new();
+        let leaked_entity = leaked_map.insert(leaked_map.reserve(), TestEntity { i: 2 });
+        let leaked_weak = leaked_entity.downgrade();
+        assert!(catch_unwind(AssertUnwindSafe(|| leaked_weak.assert_released())).is_err());
+
+        let drop_panic = panic_message(catch_unwind(AssertUnwindSafe(|| drop(leaked_map))));
+        assert!(
+            drop_panic.contains("Exited with leaked handles") && drop_panic.contains("TestEntity"),
+            "unexpected drop panic: {drop_panic}"
+        );
+        drop(leaked_entity);
     }
 }
