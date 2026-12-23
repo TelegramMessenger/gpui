@@ -2510,13 +2510,17 @@ impl Window {
                     .update(&mut cx, |_, window, _cx| {
                         let areas = &window.rendered_frame.window_control_hitboxes;
                         // Hit hitboxes are ordered front to back, so a button wins over the
-                        // drag area behind it.
-                        window.mouse_hit_test.ids.iter().find_map(|hit_id| {
-                            areas
-                                .iter()
-                                .find(|(_, hitbox_id)| hitbox_id == hit_id)
-                                .map(|(area, _)| *area)
-                        })
+                        // drag area behind it. Those past the hover count are hit for scrolling
+                        // only.
+                        let hit_test = &window.mouse_hit_test;
+                        hit_test.ids[..hit_test.hover_hitbox_count]
+                            .iter()
+                            .find_map(|hit_id| {
+                                areas
+                                    .iter()
+                                    .find(|(_, hitbox_id)| hitbox_id == hit_id)
+                                    .map(|(area, _)| *area)
+                            })
                     })
                     .with_context(|| {
                         format!(
@@ -15047,6 +15051,69 @@ mod tests {
             assert_eq!(
                 platform_window.simulate_window_control_hit_test(),
                 Some(expected)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn window_controls_behind_a_blocking_overlay_are_not_hit(cx: &mut TestAppContext) {
+        use crate::WindowControlArea;
+
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(32.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .window_control_area(WindowControlArea::Close),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(120.))
+                            .h(px(32.))
+                            .block_mouse_except_scroll(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(168.))
+                            .size(px(32.))
+                            .window_control_area(WindowControlArea::Min)
+                            .block_mouse_except_scroll(),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TitleBar);
+        let mut platform_window = cx.platform().expect_window(window.into());
+        for (position, expected) in [
+            (point(px(16.), px(16.)), None),
+            (point(px(60.), px(16.)), None),
+            (point(px(140.), px(16.)), Some(WindowControlArea::Drag)),
+            (point(px(180.), px(16.)), Some(WindowControlArea::Min)),
+        ] {
+            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                expected,
+                "at {position:?}"
             );
         }
     }
