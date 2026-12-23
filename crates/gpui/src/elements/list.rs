@@ -2225,6 +2225,12 @@ impl Element for List {
             return;
         }
 
+        if let Some(cursor) = style.mouse_cursor
+            && !cx.has_active_drag()
+        {
+            window.set_cursor_style(cursor, &prepaint.hitbox);
+        }
+
         let current_view = window.current_view();
 
         // Register the scroll listener before painting children so that, in
@@ -2374,10 +2380,11 @@ mod test {
 
     use crate::text_system::font_resolution_tests::CountingTextSystem;
     use crate::{
-        self as gpui, AnyElement, AppContext, Bounds, BoxShadow, Context, Element, FollowMode,
-        InteractiveElement, IntoElement, List, ListOffset, ListSizingBehavior, ListState,
-        ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, black,
-        canvas, div, list, point, px, size, white,
+        self as gpui, AnyElement, AppContext, Bounds, BoxShadow, Context, CursorStyle, Element,
+        FollowMode, InteractiveElement, IntoElement, List, ListOffset, ListSizingBehavior,
+        ListState, Modifiers, ParentElement, Pixels, Render, Styled, TestAppContext,
+        VisualTestContext, Window, black, canvas, div, list, point, px, size,
+        util::FluentBuilder as _, white,
     };
 
     #[gpui::test]
@@ -7658,6 +7665,35 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    #[gpui::test]
+    fn list_shows_its_cursor_style(cx: &mut TestAppContext) {
+        struct Rows(ListState);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |ix, _, _| {
+                    div()
+                        .h(px(20.))
+                        .when(ix == 1, |row| row.cursor_text())
+                        .into_any()
+                })
+                .size(px(100.))
+                .cursor_pointer()
+            }
+        }
+
+        let state = ListState::new(2, crate::ListAlignment::Top, px(0.));
+        let (_, cx) = cx.add_window_view(|_, _| Rows(state));
+        let mut cursor_at = |y: f32| {
+            cx.simulate_mouse_move(point(px(10.), px(y)), None, Modifiers::default());
+            cx.update(|window, _| window.rendered_frame.cursor_style(window))
+        };
+        assert_eq!(cursor_at(10.), Some(CursorStyle::PointingHand));
+        assert_eq!(cursor_at(30.), Some(CursorStyle::IBeam));
+        assert_eq!(cursor_at(90.), Some(CursorStyle::PointingHand));
+        assert_eq!(cursor_at(150.), None);
     }
 
     #[gpui::test]
