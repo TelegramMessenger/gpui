@@ -1725,7 +1725,7 @@ impl Element for InteractiveText {
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let pointer = pointer.clone();
-                        move |event: &MouseDownEvent, phase, window, _| {
+                        move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
                                 && hitbox.is_hovered(window)
@@ -1736,7 +1736,7 @@ impl Element for InteractiveText {
                                     index,
                                     generation: window.button_press_generation(event.button),
                                 }));
-                                window.refresh();
+                                window.invalidator.invalidate_view_locally(current_view, cx);
                             }
                         }
                     });
@@ -1761,7 +1761,9 @@ impl Element for InteractiveText {
                                         })
                                         .map(|press| press.index);
                                     if press.is_some() {
-                                        window.refresh();
+                                        window
+                                            .invalidator
+                                            .invalidate_view_locally(current_view, cx);
                                     }
                                 }
                                 DispatchPhase::Bubble => {
@@ -3827,6 +3829,54 @@ mod tests {
             up(window, cx, links.at(1), MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0, 1, 0]);
         });
+    }
+
+    #[crate::test]
+    fn clicking_a_link_keeps_the_other_cached_views(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, StyleRefinement};
+
+        struct Sidebar(Rc<Cell<usize>>);
+
+        impl Render for Sidebar {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                self.0.set(self.0.get() + 1);
+                div().size_full()
+            }
+        }
+
+        struct Page {
+            links: crate::Entity<LinkView>,
+            sidebar: crate::Entity<Sidebar>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let cached = || StyleRefinement::default().size(px(200.));
+                div()
+                    .child(self.links.clone().cached(cached()))
+                    .child(self.sidebar.clone().cached(cached()))
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, cx| Page {
+            links: links.clone(),
+            sidebar: cx.new(|_| Sidebar(renders.clone())),
+        });
+        let position = links.read_with(cx, |links, _| links.at(1));
+        cx.simulate_mouse_move(position, None, Default::default());
+
+        let before = renders.get();
+        cx.simulate_mouse_down(position, MouseButton::Left, Default::default());
+        assert_eq!(renders.get(), before, "the press drew the other view");
+        cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+        assert_eq!(renders.get(), before, "the release drew the other view");
+        assert_eq!(links.read_with(cx, |links, _| links.clicks.take()), [0]);
     }
 
     #[crate::test]
