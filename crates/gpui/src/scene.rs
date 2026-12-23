@@ -311,7 +311,7 @@ pub struct Scene {
 
 #[derive(Default)]
 struct SortScratch {
-    keys: Vec<(u64, u32)>,
+    keys: Vec<u64>,
     counts: Vec<u32>,
     perm: Vec<u32>,
     frame_peak_keys: usize,
@@ -346,7 +346,7 @@ impl SortScratch {
 
     #[cfg(test)]
     fn allocated_bytes(&self) -> usize {
-        self.keys.capacity() * size_of::<(u64, u32)>()
+        self.keys.capacity() * size_of::<u64>()
             + self.counts.capacity() * size_of::<u32>()
             + self.perm.capacity() * size_of::<u32>()
     }
@@ -1656,6 +1656,10 @@ fn sort_in_place<T: Copy>(
     }
 
     let len = primitives.len();
+    if len > u32::MAX as usize {
+        primitives.sort_by_key(key);
+        return;
+    }
     let (mut min_major, mut min_minor) = key(&primitives[0]);
     let (mut max_major, mut max_minor) = (min_major, min_minor);
     for primitive in &primitives[1..] {
@@ -1732,24 +1736,44 @@ fn sort_in_place<T: Copy>(
 
     let keys = &mut scratch.keys;
     keys.clear();
+    let index_bits = (len - 1).bit_width();
+    let index_mask = (1u64 << index_bits) - 1;
+    let source_index = |packed: u64| (packed & index_mask) as usize;
+    let minor_bits = (max_minor - min_minor).bit_width();
+    let major_bits = (max_major - min_major).bit_width();
+    let dropped_bits = (major_bits + minor_bits + index_bits).saturating_sub(u64::BITS);
+    // Keep the most significant bits of the key and the full source index for stable ties.
     keys.extend(primitives.iter().enumerate().map(|(index, primitive)| {
         let (major, minor) = key(primitive);
-        ((major as u64) << 32 | minor as u64, index as u32)
+        let rank = (u64::from(major - min_major) << minor_bits) | u64::from(minor - min_minor);
+        ((rank >> dropped_bits) << index_bits) | index as u64
     }));
-    scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
+    if dropped_bits != 0 {
+        // At most 32 bits are dropped, all from the minor key.
+        for group in keys.chunk_by_mut(|a, b| a >> index_bits == b >> index_bits) {
+            if group.len() > 1 {
+                for packed in group.iter_mut() {
+                    let index = source_index(*packed);
+                    let (_, minor) = key(&primitives[index]);
+                    *packed = (u64::from(minor) << index_bits) | index as u64;
+                }
+                group.sort_unstable();
+            }
+        }
+    }
+    scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
 
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
+    // Follow each cycle, marking visited slots by pointing them at themselves.
     for start in 0..len {
-        if keys[start].1 as usize == start {
+        if source_index(keys[start]) == start {
             continue;
         }
         let displaced = primitives[start];
         let mut target = start;
         loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
+            let source = source_index(keys[target]);
+            keys[target] = target as u64;
             if source == start {
                 primitives[target] = displaced;
                 break;
@@ -4461,6 +4485,27 @@ mod tests {
     }
 
     #[test]
+    fn sparse_sort_preserves_ties_with_compact_keys() {
+        let mut scratch = SortScratch::default();
+        let high = u32::MAX;
+        for low in [high - 100_000, 0] {
+            let keys = [
+                (high, high),
+                (low, high),
+                (high, high - 1),
+                (low, low),
+                (high, low),
+            ];
+            let mut items: Vec<_> = keys.into_iter().cycle().take(4_097).enumerate().collect();
+            let mut expected = items.clone();
+            expected.sort_by_key(|&(_, key)| key);
+            sort_in_place(&mut items, &mut scratch, |&(_, key)| key);
+            assert_eq!(items, expected);
+            assert!(scratch.allocated_bytes() <= items.len() * size_of::<u64>());
+        }
+    }
+
+    #[test]
     fn sort_in_place_matches_stable_sort_across_dense_sparse_and_small_inputs() {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         struct Item {
@@ -5023,7 +5068,7 @@ mod tests {
         let mut scene = Scene::default();
 
         // Wide texture index spread exceeds counting sort's bucket limit and uses `scratch.keys`.
-        for i in 0..2_000u32 {
+        for i in 0..4_096u32 {
             let tex = if i % 2 == 0 { 100_000 } else { 0 };
             scene.insert_primitive(make_mono_at(
                 (i % 100) as f32 * 10.0,
@@ -5034,7 +5079,7 @@ mod tests {
         scene.finish();
         let peak_keys_cap = scene.sort_scratch.keys.capacity();
         assert!(
-            peak_keys_cap * size_of::<(u64, u32)>() > MAX_IDLE_SCENE_BUFFER_BYTES,
+            peak_keys_cap * size_of::<u64>() > MAX_IDLE_SCENE_BUFFER_BYTES,
             "peak_keys_cap={peak_keys_cap}"
         );
         scene.clear();
