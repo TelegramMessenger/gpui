@@ -11,7 +11,7 @@ use std::sync::{
 };
 
 slotmap::new_key_type! {
-    /// A globally unique identifier for a focusable element.
+    /// An identifier for a focusable element, unique within its app.
     pub struct FocusId;
 }
 
@@ -149,7 +149,7 @@ impl Clone for FocusHandle {
 
 impl PartialEq for FocusHandle {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && Arc::ptr_eq(&self.handles, &other.handles)
     }
 }
 
@@ -188,7 +188,7 @@ impl WeakFocusHandle {
 
 impl PartialEq for WeakFocusHandle {
     fn eq(&self, other: &WeakFocusHandle) -> bool {
-        self.id == other.id
+        self.id == other.id && Weak::ptr_eq(&self.handles, &other.handles)
     }
 }
 
@@ -196,19 +196,44 @@ impl Eq for WeakFocusHandle {}
 
 impl PartialEq<FocusHandle> for WeakFocusHandle {
     fn eq(&self, other: &FocusHandle) -> bool {
-        self.id == other.id
+        self.id == other.id && std::ptr::eq(self.handles.as_ptr(), Arc::as_ptr(&other.handles))
     }
 }
 
 impl PartialEq<WeakFocusHandle> for FocusHandle {
     fn eq(&self, other: &WeakFocusHandle) -> bool {
-        self.id == other.id
+        other == self
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::{self as gpui, AppContext as _, TestAppContext};
+
+    #[test]
+    fn focus_handles_compare_within_their_registry() {
+        let origin = super::FocusRegistry::default();
+        let other = super::FocusRegistry::default();
+        let first = origin.allocate();
+        let second = other.allocate();
+        assert_eq!(first.id, second.id);
+        assert_eq!(first, first.clone());
+        assert_ne!(first, origin.allocate());
+        assert_ne!(first, second);
+
+        let weak_first = first.downgrade();
+        let weak_second = second.downgrade();
+        assert_eq!(weak_first, first);
+        assert_eq!(first, weak_first);
+        assert_ne!(weak_first, second);
+        assert_ne!(first, weak_second);
+        assert_ne!(weak_first, weak_second);
+
+        drop(first);
+        drop(origin);
+        assert_eq!(weak_first, weak_first.clone());
+        assert_ne!(weak_first, weak_second);
+    }
 
     #[test]
     fn final_drops_are_reported_once_across_batches() {
