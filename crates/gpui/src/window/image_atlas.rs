@@ -1288,7 +1288,8 @@ mod tests {
                         is_emoji: false,
                         subpixel_rendering: false,
                         dilation: 0,
-                    },
+                    }
+                    .key(),
                     stale,
                 );
             }

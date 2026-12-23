@@ -33,6 +33,7 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     hash::{Hash, Hasher},
+    marker::PhantomData,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -1388,7 +1389,7 @@ pub fn quad_depth(quad_id: u32, scale: f32) -> f32 {
     ),
     allow(dead_code)
 )]
-enum PrimitiveKind {
+pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
@@ -1473,24 +1474,12 @@ impl<C> PaintOperations<C> {
     pub(crate) fn push_primitive(&mut self, primitive: Primitive) {
         match primitive {
             Primitive::MonochromeSprite(sprite) => {
-                let index = self.monochrome_sprites.len() as u32;
                 self.monochrome_sprites.push(sprite);
-                if let Some(PaintOperation::MonochromeSprites(run)) = self.operations.last_mut() {
-                    run.end = index + 1;
-                } else {
-                    self.operations
-                        .push(PaintOperation::MonochromeSprites(SpriteRun::one(index)));
-                }
+                MonochromeSprite::end_run(self, 1);
             }
             Primitive::SubpixelSprite(sprite) => {
-                let index = self.subpixel_sprites.len() as u32;
                 self.subpixel_sprites.push(sprite);
-                if let Some(PaintOperation::SubpixelSprites(run)) = self.operations.last_mut() {
-                    run.end = index + 1;
-                } else {
-                    self.operations
-                        .push(PaintOperation::SubpixelSprites(SpriteRun::one(index)));
-                }
+                SubpixelSprite::end_run(self, 1);
             }
             primitive => self.operations.push(PaintOperation::Primitive(primitive)),
         }
@@ -1558,15 +1547,105 @@ pub(crate) struct SpriteRun {
 }
 
 impl SpriteRun {
-    fn one(index: u32) -> Self {
+    fn as_range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+}
+
+/// A sprite that [`PaintOperations`] keeps in runs.
+pub(crate) trait GlyphSprite: Into<Primitive> {
+    const KIND: PrimitiveKind;
+
+    fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
+
+    fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self>;
+
+    /// Adds the last `count` sprites of the storage to the paint order.
+    fn end_run<C>(operations: &mut PaintOperations<C>, count: usize);
+}
+
+macro_rules! impl_glyph_sprite {
+    ($sprite:ident, $sprites:ident, $run:ident) => {
+        impl GlyphSprite for $sprite {
+            const KIND: PrimitiveKind = PrimitiveKind::$sprite;
+
+            #[inline(always)]
+            fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+                debug_assert!(self.transformation.is_unit());
+                clip_bounds(&self.bounds, &self.content_mask.bounds)
+            }
+
+            #[inline(always)]
+            fn storage<C>(operations: &mut PaintOperations<C>) -> &mut Vec<Self> {
+                &mut operations.$sprites
+            }
+
+            #[inline(always)]
+            fn end_run<C>(operations: &mut PaintOperations<C>, count: usize) {
+                let end = operations.$sprites.len() as u32;
+                if let Some(PaintOperation::$run(run)) = operations.operations.last_mut() {
+                    run.end = end;
+                } else {
+                    let start = end - count as u32;
+                    operations
+                        .operations
+                        .push(PaintOperation::$run(SpriteRun { start, end }));
+                }
+            }
+        }
+    };
+}
+
+impl_glyph_sprite!(MonochromeSprite, monochrome_sprites, MonochromeSprites);
+impl_glyph_sprite!(SubpixelSprite, subpixel_sprites, SubpixelSprites);
+
+/// Appends sprites to a record, and joins them to its paint order and open layer when dropped.
+pub(crate) struct SpriteRecorder<'a, S: GlyphSprite, C> {
+    operations: &'a mut PaintOperations<C>,
+    layer: Option<&'a mut OpenLayer>,
+    bounds: Bounds<ScaledPixels>,
+    count: usize,
+    sprite: PhantomData<S>,
+}
+
+impl<'a, S: GlyphSprite, C> SpriteRecorder<'a, S, C> {
+    pub(crate) fn new(
+        operations: &'a mut PaintOperations<C>,
+        layer: Option<&'a mut OpenLayer>,
+    ) -> Self {
         Self {
-            start: index,
-            end: index + 1,
+            operations,
+            layer,
+            bounds: Bounds::default(),
+            count: 0,
+            sprite: PhantomData,
         }
     }
 
-    fn as_range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
+    #[inline(always)]
+    pub(crate) fn push(&mut self, sprite: S) {
+        let clipped_bounds = sprite.clipped_bounds();
+        if clipped_bounds.size.width.0 <= 0. || clipped_bounds.size.height.0 <= 0. {
+            return;
+        }
+        self.bounds = if self.count == 0 {
+            clipped_bounds
+        } else {
+            union_bounds(&self.bounds, &clipped_bounds)
+        };
+        S::storage(self.operations).push(sprite);
+        self.count += 1;
+    }
+}
+
+impl<S: GlyphSprite, C> Drop for SpriteRecorder<'_, S, C> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            S::end_run(self.operations, self.count);
+            if let Some(layer) = &mut self.layer {
+                layer.record_bounds(S::KIND, self.bounds);
+            }
+        }
     }
 }
 
@@ -1652,9 +1731,17 @@ impl OpenLayer {
         if !self.flat {
             return;
         }
-        let kind = primitive.kind();
         if primitive.is_barrier() {
             self.flat = false;
+            return;
+        }
+        self.record_bounds(primitive.kind(), clipped_bounds);
+    }
+
+    /// Records primitives of one kind, none of which is a barrier.
+    #[inline(always)]
+    fn record_bounds(&mut self, kind: PrimitiveKind, clipped_bounds: Bounds<ScaledPixels>) {
+        if !self.flat {
             return;
         }
         self.bounds = if self.is_empty {
