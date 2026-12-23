@@ -23,7 +23,12 @@ pub(crate) enum Edit {
 #[derive(Clone)]
 struct Client {
     edits: mpsc::UnboundedSender<Edit>,
-    marked: Rc<RefCell<Option<Range<usize>>>>,
+    marked: Rc<RefCell<Option<MarkedText>>>,
+}
+
+struct MarkedText {
+    range: Range<usize>,
+    text: String,
 }
 
 impl InputHandler for Client {
@@ -40,7 +45,7 @@ impl InputHandler for Client {
     }
 
     fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-        self.marked.borrow().clone()
+        self.marked.borrow().as_ref().map(|mark| mark.range.clone())
     }
 
     fn replace_and_mark_text_in_range(
@@ -52,8 +57,10 @@ impl InputHandler for Client {
         _: &mut App,
     ) {
         let start = replacement.as_ref().map_or(0, |range| range.start);
-        self.marked
-            .replace(Some(start..start + text.encode_utf16().count()));
+        self.marked.replace(Some(MarkedText {
+            range: start..start + text.encode_utf16().count(),
+            text: text.into(),
+        }));
         let _ = self.edits.unbounded_send(Edit::Mark {
             replacement,
             text: text.into(),
@@ -79,12 +86,21 @@ impl InputHandler for Client {
 
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
-        _: &mut Option<Range<usize>>,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
         _: &mut Window,
         _: &mut App,
     ) -> Option<String> {
-        None
+        let marked = self.marked.borrow();
+        let mark = marked.as_ref()?;
+        if range.start >= mark.range.end || range.end <= mark.range.start {
+            return None;
+        }
+        // Keep the entire marked character when the request splits its surrogate pair.
+        if range != mark.range {
+            *adjusted = Some(mark.range.clone());
+        }
+        Some(mark.text.clone())
     }
 
     fn bounds_for_range(
@@ -164,4 +180,30 @@ async fn composed_character_reaches_the_focused_text_client(cx: &mut AsyncApp) {
             .update(cx, |field, _, _| field.client.marked.borrow().is_none())
             .unwrap()
     );
+}
+
+#[test]
+async fn appkit_reports_the_range_of_each_returned_substring(cx: &mut AsyncApp) {
+    use objc2::{msg_send, rc::Retained};
+    use objc2_foundation::{NSAttributedString, NSRange, NSString};
+
+    let (handle, _edits) = field(cx).await;
+    let view = handle
+        .update(cx, |_, window, _| crate::macos::native_view(window))
+        .unwrap();
+    let text = NSString::from_str("🦀");
+    let marked = NSRange::new(3, 2);
+    // SAFETY: The view implements NSTextInputClient. Each output pointer is
+    // either null or points to a live NSRange for the duration of the call.
+    unsafe {
+        let _: () = msg_send![&*view, setMarkedText: &*text, selectedRange: NSRange::new(2, 0), replacementRange: NSRange::new(3, 0)];
+        for requested in [NSRange::new(3, 1), marked] {
+            let mut actual = NSRange::new(0, 0);
+            let result: Option<Retained<NSAttributedString>> = msg_send![&*view, attributedSubstringForProposedRange: requested, actualRange: &raw mut actual];
+            assert_eq!(result.unwrap().string(), text);
+            assert_eq!(actual, marked, "requested {requested:?}");
+        }
+        let result: Option<Retained<NSAttributedString>> = msg_send![&*view, attributedSubstringForProposedRange: marked, actualRange: std::ptr::null_mut::<NSRange>()];
+        assert_eq!(result.unwrap().string(), text);
+    }
 }
