@@ -224,6 +224,7 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        let needs_redraw = self.focus.is_some() || self.pending_input.is_some();
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -236,7 +237,9 @@ impl Window {
         self.end_composition_when_focus_leaves(cx);
         self.focus = None;
         self.sync_native_view_focus();
-        self.refresh_after_focus_change();
+        if needs_redraw {
+            self.refresh_after_focus_change();
+        }
     }
 
     /// While a draw is in progress, it checks at its end whether the new focus needs another frame.
@@ -500,6 +503,46 @@ mod tests {
         cx.dispatch_action(PassOn);
 
         assert_eq!((outer_consumes.get(), outer_pass_ons.get()), (0, 1));
+    }
+
+    #[gpui::test]
+    fn blurring_without_focus_draws_only_to_clear_a_pending_shortcut(cx: &mut TestAppContext) {
+        struct Page {
+            draws: Rc<Cell<usize>>,
+            shows_pending: Rc<Cell<bool>>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.draws.set(self.draws.get() + 1);
+                self.shows_pending.set(window.has_pending_keystrokes());
+                div().size_full()
+            }
+        }
+
+        cx.update(|cx| cx.bind_keys([crate::KeyBinding::new("ctrl-b h", Handled, None)]));
+        let draws = Rc::new(Cell::new(0));
+        let shows_pending = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| Page {
+            draws: draws.clone(),
+            shows_pending: shows_pending.clone(),
+        });
+        cx.update(|window, cx| assert!(window.focused(cx).is_none()));
+        let before = draws.get();
+
+        for _ in 0..3 {
+            cx.update(|window, cx| window.blur(cx));
+            cx.update(|_, _| {});
+        }
+        assert_eq!(draws.get(), before);
+
+        cx.simulate_keystrokes("ctrl-b");
+        cx.update(|window, _| window.refresh());
+        cx.update(|_, _| {});
+        assert!(shows_pending.get());
+        cx.update(|window, cx| window.blur(cx));
+        cx.update(|_, _| {});
+        assert!(!shows_pending.get());
     }
 
     #[gpui::test]
