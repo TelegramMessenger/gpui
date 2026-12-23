@@ -1155,8 +1155,18 @@ impl<T: PartialOrd + Add<T, Output = T> + Sub<Output = T> + Clone + Debug + Defa
     /// ```
     pub fn union(&self, other: &Self) -> Self {
         let top_left = self.origin.min(&other.origin);
-        let bottom_right = self.bottom_right().max(&other.bottom_right());
-        Bounds::from_corners(top_left, bottom_right)
+        let a = self.bottom_right();
+        let b = other.bottom_right();
+        let bottom_right = a.max(&b);
+
+        // Recomputing an unchanged fractional size can lose a device pixel.
+        // Different sizes can round to the same far edge.
+        if (top_left == self.origin && bottom_right == a)
+            || (top_left == other.origin && bottom_right == b)
+        {
+            return Self::new(top_left, self.size.max(&other.size));
+        }
+        Self::from_corners(top_left, bottom_right)
     }
 
     /// Computes the smallest `Bounds` that covers the area of both `Bounds`.
@@ -4185,6 +4195,19 @@ mod tests {
             (f32::NAN, 0),
         ] {
             assert_eq!(px(value).to_i32(), expected);
+        }
+    }
+
+    #[test]
+    fn union_preserves_enclosing_pixel_bounds() {
+        let outer = Bounds::new(point(px(64.), px(64.)), size(px(96.4), px(19.6)));
+        let inner = Bounds::new(point(px(70.), px(70.)), size(px(30.), px(10.)));
+        let rounded = Bounds::from_corners(outer.origin, outer.bottom_right());
+        for bounds in [inner, outer, rounded] {
+            assert_eq!(outer.union(&bounds), outer);
+            assert_eq!(bounds.union(&outer), outer);
+            assert_eq!(outer.join(&bounds), outer);
+            assert_eq!(bounds.join(&outer), outer);
         }
     }
 
