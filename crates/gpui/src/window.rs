@@ -7699,6 +7699,11 @@ impl Window {
         bounds
     }
 
+    pub(crate) fn layout_parent_origin(&mut self, layout_id: LayoutId) -> Option<Point<Pixels>> {
+        let parent = self.layout_engine.as_ref()?.parent(layout_id)?;
+        Some(self.layout_bounds(parent).origin)
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.

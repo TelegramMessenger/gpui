@@ -874,6 +874,10 @@ impl TaffyLayoutEngine {
         self.absolute_layout(id, scale_factor).bounds
     }
 
+    pub(crate) fn parent(&self, id: LayoutId) -> Option<LayoutId> {
+        self.taffy.parent(id.0).map(LayoutId::from)
+    }
+
     pub(crate) fn content_layout(
         &mut self,
         id: LayoutId,

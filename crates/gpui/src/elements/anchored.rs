@@ -4,12 +4,12 @@ use smallvec::SmallVec;
 
 use crate::{
     Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
-    point, px,
+    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Style, Window, point, px,
 };
 
 /// The state that the anchored element element uses to track its children.
 pub struct AnchoredState {
+    layout_id: LayoutId,
     child_layout_ids: SmallVec<[LayoutId; 4]>,
 }
 
@@ -54,8 +54,8 @@ impl Anchored {
         self
     }
 
-    /// Sets the position in window coordinates
-    /// (otherwise the location the anchored element is rendered is used)
+    /// Sets the anchor position in window coordinates by default, or in parent coordinates
+    /// in local mode. Without an explicit position, the element's layout origin is used.
     pub fn position(mut self, anchor: Point<Pixels>) -> Self {
         self.placement = Placement::At(anchor);
         self
@@ -142,7 +142,13 @@ impl Element for Anchored {
 
         let layout_id = window.request_layout(anchored_style, child_layout_ids.iter().copied(), cx);
 
-        (layout_id, AnchoredState { child_layout_ids })
+        (
+            layout_id,
+            AnchoredState {
+                layout_id,
+                child_layout_ids,
+            },
+        )
     }
 
     fn prepaint(
@@ -165,17 +171,21 @@ impl Element for Anchored {
             .reduce(|acc, bounds| acc.union(&bounds))
             .unwrap();
 
-        let anchor_position = match self.placement {
-            Placement::InPlace => None,
-            Placement::At(position) => Some(position),
-            Placement::Attached { target, corner } => Some(target.corner(corner)),
+        let coordinate_origin = match (self.position_mode, self.placement) {
+            (AnchoredPositionMode::Local, Placement::At(_) | Placement::Attached { .. }) => window
+                .layout_parent_origin(request_layout.layout_id)
+                .unwrap_or(bounds.origin),
+            _ => Point::default(),
         };
-        let (origin, mut desired) = self.position_mode.get_position_and_bounds(
-            anchor_position,
+        let origin = match self.placement {
+            Placement::InPlace => bounds.origin,
+            Placement::At(position) => coordinate_origin + position,
+            Placement::Attached { target, corner } => coordinate_origin + target.corner(corner),
+        };
+        let mut desired = Bounds::from_anchor_and_size(
             self.anchor,
+            origin + self.offset.unwrap_or_default(),
             children_bounds.size,
-            bounds,
-            self.offset,
         );
 
         // The client inset doesn't count as room, since on Linux it's the window's
@@ -216,12 +226,10 @@ impl Element for Anchored {
                     Axis::Horizontal => point(-offset.x, offset.y),
                     Axis::Vertical => point(offset.x, -offset.y),
                 };
-                let (_, flipped) = self.position_mode.get_position_and_bounds(
-                    Some(target.corner(flipped_corner)),
+                let flipped = Bounds::from_anchor_and_size(
                     flipped_anchor,
+                    coordinate_origin + target.corner(flipped_corner) + flipped_offset,
                     children_bounds.size,
-                    bounds,
-                    Some(flipped_offset),
                 );
                 if overflow_along(flipped, axis) < overflow {
                     corner = flipped_corner;
@@ -365,37 +373,12 @@ pub enum AnchoredPositionMode {
     Local,
 }
 
-impl AnchoredPositionMode {
-    fn get_position_and_bounds(
-        &self,
-        anchor_position: Option<Point<Pixels>>,
-        anchor: Anchor,
-        size: Size<Pixels>,
-        bounds: Bounds<Pixels>,
-        offset: Option<Point<Pixels>>,
-    ) -> (Point<Pixels>, Bounds<Pixels>) {
-        let offset = offset.unwrap_or_default();
-
-        match self {
-            AnchoredPositionMode::Window => {
-                let anchor_position = anchor_position.unwrap_or(bounds.origin);
-                let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
-                (anchor_position, bounds)
-            }
-            AnchoredPositionMode::Local => {
-                let anchor_position = bounds.origin + anchor_position.unwrap_or_default();
-                let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
-                (anchor_position, bounds)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::{
         Anchor, AnchoredPositionMode, Bounds, Context, Edges, Pixels, PlatformInput, Point,
-        TestAppContext, Window, WindowHandle, deferred, div, point, prelude::*, px, size,
+        TestAppContext, VisualTestContext, Window, WindowHandle, deferred, div, point, prelude::*,
+        px, relative, size,
     };
 
     fn menu() -> impl IntoElement {
@@ -463,6 +446,87 @@ mod tests {
             })
             .unwrap();
         assert_eq!(menu_bounds(window, cx).origin, point(px(100.), px(40.)));
+    }
+
+    #[gpui::test]
+    fn local_anchor_follows_its_parent_through_nested_scrolling_and_resize(
+        cx: &mut TestAppContext,
+    ) {
+        struct NestedScrollView;
+
+        impl Render for NestedScrollView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let menu = super::anchored()
+                    .position_mode(AnchoredPositionMode::Local)
+                    .position(point(px(20.), px(20.)))
+                    .snap_to_window()
+                    .child(div().debug_selector(|| "MENU".into()).w(px(80.)).h(px(40.)));
+                let parent = div()
+                    .absolute()
+                    .left(px(30.))
+                    .top(px(90.))
+                    .w(relative(0.75))
+                    .h(px(100.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .debug_selector(|| "PARENT".into())
+                    .child(deferred(menu));
+                let inner = div()
+                    .id("inner")
+                    .absolute()
+                    .left(px(40.))
+                    .right(px(0.))
+                    .top(px(140.))
+                    .h(px(240.))
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(
+                        div()
+                            .relative()
+                            .w(relative(1.5))
+                            .h_full()
+                            .flex_none()
+                            .child(parent),
+                    );
+                div()
+                    .id("outer")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(div().relative().w_full().h(px(760.)).child(inner))
+            }
+        }
+
+        let window = cx.open_window(size(px(520.), px(400.)), |_, _| NestedScrollView);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let positions = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            (
+                cx.debug_bounds("PARENT").unwrap().origin,
+                cx.debug_bounds("MENU").unwrap().origin,
+            )
+        };
+        let mut observed = vec![positions(&mut cx)];
+        for (cursor, delta) in [
+            (point(px(10.), px(100.)), point(px(0.), px(-40.))),
+            (point(px(60.), px(120.)), point(px(-30.), px(0.))),
+        ] {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: cursor,
+                delta: gpui::ScrollDelta::Pixels(delta),
+                ..Default::default()
+            });
+            observed.push(positions(&mut cx));
+        }
+        cx.simulate_resize(size(px(440.), px(400.)));
+        observed.push(positions(&mut cx));
+
+        assert_eq!(
+            observed,
+            [(70., 230.), (70., 190.), (40., 190.), (40., 190.)]
+                .map(|(x, y)| (point(px(x), px(y)), point(px(x + 20.), px(y + 20.)))),
+        );
     }
 
     #[gpui::test]
