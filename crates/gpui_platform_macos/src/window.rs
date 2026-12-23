@@ -3296,6 +3296,21 @@ fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &
     }
 }
 
+/// A swipe is one native event, so it needs a release to go with the press made from it.
+fn swipe_release(native_event_type: NSEventType, event: &PlatformInput) -> Option<PlatformInput> {
+    let PlatformInput::MouseDown(press) = event else {
+        return None;
+    };
+    (native_event_type == NSEventType::Swipe).then(|| {
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: press.button,
+            position: press.position,
+            modifiers: press.modifiers,
+            click_count: press.click_count,
+        })
+    })
+}
+
 extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Rc::downgrade(&window_state);
@@ -3446,7 +3461,11 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
 
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
+            let release = swipe_release(native_event_type, &event);
             callback(event);
+            if let Some(release) = release {
+                callback(release);
+            }
             window_state.lock().event_callback = Some(callback);
         }
     }
@@ -4643,6 +4662,23 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swipe_releases_the_button_it_presses() {
+        let button = MouseButton::Navigate(gpui::NavigationDirection::Back);
+        let press = PlatformInput::MouseDown(gpui::MouseDownEvent {
+            button,
+            click_count: 1,
+            ..Default::default()
+        });
+
+        let Some(PlatformInput::MouseUp(release)) = swipe_release(NSEventType::Swipe, &press)
+        else {
+            panic!("a swipe was not released");
+        };
+        assert_eq!((release.button, release.click_count), (button, 1));
+        assert!(swipe_release(NSEventType::OtherMouseDown, &press).is_none());
+    }
 
     #[test]
     fn control_click_uses_the_same_button_for_press_and_release() {
