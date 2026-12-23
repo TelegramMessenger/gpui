@@ -16,7 +16,7 @@ use std::{
 
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
-/// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
+/// During active drawing, unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
 pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 2 * 1024 * 1024;
 
 /// A few short-circuiting searches cost less than marking every paint in a frame.
@@ -167,6 +167,7 @@ impl ImageOwners {
 
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
+    idle_eviction: Option<crate::Task<()>>,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
     tile_retention: BufferRetention,
@@ -177,6 +178,7 @@ impl WindowImageAtlasCache {
     pub(super) fn new(max_inactive_bytes: usize) -> Self {
         Self {
             frame_counter: 0,
+            idle_eviction: None,
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
             tile_retention: BufferRetention::default(),
@@ -590,12 +592,52 @@ impl Window {
         Some((ImageTileKey::Svg(key), params, tile))
     }
 
-    /// Evicts glyphs and SVGs that the current frame doesn't show, once enough were added since
-    /// the last time. Text and icons that change size add new tiles for every size.
-    pub(super) fn evict_unused_sprites(&mut self) {
-        if self.glyph_cache.added_tile_bytes <= self.glyph_cache.max_added_tile_bytes {
+    pub(super) fn finish_atlas_frame(&mut self, cx: &crate::App) {
+        self.image_atlas_cache.finish_frame(
+            self.sprite_atlas.as_ref(),
+            &self.rendered_frame.painted_images,
+        );
+        if self.glyph_cache.added_tile_bytes > self.glyph_cache.max_added_tile_bytes {
+            self.evict_unused_sprites();
+        }
+
+        let cache = &self.image_atlas_cache;
+        if cache.idle_eviction.is_some()
+            || (cache.resident_tiles.is_empty()
+                && self.glyph_cache.entries.is_empty()
+                && self.glyph_cache.added_tile_bytes == 0)
+        {
             return;
         }
+
+        // Recheck the existing frame counter instead of replacing a timer on every draw.
+        let mut frame = cache.frame_counter;
+        self.image_atlas_cache.idle_eviction = Some(self.spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let again = cx.update(|window, _| {
+                    let cache = &mut window.image_atlas_cache;
+                    if frame != cache.frame_counter {
+                        frame = cache.frame_counter;
+                        return true;
+                    }
+                    cache.idle_eviction.take();
+                    cache.retain_tiles(window.sprite_atlas.as_ref(), |_, tile, _| {
+                        tile.last_used_frame == frame
+                    });
+                    window.evict_unused_sprites();
+                    false
+                });
+                if !matches!(again, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn evict_unused_sprites(&mut self) {
         // Views that are reused in later frames keep the tiles they were painted with,
         // and uncached root views stream sprites directly into the scene without a record.
         let mut painted = self.rendered_frame.records.painted_tiles();
@@ -839,6 +881,30 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(Arc::weak_count(&animation), 0);
+    }
+
+    #[gpui::test]
+    fn idle_eviction_waits_for_a_quiet_interval_and_keeps_the_last_image(cx: &mut TestAppContext) {
+        let first = make_test_render_image(1, 16, 16);
+        let second = make_test_render_image(1, 16, 16);
+        let (view, cx) = cx.add_window_view(|_, _| AtlasTestView {
+            image: Some(first.clone()),
+            frame_index: Rc::new(Cell::new(0)),
+            cached_child: None,
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let interval = std::time::Duration::from_secs(2);
+        cx.executor().advance_clock(interval / 2);
+        view.update(cx, |view, cx| {
+            view.image = Some(second.clone());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.executor().advance_clock(interval / 2);
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&first)));
+        cx.executor().advance_clock(interval);
+        assert!(!cx.update(|window, _| window.has_image_atlas_entry(&first)));
+        assert!(cx.update(|window, _| window.has_image_atlas_entry(&second)));
     }
 
     #[gpui::test]
@@ -1253,6 +1319,16 @@ mod tests {
             most_sprites < 60,
             "{most_sprites} sprites stayed in the atlas"
         );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        cx.update(|window, _| {
+            let mut remaining = 0;
+            window.sprite_atlas.remove_where(&mut |_| {
+                remaining += 1;
+                false
+            });
+            assert_eq!(remaining, 4);
+        });
         test_cx.quit();
     }
 

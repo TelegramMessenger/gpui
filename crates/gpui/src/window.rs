@@ -5043,11 +5043,7 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
-        self.image_atlas_cache.finish_frame(
-            self.sprite_atlas.as_ref(),
-            &self.rendered_frame.painted_images,
-        );
-        self.evict_unused_sprites();
+        self.finish_atlas_frame(cx);
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
