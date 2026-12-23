@@ -1871,6 +1871,50 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_simulate_path_prompt_response_skips_dropped_requests(cx: &mut TestAppContext) {
+        let files = || PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        };
+        let directories = || PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: None,
+        };
+
+        let (mut canceled, mut selected) = cx.update(|cx| {
+            drop(cx.prompt_for_paths(files()));
+            let canceled = cx.prompt_for_paths(directories());
+            let selected = cx.prompt_for_paths(files());
+            drop(cx.prompt_for_paths(directories()));
+            (canceled, selected)
+        });
+
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.directories);
+            None
+        });
+        assert_eq!(canceled.try_recv().unwrap().unwrap().unwrap(), None);
+        assert!(selected.try_recv().unwrap().is_none());
+
+        assert!(cx.did_prompt_for_paths());
+        let path = PathBuf::from("selected.txt");
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.files);
+            Some(vec![path.clone()])
+        });
+        assert_eq!(
+            selected.try_recv().unwrap().unwrap().unwrap(),
+            Some(vec![path])
+        );
+        assert!(!cx.did_prompt_for_paths());
+    }
+
+    #[gpui::test]
     async fn test_simulate_path_prompt_cancellation(cx: &mut TestAppContext) {
         let receiver = cx.update(|cx| {
             cx.prompt_for_paths(PathPromptOptions {
@@ -1885,5 +1929,29 @@ mod tests {
 
         let response = receiver.await.unwrap().unwrap();
         assert_eq!(response, None);
+    }
+
+    #[gpui::test]
+    fn test_simulate_new_path_selection_skips_dropped_requests(cx: &mut TestAppContext) {
+        let abandoned = std::path::Path::new("abandoned");
+        let destination = std::path::Path::new("destination");
+        let selected = destination.join("report.txt");
+        let mut receiver = cx.update(|cx| {
+            drop(cx.prompt_for_new_path(abandoned, None));
+            cx.prompt_for_new_path(destination, Some("report.txt"))
+        });
+
+        assert!(cx.did_prompt_for_new_path());
+        cx.simulate_new_path_selection(|path| {
+            assert_eq!(path, destination);
+            Some(selected.clone())
+        });
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().unwrap(),
+            Some(selected)
+        );
+
+        cx.update(|cx| drop(cx.prompt_for_new_path(abandoned, None)));
+        assert!(!cx.did_prompt_for_new_path());
     }
 }

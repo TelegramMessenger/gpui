@@ -267,15 +267,23 @@ impl TestPlatform {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    fn pop_pending_path_prompt<T, R>(
+        prompts: &mut VecDeque<(T, oneshot::Sender<R>)>,
+    ) -> Option<(T, oneshot::Sender<R>)> {
+        while let Some((input, tx)) = prompts.pop_front() {
+            if !tx.is_canceled() {
+                return Some((input, tx));
+            }
+        }
+        None
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_new_path_selection(
         &self,
         select_path: impl FnOnce(&std::path::Path) -> Option<std::path::PathBuf>,
     ) {
-        let (path, tx) = self
-            .prompts
-            .borrow_mut()
-            .new_path
-            .pop_front()
+        let (path, tx) = Self::pop_pending_path_prompt(&mut self.prompts.borrow_mut().new_path)
             .expect("no pending new path prompt");
         tx.send(Ok(select_path(&path))).ok();
     }
@@ -285,11 +293,7 @@ impl TestPlatform {
         &self,
         select_paths: impl FnOnce(&PathPromptOptions) -> Option<Vec<std::path::PathBuf>>,
     ) {
-        let (options, tx) = self
-            .prompts
-            .borrow_mut()
-            .paths
-            .pop_front()
+        let (options, tx) = Self::pop_pending_path_prompt(&mut self.prompts.borrow_mut().paths)
             .expect("no pending paths prompt");
         let selection = select_paths(&options);
         if let Some(paths) = &selection
@@ -306,7 +310,11 @@ impl TestPlatform {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn did_prompt_for_paths(&self) -> bool {
-        !self.prompts.borrow().paths.is_empty()
+        self.prompts
+            .borrow()
+            .paths
+            .iter()
+            .any(|(_, tx)| !tx.is_canceled())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -458,7 +466,11 @@ impl TestPlatform {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn did_prompt_for_new_path(&self) -> bool {
-        !self.prompts.borrow().new_path.is_empty()
+        self.prompts
+            .borrow()
+            .new_path
+            .iter()
+            .any(|(_, tx)| !tx.is_canceled())
     }
 
     #[cfg(any(test, feature = "test-support"))]
