@@ -15,6 +15,7 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+use super::image_cache::FrameImageCache;
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
@@ -69,7 +70,10 @@ impl Div {
 
     /// Add an image cache at the location of this div in the element tree.
     pub fn image_cache(mut self, cache: impl ImageCacheProvider) -> Self {
-        self.image_cache = Some(element_box!(cache, dyn ImageCacheProvider));
+        self.image_cache = Some(element_box!(
+            FrameImageCache::new(cache),
+            dyn ImageCacheProvider
+        ));
         self
     }
 

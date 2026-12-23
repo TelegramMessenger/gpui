@@ -1,16 +1,39 @@
 use crate::{
-    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled,
-    Visibility, Window,
+    AnyElement, AnyImageCache, App, Bounds, Display, Element, ElementId, GlobalElementId,
+    ImageCacheProvider, InspectorElementId, LayoutId, ParentElement, Pixels, Style,
+    StyleRefinement, Styled, Visibility, Window,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
+
+// Keep the layout result in the provider's allocation, not in every Div.
+pub(super) struct FrameImageCache<P> {
+    provider: P,
+    cache: Option<AnyImageCache>,
+}
+
+impl<P> FrameImageCache<P> {
+    pub(super) fn new(provider: P) -> Self {
+        Self {
+            provider,
+            cache: None,
+        }
+    }
+}
+
+impl<P: ImageCacheProvider> ImageCacheProvider for FrameImageCache<P> {
+    fn provide(&mut self, window: &mut Window, cx: &mut App) -> AnyImageCache {
+        self.cache
+            .get_or_insert_with(|| self.provider.provide(window, cx))
+            .clone()
+    }
+}
 
 /// An image cache element, all its child img elements will use the cache specified by this element.
 /// Note that this could as simple as passing an `Entity<T: ImageCache>`
 pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheElement {
     ImageCacheElement {
-        image_cache_provider: Box::new(image_cache_provider),
+        image_cache_provider: Box::new(FrameImageCache::new(image_cache_provider)),
         style: StyleRefinement::default(),
         children: SmallVec::default(),
     }
@@ -147,6 +170,47 @@ mod tests {
     };
     use http_client::FakeHttpClient;
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn nested_providers_create_one_cache_each_per_render(cx: &mut TestAppContext) {
+        use crate::{AnyImageCache, App, ImageCacheProvider};
+        use std::cell::RefCell;
+
+        #[derive(Clone, Default)]
+        struct Gallery(Rc<RefCell<Vec<Entity<RetainAllImageCache>>>>);
+
+        impl ImageCacheProvider for Gallery {
+            fn provide(&mut self, _: &mut Window, cx: &mut App) -> AnyImageCache {
+                let cache = RetainAllImageCache::new(cx);
+                self.0.borrow_mut().push(cache.clone());
+                cache.into()
+            }
+        }
+
+        impl Render for Gallery {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.borrow_mut().clear();
+                image_cache(self.clone())
+                    .child(
+                        div()
+                            .image_cache(self.clone())
+                            .child(img("https://example.com/inner.png").size(px(20.))),
+                    )
+                    .child(img("https://example.com/outer.png").size(px(20.)))
+            }
+        }
+
+        cx.update(|cx| cx.set_http_client(FakeHttpClient::create(|_| std::future::pending())));
+        let (gallery, cx) = cx.add_window_view(|_, _| Gallery::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        gallery.read_with(cx, |gallery, cx| {
+            let caches = gallery.0.borrow();
+            assert_eq!(caches.len(), 2);
+            for cache in caches.iter() {
+                assert_eq!(cache.read(cx).len(), 1);
+            }
+        });
+    }
 
     #[gpui::test]
     fn styles_apply_to_the_element_and_its_children(cx: &mut TestAppContext) {
