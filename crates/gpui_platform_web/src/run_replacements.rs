@@ -60,9 +60,9 @@ pub(crate) fn collect_candidates(
             glyphs: None,
         });
     }
-    if candidates.is_empty() {
+    let Some(last_end) = candidates.last().map(|candidate| candidate.source.end) else {
         return candidates;
-    }
+    };
 
     let mut glyphs = layout
         .runs
@@ -70,15 +70,25 @@ pub(crate) fn collect_candidates(
         .flat_map(|run| run.glyphs.iter())
         .enumerate()
         .peekable();
+    let mut candidate_index = 0;
     while let Some((index, glyph)) = glyphs.next() {
-        let candidate_index =
-            candidates.partition_point(|candidate| candidate.source.end <= glyph.index);
-        let Some(candidate) = candidates
-            .get_mut(candidate_index)
-            .filter(|candidate| candidate.source.contains(&glyph.index))
-        else {
+        if glyph.index >= last_end {
             continue;
-        };
+        }
+        let before_glyph = |candidate: &Candidate| candidate.source.end <= glyph.index;
+        if before_glyph(&candidates[candidate_index]) {
+            candidate_index += 1;
+        }
+        // Paint order can skip candidates or move back in the source.
+        if before_glyph(&candidates[candidate_index])
+            || (candidate_index > 0 && !before_glyph(&candidates[candidate_index - 1]))
+        {
+            candidate_index = candidates.partition_point(before_glyph);
+        }
+        let candidate = &mut candidates[candidate_index];
+        if glyph.index < candidate.source.start {
+            continue;
+        }
         let span = candidate.glyphs.get_or_insert_with(|| GlyphSpan {
             range: index..index,
             position: glyph.position,
