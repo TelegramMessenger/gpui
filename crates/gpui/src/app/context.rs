@@ -379,7 +379,13 @@ impl<'a, T: 'static> Context<'a, T> {
         on_release: impl FnOnce(&mut T, &mut Window, &mut App) + 'static,
     ) -> Subscription {
         let entity = self.entity();
-        self.app.observe_release_in(&entity, window, on_release)
+        let entity_id = self.entity_id();
+        let window_id = window.handle.id;
+        self.app.observe_release(&entity, move |entity, cx| {
+            cx.with_window_until_closed(window_id, entity_id, |window, cx| {
+                on_release(entity, window, cx)
+            });
+        })
     }
 
     /// Register a callback to be invoked when the given Entity is released.

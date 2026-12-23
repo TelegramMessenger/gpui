@@ -2679,10 +2679,11 @@ impl App {
                         tracked.remove(entity_id);
                     }
                 }
-                self.current_window_by_entity.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
+                // Release callbacks run in the entity's current window.
+                self.current_window_by_entity.remove(&entity_id);
             }
         }
     }
@@ -4970,6 +4971,33 @@ mod test {
             shared.read_with(cx, |windows, _| windows.clone()),
             [first.into()]
         );
+    }
+
+    #[gpui::test]
+    fn on_release_in_follows_its_entity_after_the_window_closes(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let item = second.update(cx, |_, _, cx| cx.new(|_| ())).unwrap();
+        let released_in = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        first
+            .update(cx, |_, window, cx| {
+                let released_in = released_in.clone();
+                item.update(cx, |_, cx| {
+                    cx.on_release_in(window, move |_, window, _| {
+                        released_in.borrow_mut().push(window.window_handle());
+                    })
+                    .detach();
+                });
+            })
+            .unwrap();
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        drop(item);
+        cx.update(|_| ());
+
+        assert_eq!(*released_in.borrow(), [second.into()]);
     }
 
     #[gpui::test]
