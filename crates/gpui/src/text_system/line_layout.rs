@@ -4853,7 +4853,19 @@ fn is_right_to_left_letter(c: char) -> bool {
 
 /// Whether `text` has only characters of left-to-right scripts that are shaped word by word, and
 /// the punctuation used with them. Reordering and tab stops depend on the whole line.
-fn is_simple_ltr(text: &str) -> bool {
+fn is_simple_ltr(mut text: &str) -> bool {
+    while let Some(chunk) = text.as_bytes().first_chunk::<32>() {
+        // In valid UTF-8, every continuation of a 0xc3..=0xd5 lead gives U+00C0..=U+057F.
+        // Leave the partial blocks at 0xc2 and 0xd6 to the character check below.
+        let simple = chunk.iter().fold(true, |ok, &byte| {
+            ok & (b' '..=0xd5).contains(&byte) & (byte != 0x7f) & (byte != 0xc2)
+        });
+        if !simple {
+            break;
+        }
+        text = &text[text.ceil_char_boundary(chunk.len())..];
+    }
+
     text.chars().all(|c| {
         matches!(c, ' '..='~' | '\u{a0}'..='\u{58f}' | '\u{2010}'..='\u{2015}' | '\u{2018}'..='\u{2026}')
     })
