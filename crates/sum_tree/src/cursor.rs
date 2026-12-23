@@ -1,6 +1,6 @@
 use super::*;
 use heapless::Vec as ArrayVec;
-use std::{cmp::Ordering, mem, sync::Arc};
+use std::{cmp::Ordering, sync::Arc};
 
 #[derive(Clone)]
 struct StackEntry<'a, T: Item, D> {
@@ -441,14 +441,9 @@ where
     where
         Target: SeekTarget<'a, T::Summary, D>,
     {
-        let mut slice = SliceSeekAggregate {
-            tree: None,
-            leaf_items: ArrayVec::new(),
-            leaf_item_summaries: ArrayVec::new(),
-            leaf_summary: <T::Summary as Summary>::zero(self.cx),
-        };
+        let mut slice = SliceSeekAggregate::new();
         self.seek_internal(end, bias, &mut slice);
-        slice.tree.unwrap_or_else(|| SumTree::new(self.cx))
+        slice.finish(self.cx)
     }
 
     #[track_caller]
@@ -520,13 +515,12 @@ where
                     ref child_trees,
                     ..
                 } => {
-                    let mut index = entry.index();
-                    if ascending {
-                        index += 1;
-                    }
+                    let start_index = entry.index() + usize::from(ascending);
+                    let mut index = start_index;
 
-                    for (child_tree, child_summary) in
-                        child_trees[index..].iter().zip(&child_summaries[index..])
+                    for (child_tree, child_summary) in child_trees[start_index..]
+                        .iter()
+                        .zip(&child_summaries[start_index..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(child_summary, self.cx);
@@ -539,6 +533,15 @@ where
                             aggregate.push_tree(child_tree, child_summary, self.cx);
                             index += 1;
                         } else {
+                            if Aggregate::COLLECT_SLICES && index > start_index {
+                                aggregate.end_tree_slice(
+                                    &child_trees[start_index..index],
+                                    &child_summaries[start_index..index],
+                                    None,
+                                    ascending,
+                                    self.cx,
+                                );
+                            }
                             entry.index = index as u32;
                             entry.position = self.position.clone();
                             self.stack
@@ -552,14 +555,39 @@ where
                             continue 'outer;
                         }
                     }
+
+                    if Aggregate::COLLECT_SLICES && index > start_index {
+                        if start_index == 0 {
+                            aggregate.end_tree_slice(
+                                std::slice::from_ref(entry.tree),
+                                std::slice::from_ref(entry.tree.summary()),
+                                None,
+                                ascending,
+                                self.cx,
+                            );
+                        } else {
+                            let whole_parent = (ascending && entry.index() == 0)
+                                .then_some((entry.tree, &child_trees[0]));
+                            aggregate.end_tree_slice(
+                                &child_trees[start_index..index],
+                                &child_summaries[start_index..index],
+                                whole_parent,
+                                ascending,
+                                self.cx,
+                            );
+                        }
+                    }
                 }
                 Node::Leaf {
                     ref items,
                     ref item_summaries,
                     ..
                 } => {
-                    let mut index = entry.index();
-                    for (item, item_summary) in items[index..].iter().zip(&item_summaries[index..])
+                    let start_index = entry.index();
+                    let mut index = start_index;
+                    for (item, item_summary) in items[start_index..]
+                        .iter()
+                        .zip(&item_summaries[start_index..])
                     {
                         let mut child_end = self.position.clone();
                         child_end.add_summary(item_summary, self.cx);
@@ -572,13 +600,29 @@ where
                             aggregate.push_item(item, item_summary, self.cx);
                             index += 1;
                         } else {
+                            if Aggregate::COLLECT_SLICES && index > start_index {
+                                aggregate.end_leaf_slice(
+                                    entry.tree,
+                                    &items[start_index..index],
+                                    &item_summaries[start_index..index],
+                                    false,
+                                    self.cx,
+                                );
+                            }
                             entry.index = index as u32;
-                            aggregate.end_leaf(self.cx);
                             break 'outer;
                         }
                     }
 
-                    aggregate.end_leaf(self.cx);
+                    if Aggregate::COLLECT_SLICES && index > start_index {
+                        aggregate.end_leaf_slice(
+                            entry.tree,
+                            &items[start_index..index],
+                            &item_summaries[start_index..index],
+                            start_index == 0,
+                            self.cx,
+                        );
+                    }
                 }
             }
 
@@ -738,76 +782,347 @@ where
 }
 
 trait SeekAggregate<'a, T: Item> {
-    fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>);
-    fn push_item(
-        &mut self,
-        item: &'a T,
-        summary: &'a T::Summary,
-        cx: <T::Summary as Summary>::Context<'_>,
-    );
+    const COLLECT_SLICES: bool = false;
+
+    #[inline(always)]
+    fn push_item(&mut self, _: &'a T, _: &'a T::Summary, _: <T::Summary as Summary>::Context<'_>) {}
+    #[inline(always)]
     fn push_tree(
         &mut self,
-        tree: &'a SumTree<T>,
-        summary: &'a T::Summary,
-        cx: <T::Summary as Summary>::Context<'_>,
-    );
-}
-
-struct SliceSeekAggregate<T: Item> {
-    tree: Option<SumTree<T>>,
-    leaf_items: ArrayVec<T, { 2 * TREE_BASE }, u8>,
-    leaf_item_summaries: ArrayVec<T::Summary, { 2 * TREE_BASE }, u8>,
-    leaf_summary: T::Summary,
-}
-
-struct SummarySeekAggregate<D>(D);
-
-impl<T: Item> SeekAggregate<'_, T> for () {
-    fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
-    fn push_item(&mut self, _: &T, _: &T::Summary, _: <T::Summary as Summary>::Context<'_>) {}
-    fn push_tree(
+        _: &'a SumTree<T>,
+        _: &'a T::Summary,
+        _: <T::Summary as Summary>::Context<'_>,
+    ) {
+    }
+    #[inline(always)]
+    fn end_leaf_slice(
         &mut self,
-        _: &SumTree<T>,
-        _: &T::Summary,
+        _: &'a SumTree<T>,
+        _: &'a [T],
+        _: &'a [T::Summary],
+        _: bool,
+        _: <T::Summary as Summary>::Context<'_>,
+    ) {
+    }
+    #[inline(always)]
+    fn end_tree_slice(
+        &mut self,
+        _: &'a [SumTree<T>],
+        _: &'a [T::Summary],
+        _: Option<(&'a SumTree<T>, &'a SumTree<T>)>,
+        _: bool,
         _: <T::Summary as Summary>::Context<'_>,
     ) {
     }
 }
 
-impl<T: Item> SeekAggregate<'_, T> for SliceSeekAggregate<T> {
-    fn end_leaf(&mut self, cx: <T::Summary as Summary>::Context<'_>) {
-        if self.leaf_items.is_empty() {
-            return;
-        }
-        let leaf = SumTree(Arc::new(Node::Leaf {
-            summary: mem::replace(&mut self.leaf_summary, <T::Summary as Summary>::zero(cx)),
-            items: mem::take(&mut self.leaf_items),
-            item_summaries: mem::take(&mut self.leaf_item_summaries),
-        }));
-        match &mut self.tree {
-            Some(tree) => tree.append(leaf, cx),
-            None => self.tree = Some(leaf),
+struct SliceSeekAggregate<'a, T: Item> {
+    left: Option<SumTree<T>>,
+    left_leaf: Option<(&'a [T], &'a [T::Summary])>,
+    desc: ArrayVec<(&'a [SumTree<T>], &'a [T::Summary]), 16, u8>,
+    right_leaf: Option<(&'a [T], &'a [T::Summary])>,
+    descended: bool,
+}
+
+impl<'a, T: Item> SliceSeekAggregate<'a, T> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            left: None,
+            left_leaf: None,
+            desc: ArrayVec::new(),
+            right_leaf: None,
+            descended: false,
         }
     }
-    fn push_item(
-        &mut self,
-        item: &T,
-        summary: &T::Summary,
-        cx: <T::Summary as Summary>::Context<'_>,
-    ) {
-        self.leaf_items.push(item.clone()).unwrap_oob();
-        self.leaf_item_summaries.push(summary.clone()).unwrap_oob();
-        Summary::add_summary(&mut self.leaf_summary, summary, cx);
+
+    fn flush_descending(&mut self, cx: <T::Summary as Summary>::Context<'_>) {
+        let mut right = self
+            .right_leaf
+            .take()
+            .map(|(items, summaries)| leaf_node(items, summaries, cx));
+        while let Some((trees, summaries)) = self.desc.pop() {
+            right = Some(prepend_descending_trees(trees, summaries, right, cx));
+        }
+        if let Some((items, summaries)) = self.left_leaf.take() {
+            self.left = Some(leaf_node(items, summaries, cx));
+        }
+        match (&mut self.left, right) {
+            (Some(left), Some(right)) => left.append(right, cx),
+            (None, Some(right)) => self.left = Some(right),
+            _ => {}
+        }
     }
-    fn push_tree(
+
+    #[inline]
+    fn finish(mut self, cx: <T::Summary as Summary>::Context<'_>) -> SumTree<T> {
+        if self.desc.is_empty() && self.right_leaf.is_none() {
+            if let Some(left) = self.left {
+                return left;
+            }
+            if let Some((items, summaries)) = self.left_leaf {
+                return leaf_node(items, summaries, cx);
+            }
+            return SumTree::new(cx);
+        }
+        if self.left.is_none()
+            && self.left_leaf.is_none()
+            && self.right_leaf.is_none()
+            && self.desc.len() == 1
+        {
+            let (trees, summaries) = self.desc[0];
+            return wrap_slice(trees[0].0.height(), trees, summaries, cx);
+        }
+
+        self.flush_descending(cx);
+        self.left.unwrap_or_else(|| SumTree::new(cx))
+    }
+}
+
+#[inline(never)]
+fn leaf_node<T: Item>(
+    items: &[T],
+    item_summaries: &[T::Summary],
+    cx: <T::Summary as Summary>::Context<'_>,
+) -> SumTree<T> {
+    SumTree(Arc::new(Node::Leaf {
+        summary: sum(item_summaries.iter(), cx),
+        items: items.iter().cloned().collect(),
+        item_summaries: item_summaries.iter().cloned().collect(),
+    }))
+}
+
+fn build_internal<T: Item>(
+    height: u8,
+    prefix: (&[SumTree<T>], &[T::Summary]),
+    first: SumTree<T>,
+    second: Option<SumTree<T>>,
+    suffix: (&[SumTree<T>], &[T::Summary]),
+    cx: <T::Summary as Summary>::Context<'_>,
+) -> SumTree<T> {
+    let mut child_trees: ArrayVec<_, { 2 * TREE_BASE }, u8> = prefix.0.iter().cloned().collect();
+    let mut child_summaries: ArrayVec<_, { 2 * TREE_BASE }, u8> =
+        prefix.1.iter().cloned().collect();
+    child_summaries.push(first.summary().clone()).unwrap_oob();
+    child_trees.push(first).unwrap_oob();
+    if let Some(second) = second {
+        child_summaries.push(second.summary().clone()).unwrap_oob();
+        child_trees.push(second).unwrap_oob();
+    }
+    child_trees.extend(suffix.0.iter().cloned());
+    child_summaries.extend(suffix.1.iter().cloned());
+    SumTree(Arc::new(Node::Internal {
+        height,
+        summary: sum(child_summaries.iter(), cx),
+        child_summaries,
+        child_trees,
+    }))
+}
+
+fn wrap_slice<T: Item>(
+    height: u8,
+    trees: &[SumTree<T>],
+    summaries: &[T::Summary],
+    cx: <T::Summary as Summary>::Context<'_>,
+) -> SumTree<T> {
+    if trees.len() == 1 {
+        trees[0].clone()
+    } else {
+        build_internal(
+            height + 1,
+            (&[], &[]),
+            trees[0].clone(),
+            None,
+            (&trees[1..], &summaries[1..]),
+            cx,
+        )
+    }
+}
+
+fn append_ascending_trees<T: Item>(
+    left: Option<SumTree<T>>,
+    trees: &[SumTree<T>],
+    summaries: &[T::Summary],
+    cx: <T::Summary as Summary>::Context<'_>,
+) -> SumTree<T> {
+    let h = trees[0].0.height();
+    let Some(mut left) = left else {
+        return wrap_slice(h, trees, summaries, cx);
+    };
+
+    let (first, second, tail_start) = match Ord::cmp(&left.0.height(), &h) {
+        Ordering::Equal if !left.0.is_underflowing() => (left, None, 0),
+        Ordering::Equal => {
+            let split = left.push_tree_recursive(trees[0].clone(), cx);
+            if trees.len() == 1 && split.is_none() {
+                return left;
+            }
+            (left, split, 1)
+        }
+        Ordering::Less => {
+            let mut right = trees[0].clone();
+            let split = SumTree::append_large(left, &mut right, cx);
+            if trees.len() == 1 && split.is_none() {
+                return right;
+            }
+            match split {
+                Some(left_half) => (left_half, Some(right), 1),
+                None => (right, None, 1),
+            }
+        }
+        Ordering::Greater => {
+            for tree in trees {
+                left.append(tree.clone(), cx);
+            }
+            return left;
+        }
+    };
+
+    build_internal(
+        h + 1,
+        (&[], &[]),
+        first,
+        second,
+        (&trees[tail_start..], &summaries[tail_start..]),
+        cx,
+    )
+}
+
+fn prepend_descending_trees<T: Item>(
+    trees: &[SumTree<T>],
+    summaries: &[T::Summary],
+    right: Option<SumTree<T>>,
+    cx: <T::Summary as Summary>::Context<'_>,
+) -> SumTree<T> {
+    let h = trees[0].0.height();
+    let Some(mut right) = right else {
+        return wrap_slice(h, trees, summaries, cx);
+    };
+
+    let last_ix = trees.len() - 1;
+    let (head_end, first, second) = if right.0.height() == h {
+        if !right.0.is_underflowing() {
+            (trees.len(), right, None)
+        } else {
+            let split = SumTree::merge_into_right(trees[last_ix].clone(), &mut right, cx);
+            if last_ix == 0 && split.is_none() {
+                return right;
+            }
+            match split {
+                Some(left_half) => (last_ix, left_half, Some(right)),
+                None => (last_ix, right, None),
+            }
+        }
+    } else {
+        let mut last = trees[last_ix].clone();
+        let split = last.push_tree_recursive(right, cx);
+        if last_ix == 0 && split.is_none() {
+            return last;
+        }
+        (last_ix, last, split)
+    };
+
+    build_internal(
+        h + 1,
+        (&trees[..head_end], &summaries[..head_end]),
+        first,
+        second,
+        (&[], &[]),
+        cx,
+    )
+}
+
+struct SummarySeekAggregate<D>(D);
+
+impl<T: Item> SeekAggregate<'_, T> for () {}
+
+impl<'a, T: Item> SeekAggregate<'a, T> for SliceSeekAggregate<'a, T> {
+    const COLLECT_SLICES: bool = true;
+
+    #[inline]
+    fn end_leaf_slice(
         &mut self,
-        tree: &SumTree<T>,
-        _: &T::Summary,
+        tree: &'a SumTree<T>,
+        items: &'a [T],
+        summaries: &'a [T::Summary],
+        full_leaf: bool,
         cx: <T::Summary as Summary>::Context<'_>,
     ) {
-        match &mut self.tree {
-            Some(existing) => existing.append(tree.clone(), cx),
-            None => self.tree = Some(tree.clone()),
+        if full_leaf {
+            if self.left.is_none()
+                && self.left_leaf.is_none()
+                && self.desc.is_empty()
+                && self.right_leaf.is_none()
+            {
+                self.left = Some(tree.clone());
+            } else {
+                self.end_tree_slice(
+                    std::slice::from_ref(tree),
+                    std::slice::from_ref(tree.summary()),
+                    None,
+                    false,
+                    cx,
+                );
+            }
+        } else if self.left.is_none()
+            && self.left_leaf.is_none()
+            && self.desc.is_empty()
+            && self.right_leaf.is_none()
+        {
+            self.left_leaf = Some((items, summaries));
+        } else {
+            self.descended = true;
+            if self.right_leaf.is_some() {
+                self.flush_descending(cx);
+            }
+            self.right_leaf = Some((items, summaries));
+        }
+    }
+
+    #[inline]
+    fn end_tree_slice(
+        &mut self,
+        trees: &'a [SumTree<T>],
+        summaries: &'a [T::Summary],
+        whole_parent: Option<(&'a SumTree<T>, &'a SumTree<T>)>,
+        ascending: bool,
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) {
+        if ascending {
+            if !self.desc.is_empty() || self.right_leaf.is_some() {
+                self.flush_descending(cx);
+            }
+            if !self.descended
+                && let Some((parent, first_child)) = whole_parent
+                && self.left_leaf.is_none()
+                && self
+                    .left
+                    .as_ref()
+                    .is_some_and(|left| Arc::ptr_eq(&left.0, &first_child.0))
+            {
+                self.left = Some(parent.clone());
+                return;
+            }
+            if let Some((items, item_summaries)) = self.left_leaf.take() {
+                self.left = Some(leaf_node(items, item_summaries, cx));
+            }
+            self.left = Some(append_ascending_trees(
+                self.left.take(),
+                trees,
+                summaries,
+                cx,
+            ));
+        } else {
+            self.descended = true;
+            if self.right_leaf.is_some()
+                || self
+                    .desc
+                    .last()
+                    .is_some_and(|(prev, _)| prev[0].0.height() <= trees[0].0.height())
+            {
+                self.flush_descending(cx);
+            }
+            self.desc.push((trees, summaries)).unwrap_oob();
         }
     }
 }
@@ -816,7 +1131,7 @@ impl<'a, T: Item, D> SeekAggregate<'a, T> for SummarySeekAggregate<D>
 where
     D: Dimension<'a, T::Summary>,
 {
-    fn end_leaf(&mut self, _: <T::Summary as Summary>::Context<'_>) {}
+    #[inline(always)]
     fn push_item(
         &mut self,
         _: &T,
@@ -825,6 +1140,7 @@ where
     ) {
         self.0.add_summary(summary, cx);
     }
+    #[inline(always)]
     fn push_tree(
         &mut self,
         _: &SumTree<T>,
@@ -953,6 +1269,104 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn test_slice_and_suffix_subtree_reuse_and_f32_reascend() {
+        struct WeightTarget(f32);
+
+        impl SeekTarget<'_, WeightedSummary, WeightedSummary> for WeightTarget {
+            fn cmp(&self, other: &WeightedSummary, _cx: ()) -> Ordering {
+                self.0.total_cmp(&other.weight)
+            }
+        }
+
+        // Whole-tree slice/suffix reuse and partial rightmost edge (17 = 4*4 + 1).
+        for count in [17usize, 70] {
+            let items: Vec<WeightedItem> = (0..count)
+                .map(|id| WeightedItem {
+                    id,
+                    weight: (id % 11 + 1) as f32,
+                    marked: id % 7 == 0,
+                })
+                .collect();
+            let mut tree = SumTree::from_iter(items.iter().cloned(), ());
+            let snapshot = tree.clone();
+
+            {
+                let mut cursor = tree.cursor::<WeightedSummary>(());
+                assert!(Arc::ptr_eq(&cursor.suffix().0, &tree.0));
+                assert_eq!(cursor.start().count, count);
+
+                let mut cursor = tree.cursor::<WeightedSummary>(());
+                assert!(Arc::ptr_eq(
+                    &cursor.slice(&ItemIndex(count), Bias::Right).0,
+                    &tree.0
+                ));
+            }
+
+            // Repeated mid-tree split + suffix + append reuses unmodified boundary subtrees.
+            let mid = count / 2;
+            for round in 0..3 {
+                let mut cursor = tree.cursor::<WeightedSummary>(());
+                let mut prefix = cursor.slice(&ItemIndex(mid), Bias::Right);
+                let suffix = cursor.suffix();
+                drop(cursor);
+                if round > 0
+                    && let Node::Internal { child_trees, .. } = tree.0.as_ref()
+                {
+                    let right_sub = child_trees
+                        .iter()
+                        .find(|child| child.first().is_some_and(|item| item.id == mid));
+                    if let (
+                        Some(expected_sub),
+                        Node::Internal {
+                            child_trees: s_children,
+                            ..
+                        },
+                    ) = (right_sub, suffix.0.as_ref())
+                    {
+                        assert!(Arc::ptr_eq(&s_children[0].0, &expected_sub.0));
+                    }
+                }
+                assert_eq!(prefix.items(()), items[..mid]);
+                assert_eq!(suffix.items(()), items[mid..]);
+                prefix.append(suffix, ());
+                assert_eq!(prefix.items(()), items);
+                tree = prefix;
+            }
+            assert_eq!(snapshot.items(()), items);
+        }
+
+        // Non-associative f32 summary rounding (as in Pixels heights + 0px unmeasured rows):
+        // 2000.0 + sum([0.1; 4]) > (((2000.0 + 0.1) + 0.1) + 0.1) + 0.1, causing seek_internal
+        // to descend into child[2], finish all of its items, and resume ascending across child[3].
+        let f32_items: Vec<WeightedItem> = (0..64)
+            .map(|id| WeightedItem {
+                id,
+                weight: if id < 32 {
+                    62.5
+                } else if (44..48).contains(&id) {
+                    0.1
+                } else {
+                    0.0
+                },
+                marked: false,
+            })
+            .collect();
+        let f32_tree = SumTree::from_iter(f32_items.iter().cloned(), ());
+        let leaf_sum = (0..4).fold(0.0_f32, |acc, _| acc + 0.1_f32);
+        let target = WeightTarget(2000.0_f32 + leaf_sum);
+        let mut cursor = f32_tree.cursor::<WeightedSummary>(());
+        let sliced = cursor.slice(&target, Bias::Left);
+        assert_eq!(sliced.items(()), f32_items);
+        let mut summary_cursor = f32_tree.cursor::<WeightedSummary>(());
+        assert_eq!(
+            summary_cursor
+                .summary::<_, WeightedSummary>(&target, Bias::Left)
+                .count,
+            sliced.summary().count
+        );
     }
 
     #[test]
