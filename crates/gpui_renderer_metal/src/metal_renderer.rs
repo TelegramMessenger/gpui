@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     mem,
     mem::MaybeUninit,
     ops::Range,
@@ -170,18 +170,65 @@ pub enum FrameEvent {
 
 pub type FrameObserver = Arc<dyn Fn(FrameEvent) + Send + Sync>;
 
+struct BuiltinPipeline {
+    label: &'static str,
+    vertex: &'static str,
+    fragment: &'static str,
+    blending: bool,
+    state: OnceCell<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+}
+
+impl BuiltinPipeline {
+    fn new(
+        label: &'static str,
+        vertex: &'static str,
+        fragment: &'static str,
+        blending: bool,
+    ) -> Self {
+        Self {
+            label,
+            vertex,
+            fragment,
+            blending,
+            state: OnceCell::new(),
+        }
+    }
+
+    fn prepare(&self, pipelines: &MetalPipelines) -> Result<()> {
+        if self.state.get().is_none() {
+            let pipeline = build_pipeline_state(
+                &pipelines.device,
+                &pipelines.library,
+                self.label,
+                self.vertex,
+                self.fragment,
+                MTLPixelFormat::BGRA8Unorm,
+                self.blending,
+            )?;
+            self.state.get_or_init(|| pipeline);
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> &ProtocolObject<dyn MTLRenderPipelineState> {
+        self.state
+            .get()
+            .expect("pipeline prepared before encoding the scene")
+    }
+}
+
 struct MetalPipelines {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    clear_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    path_tiles_pipeline_state: BuiltinPipeline,
+    shadows_pipeline_state: BuiltinPipeline,
+    quads_pipeline_state: BuiltinPipeline,
+    opaque_quads_pipeline_state: BuiltinPipeline,
+    underlines_pipeline_state: BuiltinPipeline,
+    monochrome_sprites_pipeline_state: BuiltinPipeline,
+    polychrome_sprites_pipeline_state: BuiltinPipeline,
+    surfaces_pipeline_state: BuiltinPipeline,
+    native_views_pipeline_state: BuiltinPipeline,
+    clear_pipeline_state: BuiltinPipeline,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
@@ -387,6 +434,38 @@ impl MetalPipelines {
         Ok(pipelines)
     }
 
+    fn prepare(&self, scene: &Scene, clear: bool) -> Result<()> {
+        if !scene.paths.is_empty() {
+            self.path_tiles_pipeline_state.prepare(self)?;
+        }
+        if !scene.shadows.is_empty() {
+            self.shadows_pipeline_state.prepare(self)?;
+        }
+        if !scene.quads.is_empty() {
+            self.quads_pipeline_state.prepare(self)?;
+            self.opaque_quads_pipeline_state.prepare(self)?;
+        }
+        if clear {
+            self.clear_pipeline_state.prepare(self)?;
+        }
+        if !scene.underlines.is_empty() {
+            self.underlines_pipeline_state.prepare(self)?;
+        }
+        if !scene.monochrome_sprites.is_empty() {
+            self.monochrome_sprites_pipeline_state.prepare(self)?;
+        }
+        if !scene.polychrome_sprites.is_empty() {
+            self.polychrome_sprites_pipeline_state.prepare(self)?;
+        }
+        if !scene.surfaces.is_empty() {
+            self.surfaces_pipeline_state.prepare(self)?;
+        }
+        if !scene.native_views.is_empty() {
+            self.native_views_pipeline_state.prepare(self)?;
+        }
+        Ok(())
+    }
+
     fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self> {
         #[cfg(feature = "runtime_shaders")]
         let library = device
@@ -402,97 +481,47 @@ impl MetalPipelines {
             ))
             .context("loading Metal library")?;
 
-        let path_tiles_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "path_tiles",
-            "path_tile_vertex",
-            "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let opaque_quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
+        let path_tiles_pipeline_state =
+            BuiltinPipeline::new("path_tiles", "path_tile_vertex", "path_tile_fragment", true);
+        let shadows_pipeline_state =
+            BuiltinPipeline::new("shadows", "shadow_vertex", "shadow_fragment", true);
+        let quads_pipeline_state =
+            BuiltinPipeline::new("quads", "quad_vertex", "quad_fragment", true);
+        let opaque_quads_pipeline_state = BuiltinPipeline::new(
             "opaque_quads",
             "opaque_quad_vertex",
             "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
             false,
-        )?;
-        let clear_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
+        );
+        let clear_pipeline_state = BuiltinPipeline::new(
             "clear_rect",
             "clear_rect_vertex",
             "clear_rect_fragment",
-            MTLPixelFormat::BGRA8Unorm,
             false,
-        )?;
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
+        );
+        let underlines_pipeline_state =
+            BuiltinPipeline::new("underlines", "underline_vertex", "underline_fragment", true);
+        let monochrome_sprites_pipeline_state = BuiltinPipeline::new(
             "monochrome_sprites",
             "monochrome_sprite_vertex",
             "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
             true,
-        )?;
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
+        );
+        let polychrome_sprites_pipeline_state = BuiltinPipeline::new(
             "polychrome_sprites",
             "polychrome_sprite_vertex",
             "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
             true,
-        )?;
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
+        );
+        let surfaces_pipeline_state =
+            BuiltinPipeline::new("surfaces", "surface_vertex", "surface_fragment", true);
         // Blending is off so that the transparent output replaces what was drawn beneath it.
-        let native_views_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
+        let native_views_pipeline_state = BuiltinPipeline::new(
             "native_views",
             "native_view_vertex",
             "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
             false,
-        )?;
+        );
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
@@ -1143,6 +1172,7 @@ impl MetalRenderer {
             height: rect.size.height.0 as usize,
         });
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
+        self.pipelines.prepare(scene, scissor.is_some())?;
         let (instance_bindings, prepared) =
             write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
             .with_context(|| {
@@ -1170,7 +1200,7 @@ impl MetalRenderer {
         if let Some(scissor) = scissor {
             command_encoder.setScissorRect(scissor);
             let clear = [0.0f32, 0.0f32, 0.0f32, alpha as f32];
-            command_encoder.setRenderPipelineState(&self.pipelines.clear_pipeline_state);
+            command_encoder.setRenderPipelineState(self.pipelines.clear_pipeline_state.state());
             // SAFETY: Metal copies the 16-byte float4 matching clear_rect_fragment buffer(0).
             unsafe {
                 command_encoder.setFragmentBytes_length_atIndex(
@@ -1416,7 +1446,7 @@ impl MetalRenderer {
         }
         let run = quad_count - range.end..quad_count - range.start;
         let quad_count_value = quad_count as u32;
-        command_encoder.setRenderPipelineState(&self.pipelines.opaque_quads_pipeline_state);
+        command_encoder.setRenderPipelineState(self.pipelines.opaque_quads_pipeline_state.state());
         command_encoder.setDepthStencilState(Some(&self.pipelines.depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
@@ -1459,7 +1489,7 @@ impl MetalRenderer {
             |run| {
                 if !bound {
                     command_encoder
-                        .setRenderPipelineState(&self.pipelines.native_views_pipeline_state);
+                        .setRenderPipelineState(self.pipelines.native_views_pipeline_state.state());
                     // SAFETY: The SurfaceBounds instances match the shader layout and slot.
                     // Metal retains the buffer, and writer.finish publishes its writes.
                     unsafe {
@@ -1494,7 +1524,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.pipelines.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(self.pipelines.path_tiles_pipeline_state.state());
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1545,7 +1575,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.pipelines.shadows_pipeline_state);
+        command_encoder.setRenderPipelineState(self.pipelines.shadows_pipeline_state.state());
         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1581,7 +1611,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.pipelines.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(self.pipelines.quads_pipeline_state.state());
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1617,7 +1647,7 @@ impl MetalRenderer {
         if run.is_empty() {
             return;
         }
-        command_encoder.setRenderPipelineState(&self.pipelines.underlines_pipeline_state);
+        command_encoder.setRenderPipelineState(self.pipelines.underlines_pipeline_state.state());
         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1661,7 +1691,8 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.pipelines.monochrome_sprites_pipeline_state);
+        command_encoder
+            .setRenderPipelineState(self.pipelines.monochrome_sprites_pipeline_state.state());
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1712,7 +1743,8 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.pipelines.polychrome_sprites_pipeline_state);
+        command_encoder
+            .setRenderPipelineState(self.pipelines.polychrome_sprites_pipeline_state.state());
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1766,7 +1798,8 @@ impl MetalRenderer {
                 continue;
             }
             if !bound {
-                command_encoder.setRenderPipelineState(&self.pipelines.surfaces_pipeline_state);
+                command_encoder
+                    .setRenderPipelineState(self.pipelines.surfaces_pipeline_state.state());
                 // SAFETY: The SurfaceBounds instances match the shader layout and slot.
                 // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
                 unsafe {
@@ -2747,6 +2780,57 @@ mod tests {
         CVPixelBufferUnlockBaseAddress, kCVPixelBufferIOSurfacePropertiesKey,
         kCVPixelBufferMetalCompatibilityKey,
     };
+
+    #[test]
+    fn pipelines_are_prepared_only_for_the_scene_being_encoded() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(16), DevicePixels(16));
+        renderer.render_scene_to_image(&Scene::default(), extent)?;
+        assert!(
+            renderer
+                .pipelines
+                .quads_pipeline_state
+                .state
+                .get()
+                .is_none()
+        );
+        let scene = make_quad_scene(&[(0., 0., 16., 16., gpui::red())]);
+        let frame = renderer.render_scene_to_image(&scene, extent)?;
+        assert!(
+            frame
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == [0, 0, 255, 255])
+        );
+        let pipelines = renderer.pipelines.clone();
+        let quads = pipelines.quads_pipeline_state.state();
+        assert!(pipelines.opaque_quads_pipeline_state.state.get().is_some());
+        assert!(pipelines.clear_pipeline_state.state.get().is_none());
+        assert!(pipelines.underlines_pipeline_state.state.get().is_none());
+        assert!(pipelines.native_views_pipeline_state.state.get().is_none());
+        let mut second =
+            MetalRenderer::new_internal(renderer.device.clone(), None, true, Default::default())?;
+        let mut line = Scene::default();
+        line.insert_primitive(gpui::Underline {
+            order: 0,
+            wave_thickness: gpui::ScaledPixels(2.),
+            bounds: solid(0., 4., 16., 2., gpui::blue()).bounds,
+            content_mask: solid(0., 0., 16., 16., gpui::blue()).content_mask,
+            color: gpui::blue(),
+            thickness: gpui::ScaledPixels(2.),
+            wavy: Default::default(),
+        });
+        line.finish();
+        let frame = second.render_scene_to_image(&line, extent)?;
+        assert!(frame.pixels().iter().any(|pixel| pixel[0] > 0));
+        assert!(pipelines.underlines_pipeline_state.state.get().is_some());
+        assert!(ptr::eq(
+            quads,
+            second.pipelines.quads_pipeline_state.state()
+        ));
+        assert!(pipelines.native_views_pipeline_state.state.get().is_none());
+        Ok(())
+    }
 
     #[test]
     fn renderers_on_one_device_share_pipelines_until_the_last_renderer_drops() -> Result<()> {
