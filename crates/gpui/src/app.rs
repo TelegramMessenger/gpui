@@ -5359,6 +5359,31 @@ mod test {
     }
 
     #[gpui::test]
+    fn global_survives_caught_update_panic(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct Counter(usize);
+        impl crate::Global for Counter {}
+
+        cx.update(|cx| {
+            cx.set_global(Counter(1));
+            let panic = catch_unwind(AssertUnwindSafe(|| {
+                cx.update_global(|counter: &mut Counter, _| {
+                    counter.0 += 1;
+                    std::panic::panic_any("global update failed");
+                });
+            }));
+            assert_eq!(
+                panic.unwrap_err().downcast_ref::<&str>(),
+                Some(&"global update failed")
+            );
+            assert_eq!(cx.try_global::<Counter>().map(|counter| counter.0), Some(2));
+            cx.update_global(|counter: &mut Counter, _| counter.0 += 1);
+        });
+        cx.read(|cx| assert_eq!(cx.global::<Counter>().0, 3));
+    }
+
+    #[gpui::test]
     fn async_app_read_default_global_notifies_only_on_creation(cx: &mut TestAppContext) {
         #[derive(Default)]
         struct Counter(usize);
