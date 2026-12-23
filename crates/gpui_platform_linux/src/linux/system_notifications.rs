@@ -4,6 +4,7 @@
 use gpui_util::collections::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use futures::StreamExt as _;
 use futures::channel::mpsc;
@@ -12,6 +13,7 @@ use gpui::{
     SystemNotificationResponse, Task,
 };
 use notify_rust::Hint;
+use parking_lot::Mutex;
 
 /// The XDG action key invoked when the user activates the notification body
 /// rather than a specific action button.
@@ -25,7 +27,76 @@ pub(crate) struct AppIdentity {
     pub(crate) name: String,
 }
 
+/// What the app posted with one tag.
+struct TaggedPosts {
+    latest: u64,
+    /// The post on screen, and the server's id for it.
+    shown: Option<(u64, u32)>,
+}
+
+#[derive(Default)]
+struct PostedNotifications {
+    posts: u64,
+    by_tag: FxHashMap<SharedString, TaggedPosts>,
+}
+
+impl PostedNotifications {
+    /// Numbers a post. Called in the order that the app posts.
+    fn begin(&mut self, tag: &SharedString) -> u64 {
+        self.posts += 1;
+        self.by_tag
+            .entry(tag.clone())
+            .or_insert(TaggedPosts {
+                latest: self.posts,
+                shown: None,
+            })
+            .latest = self.posts;
+        self.posts
+    }
+
+    /// Whether the app hasn't posted the tag again. The later post can be closed already.
+    fn is_latest(&self, tag: &SharedString, post: u64) -> bool {
+        self.by_tag
+            .get(tag)
+            .is_some_and(|posts| posts.latest == post)
+    }
+
+    /// The id that a notification with this tag has to replace.
+    fn shown_id(&self, tag: &SharedString) -> Option<u32> {
+        let (_, id) = self.by_tag.get(tag)?.shown?;
+        Some(id)
+    }
+
+    fn record(&mut self, tag: &SharedString, post: u64, id: u32) {
+        if let Some(posts) = self.by_tag.get_mut(tag) {
+            posts.shown = Some((post, id));
+        }
+    }
+
+    /// Returns whether the post was still on screen, and not replaced by a later one.
+    fn finish(&mut self, tag: &SharedString, post: u64) -> bool {
+        let Some(posts) = self.by_tag.get_mut(tag) else {
+            return false;
+        };
+        let was_shown = posts.shown.take_if(|(shown, _)| *shown == post).is_some();
+        // Keep the tag while a later post is on its way to the server.
+        if posts.latest == post {
+            match posts.shown {
+                // This post failed, so the earlier one stays on screen.
+                Some((shown, _)) => posts.latest = shown,
+                None => {
+                    self.by_tag.remove(tag);
+                }
+            }
+        }
+        was_shown
+    }
+}
+
 pub(crate) struct SystemNotificationState {
+    posted: Arc<Mutex<PostedNotifications>>,
+    /// Held while a post goes to the server, so that the next one knows its id.
+    posting: Arc<Mutex<()>>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
@@ -36,6 +107,8 @@ impl SystemNotificationState {
     pub(crate) fn new() -> Self {
         let (response_sender, response_receiver) = mpsc::unbounded();
         Self {
+            posted: Arc::default(),
+            posting: Arc::default(),
             response_sender,
             response_receiver: Some(response_receiver),
             callback: Rc::new(RefCell::new(None)),
@@ -59,6 +132,9 @@ impl SystemNotificationState {
 
         let sender = self.response_sender.clone();
         let tag = notification.tag.clone();
+        let posting = self.posting.clone();
+        let posted = self.posted.clone();
+        let post = posted.lock().begin(&tag);
         // `show` connects to the session bus and `wait_for_action` blocks
         // until the notification closes, so both run off the UI thread.
         executor
@@ -68,8 +144,31 @@ impl SystemNotificationState {
                 // Without an answer, `show` fails for the same reason and logs it.
                 let capabilities = notify_rust::get_capabilities().unwrap_or_default();
                 built.body = plain_body(&built.body, &capabilities);
-                match built.show() {
-                Ok(handle) => handle.wait_for_action(|action| {
+                let posting = posting.lock();
+                {
+                    let posted = posted.lock();
+                    if !posted.is_latest(&tag, post) {
+                        return;
+                    }
+                    if let Some(id) = posted.shown_id(&tag) {
+                        built.id(id);
+                    }
+                }
+                let handle = match built.show() {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        posted.lock().finish(&tag, post);
+                        log::warn!("failed to show system notification: {error}");
+                        return;
+                    }
+                };
+                posted.lock().record(&tag, post, handle.id());
+                drop(posting);
+                handle.wait_for_action(|action| {
+                    // A replaced notification keeps its waiter, which hears the same id.
+                    if !posted.lock().finish(&tag, post) {
+                        return;
+                    }
                     let action_id = match action {
                         // Sent by `notify-rust` when the notification closes
                         // without being activated.
@@ -88,9 +187,7 @@ impl SystemNotificationState {
                     sender
                         .unbounded_send(SystemNotificationResponse { tag, action_id })
                         .ok();
-                }),
-                Err(error) => log::warn!("failed to show system notification: {error}"),
-                }
+                });
             })
             .detach();
     }
@@ -183,6 +280,47 @@ mod tests {
             "Tom &amp;amp; Jerry &lt;b&gt;S01&lt;/b&gt; &lt;new"
         );
         assert_eq!(plain_body(body, &[plain]), body);
+    }
+
+    #[test]
+    fn a_tag_posted_again_replaces_its_notification() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let first = posted.begin(&tag);
+        assert!(posted.is_latest(&tag, first));
+        assert_eq!(posted.shown_id(&tag), None);
+        posted.record(&tag, first, 7);
+
+        let second = posted.begin(&tag);
+        assert_eq!(posted.shown_id(&tag), Some(7));
+        posted.record(&tag, second, 7);
+
+        // The first post still waits on the same id, and hears the click on the second.
+        assert!(!posted.finish(&tag, first));
+        assert!(posted.finish(&tag, second));
+        assert_eq!(posted.shown_id(&tag), None);
+        assert!(posted.by_tag.is_empty());
+    }
+
+    #[test]
+    fn a_late_post_does_not_replace_a_newer_one() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+        let other = SharedString::from("call");
+
+        let first = posted.begin(&tag);
+        let second = posted.begin(&tag);
+        let unrelated = posted.begin(&other);
+
+        // The thread of the second post gets to the server first.
+        assert!(posted.is_latest(&tag, second));
+        posted.record(&tag, second, 7);
+        assert!(!posted.is_latest(&tag, first));
+        assert!(posted.is_latest(&other, unrelated));
+
+        assert!(posted.finish(&tag, second));
+        assert!(!posted.is_latest(&tag, first));
     }
 
     #[test]
