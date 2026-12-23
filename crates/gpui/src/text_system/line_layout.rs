@@ -2121,6 +2121,14 @@ impl CaretClusters {
         }
     }
 
+    #[inline(never)]
+    fn index_paint_order(&mut self) {
+        self.by_offset.reserve(self.paint.capacity());
+        for (ix, c) in self.paint.iter().enumerate() {
+            self.by_offset.entry(c.index).or_insert(ix);
+        }
+    }
+
     fn push(&mut self, cluster: ShapedCluster) {
         if let Some(last) = self.paint.last() {
             if last.index == cluster.index {
@@ -2131,9 +2139,7 @@ impl CaretClusters {
                     .order
                     .combine(GlyphIndexOrder::between(last.index, cluster.index));
                 if self.order == GlyphIndexOrder::Unordered {
-                    self.by_offset.reserve(self.paint.capacity());
-                    self.by_offset
-                        .extend(self.paint.iter().enumerate().map(|(ix, c)| (c.index, ix)));
+                    self.index_paint_order();
                 }
             }
         }
