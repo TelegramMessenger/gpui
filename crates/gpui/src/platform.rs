@@ -1183,13 +1183,13 @@ pub struct RequestFrameOptions {
 /// The consumer drains the timestamp before dispatching the request on the UI thread.
 /// The timestamp offset and source share one atomic word so coalescing cannot
 /// mix a request's time with another request's source. The low bit encodes the
-/// source; the remaining bits encode nanoseconds from `origin`. `u64::MAX` is empty.
+/// source; the remaining bits encode signed nanoseconds from `origin`. `i64::MAX` is empty.
 /// Without the `profiler` feature, this accumulator has no timestamp storage.
 pub struct PlatformFrameSignal {
     #[cfg(feature = "profiler")]
     origin: Instant,
     #[cfg(feature = "profiler")]
-    first_signal: std::sync::atomic::AtomicU64,
+    first_signal: std::sync::atomic::AtomicI64,
 }
 
 impl Default for PlatformFrameSignal {
@@ -1205,7 +1205,7 @@ impl PlatformFrameSignal {
             #[cfg(feature = "profiler")]
             origin: Instant::now(),
             #[cfg(feature = "profiler")]
-            first_signal: std::sync::atomic::AtomicU64::new(u64::MAX),
+            first_signal: std::sync::atomic::AtomicI64::new(i64::MAX),
         }
     }
 
@@ -1227,10 +1227,13 @@ impl PlatformFrameSignal {
     pub fn record(&self, at: Instant, source: FrameRequestSource) {
         #[cfg(feature = "profiler")]
         {
-            let nanoseconds = at
-                .saturating_duration_since(self.origin)
-                .as_nanos()
-                .min(u128::from((u64::MAX >> 1) - 1)) as u64;
+            let nanos =
+                |duration: Duration| duration.as_nanos().min(((i64::MAX >> 1) - 1) as u128) as i64;
+            let nanoseconds = if at < self.origin {
+                -nanos(self.origin - at)
+            } else {
+                nanos(at - self.origin)
+            };
             let source_bit = match source {
                 FrameRequestSource::NativeCallback => 0,
                 FrameRequestSource::LocalSchedule => 1,
@@ -1249,13 +1252,20 @@ impl PlatformFrameSignal {
         {
             let signal = self
                 .first_signal
-                .swap(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-            (signal != u64::MAX).then(|| {
+                .swap(i64::MAX, std::sync::atomic::Ordering::Relaxed);
+            (signal != i64::MAX).then(|| {
                 let source = match signal & 1 {
                     0 => FrameRequestSource::NativeCallback,
                     _ => FrameRequestSource::LocalSchedule,
                 };
-                (self.origin + Duration::from_nanos(signal >> 1), source)
+                let offset = signal >> 1;
+                let duration = Duration::from_nanos(offset.unsigned_abs());
+                let at = if offset < 0 {
+                    self.origin - duration
+                } else {
+                    self.origin + duration
+                };
+                (at, source)
             })
         }
         #[cfg(not(feature = "profiler"))]
@@ -4293,6 +4303,10 @@ mod frame_signal_tests {
             signal.record(first + Duration::from_millis(32), later_source);
             assert_eq!(signal.take(), Some((first, first_source)));
             assert_eq!(signal.take(), None);
+            let earlier = signal.origin - Duration::from_millis(1);
+            signal.record(first, later_source);
+            signal.record(earlier, first_source);
+            assert_eq!(signal.take(), Some((earlier, first_source)));
             let next = first + Duration::from_millis(48);
             signal.record(next, later_source);
             assert_eq!(signal.take(), Some((next, later_source)));
