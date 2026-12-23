@@ -99,11 +99,20 @@ enum Kept {
     After,
 }
 
-/// Whether letters change their shape and width with their neighbors, as in Arabic and Syriac.
+/// Whether letters change their shape and width with the graphemes next to them. They join in
+/// Arabic, Syriac and Mongolian, stack in Gurmukhi, Kannada, Sinhala, Burmese and Tai Tham, and
+/// form ligatures in Tamil.
 fn is_joining(c: char) -> bool {
     matches!(
         c,
         '\u{600}'..='\u{8ff}'
+            | '\u{a00}'..='\u{a7f}'
+            | '\u{b80}'..='\u{bff}'
+            | '\u{c80}'..='\u{cff}'
+            | '\u{d80}'..='\u{dff}'
+            | '\u{1000}'..='\u{109f}'
+            | '\u{1800}'..='\u{18af}'
+            | '\u{1a20}'..='\u{1aaf}'
             | '\u{200c}'..='\u{200d}'
             | '\u{fb50}'..='\u{fdff}'
             | '\u{fe70}'..='\u{fefc}'
@@ -1183,8 +1192,9 @@ impl Boundary {
 mod tests {
     use super::*;
     use crate::{
-        Font, FontFeatures, FontStyle, FontWeight, NoopTextSystem, TestAppContext, TestDispatcher,
-        WindowTextSystem, font,
+        Bounds, DevicePixels, Font, FontFeatures, FontMetrics, FontStyle, FontWeight, GlyphId,
+        LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, Result, Size,
+        TestAppContext, TestDispatcher, TextRenderingMode, WindowTextSystem, font,
     };
     #[cfg(target_os = "macos")]
     use crate::{TextRun, WrapBoundary};
@@ -1242,6 +1252,94 @@ mod tests {
             Box::default(),
         );
         (wrapper, WindowTextSystem::new(system))
+    }
+
+    /// A letter takes ten pixels, or none if it is combined with the letter before it.
+    struct StackingTextSystem;
+
+    impl PlatformTextSystem for StackingTextSystem {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            NoopTextSystem::new().font_id(font)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            TextRenderingMode::Grayscale
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, _: &[FontRun]) -> LineLayout {
+            // The signs that combine the next letter with the one before them in Gurmukhi, Tamil,
+            // Kannada, Sinhala and Burmese.
+            let is_stacker = |c| {
+                matches!(
+                    c,
+                    '\u{a4d}' | '\u{bcd}' | '\u{ccd}' | '\u{dca}' | '\u{200d}' | '\u{1039}'
+                )
+            };
+            let mut previous = ' ';
+            let mut letters = 0;
+            for c in text.chars() {
+                letters += usize::from(!is_stacker(c) && !is_stacker(previous));
+                previous = c;
+            }
+            LineLayout {
+                font_size,
+                width: px(10.) * letters,
+                len: text.len(),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn truncation_measures_stacked_letters_in_their_word() {
+        let system = Arc::new(TextSystem::new(Arc::new(StackingTextSystem)));
+        let mut wrapper = system.line_wrapper(font("Lilex"), px(10.));
+        for (text, kept) in [
+            // Each word is three letters wide.
+            ("ਪੜ੍ਹਨ ਪੜ੍ਹਨ ਪੜ੍ਹਨ", "ਪੜ੍ਹਨ ਪੜ੍ਹਨ…"),
+            ("பக்ஷி பக்ஷி பக்ஷி", "பக்ஷி பக்ஷி…"),
+            ("ಕನ್ನಡ ಕನ್ನಡ ಕನ್ನಡ", "ಕನ್ನಡ ಕನ್ನಡ…"),
+            (
+                "මල්\u{200d}ලම මල්\u{200d}ලම මල්\u{200d}ලම",
+                "මල්\u{200d}ලම මල්\u{200d}ලම…",
+            ),
+            ("ကမ္မက ကမ္မက ကမ္မက", "ကမ္မက ကမ္မက…"),
+        ] {
+            let runs = [TextRun {
+                len: text.len(),
+                ..Default::default()
+            }];
+            let end = wrapper.truncate_line(text.into(), px(85.), "…", &runs, TruncateFrom::End);
+            assert_eq!(end.0, kept);
+            let all = wrapper.truncate_line(text.into(), px(110.), "…", &runs, TruncateFrom::End);
+            assert_eq!(all.0, text);
+        }
     }
 
     fn styled_bytes(runs: &[TextRun]) -> Vec<crate::Hsla> {
