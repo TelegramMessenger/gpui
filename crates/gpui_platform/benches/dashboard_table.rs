@@ -453,6 +453,61 @@ fn interactive_rows(count: &usize, cx: &mut BenchAppContext) {
     });
 }
 
+struct TruncatedRows {
+    message: String,
+    max_lines: usize,
+    frame: usize,
+}
+
+impl Render for TruncatedRows {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.frame += 1;
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children((0..20).map(|row| {
+                let message = format!("{} {row} {}", self.frame, self.message);
+                let text = div().flex_1().overflow_hidden().text_ellipsis();
+                div()
+                    .h(px(40.))
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_none().size(px(32.)).bg(rgb(0x446688)))
+                    .child(match self.max_lines {
+                        1 => text.whitespace_nowrap().child(message),
+                        lines => text.line_clamp(lines).child(message),
+                    })
+            }))
+    }
+}
+
+/// Previews of messages that weren't shown in the frame before.
+#[gpui::bench(inputs = ["short", "long", "long_two_lines"], input_name = "message", group = "TruncatedRows")]
+fn truncated_rows(message: &&str, cx: &mut BenchAppContext) {
+    let (len, max_lines) = match *message {
+        "short" => (60, 1),
+        "long" => (4096, 1),
+        "long_two_lines" => (4096, 2),
+        _ => unreachable!(),
+    };
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(400.), px(WINDOW_HEIGHT)));
+    let message = "the quick brown fox jumps over the lazy dog ".repeat(len / 44 + 1)[..len].into();
+    let rows = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| TruncatedRows {
+            message,
+            max_lines,
+            frame: 0,
+        })
+    });
+    cx.run_until_idle();
+    cx.bench_renderer(rows, |_, window, cx| {
+        window.refresh();
+        cx.notify();
+    });
+}
+
 struct StatusCell {
     active: bool,
     renders: usize,
@@ -689,6 +744,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = table, interactive_rows, cached_cells, overlapping_hitboxes, overlapping_hitboxes_sparse
+    targets = table, interactive_rows, truncated_rows, cached_cells, overlapping_hitboxes, overlapping_hitboxes_sparse
 }
 gpui::bench_main!(benches);

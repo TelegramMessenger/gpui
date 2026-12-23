@@ -861,7 +861,37 @@ impl TextMeasure {
             (WhiteSpace::Normal, Some(TextOverflow::TruncateMiddle(_)) | None)
             | (WhiteSpace::Nowrap, _) => None,
         };
+        // Shaping all of a long text only to find that it has to be cut is slow.
+        let start_overflows = match (truncate_width, wrap_width, text_style.line_clamp) {
+            (Some(_), Some(wrap_width), Some(max_lines))
+                if max_lines > 0
+                    && (truncate_from != TruncateFrom::Start
+                        || rows_before_hidden_breaks.is_none()) =>
+            {
+                let max_lines = match truncate_from {
+                    TruncateFrom::Start | TruncateFrom::End => max_lines,
+                    TruncateFrom::Middle => 1,
+                };
+                let hidden_break = text.match_indices('\n').nth(max_lines - 1);
+                let end = hidden_break.map_or(text.len(), |(ix, _)| ix);
+                start_overflows(
+                    &text[..end],
+                    font_size,
+                    runs,
+                    wrap_width,
+                    Some(max_lines),
+                    window,
+                )
+            }
+            (Some(truncate_width), _, None) | (Some(truncate_width), None, Some(1..))
+                if !text.contains('\n') =>
+            {
+                start_overflows(text, font_size, runs, truncate_width, None, window)
+            }
+            _ => false,
+        };
         let whole_rows = rows_before_hidden_breaks
+            .filter(|_| !start_overflows)
             .map(|max_lines| {
                 cx.text_system()
                     .line_wrapper(text_style.font(), font_size)
@@ -1021,6 +1051,7 @@ impl TextMeasure {
         } else if let Some(whole_rows) = whole_rows {
             whole_rows
         } else if truncate_width.is_some()
+            && !start_overflows
             && let Some(max_lines) = text_style.line_clamp
             && let Some(wrap_width) = wrap_width
             && let Some(lines) = window
@@ -1077,10 +1108,11 @@ impl TextMeasure {
                     runs,
                     truncate_from,
                 )
-            } else if let Some(unclipped) = window
-                .text_system()
-                .shape_text(text.clone(), font_size, runs, None, None)
-                .log_err()
+            } else if !start_overflows
+                && let Some(unclipped) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, runs, None, None)
+                    .log_err()
                 && unclipped
                     .iter()
                     .all(|line| line.size(line_height).width <= truncate_width)
@@ -1172,6 +1204,38 @@ impl TextMeasure {
             first_baseline,
         }
     }
+}
+
+/// Whether the start of a long text is already too wide for the rows it may use. Returns `false`
+/// if only shaping the whole text can tell.
+fn start_overflows(
+    text: &str,
+    font_size: Pixels,
+    runs: &[TextRun],
+    width: Pixels,
+    max_lines: Option<usize>,
+    window: &Window,
+) -> bool {
+    let bytes_per_row = (width / font_size * 8.) as usize;
+    // Rounded so that the shaped start can be reused while the width changes.
+    let Some(len) = bytes_per_row
+        .saturating_mul(max_lines.unwrap_or(1))
+        .checked_next_power_of_two()
+        .filter(|&len| len <= text.len() / 4)
+    else {
+        return false;
+    };
+    let start = SharedString::new(&text[..text.floor_char_boundary(len)]);
+    window
+        .text_system()
+        .shape_text(start, font_size, runs, max_lines.map(|_| width), max_lines)
+        .log_err()
+        .is_some_and(|lines| {
+            // The last cluster can be narrower next to the text that follows it.
+            lines
+                .iter()
+                .any(|line| line.content_width() > width + font_size)
+        })
 }
 
 /// The baseline the first of `lines` is painted on, measured from the top of the text.
@@ -2566,6 +2630,81 @@ mod tests {
                     .child(text)
             });
             assert_eq!(layout.text(), expected, "{source:?} in {width}px");
+        }
+        cx.quit();
+    }
+
+    #[crate::test]
+    fn truncating_a_long_text_only_shapes_its_start(cx: &mut TestAppContext) {
+        let text_system = Arc::new(TestTextSystem::default());
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let window = cx.add_empty_window();
+        let mut shown_in = |width, source: &str, rows: Option<usize>, overflow: &TextOverflow| {
+            let text = StyledText::new(SharedString::new(source));
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                let preview = div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_size(px(20.))
+                    .text_overflow(overflow.clone());
+                let preview = match rows {
+                    Some(rows) => preview.line_clamp(rows),
+                    None => preview.whitespace_nowrap(),
+                };
+                div().w_full().flex().child(preview.child(text))
+            });
+            let shaped = mem::take(&mut *text_system.shaped_runs.lock());
+            let shaped = shaped.iter().map(|(len, _)| len).sum::<usize>();
+            (layout.text(), shaped)
+        };
+        let mut shown = |source: &str, rows: Option<usize>, overflow: &TextOverflow| {
+            shown_in(200., source, rows, overflow)
+        };
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let middle = TextOverflow::TruncateMiddle("…".into());
+        for word in ["abc ", "abcdefghijkl", "привет мир ", "a  é日本 "] {
+            let long = word.repeat(4000 / word.len());
+            for rows in [None, Some(1), Some(3)] {
+                // Too short for the start to be shaped on its own.
+                let row_count = rows.unwrap_or(1);
+                let short = word.repeat(300 * row_count / word.len());
+                let first = |text: &str| text.chars().take(4).collect::<String>();
+                let last = |text: &str| text.chars().rev().take(4).collect::<String>();
+
+                let (text, shaped) = shown(&long, rows, &end);
+                assert_eq!(text, shown(&short, rows, &end).0);
+                assert!(shaped < 700 * row_count, "{shaped} bytes of {word:?}");
+
+                let (text, shaped) = shown(&long, rows, &start);
+                assert_eq!(text, shown(&short, rows, &start).0);
+                assert!(shaped < 700 * row_count, "{shaped} bytes of {word:?}");
+
+                let (text, shaped) = shown(&long, rows, &middle);
+                let (short_text, _) = shown(&short, rows, &middle);
+                assert_eq!(first(&text), first(&short_text));
+                assert_eq!(last(&text), last(&short_text));
+                assert!(shaped < 700 * row_count, "{shaped} bytes of {word:?}");
+            }
+
+            let paragraphs = format!("{long}\nfirst\nsecond\nthird");
+            let (text, shaped) = shown(&paragraphs, Some(2), &end);
+            assert_eq!(text, shown(&long, Some(2), &end).0);
+            assert!(shaped < 1400, "{shaped} bytes of {word:?}");
+            let (text, _) = shown(&paragraphs, Some(2), &start);
+            assert_eq!(text, "…second\nthird");
+        }
+
+        let long = "abc ".repeat(1000);
+        shown_in(200., &long, None, &end);
+        for width in 201..210 {
+            let (_, shaped) = shown_in(width as f32, &long, None, &end);
+            assert!(shaped < 50, "{shaped} bytes at {width}px");
         }
         cx.quit();
     }
