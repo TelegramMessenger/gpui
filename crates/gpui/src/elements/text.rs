@@ -1536,6 +1536,7 @@ struct InteractiveTextPointerState {
 
 #[derive(Default)]
 struct InteractiveTextTooltipState {
+    painted_text: SharedString,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
     /// The text and its hitbox from the latest prepaint. A tooltip is checked and built
@@ -1943,8 +1944,12 @@ impl Element for InteractiveText {
                         }
                     });
 
-                    // The next mouse move compares against the new index.
-                    if moved_index.is_some() {
+                    // The byte index can stay the same when different text replaces it.
+                    let previous = mem::replace(&mut tooltip.painted_text, self.text.text.clone());
+                    let visible_text_changed = self.tooltip_id.is_some()
+                        && !window.last_input_was_touch()
+                        && previous != self.text.text;
+                    if moved_index.is_some() || visible_text_changed {
                         let active_tooltip = active_tooltip.clone();
                         let build_tooltip = build_tooltip.clone();
                         window.defer(cx, move |window, cx| {
@@ -3692,6 +3697,19 @@ mod tests {
 
     #[crate::test]
     fn interactive_text_tooltip_changes_when_the_text_moves(cx: &mut TestAppContext) {
+        check_tooltip_after_text_replacement(cx, "aaaaaaaa\ncccc", 9);
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_replacement_at_the_same_byte_index(cx: &mut TestAppContext) {
+        check_tooltip_after_text_replacement(cx, "aaaa\ncccc", 5);
+    }
+
+    fn check_tooltip_after_text_replacement(
+        cx: &mut TestAppContext,
+        replacement: &'static str,
+        expected_index: usize,
+    ) {
         type DrawnTips = Rc<RefCell<Vec<char>>>;
 
         struct Tip {
@@ -3708,6 +3726,7 @@ mod tests {
 
         struct TooltipView {
             source: &'static str,
+            builds: Rc<Cell<usize>>,
             layout: TextLayout,
             drawn: DrawnTips,
         }
@@ -3715,12 +3734,14 @@ mod tests {
         impl Render for TooltipView {
             fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
                 let source = self.source;
+                let builds = self.builds.clone();
                 let text = StyledText::new(source);
                 self.layout = text.layout().clone();
                 let drawn = self.drawn.clone();
                 div().child(
                     InteractiveText::new("links", text).tooltip(move |index, _, cx| {
-                        let character = source[index..].chars().next()?;
+                        let character = source.get(index..)?.chars().next()?;
+                        builds.set(builds.get() + 1);
                         let drawn = drawn.clone();
                         Some(cx.new(|_| Tip { character, drawn }).into())
                     }),
@@ -3730,12 +3751,14 @@ mod tests {
 
         let (view, cx) = cx.add_window_view(|_, _| TooltipView {
             source: "aaaa\nbbbb",
+            builds: Rc::default(),
             layout: TextLayout::default(),
             drawn: DrawnTips::default(),
         });
         let (layout, drawn) =
             view.read_with(cx, |view, _| (view.layout.clone(), view.drawn.clone()));
         let pointer = layout.position_for_index(5).unwrap() + point(px(1.), px(1.));
+        assert_eq!(layout.source_index_for_position(pointer), Some(5));
         cx.simulate_mouse_move(pointer, None, Default::default());
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(500));
@@ -3743,8 +3766,10 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(drawn.take().last(), Some(&'b'));
 
+        let builds = view.read_with(cx, |view, _| view.builds.clone());
+        let initial_builds = builds.get();
         view.update(cx, |view, cx| {
-            view.source = "aaaaaaaa\ncccc";
+            view.source = replacement;
             cx.notify();
         });
         cx.run_until_parked();
@@ -3753,7 +3778,18 @@ mod tests {
             window.refresh();
             window.draw(cx).clear(cx);
         });
+        assert_eq!(
+            view.read_with(cx, |view, _| view.layout.source_index_for_position(pointer)),
+            Some(expected_index)
+        );
         assert_eq!(drawn.take(), ['c']);
+        assert_eq!(builds.get(), initial_builds + 1);
+
+        // A fresh builder for unchanged content must not replace the visible tooltip.
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(builds.get(), initial_builds + 1);
     }
 
     #[crate::test]
