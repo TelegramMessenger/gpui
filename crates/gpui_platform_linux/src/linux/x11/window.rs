@@ -1183,6 +1183,16 @@ impl X11Window {
             || "X11 QueryPointer before move/resize of window failed.",
             self.0.xcb.query_pointer(self.0.x_window),
         )?;
+        let button = if pointer.mask.contains(xproto::KeyButMask::BUTTON1) {
+            1
+        } else if pointer.mask.contains(xproto::KeyButMask::BUTTON2) {
+            2
+        } else if pointer.mask.contains(xproto::KeyButMask::BUTTON3) {
+            3
+        } else {
+            0
+        };
+        const SOURCE_APPLICATION: u32 = 1;
         let message = ClientMessageEvent::new(
             32,
             self.0.x_window,
@@ -1191,8 +1201,8 @@ impl X11Window {
                 pointer.root_x as u32,
                 pointer.root_y as u32,
                 flag,
-                0, // Left mouse button
-                0,
+                button,
+                SOURCE_APPLICATION,
             ],
         );
         check_reply(
@@ -2455,6 +2465,29 @@ mod tests {
         };
         let state = client.get_window(raw.window.get()).unwrap();
         (window, state)
+    }
+
+    #[test]
+    #[ignore = "requires an isolated X11 display"]
+    fn moveresize_reports_pointer_button_and_application_source() -> anyhow::Result<()> {
+        let (window, state) = x11_window();
+        let (observer, screen) = x11rb::connect(None)?;
+        let root = observer.setup().roots[screen].root;
+        let events = xproto::ChangeWindowAttributesAux::new()
+            .event_mask(xproto::EventMask::SUBSTRUCTURE_NOTIFY);
+        observer.change_window_attributes(root, &events)?.check()?;
+        let mask = observer.query_pointer(root)?.reply()?.mask;
+        window.start_window_move();
+        let Some(x11rb::protocol::Event::ClientMessage(event)) = observer.poll_for_event()? else {
+            panic!("expected a move request");
+        };
+        assert_eq!(event.window, state.x_window);
+        assert_eq!(event.type_, state.state.borrow().atoms._NET_WM_MOVERESIZE);
+        let [_, _, direction, button, source] = event.data.as_data32();
+        assert_eq!(direction, 8);
+        assert_eq!(button == 1, mask.contains(xproto::KeyButMask::BUTTON1));
+        assert_eq!(source, 1);
+        Ok(())
     }
 
     #[test]
