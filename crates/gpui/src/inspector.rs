@@ -26,6 +26,7 @@ mod conditional {
     use std::{
         any::{Any, TypeId},
         collections::hash_map::Entry,
+        rc::Rc,
     };
 
     /// `GlobalElementId` qualified by source location of element construction.
@@ -58,12 +59,15 @@ mod conditional {
     pub type InspectorRenderer =
         Box<dyn Fn(&mut Inspector, &mut Window, &mut Context<Inspector>) -> AnyElement>;
 
+    pub(crate) type SharedInspectorRenderer =
+        Rc<dyn Fn(&mut Inspector, &mut Window, &mut Context<Inspector>) -> AnyElement>;
+
     /// Manages inspector state - which element is currently selected and whether the inspector is
     /// in picking mode.
     pub struct Inspector {
         active_element: Option<InspectedElement>,
         pub(crate) pick_depth: Option<f32>,
-        renderers: TypeIdHashMap<InspectorElementRenderer>,
+        renderers: TypeIdHashMap<(u64, InspectorElementRenderer)>,
     }
 
     struct InspectedElement {
@@ -169,21 +173,27 @@ mod conditional {
             let mut elements = Vec::new();
             if let Some(active_element) = self.active_element.take() {
                 for (type_id, state) in &active_element.states {
-                    let renderer = match self.renderers.entry(*type_id) {
-                        Entry::Occupied(entry) => entry.into_mut(),
+                    let Some((generation, factory)) = cx
+                        .inspector_element_registry
+                        .factories_by_type_id
+                        .get(type_id)
+                    else {
+                        continue;
+                    };
+                    let generation = *generation;
+                    let (_, renderer) = match self.renderers.entry(*type_id) {
+                        Entry::Occupied(mut entry) => {
+                            if entry.get().0 != generation {
+                                let factory = factory.clone();
+                                let renderer = factory(window, cx);
+                                *entry.get_mut() = (generation, renderer);
+                            }
+                            entry.into_mut()
+                        }
                         Entry::Vacant(entry) => {
-                            let Some(factory) = cx
-                                .inspector_element_registry
-                                .factories_by_type_id
-                                .remove(type_id)
-                            else {
-                                continue;
-                            };
+                            let factory = factory.clone();
                             let renderer = factory(window, cx);
-                            cx.inspector_element_registry
-                                .factories_by_type_id
-                                .insert(*type_id, factory);
-                            entry.insert(renderer)
+                            entry.insert((generation, renderer))
                         }
                     };
                     elements.push(renderer(
@@ -203,20 +213,20 @@ mod conditional {
 
     impl Render for Inspector {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            if let Some(inspector_renderer) = cx.inspector_renderer.take() {
-                let result = inspector_renderer(self, window, cx);
-                cx.inspector_renderer = Some(inspector_renderer);
-                result
+            if let Some(inspector_renderer) = cx.inspector_renderer.clone() {
+                inspector_renderer(self, window, cx)
             } else {
                 Empty.into_any_element()
             }
         }
     }
 
+    type InspectorElementFactory = Rc<dyn Fn(&mut Window, &mut App) -> InspectorElementRenderer>;
+
     #[derive(Default)]
     pub(crate) struct InspectorElementRegistry {
-        factories_by_type_id:
-            FxHashMap<TypeId, Box<dyn Fn(&mut Window, &mut App) -> InspectorElementRenderer>>,
+        next_generation: u64,
+        factories_by_type_id: FxHashMap<TypeId, (u64, InspectorElementFactory)>,
     }
 
     impl InspectorElementRegistry {
@@ -226,23 +236,201 @@ mod conditional {
         ) where
             F: 'static + FnMut(InspectorElementId, &T, &mut Window, &mut App) -> R,
         {
+            self.next_generation = self.next_generation.wrapping_add(1);
+            let generation = self.next_generation;
             self.factories_by_type_id.insert(
                 TypeId::of::<T>(),
-                Box::new(move |window, cx| {
-                    let mut renderer = factory(window, cx);
-                    Box::new(move |id, value, window, cx| {
-                        let value = value
-                            .downcast_ref()
-                            .expect("registered inspector state type");
-                        renderer(id, value, window, cx).into_any_element()
-                    })
-                }),
+                (
+                    generation,
+                    Rc::new(move |window, cx| {
+                        let mut renderer = factory(window, cx);
+                        Box::new(move |id, value, window, cx| {
+                            let value = value
+                                .downcast_ref()
+                                .expect("registered inspector state type");
+                            renderer(id, value, window, cx).into_any_element()
+                        })
+                    }),
+                ),
             );
         }
     }
 
     type InspectorElementRenderer =
         Box<dyn FnMut(InspectorElementId, &dyn Any, &mut Window, &mut App) -> AnyElement>;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{AppContext as _, Entity, GlobalElementId, TestAppContext};
+        use std::cell::{Cell, RefCell};
+
+        struct TestInspectorState(u32);
+
+        fn new_inspector_with_state(
+            window: &mut Window,
+            cx: &mut App,
+            value: u32,
+        ) -> Entity<Inspector> {
+            let inspector = cx.new(|_| Inspector::new());
+            let id = InspectorElementId {
+                path: Rc::new(InspectorElementPath {
+                    global_id: GlobalElementId::default(),
+                    source_location: std::panic::Location::caller(),
+                }),
+                instance_id: 0,
+            };
+            inspector.update(cx, |inspector, _| {
+                inspector.select(id, window);
+                inspector.with_active_element_state::<TestInspectorState, _>(window, |state, _| {
+                    *state = Some(TestInspectorState(value));
+                });
+            });
+            inspector
+        }
+
+        #[gpui::test]
+        fn reregistering_inspector_element_replaces_cached_renderer(cx: &mut TestAppContext) {
+            let cx = cx.add_empty_window();
+            let calls = Rc::new(RefCell::new(Vec::<(&'static str, u32)>::new()));
+            let factory_a_calls = Rc::new(Cell::new(0usize));
+            let factory_b_calls = Rc::new(Cell::new(0usize));
+
+            let inspector = cx.update(|window, cx| {
+                let calls_a = calls.clone();
+                let factory_a_calls = factory_a_calls.clone();
+                cx.register_inspector_element(move |_, _| {
+                    factory_a_calls.set(factory_a_calls.get() + 1);
+                    let calls = calls_a.clone();
+                    move |_, state: &TestInspectorState, _: &mut Window, _: &mut App| {
+                        calls.borrow_mut().push(("A", state.0));
+                        Empty
+                    }
+                });
+
+                let inspector = new_inspector_with_state(window, cx, 1);
+                inspector.update(cx, |inspector, cx| {
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                });
+                inspector
+            });
+
+            assert_eq!(factory_a_calls.get(), 1);
+            assert_eq!(calls.borrow().as_slice(), &[("A", 1), ("A", 1)]);
+
+            cx.update(|window, cx| {
+                let calls_b = calls.clone();
+                let factory_b_calls = factory_b_calls.clone();
+                cx.register_inspector_element(move |_, _| {
+                    factory_b_calls.set(factory_b_calls.get() + 1);
+                    let calls = calls_b.clone();
+                    move |_, state: &TestInspectorState, _: &mut Window, _: &mut App| {
+                        calls.borrow_mut().push(("B", state.0));
+                        Empty
+                    }
+                });
+
+                inspector.update(cx, |inspector, cx| {
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                });
+            });
+
+            assert_eq!(factory_a_calls.get(), 1);
+            assert_eq!(factory_b_calls.get(), 1);
+            assert_eq!(
+                calls.borrow().as_slice(),
+                &[("A", 1), ("A", 1), ("B", 1), ("B", 1)]
+            );
+        }
+
+        #[gpui::test]
+        fn reentrant_register_inspector_element_inside_factory_is_preserved(
+            cx: &mut TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let calls = Rc::new(RefCell::new(Vec::<(&'static str, u32)>::new()));
+            let factory_b_calls = Rc::new(Cell::new(0usize));
+
+            cx.update(|window, cx| {
+                let calls_a = calls.clone();
+                let calls_b = calls.clone();
+                let factory_b_calls_outer = factory_b_calls.clone();
+                cx.register_inspector_element(move |_, cx| {
+                    let calls_b = calls_b.clone();
+                    let factory_b_calls = factory_b_calls_outer.clone();
+                    cx.register_inspector_element(move |_, _| {
+                        factory_b_calls.set(factory_b_calls.get() + 1);
+                        let calls_b = calls_b.clone();
+                        move |_, state: &TestInspectorState, _: &mut Window, _: &mut App| {
+                            calls_b.borrow_mut().push(("B", state.0));
+                            Empty
+                        }
+                    });
+                    let calls_a = calls_a.clone();
+                    move |_, state: &TestInspectorState, _: &mut Window, _: &mut App| {
+                        calls_a.borrow_mut().push(("A", state.0));
+                        Empty
+                    }
+                });
+
+                let inspector = new_inspector_with_state(window, cx, 7);
+                inspector.update(cx, |inspector, cx| {
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                });
+                assert_eq!(calls.borrow().as_slice(), &[("A", 7)]);
+
+                inspector.update(cx, |inspector, cx| {
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                });
+                assert_eq!(factory_b_calls.get(), 1);
+                assert_eq!(calls.borrow().as_slice(), &[("A", 7), ("B", 7), ("B", 7)]);
+
+                let other_inspector = new_inspector_with_state(window, cx, 9);
+                other_inspector.update(cx, |inspector, cx| {
+                    assert_eq!(inspector.render_inspector_states(window, cx).len(), 1);
+                });
+                assert_eq!(factory_b_calls.get(), 2);
+                assert_eq!(
+                    calls.borrow().as_slice(),
+                    &[("A", 7), ("B", 7), ("B", 7), ("B", 9)]
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn reentrant_set_inspector_renderer_is_preserved(cx: &mut TestAppContext) {
+            let cx = cx.add_empty_window();
+            let calls = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+            cx.update(|window, cx| {
+                let calls_a = calls.clone();
+                let calls_b = calls.clone();
+                cx.set_inspector_renderer(Box::new(move |_, _, cx| {
+                    calls_a.borrow_mut().push("A");
+                    let calls_b = calls_b.clone();
+                    cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                        calls_b.borrow_mut().push("B");
+                        Empty.into_any_element()
+                    }));
+                    Empty.into_any_element()
+                }));
+                window.toggle_inspector(cx);
+                window.draw(cx).clear(cx);
+            });
+
+            assert_eq!(calls.borrow().as_slice(), &["A"]);
+
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+
+            assert_eq!(calls.borrow().as_slice(), &["A", "B"]);
+        }
+    }
 }
 
 /// Provides definitions used by `#[derive_inspector_reflection]`.

@@ -54,7 +54,7 @@ pub use visual_test_context::*;
 
 use crate::asset_cache::CachedLoad;
 #[cfg(any(feature = "inspector", debug_assertions))]
-use crate::inspector::InspectorElementRegistry;
+use crate::inspector::{InspectorElementRegistry, SharedInspectorRenderer};
 use crate::subscription::{SingleSubscriberSet, SubscriberSet};
 use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
@@ -1166,7 +1166,7 @@ pub struct App {
     last_access_window: Option<WindowId>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
-    pub(crate) inspector_renderer: Option<crate::InspectorRenderer>,
+    pub(crate) inspector_renderer: Option<SharedInspectorRenderer>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_element_registry: InspectorElementRegistry,
     #[cfg(any(test, feature = "test-support", debug_assertions))]
@@ -3632,7 +3632,7 @@ impl App {
     /// Sets the renderer for the inspector.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn set_inspector_renderer(&mut self, f: crate::InspectorRenderer) {
-        self.inspector_renderer = Some(f);
+        self.inspector_renderer = Some(Rc::from(f));
     }
 
     /// Registers a renderer specific to an inspector state.
