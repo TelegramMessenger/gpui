@@ -176,12 +176,15 @@ impl PipelineMask {
     }
 }
 
-/// The render pipelines compiled on one device, for all renderers that use it.
+/// The shaders and render pipelines compiled on one device, for all renderers that use it.
 ///
 /// Every window has its own renderer. Without this, each of them would parse and compile the
 /// same shaders again when it opens and when its surface or depth format changes.
 #[derive(Clone, Default)]
-pub(crate) struct SharedPipelines(Arc<Mutex<FxHashMap<PipelineKey, wgpu::RenderPipeline>>>);
+pub(crate) struct SharedPipelines {
+    modules: Arc<Mutex<FxHashMap<&'static str, wgpu::ShaderModule>>>,
+    pipelines: Arc<Mutex<FxHashMap<PipelineKey, wgpu::RenderPipeline>>>,
+}
 
 impl SharedPipelines {
     fn get_or_create(
@@ -189,7 +192,29 @@ impl SharedPipelines {
         key: PipelineKey,
         create: impl FnOnce() -> wgpu::RenderPipeline,
     ) -> wgpu::RenderPipeline {
-        self.0.lock().entry(key).or_insert_with(create).clone()
+        self.pipelines
+            .lock()
+            .entry(key)
+            .or_insert_with(create)
+            .clone()
+    }
+
+    fn shader_module(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        source: &'static str,
+    ) -> wgpu::ShaderModule {
+        self.modules
+            .lock()
+            .entry(source)
+            .or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                })
+            })
+            .clone()
     }
 }
 
@@ -1516,12 +1541,8 @@ impl WgpuPipelines {
             } else {
                 STORAGE_BUFFER_SHADERS
             };
-            let shader_module = LazyCell::new(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("gpui_shaders"),
-                    source: wgpu::ShaderSource::Wgsl(shader_source.into()),
-                })
-            });
+            let shader_module =
+                LazyCell::new(|| shared.shader_module(device, "gpui_shaders", shader_source));
             let opaque_target = wgpu::ColorTargetState {
                 format: self.surface_format,
                 blend: None,
@@ -1665,10 +1686,7 @@ impl WgpuPipelines {
                 SUBPIXEL_STORAGE_BUFFER_SHADERS
             };
             let subpixel_module = LazyCell::new(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("gpui_subpixel_shaders"),
-                    source: wgpu::ShaderSource::Wgsl(subpixel_shader_source.into()),
-                })
+                shared.shader_module(device, "gpui_subpixel_shaders", subpixel_shader_source)
             });
             let subpixel_blend = wgpu::BlendState {
                 color: wgpu::BlendComponent {
@@ -1704,10 +1722,10 @@ impl WgpuPipelines {
 
         if missing.intersects(PipelineMask::CLEAR_SHADERS) {
             let clear_shader = LazyCell::new(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("gpui_clear_rect_shader"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        "
+                shared.shader_module(
+                    device,
+                    "gpui_clear_rect_shader",
+                    "
                         @vertex
                         fn vs_clear(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4<f32> {
                             let x = select(-1.0, 1.0, (vertex_index & 1u) != 0u);
@@ -1724,10 +1742,8 @@ impl WgpuPipelines {
                         fn fs_clear_transparent() -> @location(0) vec4<f32> {
                             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
                         }
-                        "
-                        .into(),
-                    ),
-                })
+                        ",
+                )
             });
             let clear_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("clear_rect_layout"),
@@ -7769,6 +7785,55 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(alternate.2, expected.2);
         second.core.rebuild_pipelines(format, alpha_mode);
         assert!(render(&mut second)? == expected);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn wgpu_pipelines_of_later_frames_reuse_the_shader_module() -> anyhow::Result<()> {
+        let viewport = device_size(64, 48);
+        let background = composite_quad(0.0, 0.0, 64.0, 48.0);
+        let content_mask = background.content_mask;
+        let mut first_scene = Scene::default();
+        first_scene.insert_primitive(background);
+        first_scene.finish();
+        let mut later_scene = Scene::default();
+        later_scene.insert_primitive(background);
+        later_scene.insert_primitive(Underline {
+            order: 0,
+            wave_thickness: 2.0.into(),
+            bounds: composite_quad(8.0, 8.0, 24.0, 16.0).bounds,
+            content_mask,
+            color: gpui::blue(),
+            thickness: 2.0.into(),
+            wavy: Default::default(),
+        });
+        later_scene.finish();
+        let modules = |renderer: &WgpuHeadlessRenderer| {
+            let modules = renderer.core.resources.pipelines.shared.modules.lock();
+            modules.values().cloned().collect::<Vec<_>>()
+        };
+
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        renderer.render_scene(&first_scene, viewport)?;
+        assert_eq!(renderer.core.pipeline_compilations, 2);
+        let created = modules(&renderer);
+        assert_eq!(created.len(), 1);
+
+        let image = renderer.render_scene_to_image(&later_scene, viewport)?;
+        assert_eq!(renderer.core.pipeline_compilations, 3);
+        assert!(modules(&renderer) == created);
+
+        let format = renderer.core.target_format;
+        renderer
+            .core
+            .rebuild_pipelines(format, wgpu::CompositeAlphaMode::PreMultiplied);
+        renderer.render_scene(&later_scene, viewport)?;
+        assert_eq!(renderer.core.pipeline_compilations, 6);
+        assert!(modules(&renderer) == created);
+
+        let mut fresh = WgpuHeadlessRenderer::with_own_device()?;
+        assert!(fresh.render_scene_to_image(&later_scene, viewport)? == image);
         Ok(())
     }
 
