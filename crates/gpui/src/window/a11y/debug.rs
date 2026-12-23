@@ -6,6 +6,7 @@
 //! we capture extra info.
 
 use accesskit::{Action, NodeId, TreeUpdate};
+use gpui_scheduler::SystemTime;
 use gpui_util::collections::FxHashMap;
 
 use crate::{Pixels, SharedString, Size};
@@ -17,8 +18,10 @@ pub(in crate::window) struct FrameDebugInfo {
     pub(in crate::window) tab_stop_count: usize,
 }
 
+pub(crate) const CAPTURE_BY_DEFAULT: bool = cfg!(any(debug_assertions, test));
+
 struct CapturedFrame {
-    rendered_at: String,
+    rendered_at: SystemTime,
     frame_number: u64,
     window_title: Option<SharedString>,
     node_count: usize,
@@ -97,9 +100,7 @@ impl A11yDebug {
         self.last_active_descendant = active_descendant;
         self.frame_number += 1;
         self.last_frame = Some(CapturedFrame {
-            rendered_at: jiff::ZonedDateTime::now()
-                .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z")
-                .to_string(),
+            rendered_at: SystemTime::now(),
             frame_number: self.frame_number,
             window_title: window_title.cloned(),
             node_count: update.nodes.len(),
@@ -151,7 +152,7 @@ impl A11yDebug {
 
         let frame = self.last_frame.as_ref().map(|frame| {
             serde_json::json!({
-                "rendered_at": frame.rendered_at,
+                "rendered_at": format_system_time(frame.rendered_at),
                 "frame_number": frame.frame_number,
                 "window_title": frame.window_title.as_ref().map(|title| title.to_string()),
                 "node_count": frame.node_count,
@@ -179,6 +180,16 @@ impl A11yDebug {
         });
         Some(serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string()))
     }
+}
+
+fn format_system_time(time: SystemTime) -> String {
+    let duration = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    jiff::Timestamp::new(duration.as_secs() as i64, duration.subsec_nanos() as i32)
+        .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::system()))
+        .map(|time| time.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z").to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 #[derive(Default)]

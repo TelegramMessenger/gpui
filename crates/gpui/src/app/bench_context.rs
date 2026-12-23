@@ -1305,6 +1305,25 @@ impl<'a, 'measurement> BenchWindowContext<'a, 'measurement> {
             .expect("benchmark window was unexpectedly closed")
     }
 
+    /// Simulates a screen reader connecting to this window through the platform's
+    /// accessibility activation callback.
+    pub fn simulate_accessibility_activation(&self) {
+        self.cx
+            .platform
+            .expect_window(self.window)
+            .simulate_accessibility_activation();
+        self.cx.run_until_idle();
+    }
+
+    /// Returns the count of accessibility tree updates delivered to the platform
+    /// adapter and the node count in the most recent update.
+    pub fn a11y_tree_update_stats(&self) -> (usize, usize) {
+        self.cx
+            .platform
+            .expect_window(self.window)
+            .a11y_tree_update_stats()
+    }
+
     /// Resizes the window's content area as the platform does when the user drags its
     /// edge, through the window's resize callback. The next frame redraws at the new size.
     ///

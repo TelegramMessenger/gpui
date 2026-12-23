@@ -22,6 +22,10 @@ use std::{
 pub(super) struct TestWindowState {
     a11y_callbacks: Option<crate::A11yCallbacks>,
     a11y_window_bounds: Option<Bounds<Pixels>>,
+    #[cfg(any(test, feature = "bench-support"))]
+    a11y_tree_updates: usize,
+    #[cfg(any(test, feature = "bench-support"))]
+    last_a11y_tree_nodes: usize,
     bounds: Bounds<Pixels>,
     handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -156,7 +160,13 @@ impl TestWindow {
         self.0.lock().a11y_window_bounds
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "bench-support")]
+    pub(crate) fn a11y_tree_update_stats(&self) -> (usize, usize) {
+        let state = self.0.lock();
+        (state.a11y_tree_updates, state.last_a11y_tree_nodes)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
@@ -180,6 +190,10 @@ impl TestWindow {
         let state = TestWindowState {
             a11y_callbacks: None,
             a11y_window_bounds: None,
+            #[cfg(any(test, feature = "bench-support"))]
+            a11y_tree_updates: 0,
+            #[cfg(any(test, feature = "bench-support"))]
+            last_a11y_tree_nodes: 0,
             bounds: params.window_bounds.get_bounds(),
             display,
             platform,
@@ -583,6 +597,13 @@ impl TestWindow {
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    #[cfg(any(test, feature = "bench-support"))]
+    fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
+        let mut state = self.0.lock();
+        state.a11y_tree_updates += 1;
+        state.last_a11y_tree_nodes = tree_update.nodes.len();
     }
 
     fn a11y_update_window_bounds(&self) {

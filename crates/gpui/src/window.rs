@@ -5403,12 +5403,15 @@ impl Window {
         let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
 
         if a11y_active_start_of_frame {
-            // Harvest frame metadata for the debug dump while the live window
-            // and frame are still in scope.
-            let frame_info = crate::window::a11y::debug::FrameDebugInfo {
-                viewport_size: self.viewport_size,
-                scale_factor: self.scale_factor,
-                tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
+            // Harvest frame metadata for the debug dump only when it is retained.
+            let frame_info = if self.a11y.debug_capture_enabled() {
+                crate::window::a11y::debug::FrameDebugInfo {
+                    viewport_size: self.viewport_size,
+                    scale_factor: self.scale_factor,
+                    tab_stop_count: self.rendered_frame.tab_stops.tab_stop_count(),
+                }
+            } else {
+                Default::default()
             };
             // clear the builder state regardless
             let tree_update = self.a11y.end_frame(frame_info);
@@ -9699,9 +9702,20 @@ impl Window {
         self.a11y.is_active()
     }
 
-    /// Debug representation of the last frame's accessibility information.
+    /// Debug representation of the last captured frame's accessibility information.
+    ///
+    /// Debug builds and tests capture accessibility frames automatically.
+    /// Release builds do not retain a second copy of every accessibility update unless
+    /// capture is enabled with [`Self::set_a11y_debug_capture`]; this returns `None` until a
+    /// captured frame completes.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
+    }
+
+    /// Controls whether accessibility frames are retained for [`Self::debug_a11y_tree_json`].
+    /// Disabling capture also drops the previously retained frame.
+    pub fn set_a11y_debug_capture(&mut self, enabled: bool) {
+        self.a11y.set_debug_capture(enabled);
     }
 
     /// Register a listener for an accessibility action on a specific node.
@@ -13194,6 +13208,25 @@ mod tests {
         cx.update(|window, _| window.set_bounds(moved, None));
         cx.run_until_parked();
         assert_eq!(platform_window.a11y_window_bounds(), Some(moved));
+    }
+
+    #[gpui::test]
+    fn a11y_debug_capture_can_be_disabled_and_reenabled(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.set_a11y_debug_capture(false);
+            window.draw(cx).clear(cx);
+            assert_eq!(window.last_a11y_tree_update(), None);
+            assert_eq!(window.debug_a11y_tree_json(), None);
+
+            window.set_a11y_debug_capture(true);
+            window.draw(cx).clear(cx);
+            assert!(window.last_a11y_tree_update().is_some());
+            assert!(window.debug_a11y_tree_json().is_some());
+        });
     }
 
     #[gpui::test]

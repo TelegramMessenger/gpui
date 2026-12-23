@@ -270,9 +270,11 @@ pub(crate) struct A11y {
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
-    /// Retains the last tree update (and, in debug builds, per-node provenance)
-    /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
+    /// Retains the last tree update when debug capture is enabled (and, in debug
+    /// builds, per-node provenance) so it can be dumped via
+    /// [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
+    capture_debug: bool,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
@@ -326,6 +328,7 @@ impl A11y {
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
+            capture_debug: debug::CAPTURE_BY_DEFAULT,
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
         }
@@ -604,16 +607,31 @@ impl A11y {
             root_node.set_label(title.to_string());
         }
         let update = self.nodes.finalize();
-        self.debug.capture(
-            &update,
-            self.nodes.focus,
-            self.nodes.active_descendant,
-            self.window_title.as_ref(),
-            frame,
-        );
+        if self.capture_debug {
+            self.debug.capture(
+                &update,
+                self.nodes.focus,
+                self.nodes.active_descendant,
+                self.window_title.as_ref(),
+                frame,
+            );
+        }
         #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
+        if self.capture_debug {
+            self.debug.capture_node_info(&self.nodes.node_info);
+        }
         update
+    }
+
+    pub(crate) fn debug_capture_enabled(&self) -> bool {
+        self.capture_debug
+    }
+
+    pub(crate) fn set_debug_capture(&mut self, enabled: bool) {
+        self.capture_debug = enabled;
+        if !enabled {
+            self.debug = debug::A11yDebug::default();
+        }
     }
 
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
@@ -1081,6 +1099,35 @@ mod tests {
             let update = a11y.end_frame(Default::default());
             assert_eq!(a11y.debug.last_tree_update.as_ref(), Some(&update));
         }
+    }
+
+    #[test]
+    fn disabling_debug_capture_drops_and_stops_retained_updates() {
+        let mut a11y = new_a11y();
+        assert!(a11y.nodes.push_leaf(NodeId(1), test_node()));
+        a11y.nodes.set_focus(NodeId(1));
+        a11y.end_frame(Default::default());
+        assert!(a11y.debug.last_tree_update.is_some());
+
+        a11y.set_debug_capture(false);
+        assert_eq!(a11y.debug.last_tree_update, None);
+        assert_eq!(a11y.debug_tree_json(), None);
+
+        a11y.begin_frame(accesskit::Rect::ZERO);
+        assert!(a11y.nodes.push_leaf(NodeId(2), test_node()));
+        a11y.nodes.set_focus(NodeId(2));
+        a11y.end_frame(Default::default());
+        assert_eq!(a11y.debug.last_tree_update, None);
+        assert_eq!(a11y.debug_tree_json(), None);
+
+        a11y.set_debug_capture(true);
+        a11y.begin_frame(accesskit::Rect::ZERO);
+        assert!(a11y.nodes.push_leaf(NodeId(3), test_node()));
+        a11y.nodes.set_focus(NodeId(3));
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(a11y.debug.last_tree_update.as_ref(), Some(&update));
+        let json = a11y.debug_tree_json().expect("captured tree json");
+        assert!(json.contains("\"rendered_at\""));
     }
 
     #[test]
