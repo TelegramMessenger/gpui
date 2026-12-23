@@ -1531,6 +1531,7 @@ impl InteractiveTextPress {
 #[derive(Default)]
 struct InteractiveTextPointerState {
     mouse_down: Cell<Option<InteractiveTextPress>>,
+    tracking_hover: Cell<bool>,
     hovered_index: Cell<Option<usize>>,
 }
 
@@ -1788,7 +1789,7 @@ impl Element for InteractiveText {
                 // Text can move under a still pointer, which no mouse move reports.
                 let moved_index = ((self.hover_listener.is_some()
                     || self.tooltip_builder.is_some())
-                    && pointer.hovered_index.get().is_some()
+                    && pointer.tracking_hover.get()
                     && !window.last_input_was_touch())
                 .then(|| {
                     hitbox
@@ -1829,6 +1830,7 @@ impl Element for InteractiveText {
 
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
+                    let pointer = pointer.clone();
                     let hitbox = hitbox.clone();
                     let text_layout = text_layout.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
@@ -1843,14 +1845,17 @@ impl Element for InteractiveText {
                         } else {
                             None
                         };
+                        pointer.tracking_hover.set(updated.is_some());
                         update_hover(updated, event.clone(), window, cx);
                     }
                 });
 
                 // The pointer can leave without a final MouseMove. Clear hover before
                 // another element can stop the exit event from bubbling.
+                let exit_pointer = pointer.clone();
                 window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
+                        exit_pointer.tracking_hover.set(false);
                         let MouseExitEvent {
                             position,
                             pressed_button,
@@ -2829,7 +2834,7 @@ mod tests {
     }
 
     #[crate::test]
-    fn interactive_text_hover_ends_when_the_text_moves_away(cx: &mut TestAppContext) {
+    fn interactive_text_hover_follows_text_away_and_back(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| LinkView {
             source: "first and second",
             ..Default::default()
@@ -2842,15 +2847,26 @@ mod tests {
         );
 
         // Nothing moves the pointer, as when streamed content pushes the text away.
-        view.update(cx, |view, cx| {
-            view.source = "";
-            cx.notify();
+        let replace_text = |source, cx: &mut crate::VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.source = source;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let hovers = view.read_with(cx, |view, _| view.hovers.clone());
+        replace_text("", cx);
+        assert_eq!(*hovers.borrow(), [Some(1), None]);
+        replace_text("first and second", cx);
+        assert_eq!(*hovers.borrow(), [Some(1), None, Some(1)]);
+
+        replace_text("", cx);
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), position.y),
+            ..Default::default()
         });
-        cx.run_until_parked();
-        assert_eq!(
-            *view.read_with(cx, |view, _| view.hovers.clone()).borrow(),
-            [Some(1), None]
-        );
+        replace_text("first and second", cx);
+        assert_eq!(*hovers.borrow(), [Some(1), None, Some(1), None]);
     }
 
     #[crate::test]
