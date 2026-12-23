@@ -1352,7 +1352,7 @@ impl Scene {
             apply_permutation(groups, &mut indices.clone());
             apply_permutation(&mut self.quads, &mut indices);
         }
-        self.paths.sort_by_key(|path| path.order);
+        sort_by_draw_order(&mut self.paths, |path| path.order);
         sort_in_place(&mut self.underlines, scratch, |underline| {
             (underline.order, 0)
         });
@@ -1365,10 +1365,9 @@ impl Scene {
         sort_in_place(&mut self.polychrome_sprites, scratch, |sprite| {
             (sprite.order, sprite.tile.texture_id.index)
         });
-        self.customs.sort_by_key(|custom| custom.order);
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.native_views
-            .sort_by_key(|native_view| native_view.order);
+        sort_by_draw_order(&mut self.customs, |custom| custom.order);
+        sort_by_draw_order(&mut self.surfaces, |surface| surface.order);
+        sort_by_draw_order(&mut self.native_views, |view| view.order);
         self.frame_peaks.shadows = self.frame_peaks.shadows.max(self.shadows.len());
         self.frame_peaks.quads = self.frame_peaks.quads.max(self.quads.len());
         self.frame_peaks.paths = self.frame_peaks.paths.max(self.paths.len());
@@ -1695,6 +1694,12 @@ impl Scene {
             native_views: &self.native_views,
             native_views_start: 0,
         }
+    }
+}
+
+fn sort_by_draw_order<T>(primitives: &mut [T], order: impl Fn(&T) -> DrawOrder) {
+    if !primitives.is_sorted_by_key(&order) {
+        primitives.sort_by_key(order);
     }
 }
 
@@ -3505,6 +3510,25 @@ mod tests {
             color: Hsla::default(),
             thickness: ScaledPixels(1.),
             wavy: false.into(),
+        }
+    }
+
+    #[test]
+    fn finish_keeps_the_insertion_order_of_custom_passes_with_equal_draw_orders() {
+        let mut scene = Scene::default();
+        for (index, order) in [2, 0, 2, 1, 0].into_iter().enumerate() {
+            let mut custom = effect_primitive(index as f32);
+            custom.order = order;
+            scene.customs.push(custom);
+        }
+        for _ in 0..2 {
+            scene.finish();
+            let positions = scene
+                .customs
+                .iter()
+                .map(|custom| custom.bounds.origin.x.0)
+                .collect::<Vec<_>>();
+            assert_eq!(positions, [1., 4., 3., 0., 2.]);
         }
     }
 
