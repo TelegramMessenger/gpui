@@ -882,22 +882,23 @@ impl DirectWriteState {
                     .iter()
                     .all(|run| run.font_id == first_run.font_id && run.len != 0)
                 && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len();
+            let base_font = &self.fonts[first_run.font_id.0];
+            let base_weight = base_font.font_face.GetWeight();
+            let base_style = base_font.font_face.GetStyle();
             let text_layout = {
-                let font_info = &self.fonts[first_run.font_id.0];
-                let collection = &font_info.font_collection;
                 let format: IDWriteTextFormat1 = components
                     .factory
                     .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.font_face.GetWeight(),
-                        font_info.font_face.GetStyle(),
+                        &base_font.font_family_h,
+                        &base_font.font_collection,
+                        base_weight,
+                        base_style,
                         DWRITE_FONT_STRETCH_NORMAL,
                         font_size.as_f32(),
                         &components.locale,
                     )?
                     .cast()?;
-                if runs_share_fallbacks && let Some(ref fallbacks) = font_info.fallbacks {
+                if runs_share_fallbacks && let Some(ref fallbacks) = base_font.fallbacks {
                     format.SetFontFallback(fallbacks)?;
                 }
                 if let Some(tab_interval) = tab_interval {
@@ -930,7 +931,7 @@ impl DirectWriteState {
                         current_text_utf16_length
                     },
                 };
-                layout.SetTypography(&font_info.features, text_range)?;
+                layout.SetTypography(&base_font.features, text_range)?;
                 utf16_offset += current_text_utf16_length;
 
                 requested_fonts.push((text_range.length, first_run.font_id));
@@ -967,31 +968,32 @@ impl DirectWriteState {
                 utf8_offset += run.len;
                 let current_text_utf16_length = current_text.encode_utf16().count() as u32;
 
-                let collection = &font_info.font_collection;
                 let text_range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
                     length: current_text_utf16_length,
                 };
                 utf16_offset += current_text_utf16_length;
+                if break_ligatures {
+                    text_layout.SetFontSize(font_size.as_f32().next_up(), text_range)?;
+                }
                 if !shared_font {
                     requested_fonts.push((utf16_offset, run.font_id));
-                    text_layout.SetFontCollection(collection, text_range)?;
-                    text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
-                }
-                let font_size = if break_ligatures {
-                    font_size.as_f32().next_up()
-                } else {
-                    font_size.as_f32()
-                };
-                if !shared_font || break_ligatures {
-                    text_layout.SetFontSize(font_size, text_range)?;
-                }
-                if !shared_font {
-                    text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
-                    text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
+                    if font_info.font_collection != base_font.font_collection {
+                        text_layout.SetFontCollection(&font_info.font_collection, text_range)?;
+                    }
+                    if font_info.font_family_h != base_font.font_family_h {
+                        text_layout.SetFontFamilyName(&font_info.font_family_h, text_range)?;
+                    }
+                    let style = font_info.font_face.GetStyle();
+                    if style != base_style {
+                        text_layout.SetFontStyle(style, text_range)?;
+                    }
+                    let weight = font_info.font_face.GetWeight();
+                    if weight != base_weight {
+                        text_layout.SetFontWeight(weight, text_range)?;
+                    }
                     text_layout.SetTypography(&font_info.features, text_range)?;
                 }
-
                 break_ligatures = !break_ligatures;
             }
             if !runs_share_fallbacks {
@@ -3158,6 +3160,49 @@ mod tests {
                 .is_some_and(|glyph| glyph != GlyphId(0))
         );
         assert_eq!(system.fallback_font(base, character, &[fallback]), None);
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_runs_restore_the_initial_face_and_features() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf")),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/lilex/Lilex-Italic.ttf"
+            )),
+        ])?;
+        let regular = fonts.font_id(&gpui::font("Lilex"))?;
+        let italic = fonts.font_id(&gpui::font("Lilex").italic())?;
+        let bold = fonts.font_id(&Font {
+            weight: FontWeight::BOLD,
+            ..gpui::font("Arial")
+        })?;
+        let features = fonts.font_id(&Font {
+            features: gpui::FontFeatures::new([("ss01".parse()?, 1)]),
+            ..gpui::font("GpuiTestFeatures")
+        })?;
+        let plain = fonts.font_id(&gpui::font("GpuiTestFeatures"))?;
+        let single = |font_id| {
+            let line = fonts.layout_line("k", px(16.), &[FontRun { font_id, len: 1 }]);
+            (line.runs[0].font_id, line.runs[0].glyphs[0].id)
+        };
+        assert_ne!(single(regular).0, single(italic).0);
+        assert_ne!(single(features).1, single(plain).1);
+        for first in [italic, bold, features] {
+            let ids = [first, regular, bold, italic, features, plain, first];
+            let runs = ids.map(|font_id| FontRun { font_id, len: 1 });
+            let line = fonts.layout_line("kkkkkkk", px(16.), &runs);
+            let actual = line
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph.id)))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, ids.map(single));
+        }
         Ok(())
     }
 
