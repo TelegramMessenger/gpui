@@ -126,7 +126,7 @@ impl Render for Shadow {
                                 ]),
                             ),
                             example(
-                                "Rounded 16",
+                                "Rounded 12",
                                 Shadow::rounded_large().shadow(vec![
                                     BoxShadow::new(px(0.), px(8.), hsla(0.0, 0.5, 0.5, 0.3))
                                         .blur_radius(px(8.)),
