@@ -723,6 +723,11 @@ impl Inner {
     /// Writes the requested target to the requested property. Returns whether the selection has
     /// this target.
     fn convert(&self, selection: ClipboardKind, event: SelectionRequestEvent) -> Result<bool> {
+        let text_aliases = [
+            self.atoms.UTF8_MIME_0,
+            self.atoms.UTF8_MIME_1,
+            self.atoms.TEXT_MIME_UNKNOWN,
+        ];
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
@@ -739,10 +744,7 @@ impl Inner {
                 for data in data_list {
                     targets.push(data.format);
                     if data.format == self.atoms.UTF8_STRING {
-                        // When we are storing a UTF8 string,
-                        // add all equivalent formats to the supported targets
-                        targets.push(self.atoms.UTF8_MIME_0);
-                        targets.push(self.atoms.UTF8_MIME_1);
+                        targets.extend(text_aliases);
                     }
                 }
             }
@@ -763,9 +765,7 @@ impl Inner {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                let format = if event.target == self.atoms.UTF8_MIME_0
-                    || event.target == self.atoms.UTF8_MIME_1
-                {
+                let format = if text_aliases.contains(&event.target) {
                     self.atoms.UTF8_STRING
                 } else {
                     event.target

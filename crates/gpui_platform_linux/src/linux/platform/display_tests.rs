@@ -228,8 +228,16 @@ async fn exercise_display(cx: &mut AsyncApp) {
         }
     }
     if compositor == "X11" {
-        // TARGETS lists both names whenever it lists UTF8_STRING.
-        for target in ["text/plain;charset=utf-8", "text/plain;charset=UTF-8"] {
+        let offered = String::from_utf8(paste(compositor, "TARGETS").await).unwrap();
+        for target in [
+            "text/plain;charset=utf-8",
+            "text/plain;charset=UTF-8",
+            "text/plain",
+        ] {
+            assert!(
+                offered.lines().any(|name| name == target),
+                "missing {target}"
+            );
             assert_eq!(paste(compositor, target).await, TEXT.as_bytes());
         }
         #[cfg(feature = "x11")]
