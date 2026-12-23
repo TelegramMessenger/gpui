@@ -174,37 +174,10 @@ impl ThreadTaskTimings {
         timings: Vec<(ThreadId, Arc<GuardedTaskTimings>)>,
         included: TasksIncluded,
     ) -> Vec<Self> {
+        let include_running = matches!(included, TasksIncluded::CompletedAndRunning);
         timings
             .into_iter()
-            .map(|(thread_id, timings)| {
-                let timings = timings.lock();
-                let thread_name = timings.thread_name.clone();
-                let total_pushed = timings.total_pushed;
-                let completed = &timings.timings;
-
-                let mut vec = Vec::with_capacity(completed.len() + 1); // +1 for running task
-                let (s1, s2) = completed.as_slices();
-                vec.extend_from_slice(s1);
-                vec.extend_from_slice(s2);
-                if let TasksIncluded::CompletedAndRunning = included
-                    && let Some(running) = timings.running
-                {
-                    vec.push(TaskTiming {
-                        location: running.location,
-                        spawned: running.spawned,
-                        start: running.start,
-                        end: YieldTime(Instant::now()),
-                    })
-                }
-
-                ThreadTaskTimings {
-                    thread_name,
-                    thread_id,
-                    timings: vec,
-                    stats: timings.stats.clone(),
-                    total_pushed,
-                }
-            })
+            .map(|(thread_id, timings)| timings.lock().snapshot(thread_id, include_running))
             .collect()
     }
 }
@@ -222,6 +195,7 @@ impl ThreadTaskStatistics {
         timings: Vec<(ThreadId, Arc<GuardedTaskTimings>)>,
         include_running: TasksIncluded,
     ) -> Vec<Self> {
+        let include_running = matches!(include_running, TasksIncluded::CompletedAndRunning);
         timings
             .into_iter()
             .map(|(thread_id, timings)| {
@@ -229,22 +203,23 @@ impl ThreadTaskStatistics {
                 let thread_name = timings.thread_name.clone();
 
                 let mut stats = std::mem::take(&mut timings.stats);
-                if let TasksIncluded::CompletedAndRunning = include_running
-                    && let Some(ActiveTiming {
+                if include_running && timings.active_timings_len() > 0 {
+                    let end = YieldTime(Instant::now());
+                    for ActiveTiming {
                         kind,
                         location,
                         spawned,
                         start,
-                    }) = timings.running
-                {
-                    let end = YieldTime(Instant::now());
-                    let timing = TaskTiming {
-                        location,
-                        spawned,
-                        start,
-                        end,
-                    };
-                    stats.record(timing, kind);
+                    } in timings.active_timings()
+                    {
+                        let timing = TaskTiming {
+                            location,
+                            spawned,
+                            start,
+                            end,
+                        };
+                        stats.record(timing, kind);
+                    }
                 }
 
                 Self {
@@ -729,30 +704,60 @@ impl ThreadTimings {
     #[cfg(not(feature = "profiler"))]
     pub fn save_task_timing(&mut self, _: YieldTime) {}
 
-    // Running tasks are included in the reliability trace, which is written
-    // whenever the foreground executor makes no progress for > n seconds
-    pub fn get_thread_task_timings(&self, includes: TasksIncluded) -> ThreadTaskTimings {
+    fn active_timings(&self) -> impl Iterator<Item = ActiveTiming> + '_ {
+        #[cfg(feature = "profiler")]
+        let suspended = self.suspended.iter().copied();
+        #[cfg(not(feature = "profiler"))]
+        let suspended = std::iter::empty();
+
+        suspended.chain(self.running)
+    }
+
+    fn active_timings_len(&self) -> usize {
+        #[cfg(feature = "profiler")]
+        let suspended = self.suspended.len();
+        #[cfg(not(feature = "profiler"))]
+        let suspended = 0;
+
+        suspended + usize::from(self.running.is_some())
+    }
+
+    fn snapshot(&self, thread_id: ThreadId, include_running: bool) -> ThreadTaskTimings {
+        let active_len = if include_running {
+            self.active_timings_len()
+        } else {
+            0
+        };
+        let mut timings = Vec::with_capacity(self.timings.len() + active_len);
+        let (s1, s2) = self.timings.as_slices();
+        timings.extend_from_slice(s1);
+        timings.extend_from_slice(s2);
+        if active_len > 0 {
+            let end = YieldTime(Instant::now());
+            timings.extend(self.active_timings().map(|active| TaskTiming {
+                location: active.location,
+                spawned: active.spawned,
+                start: active.start,
+                end,
+            }));
+        }
+
         ThreadTaskTimings {
             thread_name: self.thread_name.clone(),
-            thread_id: self.thread_id,
-            timings: self
-                .timings
-                .iter()
-                .cloned()
-                .chain(
-                    self.running
-                        .filter(|_| matches!(includes, TasksIncluded::CompletedAndRunning))
-                        .map(|running| TaskTiming {
-                            spawned: running.spawned,
-                            location: running.location,
-                            start: running.start,
-                            end: YieldTime(Instant::now()),
-                        }),
-                )
-                .collect(),
+            thread_id,
+            timings,
             stats: self.stats.clone(),
             total_pushed: self.total_pushed,
         }
+    }
+
+    // Running tasks are included in the reliability trace, which is written
+    // whenever the foreground executor makes no progress for > n seconds
+    pub fn get_thread_task_timings(&self, includes: TasksIncluded) -> ThreadTaskTimings {
+        self.snapshot(
+            self.thread_id,
+            matches!(includes, TasksIncluded::CompletedAndRunning),
+        )
     }
 }
 
@@ -2032,6 +2037,161 @@ mod tests {
         };
         assert_eq!(snapshot.total_pushed - pushed_before, 2);
         assert_ne!(inner.location, outer.location);
+    }
+
+    #[test]
+    fn nested_active_polls_are_included_in_running_snapshots() {
+        let _guard = TraceTestGuard::new();
+        let _trace = trace_scope();
+        let id = std::thread::current().id();
+        let timings = Arc::new(spin::Mutex::new(ThreadTimings::new(None, id)));
+        let now = Instant::now();
+
+        let completed_loc = std::panic::Location::caller();
+        let outer_loc = std::panic::Location::caller();
+        let middle_loc = std::panic::Location::caller();
+        let inner_loc = std::panic::Location::caller();
+
+        {
+            let mut guard = timings.lock();
+            guard.start_task(ActiveTiming {
+                kind: TaskKind::Cooperative,
+                location: completed_loc,
+                spawned: SpawnTime(now - Duration::from_millis(300)),
+                start: now - Duration::from_millis(290),
+            });
+            guard.save_task_timing(YieldTime(now - Duration::from_millis(250)));
+
+            guard.start_task(ActiveTiming {
+                kind: TaskKind::Cooperative,
+                location: outer_loc,
+                spawned: SpawnTime(now - Duration::from_millis(200)),
+                start: now - Duration::from_millis(150),
+            });
+            guard.start_task(ActiveTiming {
+                kind: TaskKind::Blocking,
+                location: middle_loc,
+                spawned: SpawnTime(now - Duration::from_millis(100)),
+                start: now - Duration::from_millis(80),
+            });
+            guard.start_task(ActiveTiming {
+                kind: TaskKind::Cooperative,
+                location: inner_loc,
+                spawned: SpawnTime(now - Duration::from_millis(40)),
+                start: now - Duration::from_millis(20),
+            });
+        }
+
+        let locations = |entries: &[TaskTiming]| -> Vec<&'static core::panic::Location<'static>> {
+            entries.iter().map(|entry| entry.location).collect()
+        };
+
+        let only_completed_thread = timings
+            .lock()
+            .get_thread_task_timings(TasksIncluded::OnlyCompleted);
+        assert_eq!(locations(&only_completed_thread.timings), [completed_loc]);
+
+        let only_completed_collected =
+            ThreadTaskTimings::collect(vec![(id, timings.clone())], TasksIncluded::OnlyCompleted);
+        assert_eq!(
+            locations(&only_completed_collected[0].timings),
+            [completed_loc]
+        );
+
+        let completed_and_running_thread = timings
+            .lock()
+            .get_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        assert_eq!(
+            locations(&completed_and_running_thread.timings),
+            [completed_loc, outer_loc, middle_loc, inner_loc]
+        );
+        let active = &completed_and_running_thread.timings[1..];
+        assert_eq!(active[0].end.0, active[1].end.0);
+        assert_eq!(active[1].end.0, active[2].end.0);
+
+        let completed_and_running_collected = ThreadTaskTimings::collect(
+            vec![(id, timings.clone())],
+            TasksIncluded::CompletedAndRunning,
+        );
+        assert_eq!(
+            locations(&completed_and_running_collected[0].timings),
+            [completed_loc, outer_loc, middle_loc, inner_loc]
+        );
+        let active = &completed_and_running_collected[0].timings[1..];
+        assert_eq!(active[0].end.0, active[1].end.0);
+        assert_eq!(active[1].end.0, active[2].end.0);
+
+        let only_completed_stats = ThreadTaskStatistics::collect_and_reset(
+            vec![(id, timings.clone())],
+            TasksIncluded::OnlyCompleted,
+        );
+        let stats = &only_completed_stats[0].stats;
+        assert!(
+            stats
+                .longest_runtimes
+                .iter()
+                .any(|task| task.location == completed_loc)
+        );
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .any(|task| task.location == completed_loc)
+        );
+        for active_loc in [outer_loc, middle_loc, inner_loc] {
+            assert!(
+                stats
+                    .longest_runtimes
+                    .iter()
+                    .all(|task| task.location != active_loc)
+            );
+            assert!(
+                stats
+                    .longest_poll_times
+                    .iter()
+                    .all(|task| task.location != active_loc)
+            );
+        }
+
+        let running_stats = ThreadTaskStatistics::collect_and_reset(
+            vec![(id, timings.clone())],
+            TasksIncluded::CompletedAndRunning,
+        );
+        let stats = &running_stats[0].stats;
+        for active_loc in [outer_loc, middle_loc, inner_loc] {
+            assert!(
+                stats
+                    .longest_runtimes
+                    .iter()
+                    .any(|task| task.location == active_loc)
+            );
+        }
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .any(|task| task.location == outer_loc)
+        );
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .all(|task| task.location != middle_loc)
+        );
+        assert!(
+            stats
+                .longest_poll_times
+                .iter()
+                .any(|task| task.location == inner_loc)
+        );
+
+        let mut guard = timings.lock();
+        let end = YieldTime(Instant::now());
+        assert_eq!(guard.save_task_timing(end).location, inner_loc);
+        assert_eq!(guard.save_task_timing(end).location, middle_loc);
+        assert_eq!(guard.save_task_timing(end).location, outer_loc);
+        assert!(guard.running.is_none());
+        assert!(guard.suspended.is_empty());
     }
 
     #[test]
