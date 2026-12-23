@@ -1243,15 +1243,39 @@ impl WebWindowInner {
 
     fn register_pointer_enter(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen("pointerenter", move |_event: JsValue| {
+        self.listen("pointerenter", move |event: JsValue| {
+            let event: web_sys::PointerEvent = event.unchecked_into();
+            let is_touch = event.pointer_type() == "touch";
+            let position = (!is_touch).then(|| pointer_position_in_element(&event));
+
             {
                 let mut state = this.state.borrow_mut();
+                if let Some(position) = position {
+                    state.mouse_position = position;
+                }
                 state.is_hovered = true;
             }
             this.with_callback(
                 |callbacks| &mut callbacks.hover_status_change,
                 |callback| callback(true),
             );
+
+            let Some(position) = position else {
+                return;
+            };
+
+            let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+            this.report_pointer_modifiers(modifiers);
+
+            // Layout changes can move the canvas under a stationary cursor and
+            // fire `pointerenter` without a following `pointermove`. Dispatch a
+            // `MouseMove` so GPUI updates the pointer position and hover state
+            // at the entry point.
+            this.dispatch_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: this.pressed_button.get(),
+                modifiers,
+            }));
         })
     }
 }
