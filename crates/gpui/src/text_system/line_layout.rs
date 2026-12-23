@@ -3888,6 +3888,22 @@ enum LayoutUses {
     Truncated,
 }
 
+impl LayoutUses {
+    fn materialize_replay(&mut self, previous: &[Arc<CacheKey>], current: &mut Vec<Arc<CacheKey>>) {
+        if let Self::Replay(end) = *self {
+            *self = Self::Recording;
+            Self::record_keys(current, &previous[..end]);
+        }
+    }
+
+    fn record_keys(current: &mut Vec<Arc<CacheKey>>, keys: &[Arc<CacheKey>]) {
+        for key in keys {
+            key.used.store(true, Ordering::Relaxed);
+            current.push(key.clone());
+        }
+    }
+}
+
 struct LayoutTable<T> {
     entries: HashMap<Arc<CacheKey>, T, FxBuildHasher>,
     previous: Vec<Arc<CacheKey>>,
@@ -3916,23 +3932,35 @@ impl<T> LayoutTable<T> {
         }
     }
 
-    fn materialize_replay(&mut self) {
-        if let LayoutUses::Replay(end) = self.uses {
-            self.uses = LayoutUses::Recording;
-            self.record_range(0..end);
-        }
-    }
-
     fn lookup(
         &mut self,
         key: &CacheKeyRef<'_>,
         recording: bool,
         accepts: impl FnOnce(&T) -> bool,
     ) -> Option<(&CacheKey, &T)> {
-        self.materialize_replay();
         let (key, layout) = self.entries.get_key_value(key)?;
         if !accepts(layout) {
             return None;
+        }
+        if let LayoutUses::Replay(end) = &mut self.uses {
+            if !recording
+                && self.previous[..*end]
+                    .last()
+                    .is_some_and(|last| Arc::ptr_eq(key, last))
+            {
+                return Some((key, layout));
+            }
+            if (recording || self.previous.len() == self.entries.len())
+                && self
+                    .previous
+                    .get(*end)
+                    .is_some_and(|next| Arc::ptr_eq(key, next))
+            {
+                *end += 1;
+                return Some((key, layout));
+            }
+            self.uses
+                .materialize_replay(&self.previous, &mut self.current);
         }
         if recording || !key.used.load(Ordering::Relaxed) {
             key.used.store(true, Ordering::Relaxed);
@@ -3942,7 +3970,8 @@ impl<T> LayoutTable<T> {
     }
 
     fn insert(&mut self, key: CacheKey, layout: T) -> Arc<CacheKey> {
-        self.materialize_replay();
+        self.uses
+            .materialize_replay(&self.previous, &mut self.current);
         let entry = self.entries.entry(Arc::new(key)).insert(layout);
         entry.key().used.store(true, Ordering::Relaxed);
         self.current.push(entry.key().clone());
@@ -3959,20 +3988,15 @@ impl<T> LayoutTable<T> {
             *end = range.end;
             return;
         }
-        self.materialize_replay();
-        self.record_range(range);
-    }
-
-    fn record_range(&mut self, range: Range<usize>) {
-        for key in &self.previous[range] {
-            key.used.store(true, Ordering::Relaxed);
-            self.current.push(key.clone());
-        }
+        self.uses
+            .materialize_replay(&self.previous, &mut self.current);
+        LayoutUses::record_keys(&mut self.current, &self.previous[range]);
     }
 
     fn truncate(&mut self, len: usize) {
         if len < self.current_uses().len() {
-            self.materialize_replay();
+            self.uses
+                .materialize_replay(&self.previous, &mut self.current);
             self.current.truncate(len);
             self.uses = LayoutUses::Truncated;
         }
@@ -4002,7 +4026,8 @@ impl<T> LayoutTable<T> {
             self.shrink(recent);
             return;
         }
-        self.materialize_replay();
+        self.uses
+            .materialize_replay(&self.previous, &mut self.current);
         let mut complete = !matches!(self.uses, LayoutUses::Truncated);
         self.entries.retain(|key, layout| {
             if key.used.load(Ordering::Relaxed) {
@@ -5119,6 +5144,106 @@ mod tests {
         assert_eq!(table.entries.get(&key()), Some(&2));
         table.finish_frame(&mut retained, |_| false, |_, _| 1);
         assert_eq!(retained, 0);
+    }
+
+    #[test]
+    fn sequential_lookups_borrow_the_previous_frame_until_order_changes() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let runs = [FontRun {
+            len: 1,
+            font_id: FontId(1),
+        }];
+        let shape = |text| Arc::downgrade(&cache.layout_line(text, px(14.), &runs, None));
+        let a = shape("a");
+        let b = shape("b");
+        let c = shape("c");
+        cache.finish_frame();
+        let history = cache.state.borrow().lines.previous.as_ptr();
+
+        for _ in 0..2 {
+            for text in ["a", "a", "b", "b", "c"] {
+                shape(text);
+            }
+            assert_eq!(cache.layout_index().lines_index, 3);
+            assert!(cache.state.borrow().lines.current.is_empty());
+            cache.finish_frame();
+            assert_eq!(cache.state.borrow().lines.previous.as_ptr(), history);
+        }
+
+        shape("a");
+        let start = cache.layout_index();
+        shape("b");
+        shape("a");
+        let held = cache.hold_layouts(start);
+        assert_eq!(held._lines.len(), 2);
+        assert!(b.ptr_eq(&Arc::downgrade(&held._lines[0])));
+        assert!(a.ptr_eq(&Arc::downgrade(&held._lines[1])));
+        drop(held);
+        cache.finish_frame();
+        assert!(c.upgrade().is_none());
+
+        let start = cache.layout_index();
+        for text in ["a", "b", "a"] {
+            shape(text);
+        }
+        let end = cache.layout_index();
+        assert_eq!(end.lines_index, 3);
+        assert!(cache.state.borrow().lines.current.is_empty());
+        cache.finish_frame();
+
+        for text in ["a", "b", "a"] {
+            shape(text);
+        }
+        assert_eq!(cache.layout_index().lines_index, 2);
+        cache.reuse_layouts(start..end);
+        assert_eq!(cache.layout_index().lines_index, 5);
+        cache.finish_frame();
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
+    }
+
+    #[test]
+    fn skipped_lookups_preserve_the_replay_prefix_until_truncation() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let runs = [FontRun {
+            len: 1,
+            font_id: FontId(1),
+        }];
+        let shape = |text| Arc::downgrade(&cache.layout_line(text, px(14.), &runs, None));
+        let a = shape("a");
+        let b = shape("b");
+        cache.finish_frame();
+
+        let start = cache.layout_index();
+        shape("a");
+        let middle = cache.layout_index();
+        {
+            let mut state = cache.state.borrow_mut();
+            let lines = &mut state.lines;
+            let next = lines.previous[1].clone();
+            let missing = CacheKeyRef {
+                text: "c",
+                ..next.as_cache_key_ref()
+            };
+            assert!(lines.lookup(&missing, true, |_| true).is_none());
+            assert!(
+                lines
+                    .lookup(&next.as_cache_key_ref(), true, |_| false)
+                    .is_none()
+            );
+        }
+        shape("b");
+        assert_eq!(cache.layout_index().lines_index, 2);
+        assert!(cache.state.borrow().lines.current.is_empty());
+        cache.truncate_layouts(middle.clone());
+        cache.finish_frame();
+        assert!(a.upgrade().is_some() && b.upgrade().is_some());
+
+        cache.reuse_layouts(start..middle);
+        cache.finish_frame();
+        assert!(a.upgrade().is_some() && b.upgrade().is_none());
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
     }
 
     #[test]
