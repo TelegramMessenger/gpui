@@ -8,6 +8,7 @@ use http_client::{
     AsyncBody, HttpClient, HttpRequestExt as _, RedirectPolicy, Request,
     http::header::CONTENT_LENGTH,
 };
+use itertools::Either;
 use std::{borrow::Cow, io, sync::Arc, time::Duration};
 use thiserror::Error;
 use url::Url;
@@ -68,6 +69,7 @@ impl Asset for ImageAssetLoader {
         let file_system = cx.file_system().clone();
         let decoder = cx.image_decoder().clone();
         async move {
+            let remote;
             let bytes = match &source {
                 Resource::Path(path) => {
                     let bytes = file_system
@@ -79,7 +81,8 @@ impl Asset for ImageAssetLoader {
                     Cow::Owned(bytes)
                 }
                 Resource::Uri(uri) => {
-                    Cow::Owned(fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?)
+                    remote = fetch_remote_image(client, uri, MAX_REMOTE_IMAGE_BYTES).await?;
+                    Cow::Borrowed(remote.as_ref())
                 }
                 Resource::Embedded(path) => match asset_source.load(path) {
                     Ok(Some(data)) => data,
@@ -116,7 +119,7 @@ async fn fetch_remote_image(
     client: Arc<dyn HttpClient>,
     uri: &SharedUri,
     max_bytes: u64,
-) -> Result<Vec<u8>, ImageCacheError> {
+) -> Result<impl AsRef<[u8]> + std::fmt::Debug + use<>, ImageCacheError> {
     use anyhow::Context as _;
 
     let too_large = || {
@@ -171,7 +174,8 @@ async fn fetch_remote_image(
         if bytes.len() as u64 > max_bytes {
             return Err(too_large());
         }
-        return Ok(bytes.into());
+        // Converting a shared response to a Vec would copy its entire unread body.
+        return Ok(Either::Left(bytes));
     }
 
     let mut body = Vec::new();
@@ -179,7 +183,7 @@ async fn fetch_remote_image(
     if body.len() as u64 > max_bytes {
         return Err(too_large());
     }
-    Ok(body)
+    Ok(Either::Right(body))
 }
 
 /// An error that can occur when interacting with the image cache.
@@ -263,7 +267,7 @@ mod remote {
         })
     }
 
-    fn assert_too_large(result: Result<Vec<u8>, ImageCacheError>) {
+    fn assert_too_large(result: Result<impl std::fmt::Debug, ImageCacheError>) {
         match result {
             Err(ImageCacheError::Other(error)) => {
                 assert!(error.to_string().contains("exceeds the limit"), "{error}")
@@ -273,7 +277,7 @@ mod remote {
     }
 
     #[test]
-    fn embedded_images_reuse_borrowed_and_owned_bytes() {
+    fn decoder_reuses_embedded_and_buffered_http_bytes() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
         static DATA: &[u8] = &[42; 4096];
@@ -326,6 +330,20 @@ mod remote {
                 let source = Resource::Embedded(path.into());
                 block_on(ImageAssetLoader::load(source, cx)).unwrap();
             }
+
+            let http_client::Inner::Bytes(cursor) = AsyncBody::from(DATA.to_vec()).0 else {
+                unreachable!()
+            };
+            let cached = cursor.into_inner();
+            probe.source_address.store(cached.as_ptr().addr(), Relaxed);
+            cx.set_http_client(client_with_response(200, None, move || {
+                AsyncBody::from_bytes(cached.clone())
+            }));
+            block_on(ImageAssetLoader::load(Resource::Uri(test_uri()), cx)).unwrap();
+
+            probe.source_address.store(DATA.as_ptr().addr(), Relaxed);
+            cx.set_http_client(client_with_response(200, None, || AsyncBody::from(DATA)));
+            block_on(ImageAssetLoader::load(Resource::Uri(test_uri()), cx)).unwrap();
         });
         assert_eq!(probe.copied_bytes.load(Relaxed), 0);
     }
@@ -491,7 +509,7 @@ mod remote {
             body
         });
         let bytes = block_on(fetch_remote_image(client.clone(), &test_uri(), 2)).unwrap();
-        assert_eq!(bytes, [3, 4]);
+        assert_eq!(bytes.as_ref(), [3, 4]);
         assert_too_large(block_on(fetch_remote_image(client, &test_uri(), 1)));
     }
 
@@ -509,7 +527,7 @@ mod remote {
         });
         let body = block_on(fetch_remote_image(client, &test_uri(), limit as u64))
             .expect("body at the limit should be accepted");
-        assert_eq!(body.len(), limit);
+        assert_eq!(body.as_ref().len(), limit);
     }
 
     #[test]
