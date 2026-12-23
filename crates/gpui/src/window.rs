@@ -4701,6 +4701,11 @@ impl Window {
         self.default_prevented
     }
 
+    #[inline]
+    pub(crate) fn content_mask_snapped(&self) -> ContentMask<ScaledPixels> {
+        self.snapped_content_mask()
+    }
+
     /// Determine whether the given action is available along the dispatch path to the currently
     /// focused element, or is handled by a global action listener.
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {

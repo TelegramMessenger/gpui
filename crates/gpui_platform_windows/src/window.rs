@@ -1,6 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod direct_manipulation;
+pub(crate) mod direct_manipulation;
 mod events;
 mod registry;
 

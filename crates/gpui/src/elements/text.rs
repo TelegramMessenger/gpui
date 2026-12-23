@@ -1316,12 +1316,35 @@ impl TextLayout {
             .placement
             .context("prepaint has not been performed")?;
 
+        let mask = window.content_mask_snapped().bounds;
+        if mask.is_empty() {
+            return Ok(());
+        }
         let line_height = element_state.line_height;
+        if matches!(pass, TextPaintPass::Background) && line_height <= Pixels::ZERO {
+            return Ok(());
+        }
+        let scale_factor = window.scale_factor();
+        let mask_top = mask.top().0;
+        let mask_bottom = mask.bottom().0;
         let mut line_origin = bounds.origin;
         for line in &element_state.lines {
-            if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
-                line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
-                    .log_err();
+            if matches!(pass, TextPaintPass::All | TextPaintPass::Background)
+                && line_height > Pixels::ZERO
+                && let Some(last_ix) = line.row_count().checked_sub(1)
+            {
+                let line_top = crate::util::round_to_device_pixel(line_origin.y.0, scale_factor);
+                let last_bottom = crate::util::round_to_device_pixel(
+                    (line_origin.y + line_height * last_ix + line_height).0,
+                    scale_factor,
+                );
+                if matches!(pass, TextPaintPass::Background) && line_top >= mask_bottom {
+                    break;
+                }
+                if last_bottom > mask_top && line_top < mask_bottom {
+                    line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
+                        .log_err();
+                }
             }
             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
                 line.paint(line_origin, line_height, align, Some(bounds), window, cx)

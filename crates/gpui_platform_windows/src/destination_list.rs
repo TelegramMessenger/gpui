@@ -121,10 +121,17 @@ impl JumpList {
 
 // This code is based on the example from Microsoft:
 // https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/Win7Samples/winui/shell/appshellintegration/RecipePropertyHandler/RecipePropertyHandler.cpp
-fn update_jump_list(
+pub(crate) fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
     dock_menus: &[SharedString],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
+    let _apartment = match crate::util::ComApartment::new(
+        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+    ) {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE => None,
+        Err(error) => return Err(error.into()),
+    };
     let (list, removed) = create_destination_list()?;
     add_recent_folders(&list, recent_workspaces, removed.as_ref())?;
     add_dock_menu(&list, dock_menus)?;

@@ -56,3 +56,6 @@ pub fn text_system() -> anyhow::Result<std::sync::Arc<dyn gpui::PlatformTextSyst
         direct_write::DirectWriteTextSystem::new()?,
     ))
 }
+
+#[cfg(all(target_os = "windows", test))]
+mod regression_tests;

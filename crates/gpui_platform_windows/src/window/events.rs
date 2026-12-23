@@ -238,9 +238,9 @@ impl WindowsWindowInner {
         self.report_visibility();
 
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            if let Some(request_frame) = self.state.callbacks.request_frame.take() {
+                self.state.restore_from_minimized.set(Some(request_frame));
+            }
             return Some(0);
         }
 
@@ -2055,25 +2055,33 @@ fn finish_ime_composition(handle: HWND, action: NOTIFY_IME_INDEX) {
 }
 
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
-    unsafe {
-        let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
-                ctx,
-                comp_type,
-                Some(buffer.as_mut_ptr() as _),
-                string_len as _,
-            );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(wstring.to_vec())
-        } else {
-            None
-        }
+    // SAFETY: `ctx` is a valid IMC handle from `ImmGetContext`; passing `None` queries the byte length.
+    let string_len = unsafe { ImmGetCompositionStringW(ctx, comp_type, None, 0) };
+    read_ime_utf16_string(string_len, |buffer, len| {
+        // SAFETY: `buffer` is 2-byte aligned and has capacity for at least `len` bytes.
+        unsafe { ImmGetCompositionStringW(ctx, comp_type, Some(buffer.as_mut_ptr().cast()), len) }
+    })
+}
+
+fn read_ime_utf16_string(
+    len_bytes: i32,
+    read_into: impl FnOnce(&mut [u16], u32) -> i32,
+) -> Option<Vec<u16>> {
+    if len_bytes < 0 {
+        return None;
     }
+    let byte_len = len_bytes as usize;
+    if byte_len == 0 {
+        return Some(Vec::new());
+    }
+    let mut buffer = vec![0u16; byte_len.div_ceil(2)];
+    let written = read_into(&mut buffer, byte_len as u32);
+    if written < 0 {
+        return None;
+    }
+    let units = (written as usize / 2).min(buffer.len());
+    buffer.truncate(units);
+    Some(buffer)
 }
 
 #[inline]
@@ -2193,5 +2201,161 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn read_ime_utf16_string_handles_errors_short_reads_and_odd_lengths() {
+        use super::read_ime_utf16_string;
+
+        assert_eq!(
+            read_ime_utf16_string(-1, |_, _| panic!("unexpected read")),
+            None
+        );
+        assert_eq!(
+            read_ime_utf16_string(-2, |_, _| panic!("unexpected read")),
+            None
+        );
+        assert_eq!(
+            read_ime_utf16_string(0, |_, _| panic!("unexpected read")),
+            Some(Vec::new())
+        );
+
+        assert_eq!(
+            read_ime_utf16_string(6, |buffer, len| {
+                assert_eq!(buffer.len(), 3);
+                assert_eq!(len, 6);
+                -1
+            }),
+            None
+        );
+        assert_eq!(
+            read_ime_utf16_string(6, |buffer, len| {
+                assert_eq!(buffer.len(), 3);
+                assert_eq!(len, 6);
+                -2
+            }),
+            None
+        );
+
+        assert_eq!(
+            read_ime_utf16_string(10, |buffer, len| {
+                assert_eq!(buffer.len(), 5);
+                assert_eq!(len, 10);
+                buffer[0] = 0x3042;
+                buffer[1] = 0x3044;
+                4
+            }),
+            Some(vec![0x3042, 0x3044])
+        );
+
+        assert_eq!(
+            read_ime_utf16_string(5, |buffer, len| {
+                assert_eq!(buffer.len(), 3);
+                assert_eq!(len, 5);
+                buffer[0] = 0x0041;
+                buffer[1] = 0x0042;
+                buffer[2] = 0x0043;
+                5
+            }),
+            Some(vec![0x0041, 0x0042])
+        );
+
+        assert_eq!(
+            read_ime_utf16_string(4, |buffer, len| {
+                assert_eq!(buffer.len(), 2);
+                assert_eq!(len, 4);
+                buffer[0] = 0x0058;
+                buffer[1] = 0x0059;
+                8
+            }),
+            Some(vec![0x0058, 0x0059])
+        );
+    }
+
+    #[test]
+    fn duplicate_minimize_preserves_request_frame_callback() -> anyhow::Result<()> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use gpui::{
+            AppContext, Application, Bounds, Empty, QuitMode, RequestFrameOptions, WindowBounds,
+            WindowOptions, px, size,
+        };
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SIZE_MINIMIZED, SIZE_RESTORED, WM_SIZE},
+        };
+
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let calls = Rc::new(Cell::new(0usize));
+        let outcome = Rc::new(Cell::new(None));
+
+        Application::with_platform(platform.clone()).run({
+            let platform = platform.clone();
+            let calls = calls.clone();
+            let outcome = outcome.clone();
+            move |cx| {
+                cx.set_quit_mode(QuitMode::Explicit);
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let handle = window.await.expect("hidden window did not open");
+                    let hwnd = cx.update(|cx| {
+                        handle
+                            .update(cx, |_, window, _| {
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                let RawWindowHandle::Win32(raw) =
+                                    HasWindowHandle::window_handle(window).unwrap().as_raw()
+                                else {
+                                    unreachable!();
+                                };
+                                HWND(raw.hwnd.get() as _)
+                            })
+                            .unwrap()
+                    });
+                    let inner = platform.window_for_test(hwnd).unwrap();
+                    let count = calls.clone();
+                    inner
+                        .state
+                        .callbacks
+                        .request_frame
+                        .set(Some(Box::new(move |_| {
+                            count.set(count.get() + 1);
+                        })));
+
+                    inner.handle_msg(hwnd, WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0));
+                    let saved_after_first = inner.state.restore_from_minimized.take();
+                    let has_after_first = saved_after_first.is_some();
+                    inner.state.restore_from_minimized.set(saved_after_first);
+
+                    inner.handle_msg(hwnd, WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0));
+                    let saved_after_second = inner.state.restore_from_minimized.take();
+                    let has_after_second = saved_after_second.is_some();
+                    inner.state.restore_from_minimized.set(saved_after_second);
+
+                    inner.handle_msg(hwnd, WM_SIZE, WPARAM(SIZE_RESTORED as usize), LPARAM(0));
+                    let mut restored = inner.state.callbacks.request_frame.take();
+                    let has_restored = restored.is_some();
+                    if let Some(callback) = restored.as_mut() {
+                        callback(RequestFrameOptions::default());
+                    }
+                    inner.state.callbacks.request_frame.set(restored);
+
+                    outcome.set(Some((has_after_first, has_after_second, has_restored)));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+        });
+
+        assert_eq!(outcome.take(), Some((true, true, true)));
+        assert_eq!(calls.get(), 1);
+        Ok(())
     }
 }

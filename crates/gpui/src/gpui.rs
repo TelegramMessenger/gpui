@@ -575,3 +575,6 @@ pub struct GpuSpecs {
     /// Driver version information, or the OS version for Metal.
     pub driver_info: String,
 }
+
+#[cfg(test)]
+mod text_bg_cull_tests;

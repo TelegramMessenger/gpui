@@ -288,6 +288,16 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         &self,
         params: &RenderGlyphParams,
     ) -> anyhow::Result<Bounds<DevicePixels>> {
+        let emoji_params;
+        let params = if params.is_emoji && params.subpixel_rendering {
+            emoji_params = RenderGlyphParams {
+                subpixel_rendering: false,
+                ..params.clone()
+            };
+            &emoji_params
+        } else {
+            params
+        };
         self.state.read().raster_bounds(&self.components, params)
     }
 
@@ -296,6 +306,16 @@ impl PlatformTextSystem for DirectWriteTextSystem {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+        let emoji_params;
+        let params = if params.is_emoji && params.subpixel_rendering {
+            emoji_params = RenderGlyphParams {
+                subpixel_rendering: false,
+                ..params.clone()
+            };
+            &emoji_params
+        } else {
+            params
+        };
         self.state
             .read()
             .rasterize_glyph(&self.components, params, raster_bounds)

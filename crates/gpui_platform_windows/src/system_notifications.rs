@@ -144,8 +144,88 @@ impl SystemNotificationState {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ActiveToastTracker {
+    next_generation: u64,
+    active: FxHashMap<SharedString, u64>,
+}
+
+impl ActiveToastTracker {
+    pub(crate) fn record(&mut self, tag: SharedString) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.active.insert(tag, generation);
+        generation
+    }
+
+    pub(crate) fn release(&mut self, tag: &str, generation: u64) -> bool {
+        if self.active.get(tag) == Some(&generation) {
+            self.active.remove(tag);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn dismiss(&mut self, tag: &str) {
+        self.active.remove(tag);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.active.len()
+    }
+}
+
+fn attach_release_handlers(
+    toast: &ToastNotification,
+    tag: SharedString,
+    generation: u64,
+    release_sender: &mpsc::UnboundedSender<(SharedString, u64)>,
+) -> windows::core::Result<()> {
+    use windows::UI::Notifications::{ToastDismissedEventArgs, ToastFailedEventArgs};
+
+    let activated_sender = release_sender.clone();
+    let activated_tag = tag.clone();
+    toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+        move |_sender, _args| {
+            activated_sender
+                .unbounded_send((activated_tag.clone(), generation))
+                .ok();
+            Ok(())
+        },
+    ))?;
+
+    let dismissed_sender = release_sender.clone();
+    let dismissed_tag = tag.clone();
+    toast.Dismissed(
+        &TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(
+            move |_sender, _args| {
+                dismissed_sender
+                    .unbounded_send((dismissed_tag.clone(), generation))
+                    .ok();
+                Ok(())
+            },
+        ),
+    )?;
+
+    let failed_sender = release_sender.clone();
+    toast.Failed(
+        &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
+            move |_sender, _args| {
+                failed_sender.unbounded_send((tag.clone(), generation)).ok();
+                Ok(())
+            },
+        ),
+    )?;
+
+    Ok(())
+}
+
 impl Toasts {
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<ToastCommand>) {
+        use futures::future::{Either, select};
+
         let _apartment = match ComApartment::new(COINIT_MULTITHREADED) {
             Ok(apartment) => apartment,
             Err(error) => {
@@ -153,23 +233,44 @@ impl Toasts {
                 return;
             }
         };
-        while let Some(command) = commands.next().await {
-            match command {
-                ToastCommand::Show {
-                    has_package_identity,
-                    app_identity,
-                    notification,
-                } => {
-                    let app_identity = app_identity
-                        .as_ref()
-                        .map(|(identifier, name)| (identifier.as_str(), name.as_str()));
-                    self.show(has_package_identity, app_identity, notification)
-                        .log_err();
+        let (release_sender, mut release_receiver) = mpsc::unbounded::<(SharedString, u64)>();
+        let mut tracker = ActiveToastTracker::default();
+        loop {
+            match select(commands.next(), release_receiver.next()).await {
+                Either::Left((Some(command), _)) => match command {
+                    ToastCommand::Show {
+                        has_package_identity,
+                        app_identity,
+                        notification,
+                    } => {
+                        let tag = notification.tag.clone();
+                        let app_identity = app_identity
+                            .as_ref()
+                            .map(|(identifier, name)| (identifier.as_str(), name.as_str()));
+                        if self
+                            .show(has_package_identity, app_identity, notification)
+                            .log_err()
+                            .is_some()
+                            && let Some(toast) = self.active_toasts.get(&tag)
+                        {
+                            let generation = tracker.record(tag.clone());
+                            attach_release_handlers(toast, tag, generation, &release_sender)
+                                .log_err();
+                        }
+                    }
+                    ToastCommand::Dismiss { tag, dismissed } => {
+                        tracker.dismiss(&tag);
+                        self.dismiss(&tag);
+                        dismissed.send(()).ok();
+                    }
+                },
+                Either::Left((None, _)) => break,
+                Either::Right((Some((tag, generation)), _)) => {
+                    if tracker.release(&tag, generation) {
+                        self.active_toasts.remove(&tag);
+                    }
                 }
-                ToastCommand::Dismiss { tag, dismissed } => {
-                    self.dismiss(&tag);
-                    dismissed.send(()).ok();
-                }
+                Either::Right((None, _)) => {}
             }
         }
         // Release the toasts before COM is uninitialized.

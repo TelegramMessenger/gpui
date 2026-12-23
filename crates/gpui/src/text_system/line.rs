@@ -824,11 +824,37 @@ fn paint_line_background(
     decoration_runs: &[DecorationRun],
     window: &mut Window,
 ) -> Result<()> {
+    let line_height = line.line_height;
+    let mask = window.content_mask_snapped().bounds;
+    if mask.is_empty() || line_height <= Pixels::ZERO {
+        return Ok(());
+    }
+    let rows = line.rows();
+    let Some(last_ix) = rows.len().checked_sub(1) else {
+        return Ok(());
+    };
+    let scale_factor = window.scale_factor();
+    let mask_top = mask.top().0;
+    let mask_bottom = mask.bottom().0;
+    let line_top = crate::util::round_to_device_pixel(line.origin.y.0, scale_factor);
+    let last_bottom = crate::util::round_to_device_pixel(
+        (line.origin.y + line_height * last_ix + line_height).0,
+        scale_factor,
+    );
+    if last_bottom <= mask_top || line_top >= mask_bottom {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
-        let line_height = line.line_height;
-        for placed in line.rows() {
+        for placed in rows {
             let row_y = placed.origin.y;
+            if crate::util::round_to_device_pixel((row_y + line_height).0, scale_factor) <= mask_top
+            {
+                continue;
+            }
+            if crate::util::round_to_device_pixel(row_y.0, scale_factor) >= mask_bottom {
+                break;
+            }
             let mut active = 0..0;
             let mut background = None;
             let mut start = Pixels::ZERO;
