@@ -583,9 +583,11 @@ impl WgpuAtlasTextures {
             return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
         let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
+        let shelf_alignment = if tile_width.0 < 128 { 16 } else { 32 };
         if is_image
             && tile_width.0 >= 16
-            && half_width % tile_width.0 == 0
+            && tile_width.0 % shelf_alignment == 0
+            && DEFAULT_ATLAS_SIZE.width.0 / tile_width.0 % 2 == 0
             && pages.nth(1).is_none()
         {
             return Size {
@@ -1516,6 +1518,36 @@ mod tests {
         assert_eq!(atlas.memory_stats().image_bytes, 0);
         insert(512)?;
         assert_eq!(atlas.memory_stats().image_bytes, half_page);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_images_share_two_half_pages_without_losing_columns() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let half_page = 512 * 1024 * 4;
+        for side in [80, 96, 160, 224, 384, 416, 448, 480] {
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            let pixels = vec![0x7f; (side * side * 4) as usize];
+            let across = (1024 / side) as usize;
+            let capacity = across * across;
+            for id in 0..capacity {
+                let key = AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                });
+                atlas
+                    .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                    .context("missing image")?;
+                let pages = if id < capacity / 2 { 1 } else { 2 };
+                assert_eq!(
+                    atlas.memory_stats().image_bytes,
+                    pages * half_page,
+                    "side {side}, tile {id}"
+                );
+            }
+            atlas.clear();
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Scrolls 10,000 distinct 64x64 sprites through a `WgpuAtlas` in windows of 100, five
+//! Scrolls 10,000 distinct sprites through a `WgpuAtlas` in windows of 100 by default, five
 //! passes, and reports the cost of uploading each frame's new sprites.
 
 use gpui::{
@@ -9,9 +9,7 @@ use gpui_renderer_wgpu::WgpuAtlas;
 use std::{borrow::Cow, sync::Arc, time::Instant};
 
 const SPRITES: usize = 10_000;
-const WINDOW: usize = 100;
 const PASSES: usize = 5;
-const SIDE: i32 = 64;
 
 fn main() {
     let (adapter_name, device, queue) = gpui::block_on(async {
@@ -70,15 +68,39 @@ fn main() {
     };
     println!("packed atlas: {format:?}");
 
+    let option = |prefix: &str, default: usize| {
+        std::env::args()
+            .find_map(|arg| {
+                arg.strip_prefix(prefix)
+                    .map(|value| value.parse().expect("integer option"))
+            })
+            .unwrap_or(default)
+    };
+    let side = option("--sprite-side=", 64);
+    let window = option("--window=", 100);
+    assert!((1..=512).contains(&side));
+    assert!((8..=SPRITES).contains(&window));
+    println!("sprites: {side}x{side}, window: {window}");
+
     // A full window per frame is a fling; eight sprites per frame is a slow scroll.
-    for step in [WINDOW, 8] {
+    for step in [window, 8] {
         for glyph_interval in [None, Some(8), Some(1)] {
-            run(step, glyph_interval, &device, &queue, format);
+            run(
+                side as i32,
+                window,
+                step,
+                glyph_interval,
+                &device,
+                &queue,
+                format,
+            );
         }
     }
 }
 
 fn run(
+    side: i32,
+    window: usize,
     step: usize,
     glyph_interval: Option<usize>,
     device: &Arc<wgpu::Device>,
@@ -87,10 +109,10 @@ fn run(
 ) {
     let atlas = WgpuAtlas::new(device.clone(), queue.clone(), format);
     let size = Size {
-        width: DevicePixels(SIDE),
-        height: DevicePixels(SIDE),
+        width: DevicePixels(side),
+        height: DevicePixels(side),
     };
-    let pixels = vec![0x7f; (SIDE * SIDE * 4) as usize];
+    let pixels = vec![0x7f; (side * side * 4) as usize];
     let key = |sprite: usize| {
         AtlasKey::Image(RenderImageParams {
             image_id: ImageId(sprite),
@@ -118,8 +140,8 @@ fn run(
         let mut glyph_misses = 0;
         let (mut first, mut end) = (0, 0);
         while end < SPRITES {
-            let next_end = if end == 0 { WINDOW } else { end + step }.min(SPRITES);
-            let next_first = next_end.saturating_sub(WINDOW);
+            let next_end = if end == 0 { window } else { end + step }.min(SPRITES);
+            let next_first = next_end.saturating_sub(window);
 
             let cpu_start = thread_cpu_ns();
             let start = Instant::now();
