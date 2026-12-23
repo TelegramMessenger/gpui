@@ -26,6 +26,8 @@ const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
     height: DevicePixels(512),
 };
 
+const INITIAL_GLYPH_ROWS: DevicePixels = DevicePixels(128);
+
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 // Etagere folds gaps of this height or less into the last allocation on a vertical shelf.
@@ -512,6 +514,7 @@ impl AtlasBackend for WgpuAtlasTextures {
         let (tile, shelf_height) = self
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
+        self.grow_texture_if_needed(tile.texture_id, tile.bounds.bottom().0 as u32);
         let pixels = &bytes[..required];
         let mut rgba = Vec::new();
         if required <= MAX_UPLOAD_BAND_BYTES
@@ -705,6 +708,18 @@ impl WgpuAtlasTextures {
             self.packed_page_size(kind, is_image, min_size)
                 .min(&max_atlas_size)
         };
+        // Keep the allocator's full page so tile positions and batch boundaries
+        // do not depend on how many rows currently have storage on the device.
+        let mut backing_size = size;
+        let mut can_grow = false;
+        if !dedicated
+            && !is_image
+            && size == INITIAL_NON_IMAGE_ATLAS_SIZE
+            && min_size.height <= INITIAL_GLYPH_ROWS
+        {
+            backing_size.height = INITIAL_GLYPH_ROWS;
+            can_grow = true;
+        }
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
@@ -713,23 +728,20 @@ impl WgpuAtlasTextures {
             wgpu::TextureFormat::R8Unorm => 1usize,
             _ => 4usize,
         };
-        let byte_size = (size.width.0 as usize)
-            .saturating_mul(size.height.0 as usize)
+        let byte_size = (backing_size.width.0 as usize)
+            .saturating_mul(backing_size.height.0 as usize)
             .saturating_mul(bytes_per_pixel);
 
-        let usage = if cfg!(test) {
-            wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-        } else {
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-        };
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if cfg!(test) || can_grow {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),
             size: wgpu::Extent3d {
-                width: size.width.0 as u32,
-                height: size.height.0 as u32,
+                width: backing_size.width.0 as u32,
+                height: backing_size.height.0 as u32,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -799,6 +811,90 @@ impl WgpuAtlasTextures {
                 .and_then(|t| t.as_mut())
                 .expect("texture must exist")
         }
+    }
+
+    fn grow_texture_if_needed(&mut self, id: AtlasTextureId, required_bottom: u32) {
+        let Some(texture) = self.storage.get(id) else {
+            return;
+        };
+        let old_extent = texture.texture.size();
+        if old_extent.height >= required_bottom {
+            return;
+        }
+        let full_size = texture.allocator.size();
+        let new_width = full_size.width as u32;
+        let new_height = full_size.height as u32;
+        let format = texture.format;
+        let bytes_per_pixel = texture.bytes_per_pixel() as usize;
+
+        // Flush staged shelf uploads into the existing backing texture before copying it.
+        self.shelf_strips
+            .flush_if_target(id, &self.storage, &self.queue);
+
+        let usage = if cfg!(test) {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        let new_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("atlas"),
+            size: wgpu::Extent3d {
+                width: new_width,
+                height: new_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let new_view = new_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("atlas_grow_encoder"),
+            });
+        let old_texture = &self.storage.get(id).expect("texture must exist").texture;
+        encoder.copy_texture_to_texture(
+            old_texture.as_image_copy(),
+            new_texture.as_image_copy(),
+            old_extent,
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let generation = self.next_texture_generation;
+        self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+        let new_byte_size = (new_width as usize)
+            .saturating_mul(new_height as usize)
+            .saturating_mul(bytes_per_pixel);
+
+        let texture = self.storage[id.kind]
+            .textures
+            .get_mut(id.index as usize)
+            .and_then(|slot| slot.as_mut())
+            .expect("texture must exist");
+        let old_byte_size = texture.byte_size;
+        texture.texture = new_texture;
+        texture.view = new_view;
+        texture.generation = generation;
+        texture.byte_size = new_byte_size;
+
+        let delta = new_byte_size.saturating_sub(old_byte_size);
+        self.live_packed_bytes = self.live_packed_bytes.saturating_add(delta);
+        let total = self
+            .live_packed_bytes
+            .saturating_add(self.live_dedicated_bytes);
+        if total > self.peak_bytes {
+            self.peak_bytes = total;
+        }
+        self.dropped_textures = true;
+        self.changes.add_texture(id);
     }
 
     fn upload_texture(
@@ -2858,12 +2954,12 @@ mod tests {
             })?
             .context("first svg tile")?;
 
-        assert_eq!(atlas.texture_bytes(subpixel_tile.texture_id), 512 * 512 * 4);
-        assert_eq!(atlas.texture_bytes(emoji_tile.texture_id), 512 * 512 * 4);
+        assert_eq!(atlas.texture_bytes(subpixel_tile.texture_id), 512 * 128 * 4);
+        assert_eq!(atlas.texture_bytes(emoji_tile.texture_id), 512 * 128 * 4);
         assert_eq!(atlas.texture_bytes(first_svg_tile.texture_id), 512 * 512);
         assert_eq!(
             atlas.memory_stats().packed_bytes,
-            512 * 512 * 4 + 512 * 512 * 4 + 512 * 512
+            512 * 128 * 4 + 512 * 128 * 4 + 512 * 512
         );
 
         let image_key = AtlasKey::Image(RenderImageParams {
@@ -2928,7 +3024,111 @@ mod tests {
                 )))
             })?
             .context("reset svg tile")?;
-        assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
+        assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 128);
+        Ok(())
+    }
+
+    #[test]
+    fn first_non_image_page_grows_from_128_rows_to_512_preserving_tiles() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(
+            device.clone(),
+            queue.clone(),
+            wgpu::TextureFormat::Bgra8Unorm,
+        );
+
+        let svg_key = |index: usize| {
+            AtlasKey::Svg(gpui::RenderSvgParams {
+                path: format!("grow-glyph-{index}.svg").into(),
+                size: Size {
+                    width: DevicePixels(64),
+                    height: DevicePixels(64),
+                },
+            })
+        };
+
+        // First tile is flushed before growth; second stays staged in shelf_strips until growth.
+        let first_pixels = vec![0x33u8; 64 * 64];
+        let first_tile = atlas
+            .get_or_insert_with(svg_key(0), &mut || {
+                Ok(Some((
+                    Size {
+                        width: DevicePixels(64),
+                        height: DevicePixels(64),
+                    },
+                    Cow::Borrowed(&first_pixels),
+                )))
+            })?
+            .context("first tile")?;
+        atlas.before_frame();
+
+        let id = first_tile.texture_id;
+        assert_eq!(atlas.texture_bytes(id), 512 * 128);
+        assert_eq!(atlas.memory_stats().packed_bytes, 512 * 128);
+        let generation_before = atlas.texture_generation(id).context("generation before")?;
+
+        let mut tiles = vec![(svg_key(0), first_tile, 0x33u8)];
+        let mut grew = false;
+        for index in 1..40 {
+            let value = (0x40 + index as u8).max(1);
+            let pixels = vec![value; 64 * 64];
+            let key = svg_key(index);
+            let tile = atlas
+                .get_or_insert_with(key.clone(), &mut || {
+                    Ok(Some((
+                        Size {
+                            width: DevicePixels(64),
+                            height: DevicePixels(64),
+                        },
+                        Cow::Borrowed(&pixels),
+                    )))
+                })?
+                .context("packed tile")?;
+            assert_eq!(tile.texture_id, id);
+            tiles.push((key, tile, value));
+            if tile.bounds.bottom() > INITIAL_GLYPH_ROWS {
+                grew = true;
+                break;
+            }
+        }
+        assert!(grew, "expected a tile to cross INITIAL_GLYPH_ROWS");
+        assert_eq!(atlas.texture_bytes(id), 512 * 512);
+        assert_eq!(atlas.memory_stats().packed_bytes, 512 * 512);
+        assert_eq!(atlas.memory_stats().peak_bytes, 512 * 512);
+        assert_eq!(atlas.memory_stats().live_textures, 1);
+        assert!(atlas.changed_since_frame());
+        assert!(
+            atlas.texture_generation(id).context("generation after")? > generation_before,
+            "growing the backing texture must advance generation"
+        );
+
+        atlas.before_frame();
+        let (tex_width, full_bytes) = {
+            let state = atlas.state.borrow();
+            let texture = &state
+                .backend
+                .storage
+                .get(id)
+                .context("grown monochrome page exists")?
+                .texture;
+            assert_eq!(texture.height(), 512);
+            readback_full_texture(&device, &queue, texture, 1)?
+        };
+        for (_, tile, expected) in &tiles {
+            let actual = extract_region_bytes(&full_bytes, tex_width, 1, tile.bounds);
+            assert!(
+                actual.iter().all(|&byte| byte == *expected),
+                "tile at {:?} lost pixels after backing growth",
+                tile.bounds
+            );
+        }
+
+        for (key, _, _) in tiles {
+            atlas.remove(&key);
+        }
+        let after = atlas.memory_stats();
+        assert_eq!(after.packed_bytes, 0);
+        assert_eq!(after.live_textures, 0);
         Ok(())
     }
 
