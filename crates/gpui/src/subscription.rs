@@ -198,22 +198,30 @@ impl<Callback> SubscriberList<Callback> {
     }
 
     fn remove_by_id(&mut self, subscriber_id: usize) -> Option<Callback> {
-        let idx = self
-            .entries
-            .binary_search_by_key(&subscriber_id, |(id, _)| *id)
-            .ok()?;
-        let removed = if idx + 1 == self.entries.len() {
-            self.entries
-                .pop()
-                .and_then(|(_, subscriber)| subscriber.callback)
-        } else if self.entries.len() <= COMPACT_REMOVE_LIMIT {
-            self.entries.remove(idx).1.callback
+        let (last, earlier) = self.entries.split_last()?;
+        let removed = if last.0 == subscriber_id {
+            self.entries.pop()?.1.callback
         } else {
-            let callback = self.entries[idx].1.callback.take();
-            if callback.is_some() {
-                self.dead += 1;
+            // Each step from the first entry increases the ID by at least one.
+            let upper = subscriber_id
+                .checked_sub(earlier.first()?.0)?
+                .min(earlier.len() - 1);
+            let idx = if earlier[upper].0 == subscriber_id {
+                upper
+            } else {
+                earlier[..upper]
+                    .binary_search_by_key(&subscriber_id, |(id, _)| *id)
+                    .ok()?
+            };
+            if self.entries.len() <= COMPACT_REMOVE_LIMIT {
+                self.entries.remove(idx).1.callback
+            } else {
+                let callback = self.entries[idx].1.callback.take();
+                if callback.is_some() {
+                    self.dead += 1;
+                }
+                callback
             }
-            callback
         };
         if self.dead > 0 && self.dead * 2 >= self.entries.len() {
             self.entries
