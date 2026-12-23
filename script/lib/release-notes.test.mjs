@@ -155,6 +155,14 @@ test("cut preserves links and attributes the introducing PR, not the edit", (t) 
   notes("check");
 });
 
+test("check rejects an ordered list inside a fragment summary", (t) => {
+  const { write, notes } = fixture(t);
+  for (const marker of ["1.", "1)"]) {
+    write(fragment, `gpui: Update the API.\n${marker} Use the new method.`);
+    assert.throws(() => notes("check"), /new-api.md.*expected one paragraph/);
+  }
+});
+
 test("invalid migration pairs and reused anchors fail validation", (t) => {
   const { write, notes } = fixture(t);
   for (const entry of [

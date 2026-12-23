@@ -25,7 +25,10 @@ export function parseFragment(path, source) {
   const crate = /^([a-z][a-z0-9_-]*(?:, [a-z][a-z0-9_-]*)*): \S/.exec(
     summary,
   )?.[1];
-  if (!crate || /^ {0,3}(?:[-+*]|#{1,6})\s/m.test(paragraph))
+  if (
+    !crate ||
+    /^ {0,3}(?:(?:[-+*]|#{1,6})\s|1[.)][ \t]+\S)/m.test(paragraph)
+  )
     throw new Error(
       `${path}: expected one paragraph starting with "crate_name: Summary"`,
     );
