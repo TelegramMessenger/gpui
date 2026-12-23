@@ -128,8 +128,8 @@ impl ImeMirror {
                 .set_attribute("wrap", "off")
                 .map_err(|error| anyhow::anyhow!("Failed to configure wrapping: {error:?}"))?;
             style.set_property("overflow", "hidden").ok();
-            style.set_property("pointer-events", "none").ok();
         }
+        style.set_property("pointer-events", "none").ok();
         body.append_child(&element)
             .map_err(|e| anyhow::anyhow!("Failed to append input to body: {e:?}"))?;
         Self::focus_element(&element);
