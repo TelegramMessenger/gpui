@@ -213,17 +213,12 @@ fn decode_static_image(
         Orientation::NoTransforms
     });
     if let Some(plan) = in_place_decode_plan(&decoder, orientation)? {
-        let mut pixels = vec![[0u8; 4]; plan.count];
+        let mut pixels = vec![0; plan.src_len.max(plan.count * 4)];
         decoder
-            .read_image(&mut pixels.as_flattened_mut()[..plan.src_len])
+            .read_image(&mut pixels[..plan.src_len])
             .context("decoding image")?;
-        expand_and_orient_in_place(&mut pixels, plan);
-        let frame = ImageFrame::from_bgra(
-            plan.width,
-            plan.height,
-            pixels.into_flattened(),
-            Duration::ZERO,
-        )?;
+        convert_and_orient_in_place(&mut pixels, plan);
+        let frame = ImageFrame::from_bgra(plan.width, plan.height, pixels, Duration::ZERO)?;
         return Ok(RenderImage::from_frames([frame]));
     }
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
@@ -261,6 +256,8 @@ fn decode_static_image(
 #[derive(Clone, Copy)]
 enum InPlacePixelFormat {
     Rgb8,
+    Rgb16,
+    Rgba16,
     La8,
     L8,
     L16,
@@ -306,11 +303,11 @@ fn in_place_decode_plan(
         image::ColorType::L8 => (InPlacePixelFormat::L8, 1usize),
         image::ColorType::L16 => (InPlacePixelFormat::L16, 2usize),
         image::ColorType::La16 => (InPlacePixelFormat::La16, 4usize),
-        image::ColorType::Rgba8
-        | image::ColorType::Rgb16
-        | image::ColorType::Rgba16
-        | image::ColorType::Rgb32F
-        | image::ColorType::Rgba32F => return Ok(None),
+        image::ColorType::Rgb16 => (InPlacePixelFormat::Rgb16, 6usize),
+        image::ColorType::Rgba16 => (InPlacePixelFormat::Rgba16, 8usize),
+        image::ColorType::Rgba8 | image::ColorType::Rgb32F | image::ColorType::Rgba32F => {
+            return Ok(None);
+        }
         _ => return Ok(None),
     };
 
@@ -321,7 +318,7 @@ fn in_place_decode_plan(
         return Ok(None);
     }
     anyhow::ensure!(
-        count <= (isize::MAX / 4) as u64,
+        count <= (isize::MAX / 4) as u64 && src_len <= isize::MAX as u64,
         "image too large for a BGRA buffer"
     );
     Ok(Some(InPlaceDecodePlan {
@@ -339,9 +336,10 @@ fn sample_u8(bytes: [u8; 2]) -> u8 {
     ((u32::from(u16::from_ne_bytes(bytes)) + 128) / 257) as u8
 }
 
-fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
-    let count = pixels.len();
-    // Expand backwards so each four-byte write leaves the unread prefix intact.
+fn convert_and_orient_in_place(bytes: &mut Vec<u8>, plan: InPlaceDecodePlan) {
+    let count = plan.count;
+    let pixels = bytes.as_chunks_mut::<4>().0;
+    // Expand narrow pixels backwards so each write leaves the unread prefix intact.
     match plan.format {
         InPlacePixelFormat::Rgb8 => {
             for index in (0..count).rev() {
@@ -374,15 +372,39 @@ fn expand_and_orient_in_place(pixels: &mut [[u8; 4]], plan: InPlaceDecodePlan) {
                 *pixel = [l, l, l, sample_u8([a0, a1])];
             }
         }
+        InPlacePixelFormat::Rgb16 => compact_rgb16::<6>(bytes),
+        InPlacePixelFormat::Rgba16 => compact_rgb16::<8>(bytes),
     }
 
+    if bytes.len() > count * 4 {
+        bytes.truncate(count * 4);
+        bytes.shrink_to_fit();
+    }
     if plan.width > 0 && plan.height > 0 {
         apply_same_size_orientation(
-            pixels,
+            bytes.as_chunks_mut().0,
             plan.width as usize,
             plan.height as usize,
             plan.orientation,
         );
+    }
+}
+
+fn compact_rgb16<const SOURCE_BYTES: usize>(bytes: &mut [u8]) {
+    // Read each wide pixel before writing its four bytes, leaving the unread suffix intact.
+    for index in 0..bytes.len() / SOURCE_BYTES {
+        let sample = bytes.as_chunks::<SOURCE_BYTES>().0[index];
+        let alpha = if SOURCE_BYTES == 8 {
+            sample_u8([sample[6], sample[7]])
+        } else {
+            255
+        };
+        bytes.as_chunks_mut::<4>().0[index] = [
+            sample_u8([sample[4], sample[5]]),
+            sample_u8([sample[2], sample[3]]),
+            sample_u8([sample[0], sample[1]]),
+            alpha,
+        ];
     }
 }
 
@@ -726,13 +748,24 @@ mod tests {
                 orientation,
                 output: &output,
             };
-            let image = decode_static_image(decoder, rgba_bytes(width, height))?;
+            let source_bytes = dynamic.as_bytes().len() as u64;
+            let output_bytes = rgba_bytes(width, height);
+            assert!(check_decoded_size(&decoder, source_bytes.max(output_bytes) - 1).is_err());
+            assert!(
+                in_place_decode_plan(&decoder, orientation)?.is_some(),
+                "{:?} with {orientation:?}",
+                dynamic.color()
+            );
+            let image = decode_static_image(decoder, source_bytes.max(output_bytes))?;
             let pixels = image.as_bytes(0).unwrap();
 
             let mut reference = dynamic;
             reference.apply_orientation(orientation);
             assert_eq!(pixels, reference.into_rgba8().into_raw_bgra());
-            assert_eq!(pixels.as_ptr(), output.get());
+            // Shrinking a wider source to BGRA can move the allocation.
+            if source_bytes <= output_bytes {
+                assert_eq!(pixels.as_ptr(), output.get());
+            }
             Ok(())
         };
 
@@ -768,6 +801,19 @@ mod tests {
                 DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(width, height, |x, y| {
                     image::LumaA([sample(x, y), sample(x + 3, y)])
                 }));
+            let rgb16 =
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    image::Rgb([sample(x, y), sample(x + 2, y), sample(x + 4, y)])
+                }));
+            let rgba16 =
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(width, height, |x, y| {
+                    image::Rgba([
+                        sample(x, y),
+                        sample(x + 2, y),
+                        sample(x + 4, y),
+                        sample(x + 6, y),
+                    ])
+                }));
             for orientation in [
                 Orientation::NoTransforms,
                 Orientation::Rotate180,
@@ -779,6 +825,8 @@ mod tests {
                 check_case(luma_alpha.clone(), orientation)?;
                 check_case(gray16.clone(), orientation)?;
                 check_case(gray_alpha16.clone(), orientation)?;
+                check_case(rgb16.clone(), orientation)?;
+                check_case(rgba16.clone(), orientation)?;
             }
         }
         Ok(())
