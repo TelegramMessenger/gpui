@@ -583,9 +583,11 @@ impl Element for Img {
                     request_layout.replacement = None;
                     return hitbox;
                 }
-                // A clipped image can't show its next frame. Whatever brings it into
-                // view redraws the window.
-                if !bounds.intersect(&window.content_mask().bounds).is_empty() {
+                // A clipped or invisible image can't show its next frame. Whatever brings
+                // it into view redraws the window.
+                if !window.in_invisible_element
+                    && !bounds.intersect(&window.content_mask().bounds).is_empty()
+                {
                     match request_layout.next_frame {
                         NextFrame::Done => {}
                         NextFrame::Immediate => window.request_animation_frame(),

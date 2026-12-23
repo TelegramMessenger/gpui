@@ -1172,6 +1172,56 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_invisible_animated_image_does_not_redraw_the_window(cx: &mut TestAppContext) {
+        struct View {
+            invisible_panel: bool,
+            invisible_image: bool,
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .when(self.invisible_panel, |this| this.invisible())
+                    .child(
+                        img(self.image.clone())
+                            .id("image")
+                            .when(self.invisible_image, |this| this.invisible()),
+                    )
+            }
+        }
+
+        let frames = [0, 1].map(|shade| {
+            ImageFrame::from_bgra(1, 1, vec![shade, 0, 0, 255], Duration::from_millis(50)).unwrap()
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            invisible_panel: false,
+            invisible_image: false,
+            image: Arc::new(RenderImage::from_frames(frames)),
+            renders: renders.clone(),
+        });
+        cx.update(|window, _| window.activate_window());
+
+        for (invisible_panel, invisible_image) in
+            [(false, false), (true, false), (false, true), (false, false)]
+        {
+            view.update(cx, |view, cx| {
+                view.invisible_panel = invisible_panel;
+                view.invisible_image = invisible_image;
+                cx.notify();
+            });
+            assert_eq!(
+                keeps_rendering(&renders, cx),
+                !invisible_panel && !invisible_image,
+                "panel: {invisible_panel}, image: {invisible_image}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn an_animated_list_row_does_not_redraw_the_window_once_scrolled_away(cx: &mut TestAppContext) {
         struct View {
             scroll_handle: UniformListScrollHandle,
