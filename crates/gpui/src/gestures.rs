@@ -1193,8 +1193,9 @@ impl VelocityTracker {
         if times_seconds.len() < 3 {
             return point(endpoint_estimate(&horizontal), endpoint_estimate(&vertical));
         }
-        let fitted_estimate = |values: &[f64]| -> f32 {
-            let Some(velocity) = quadratic_velocity_at_newest(&times_seconds, values) else {
+        let fit = quadratic_velocity_at_newest(&times_seconds, &horizontal, &vertical);
+        let fitted_estimate = |values: &[f64], velocity: Option<f64>| -> f32 {
+            let Some(velocity) = velocity else {
                 return endpoint_estimate(values);
             };
             // A parabola through a hard brake turns around before the newest
@@ -1211,7 +1212,10 @@ impl VelocityTracker {
                 velocity as f32
             }
         };
-        point(fitted_estimate(&horizontal), fitted_estimate(&vertical))
+        point(
+            fitted_estimate(&horizontal, fit.map(|v| v.x)),
+            fitted_estimate(&vertical, fit.map(|v| v.y)),
+        )
     }
 }
 
@@ -1219,18 +1223,26 @@ impl VelocityTracker {
 /// fitted curve's velocity at `t = 0`, which callers place at the newest
 /// sample. `None` when the samples are too degenerate to fit (all
 /// simultaneous, for example).
-fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
+fn quadratic_velocity_at_newest(
+    times: &[f64],
+    horizontal: &[f64],
+    vertical: &[f64],
+) -> Option<Point<f64>> {
     // Normalize sample times to [-1, 0] so the 3×3 normal-equation Gram
     // determinant is dimensionless rather than scaling with Δt⁶ (which
     // otherwise rejects 120 Hz and 240 Hz touch input).
-    let scale = times.iter().fold(0.0_f64, |acc, &t| acc.max(t.abs()));
+    // Samples run newest to oldest, so the last age is the largest.
+    let scale = -times.last()?;
     if !scale.is_finite() || scale <= f64::EPSILON {
         return None;
     }
     let count = times.len() as f64;
     let (mut sum_t1, mut sum_t2, mut sum_t3, mut sum_t4) = (0., 0., 0., 0.);
-    let (mut sum_v, mut sum_vt, mut sum_vt2) = (0., 0., 0.);
-    for (&raw_time, &value) in times.iter().zip(values) {
+    let mut sum_v = Point::default();
+    let mut sum_vt = Point::default();
+    let mut sum_vt2 = Point::default();
+    for ((&raw_time, &x), &y) in times.iter().zip(horizontal).zip(vertical) {
+        let value = point(x, y);
         let time = raw_time / scale;
         let time_squared = time * time;
         sum_t1 += time;
@@ -1254,9 +1266,9 @@ fn quadratic_velocity_at_newest(times: &[f64], values: &[f64]) -> Option<f64> {
     if determinant.abs() < 1e-4 * count.powi(3) {
         return None;
     }
-    let linear_determinant = count * (sum_vt * sum_t4 - sum_t3 * sum_vt2)
+    let linear_determinant = (sum_vt * sum_t4 - sum_vt2 * sum_t3) * count
         - sum_v * (sum_t1 * sum_t4 - sum_t3 * sum_t2)
-        + sum_t2 * (sum_t1 * sum_vt2 - sum_vt * sum_t2);
+        + (sum_vt2 * sum_t1 - sum_vt * sum_t2) * sum_t2;
     Some((linear_determinant / determinant) / scale)
 }
 
@@ -2496,11 +2508,11 @@ mod tests {
 
         // Degenerate timestamp inputs must still return None.
         assert_eq!(
-            quadratic_velocity_at_newest(&[0.0, 0.0, -0.008], &[10.0, 10.0, 0.0]),
+            quadratic_velocity_at_newest(&[0.0, 0.0, -0.008], &[0.; 3], &[10.0, 10.0, 0.0]),
             None
         );
         assert_eq!(
-            quadratic_velocity_at_newest(&[0.0, 0.0, 0.0], &[1.0, 2.0, 3.0]),
+            quadratic_velocity_at_newest(&[0.0, 0.0, 0.0], &[0.; 3], &[1.0, 2.0, 3.0]),
             None
         );
     }
@@ -2531,16 +2543,17 @@ mod tests {
         assert_eq!(velocity.x, 0.);
 
         assert_eq!(
-            quadratic_velocity_at_newest(&[0.0, -0.0001, -0.016], &[17.0, 16.0, 0.0]),
+            quadratic_velocity_at_newest(&[0.0, -0.0001, -0.016], &[0.; 3], &[17.0, 16.0, 0.0]),
             None
         );
         assert_eq!(
-            quadratic_velocity_at_newest(&[0.0, -0.0159, -0.016], &[17.0, 1.0, 0.0]),
+            quadratic_velocity_at_newest(&[0.0, -0.0159, -0.016], &[0.; 3], &[17.0, 1.0, 0.0]),
             None
         );
         assert_eq!(
             quadratic_velocity_at_newest(
                 &[0.0, -0.0001, -0.0002, -0.016],
+                &[0.; 4],
                 &[17.0, 16.0, 16.0, 0.0],
             ),
             None
