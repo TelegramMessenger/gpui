@@ -3816,15 +3816,7 @@ impl Window {
     where
         T: 'static,
     {
-        let entity_id = entity.entity_id();
-        let window_handle = self.handle;
-        cx.release_listeners.insert(
-            entity_id,
-            Box::new(move |entity, cx| {
-                let entity = entity.downcast_mut().expect("invalid entity type");
-                let _ = window_handle.update(cx, |_, window, cx| on_release(entity, window, cx));
-            }),
-        )
+        cx.observe_release_in(entity, self, on_release)
     }
 
     /// Creates an [`AsyncWindowContext`], which has a static lifetime and can be held across

@@ -5123,6 +5123,30 @@ mod test {
     }
 
     #[gpui::test]
+    fn window_observe_release_follows_its_entity_after_the_window_closes(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let item = second.update(cx, |_, _, cx| cx.new(|_| ())).unwrap();
+        let released_in = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        first
+            .update(cx, |_, window, cx| {
+                let released_in = released_in.clone();
+                window
+                    .observe_release(&item, cx, move |_, window, _| {
+                        released_in.borrow_mut().push(window.window_handle());
+                    })
+                    .detach();
+                window.remove_window();
+            })
+            .unwrap();
+
+        drop(item);
+        cx.update(|_| ());
+
+        assert_eq!(*released_in.borrow(), [second.into()]);
+    }
+
+    #[gpui::test]
     fn global_and_release_callbacks_follow_their_entity_after_its_window_closes(
         cx: &mut TestAppContext,
     ) {
