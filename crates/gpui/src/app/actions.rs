@@ -42,6 +42,11 @@ impl App {
     }
 
     pub(crate) fn include_global_actions(&self, actions: &mut Vec<Box<dyn Action>>) {
+        if self.global_action_listeners.len() > actions.len().max(4) {
+            self.merge_global_actions(actions);
+            return;
+        }
+
         for (action_type, listeners) in &self.global_action_listeners {
             if listeners.is_empty() {
                 continue;
@@ -52,6 +57,30 @@ impl App {
                 actions.insert(ix, action);
             }
         }
+    }
+
+    fn merge_global_actions(&self, actions: &mut Vec<Box<dyn Action>>) {
+        let mut ids = Vec::with_capacity(self.global_action_listeners.len());
+        for (&id, listeners) in &self.global_action_listeners {
+            if !listeners.is_empty() {
+                ids.push(id);
+            }
+        }
+        ids.sort_unstable();
+
+        let mut local = std::mem::take(actions).into_iter().peekable();
+        actions.reserve(local.len() + ids.len());
+        for id in ids {
+            while let Some(action) = local.next_if(|a| a.type_id() < id) {
+                actions.push(action);
+            }
+            if let Some(action) = local.next_if(|a| a.type_id() == id) {
+                actions.push(action);
+            } else if let Ok(action) = self.actions.build_action_type(&id) {
+                actions.push(action);
+            }
+        }
+        actions.extend(local);
     }
 
     /// Dispatch an action to the currently active window or global action handlers.
@@ -138,6 +167,23 @@ mod tests {
     };
 
     actions!(app_actions_test, [Ping, Pong]);
+
+    #[gpui::test]
+    fn global_actions_merge_in_type_order_without_repeating_local_actions(cx: &mut App) {
+        actions!(app_actions_test, [Open, Save, Close, Quit]);
+        cx.on_action(|_: &Ping, _| {})
+            .on_action(|_: &Open, _| {})
+            .on_action(|_: &Save, _| {})
+            .on_action(|_: &Close, _| {})
+            .on_action(|_: &Quit, _| {});
+
+        let mut actions: Vec<Box<dyn crate::Action>> = vec![Box::new(Ping), Box::new(Pong)];
+        actions.sort_by_key(|a| a.type_id());
+        cx.include_global_actions(&mut actions);
+
+        assert_eq!(actions.len(), 6);
+        assert!(actions.windows(2).all(|w| w[0].type_id() < w[1].type_id()));
+    }
 
     #[gpui::test]
     fn nested_global_action_cannot_resume_a_stopped_action(cx: &mut App) {
