@@ -4,7 +4,13 @@
 using namespace metal;
 
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
+constant uint SHADOW_UNBLURRED_FLAG = 1u << 31;
+constant uint SHADOW_INSET_FLAG = 1u << 30;
+constant uint SHADOW_ID_MASK = ~(SHADOW_UNBLURRED_FLAG | SHADOW_INSET_FLAG);
 constant float CONTINUOUS_CORNER_REACH = 1.528665;
+// 1 - 1/sqrt(2), rounded up so the inscribed opaque box stays strictly inside circular
+// and continuous corners.
+constant float CORNER_DIAGONAL_INSET = 0.29289322;
 
 float4 hsla_to_rgba(Hsla hsla);
 float3 srgb_to_linear(float3 color);
@@ -31,6 +37,7 @@ struct ClippedVertex {
   float2 unit_vertex;
 };
 
+float4 clip_rect(Bounds_ScaledPixels bounds, Bounds_ScaledPixels mask);
 ClippedVertex clip_to_mask(float2 unit_vertex, Bounds_ScaledPixels bounds,
                            Bounds_ScaledPixels mask);
 float corner_dash_velocity(float dv1, float dv2);
@@ -58,6 +65,7 @@ PreparedBackground prepare_background(Background background);
 float dither_offset(float2 position);
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position);
+bool has_opaque_solid_fill(Quad quad);
 bool has_rounded_corners(Corners_ScaledPixels corner_radii);
 bool has_border(Edges_ScaledPixels border_widths);
 bool is_shaped(Quad quad);
@@ -75,11 +83,15 @@ float quad_depth(uint quad_id, float depth_scale) {
   return saturate(float(quad_id + 1u) * depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+bool has_opaque_solid_fill(Quad quad) {
+  return quad.background.tag == 0u && quad.background.solid.a >= 1.0;
+}
+
+// Plain opaque rectangles are drawn completely by the opaque pass instead of the quad pass.
+// Shaped solid opaque quads draw their inscribed interior in the opaque pass and keep the
+// quad pass for borders and rounded corners.
 bool is_opaque_rectangle(Quad quad) {
-  return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
-         !has_rounded_corners(quad.corner_radii) &&
-         !has_border(quad.border_widths);
+  return has_opaque_solid_fill(quad) && !is_shaped(quad);
 }
 
 vertex QuadFragmentInput quad_vertex(
@@ -95,14 +107,21 @@ vertex QuadFragmentInput quad_vertex(
     return culled;
   }
 
+  float4 clipped = clip_rect(quad.bounds, quad.content_mask.bounds);
+  if (any(clipped.xy >= clipped.zw)) {
+    QuadFragmentInput culled = {};
+    culled.position = CULLED_POSITION;
+    return culled;
+  }
+
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float2 position = clipped.xy + unit_vertex * (clipped.zw - clipped.xy);
+  float4 device_position = to_device_position_impl(position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
-  float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
+  bool skip_border_color =
+      simple || (!has_border(quad.border_widths) && quad.border_color.a == 0.0);
+  float4 border_color = skip_border_color ? float4(0.0) : hsla_to_rgba(quad.border_color);
   PreparedBackground background = prepare_background(quad.background);
 
   return QuadFragmentInput{
@@ -472,15 +491,71 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
   uint quad_id = *quad_count - 1u - instance_id;
   Quad quad = quads[quad_id];
-  if (!is_opaque_rectangle(quad)) {
+  if (!has_opaque_solid_fill(quad)) {
+    return OpaqueQuadFragmentInput{CULLED_POSITION, float4(0.)};
+  }
+
+  float4 clipped = clip_rect(quad.bounds, quad.content_mask.bounds);
+  if (any(clipped.xy >= clipped.zw)) {
     return OpaqueQuadFragmentInput{CULLED_POSITION, float4(0.)};
   }
 
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float2 position = clipped.xy + unit_vertex * (clipped.zw - clipped.xy);
+
+  if (is_shaped(quad)) {
+    // Pick the largest axis-aligned rectangle inside `quad.bounds` where
+    // `quad_fragment` always returns the unblended fill, so early-Z rejects
+    // occluded shadows, backgrounds, and this quad's own interior.
+    float2 bounds_origin = float2(quad.bounds.origin.x, quad.bounds.origin.y);
+    float2 bounds_corner = bounds_origin + float2(quad.bounds.size.width, quad.bounds.size.height);
+    float reach = quad.corner_curve == CornerCurve_Continuous
+                      ? CONTINUOUS_CORNER_REACH
+                      : 1.0;
+    float r_left = max(quad.corner_radii.top_left, quad.corner_radii.bottom_left);
+    float r_right = max(quad.corner_radii.top_right, quad.corner_radii.bottom_right);
+    float r_top = max(quad.corner_radii.top_left, quad.corner_radii.top_right);
+    float r_bottom = max(quad.corner_radii.bottom_left, quad.corner_radii.bottom_right);
+
+    float2 b_min = float2(quad.border_widths.left, quad.border_widths.top);
+    float2 b_max = float2(quad.border_widths.right, quad.border_widths.bottom);
+
+    float2 h_start = bounds_origin + float2(max(b_min.x, r_left * reach), b_min.y) + 1.0;
+    float2 h_end = bounds_corner - float2(max(b_max.x, r_right * reach), b_max.y) - 1.0;
+    float2 h_vis = max(min(h_end, clipped.zw) - max(h_start, clipped.xy), float2(0.0));
+    float best_area = h_vis.x * h_vis.y;
+    float2 start = h_start;
+    float2 end = h_end;
+
+    float2 v_start = bounds_origin + float2(b_min.x, max(b_min.y, r_top * reach)) + 1.0;
+    float2 v_end = bounds_corner - float2(b_max.x, max(b_max.y, r_bottom * reach)) - 1.0;
+    float2 v_vis = max(min(v_end, clipped.zw) - max(v_start, clipped.xy), float2(0.0));
+    float v_area = v_vis.x * v_vis.y;
+    if (v_area > best_area) {
+      best_area = v_area;
+      start = v_start;
+      end = v_end;
+    }
+
+    float2 d_start =
+        bounds_origin + b_min + float2(r_left, r_top) * CORNER_DIAGONAL_INSET + 1.0;
+    float2 d_end =
+        bounds_corner - b_max - float2(r_right, r_bottom) * CORNER_DIAGONAL_INSET - 1.0;
+    float2 d_vis = max(min(d_end, clipped.zw) - max(d_start, clipped.xy), float2(0.0));
+    float d_area = d_vis.x * d_vis.y;
+    if (d_area > best_area) {
+      best_area = d_area;
+      start = d_start;
+      end = d_end;
+    }
+
+    if (best_area <= 0.0) {
+      return OpaqueQuadFragmentInput{CULLED_POSITION, float4(0.)};
+    }
+    position = clamp(position, start, end);
+  }
+
+  float4 device_position = to_device_position_impl(position, viewport_size);
   device_position.z = quad_depth(quad_id, *depth_scale);
   return OpaqueQuadFragmentInput{device_position,
                                  hsla_to_rgba(quad.background.solid)};
@@ -502,6 +577,7 @@ struct ShadowFragmentInput {
   float4 position [[position]];
   float4 color [[flat]];
   uint shadow_id [[flat]];
+  float2 shape_center [[flat]];
   float4 blur_shape [[flat]];
   float4 blur_r1 [[flat]];
   float4 blur_exponent [[flat]];
@@ -546,15 +622,13 @@ PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners_Sca
   return output;
 }
 
-float pick_corner(float2 center_to_point, float4 values) {
-  Corners_ScaledPixels corners = {values.x, values.y, values.z, values.w};
-  return pick_corner_radius(center_to_point, corners);
-}
-
 float blurred_rounded_rect(float2 center_to_point, PreparedBlurredRoundedRect prepared) {
-  float r1 = pick_corner(center_to_point, prepared.r1);
-  float exponent = pick_corner(center_to_point, prepared.exponent);
-  float scale = pick_corner(center_to_point, prepared.scale);
+  uint corner = (center_to_point.x < 0.0)
+                    ? (center_to_point.y < 0.0 ? 0u : 3u)
+                    : (center_to_point.y < 0.0 ? 1u : 2u);
+  float r1 = prepared.r1[corner];
+  float exponent = prepared.exponent[corner];
+  float scale = prepared.scale[corner];
   float s_inv = prepared.shape.z;
   float min_edge = prepared.shape.w;
 
@@ -577,22 +651,41 @@ vertex ShadowFragmentInput shadow_vertex(
     constant Shadow *shadows [[buffer(ShadowInputIndex_Shadows)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]]) {
-  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
+  if (shadow.color.a <= 0.0) {
+    ShadowFragmentInput culled = {};
+    culled.position = CULLED_POSITION;
+    return culled;
+  }
 
-  ClippedVertex clipped =
-      clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
-  float4 device_position =
-      to_device_position_impl(clipped.position, viewport_size);
+  float4 clipped = clip_rect(shadow.bounds, shadow.content_mask.bounds);
+  if (any(clipped.xy >= clipped.zw)) {
+    ShadowFragmentInput culled = {};
+    culled.position = CULLED_POSITION;
+    return culled;
+  }
+
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  float2 position = clipped.xy + unit_vertex * (clipped.zw - clipped.xy);
+  float4 device_position = to_device_position_impl(position, viewport_size);
   float4 color = hsla_to_rgba(shadow.color);
-  PreparedBlurredRoundedRect blur = prepare_blurred_rounded_rect(
-      float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height),
-      shadow.shape_corner_radii, shadow.corner_curve, shadow.blur_radius);
+  bool unblurred = shadow.blur_radius == 0.0;
+  float2 shape_origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
+  float2 shape_size = float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height);
+  float2 shape_center = shape_origin + shape_size / 2.0;
+  PreparedBlurredRoundedRect blur = {};
+  if (!unblurred) {
+    blur = prepare_blurred_rounded_rect(shape_size, shadow.shape_corner_radii,
+                                        shadow.corner_curve, shadow.blur_radius);
+  }
+  uint flags = (unblurred ? SHADOW_UNBLURRED_FLAG : 0u) |
+               (shadow.inset != 0u ? SHADOW_INSET_FLAG : 0u);
 
   return ShadowFragmentInput{
       device_position,
       color,
-      shadow_id,
+      shadow_id | flags,
+      shape_center,
       blur.shape,
       blur.r1,
       blur.exponent,
@@ -602,22 +695,22 @@ vertex ShadowFragmentInput shadow_vertex(
 fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
                                 constant Shadow *shadows
                                 [[buffer(ShadowInputIndex_Shadows)]]) {
-  Shadow shadow = shadows[input.shadow_id];
+  bool unblurred = (input.shadow_id & SHADOW_UNBLURRED_FLAG) != 0u;
+  bool inset = (input.shadow_id & SHADOW_INSET_FLAG) != 0u;
 
   float alpha;
-  if (shadow.blur_radius == 0.) {
+  if (unblurred) {
+    Shadow shadow = shadows[input.shadow_id & SHADOW_ID_MASK];
     alpha = quad_coverage(input.position.xy, shadow.shape_bounds,
                           shadow.shape_corner_radii, shadow.corner_curve);
   } else {
-    float2 origin = float2(shadow.shape_bounds.origin.x, shadow.shape_bounds.origin.y);
-    float2 size = float2(shadow.shape_bounds.size.width, shadow.shape_bounds.size.height);
-    float2 center = origin + size / 2.;
     PreparedBlurredRoundedRect blur = {input.blur_shape, input.blur_r1,
                                        input.blur_exponent, input.blur_scale};
-    alpha = blurred_rounded_rect(input.position.xy - center, blur);
+    alpha = blurred_rounded_rect(input.position.xy - input.shape_center, blur);
   }
 
-  if (shadow.inset != 0u) {
+  if (inset) {
+    Shadow shadow = shadows[input.shadow_id & SHADOW_ID_MASK];
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
     // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
@@ -1286,18 +1379,25 @@ float quad_sdf_impl(float2 corner_center_to_point, float corner_radius) {
     }
 }
 
-ClippedVertex clip_to_mask(float2 unit_vertex, Bounds_ScaledPixels bounds,
-                           Bounds_ScaledPixels mask) {
+float4 clip_rect(Bounds_ScaledPixels bounds, Bounds_ScaledPixels mask) {
   float2 bounds_origin = float2(bounds.origin.x, bounds.origin.y);
   float2 bounds_size = float2(bounds.size.width, bounds.size.height);
   float2 mask_origin = float2(mask.origin.x, mask.origin.y);
   float2 mask_size = float2(mask.size.width, mask.size.height);
   float2 origin = max(bounds_origin, mask_origin);
   float2 corner = min(bounds_origin + bounds_size, mask_origin + mask_size);
-  float2 size = max(corner - origin, float2(0.));
+  return float4(origin, corner);
+}
+
+ClippedVertex clip_to_mask(float2 unit_vertex, Bounds_ScaledPixels bounds,
+                           Bounds_ScaledPixels mask) {
+  float2 bounds_origin = float2(bounds.origin.x, bounds.origin.y);
+  float2 bounds_size = float2(bounds.size.width, bounds.size.height);
+  float4 clipped = clip_rect(bounds, mask);
+  float2 size = max(clipped.zw - clipped.xy, float2(0.));
 
   ClippedVertex result;
-  result.position = origin + unit_vertex * size;
+  result.position = clipped.xy + unit_vertex * size;
   result.unit_vertex = (result.position - bounds_origin) / bounds_size;
   return result;
 }
