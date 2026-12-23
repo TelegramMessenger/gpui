@@ -13,6 +13,8 @@ pub(crate) struct XimHandler {
     pub(super) im_id: u16,
     pub(super) ic_id: u16,
     pub(super) connected: bool,
+    /// Whether the input method knows that the input context has the focus.
+    pub(super) focused: bool,
     pub(super) window: xproto::Window,
     pub(super) last_callback_event: Option<XimCallbackEvent>,
     preedit: String,
@@ -25,6 +27,7 @@ impl XimHandler {
             im_id: Default::default(),
             ic_id: Default::default(),
             connected: false,
+            focused: false,
             window: Default::default(),
             last_callback_event: None,
             preedit: String::new(),
@@ -35,6 +38,7 @@ impl XimHandler {
     /// Switches to a new input context and returns the one the server can destroy.
     fn replace_input_context(&mut self, input_context_id: u16) -> Option<u16> {
         self.clear_preedit();
+        self.focused = false;
         let had_context = std::mem::replace(&mut self.connected, true);
         let previous = std::mem::replace(&mut self.ic_id, input_context_id);
         had_context.then_some(previous)

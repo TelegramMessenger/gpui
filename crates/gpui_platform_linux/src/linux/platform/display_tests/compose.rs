@@ -7,10 +7,14 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
-enum Edit {
+pub(super) enum Edit {
     Mark {
         replacement: Option<Range<usize>>,
         text: String,
@@ -24,6 +28,7 @@ enum Edit {
 struct Client {
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
+    commits: Rc<Cell<usize>>,
 }
 
 impl InputHandler for Client {
@@ -69,6 +74,7 @@ impl InputHandler for Client {
         _: &mut App,
     ) {
         self.marked.take();
+        self.commits.set(self.commits.get() + 1);
         let _ = self.edits.unbounded_send(Edit::Commit(range, text.into()));
     }
 
@@ -93,7 +99,8 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let end = point(px(10.) * self.commits.get(), px(20.));
+        Some(Bounds::from_corners(Point::default(), end))
     }
 
     fn character_index_for_point(
@@ -106,7 +113,7 @@ impl InputHandler for Client {
     }
 }
 
-struct TextField {
+pub(super) struct TextField {
     focus: FocusHandle,
     client: Client,
 }
@@ -127,7 +134,7 @@ impl Render for TextField {
     }
 }
 
-async fn field(
+pub(super) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
@@ -136,6 +143,7 @@ async fn field(
         client: Client {
             edits,
             marked: Rc::default(),
+            commits: Rc::default(),
         },
     })
     .await;

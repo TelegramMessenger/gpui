@@ -2316,6 +2316,7 @@ impl PlatformWindow for X11Window {
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.0.state.borrow();
         let client = state.client.clone();
+        let bounds = bounds.scale(state.scale_factor);
         drop(state);
         client.update_ime_position(bounds);
     }

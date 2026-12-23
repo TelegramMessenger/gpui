@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "x11")]
+mod candidate_window;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
@@ -33,6 +35,7 @@ fn isolated_display_input_and_clipboard() {
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         // Take cursors from the X server's font, in case no cursor theme is installed.
         super::change_environment("XCURSOR_THEME", Some("core"));
+        super::change_environment("XMODIFIERS", Some("@im=gpui-test"));
     }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
@@ -48,6 +51,7 @@ fn isolated_display_input_and_clipboard() {
     assert!(libraries.is_empty(), "loaded {libraries:?} without a GPU");
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
+        candidate_window::check();
         check_refresh_rate_after_mode_change();
     }
 }

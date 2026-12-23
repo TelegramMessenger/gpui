@@ -343,7 +343,7 @@ impl X11ClientStatePtr {
         }
     }
 
-    pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, bounds: Bounds<gpui::ScaledPixels>) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -361,7 +361,6 @@ impl X11ClientStatePtr {
             state.ximc = Some(ximc);
             return;
         };
-        let scaled_bounds = bounds.scale(state.scale_factor);
         let ic_attributes = ximc
             .build_ic_attributes()
             .push(
@@ -374,8 +373,8 @@ impl X11ClientStatePtr {
                 b.push(
                     xim::AttributeName::SpotLocation,
                     xim::Point {
-                        x: u32::from(scaled_bounds.origin.x + scaled_bounds.size.width) as i16,
-                        y: u32::from(scaled_bounds.origin.y + scaled_bounds.size.height) as i16,
+                        x: u32::from(bounds.origin.x + bounds.size.width) as i16,
+                        y: u32::from(bounds.origin.y + bounds.size.height) as i16,
                     },
                 );
             })
@@ -903,6 +902,9 @@ impl X11Client {
                             continue;
                         }
                         if xim_connected {
+                            if let Event::KeyPress(key) = &event {
+                                self.send_ime_position(key.event);
+                            }
                             self.xim_handle_event(event);
                         } else {
                             self.handle_event(event);
@@ -978,6 +980,29 @@ impl X11Client {
             .ok();
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
+    }
+
+    /// Tells the input method where the caret is, because the next key can open its window there.
+    fn send_ime_position(&self, window: xproto::Window) {
+        let mut state = self.0.borrow_mut();
+        let client = state.this.clone();
+        let X11ClientState {
+            ximc, xim_handler, ..
+        } = &mut *state;
+        if let (Some(ximc), Some(xim_handler)) = (ximc, xim_handler)
+            && !std::mem::replace(&mut xim_handler.focused, true)
+        {
+            // IBus ignores the place of the caret in a context without the focus.
+            ximc.set_focus(xim_handler.im_id, xim_handler.ic_id)
+                .log_err();
+        }
+        drop(state);
+        let area = self
+            .get_window(window)
+            .and_then(|window| window.get_ime_area());
+        if let Some(area) = area {
+            client.update_ime_position(area);
+        }
     }
 
     pub(crate) fn reset_ime(&self) {
