@@ -3966,6 +3966,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn title_bar_releases_keep_the_click_count() -> anyhow::Result<()> {
+        use gpui::{DispatchEventResult, PlatformInput};
+        use std::{cell::RefCell, rc::Rc};
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{
+                HTCAPTION, SendMessageW, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
+            },
+        };
+
+        let counts = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let counts = Rc::new(RefCell::new(Vec::new()));
+            inner.state.callbacks.input.set(Some(Box::new({
+                let counts = counts.clone();
+                move |event| {
+                    if let PlatformInput::MouseUp(event) = event {
+                        counts.borrow_mut().push((event.button, event.click_count));
+                    }
+                    // The app takes the press, so Windows starts no move loop to eat the release.
+                    DispatchEventResult {
+                        propagate: false,
+                        default_prevented: true,
+                    }
+                }
+            })));
+            for message in [
+                WM_NCLBUTTONDOWN,
+                WM_NCLBUTTONUP,
+                WM_NCLBUTTONDBLCLK,
+                WM_NCLBUTTONUP,
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+                WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            ] {
+                // SAFETY: These mouse messages carry coordinates, not pointers.
+                unsafe { SendMessageW(hwnd, message, Some(WPARAM(HTCAPTION as usize)), None) };
+            }
+            counts.take()
+        })?;
+        assert_eq!(
+            counts,
+            [
+                (gpui::MouseButton::Left, 1),
+                (gpui::MouseButton::Left, 2),
+                (gpui::MouseButton::Right, 1),
+                (gpui::MouseButton::Right, 2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cursor_selection_reads_the_latest_style_before_dispatch() -> anyhow::Result<()> {
         use crate::util::load_cursor;
         use gpui::{CursorStyle, Platform};

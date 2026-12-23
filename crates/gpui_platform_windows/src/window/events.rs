@@ -582,10 +582,7 @@ impl WindowsWindowInner {
             CaptionButtonPress::Idle
         };
 
-        let click_count = match nc_hit {
-            Some(_) => 1,
-            None => self.state.click_state.current_count.get(),
-        };
+        let click_count = self.state.click_state.current_count.get();
         let logical_position = logical_point(
             position.x as f32,
             position.y as f32,
@@ -1412,8 +1409,9 @@ impl WindowsWindowInner {
                 position.y as f32,
                 self.state.scale_factor.get(),
             );
+            let click_count = self.state.click_state.current_count.get();
             if self
-                .dispatch_mouse_up(button, position, 1)
+                .dispatch_mouse_up(button, position, click_count)
                 .is_none_or(|result| result.propagate && !result.default_prevented)
             {
                 self.request_window_menu(lparam);
