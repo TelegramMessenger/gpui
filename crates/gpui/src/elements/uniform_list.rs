@@ -568,15 +568,16 @@ impl Element for UniformList {
                     offset.y = Pixels::from(-scroll_top);
                     drop(scroll_offset);
 
-                    let items = if y_flipped {
-                        let flipped_range = self.item_count.saturating_sub(visible_range.end)
-                            ..self.item_count.saturating_sub(visible_range.start);
-                        let mut items = (self.render_items)(flipped_range, window, cx);
-                        items.reverse();
-                        items
+                    let item_range = if y_flipped {
+                        self.item_count.saturating_sub(visible_range.end)
+                            ..self.item_count.saturating_sub(visible_range.start)
                     } else {
-                        (self.render_items)(visible_range.clone(), window, cx)
+                        visible_range.clone()
                     };
+                    let mut items = (self.render_items)(item_range.clone(), window, cx);
+                    if y_flipped {
+                        items.reverse();
+                    }
 
                     let content_mask = ContentMask { bounds };
                     window.with_content_mask(Some(content_mask), |window| {
@@ -597,7 +598,7 @@ impl Element for UniformList {
                         let bounds = Bounds::new(padded_bounds.origin + offset, padded_bounds.size);
                         for decoration in &self.decorations {
                             let mut decoration = decoration.as_ref().compute(
-                                visible_range.clone(),
+                                item_range.clone(),
                                 bounds,
                                 offset,
                                 longest_item_size.height,
@@ -655,6 +656,8 @@ impl Element for UniformList {
 pub trait UniformListDecoration {
     /// Compute the decoration element, given the visible range of list items,
     /// the bounds of the list, and the height of each item.
+    /// The range uses the same item indices as the render callback, even when
+    /// [`UniformList::y_flipped`] reverses their display order.
     fn compute(
         &self,
         visible_range: Range<usize>,
@@ -1337,6 +1340,69 @@ mod test {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn decorations_receive_the_visible_item_indices(cx: &mut TestAppContext) {
+        use crate::{AnyElement, App, Bounds, Point, UniformListDecoration};
+        use std::ops::Range;
+
+        struct Decoration(Rc<RefCell<Range<usize>>>);
+
+        impl UniformListDecoration for Decoration {
+            fn compute(
+                &self,
+                visible_range: Range<usize>,
+                _: Bounds<Pixels>,
+                _: Point<Pixels>,
+                _: Pixels,
+                _: usize,
+                _: &mut Window,
+                _: &mut App,
+            ) -> AnyElement {
+                self.0.replace(visible_range);
+                div().into_any_element()
+            }
+        }
+
+        struct DecoratedList {
+            handle: UniformListScrollHandle,
+            range: Rc<RefCell<Range<usize>>>,
+            flipped: bool,
+        }
+
+        impl Render for DecoratedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                uniform_list("entries", 10, |indices, _, _| {
+                    indices.map(|_| div().h(px(20.))).collect()
+                })
+                .track_scroll(&self.handle)
+                .y_flipped(self.flipped)
+                .with_decoration(Decoration(self.range.clone()))
+                .w(px(100.))
+                .h(px(60.))
+            }
+        }
+
+        for flipped in [false, true] {
+            let handle = UniformListScrollHandle::new();
+            let range = Rc::new(RefCell::new(0..0));
+            let (view, cx) = cx.add_window_view(|_, _| DecoratedList {
+                handle: handle.clone(),
+                range: range.clone(),
+                flipped,
+            });
+            for (target, expected) in [(0, 0..3), (5, 4..7), (9, 7..10)] {
+                handle.scroll_to_item_strict(target, ScrollStrategy::Center);
+                view.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                assert_eq!(
+                    *range.borrow(),
+                    expected,
+                    "flipped={flipped}, target={target}"
+                );
             }
         }
     }
