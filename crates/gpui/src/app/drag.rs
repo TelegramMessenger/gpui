@@ -113,6 +113,17 @@ impl App {
         true
     }
 
+    /// Ends a drag that began in one of the app's windows, without a drop.
+    pub(crate) fn cancel_local_drag(&mut self, window: &mut Window) {
+        if let Some(ActiveDrag {
+            owner: DragOwner::Source(_),
+            ..
+        }) = &self.drag.active
+        {
+            self.stop_active_drag(window);
+        }
+    }
+
     /// Sets the cursor style for the currently active drag operation.
     pub fn set_active_drag_cursor_style(
         &mut self,

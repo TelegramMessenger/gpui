@@ -8178,11 +8178,14 @@ impl Window {
                 self.modifiers = mouse_move.modifiers;
                 // The window missed the release, for example because the window manager took over the
                 // pointer to move the window. Drawing drops the presses of buttons that are up.
-                if mouse_move.pressed_button.is_none() && !self.pressed_buttons.is_empty() {
-                    self.pressed_buttons.clear();
-                    self.secondary_drag_buttons.clear();
-                    self.captured_hitbox = None;
-                    self.refresh();
+                if mouse_move.pressed_button.is_none() {
+                    cx.cancel_local_drag(self);
+                    if !self.pressed_buttons.is_empty() {
+                        self.pressed_buttons.clear();
+                        self.secondary_drag_buttons.clear();
+                        self.captured_hitbox = None;
+                        self.refresh();
+                    }
                 }
                 PlatformInput::MouseMove(mouse_move)
             }
@@ -14552,15 +14555,6 @@ mod tests {
         // compositor shows its overview, and is then clicked over the window.
         cx.update_window(drag.window, |_, window, cx| {
             window.dispatch_event(
-                MouseMoveEvent {
-                    position,
-                    pressed_button: None,
-                    modifiers: Default::default(),
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
                 MouseDownEvent {
                     position,
                     button: MouseButton::Left,
@@ -14585,6 +14579,21 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn a_move_with_no_button_held_ends_a_drag_whose_release_was_lost(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("drag-without-a-button");
+        let drag = start_drag(cx, path, false);
+        let position = point(px(30.), px(30.));
+
+        let mut window = crate::VisualTestContext::from_window(drag.window, cx);
+        window.simulate_mouse_move(position, None, Default::default());
+        assert!(!window.update(|_, cx| cx.has_active_drag()));
+        assert_eq!(*drag.observed_drag_moves.borrow(), []);
+
+        window.simulate_click(position, Default::default());
+        assert_eq!(*drag.observed_drops.borrow(), Vec::<PathBuf>::new());
     }
 
     #[gpui::test]
