@@ -484,8 +484,7 @@ pub(crate) struct WaylandClientState {
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
     horizontal_modifier: f32,
-    scroll_event_received: bool,
-    finger_scroll_stopped: bool,
+    axis_stopped: bool,
     enter_token: Option<()>,
     held_buttons: HeldButtons,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -1413,8 +1412,7 @@ impl WaylandConnection {
                 platform: false,
             },
             capslock: Capslock { on: false },
-            scroll_event_received: false,
-            finger_scroll_stopped: false,
+            axis_stopped: false,
             axis_source: None,
             mouse_location: None,
             continuous_scroll_delta: None,
@@ -3059,7 +3057,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
                     _ => 1.0,
                 };
-                state.scroll_event_received = true;
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
@@ -3075,13 +3072,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::AxisStop { .. } => {
-                state.finger_scroll_stopped |= state.axis_source == Some(AxisSource::Finger);
+                state.axis_stopped = true;
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
                 discrete,
             } => {
-                state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -3108,7 +3104,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 axis: WEnum::Value(axis),
                 value120,
             } => {
-                state.scroll_event_received = true;
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -3134,40 +3129,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Frame => {
                 let axis_source = state.axis_source.take();
-                let lifted = std::mem::take(&mut state.finger_scroll_stopped)
-                    .then(|| state.mouse_focused_window.clone().zip(state.mouse_location))
-                    .flatten()
-                    .map(|(window, position)| {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(Point::default()),
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Ended,
-                            source: ScrollSource::Pointer,
-                        });
-                        (window, input)
-                    });
-                if state.scroll_event_received {
-                    state.scroll_event_received = false;
-                    if let Some(delta) = state.take_scroll_delta(axis_source)
-                        && let Some(window) = state.mouse_focused_window.clone()
-                    {
-                        let input = PlatformInput::Scroll(ScrollEvent {
-                            position: state.mouse_location.unwrap(),
-                            delta,
-                            modifiers: state.modifiers,
-                            touch_phase: TouchPhase::Moved,
-                            source: ScrollSource::Pointer,
-                        });
-                        drop(state);
-                        window.handle_input(input);
-                    } else {
-                        drop(state);
+                let stopped = std::mem::take(&mut state.axis_stopped);
+                // An axis can stop while the other keeps moving in the same pointer frame.
+                let (delta, touch_phase) = match state.take_scroll_delta(axis_source) {
+                    Some(delta) => (delta, TouchPhase::Moved),
+                    None if stopped && axis_source == Some(AxisSource::Finger) => {
+                        (ScrollDelta::Pixels(Point::default()), TouchPhase::Ended)
                     }
-                } else {
+                    None => return,
+                };
+                if let Some((window, position)) =
+                    state.mouse_focused_window.clone().zip(state.mouse_location)
+                {
+                    let input = PlatformInput::Scroll(ScrollEvent {
+                        position,
+                        delta,
+                        modifiers: state.modifiers,
+                        touch_phase,
+                        source: ScrollSource::Pointer,
+                    });
                     drop(state);
-                }
-                if let Some((window, input)) = lifted {
                     window.handle_input(input);
                 }
             }
@@ -4331,6 +4312,78 @@ mod tests {
         );
         client.send(&pointer, wl_pointer::Event::Frame);
         assert!(client.state().axis_source.is_none());
+    }
+
+    #[test]
+    fn trackpad_scroll_ends_only_when_both_axes_stop() {
+        use wl_pointer::{Axis, Event};
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let scrolls = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let scrolls = scrolls.clone();
+            move |input| {
+                if let PlatformInput::Scroll(event) = input {
+                    let ScrollDelta::Pixels(delta) = event.delta else {
+                        panic!("expected pixel scrolling")
+                    };
+                    scrolls.borrow_mut().push((event.touch_phase, delta));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let send = |event| client.send(&pointer, event);
+        send(Event::Enter {
+            serial: 1,
+            surface: window.0.surface(),
+            surface_x: 20.,
+            surface_y: 30.,
+        });
+        send(Event::Frame);
+        let source = |source| Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        };
+        let finger = || source(AxisSource::Finger);
+        let x = WEnum::Value(Axis::HorizontalScroll);
+        let y = WEnum::Value(Axis::VerticalScroll);
+        let motion = |axis| Event::Axis {
+            time: 0,
+            axis,
+            value: 2.,
+        };
+        let stop = |axis| Event::AxisStop { time: 0, axis };
+        let frame = |events: Vec<Event>| {
+            for event in events {
+                send(event);
+            }
+            send(Event::Frame);
+            scrolls.take()
+        };
+        let diagonal = || {
+            assert_eq!(
+                frame(vec![finger(), motion(x), motion(y)]),
+                [(TouchPhase::Moved, point(px(-6.), px(-6.)))]
+            );
+        };
+        let horizontal = (TouchPhase::Moved, point(px(-6.), px(0.)));
+        let vertical = (TouchPhase::Moved, point(px(0.), px(-6.)));
+        let ended = (TouchPhase::Ended, Point::default());
+        diagonal();
+        let moving_x = frame(vec![finger(), motion(x), stop(y)]);
+        let lift_x = frame(vec![finger(), stop(x)]);
+        diagonal();
+        let moving_y = frame(vec![finger(), stop(x), motion(y)]);
+        let lift_y = frame(vec![stop(y), finger()]);
+        diagonal();
+        let lift_both = frame(vec![finger(), stop(x), stop(y)]);
+        assert_eq!(
+            [moving_x, lift_x, moving_y, lift_y, lift_both],
+            [[horizontal], [ended], [vertical], [ended], [ended]]
+        );
+        assert!(frame(vec![source(AxisSource::Wheel), stop(y)]).is_empty());
+        assert!(frame(vec![stop(y)]).is_empty());
     }
 
     #[test]
