@@ -532,6 +532,7 @@ type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 pub(crate) enum AnyMouseListener {
     Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
     Element(Box<ElementMouseListener>),
+    BubbleElement(Box<ElementMouseListener>),
 }
 
 /// Keep the prepainted hitbox with its exact clip edges in the callback's allocation.
@@ -539,6 +540,7 @@ pub(crate) struct ElementMouseListener<
     F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &RecordedHitbox, &mut Window, &mut App),
 > {
     pub(crate) hitbox: Option<RecordedHitbox>,
+    bubble_only: bool,
     callback: F,
 }
 
@@ -548,6 +550,7 @@ impl ElementMouseListener {
     ) -> Box<Self> {
         Box::new(ElementMouseListener {
             hitbox: None,
+            bubble_only: false,
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &RecordedHitbox,
@@ -558,6 +561,16 @@ impl ElementMouseListener {
                 }
             },
         })
+    }
+
+    pub(crate) fn new_bubble<E: MouseEvent>(
+        listener: impl Fn(&E, &RecordedHitbox, &mut Window, &mut App) + 'static,
+    ) -> Box<Self> {
+        let mut entry = Self::new(move |event, _, hitbox, window, cx| {
+            listener(event, hitbox, window, cx);
+        });
+        entry.bubble_only = true;
+        entry
     }
 }
 
@@ -571,7 +584,8 @@ impl AnyMouseListener {
     ) {
         match self {
             Self::Window(listener) => listener(event, phase, window, cx),
-            Self::Element(listener) => {
+            Self::BubbleElement(_) if phase.capture() => {}
+            Self::Element(listener) | Self::BubbleElement(listener) => {
                 let hitbox = listener
                     .hitbox
                     .as_ref()
@@ -8012,9 +8026,12 @@ impl Window {
         let frame = self.rendered_frame.records.current();
         for mut listener in std::iter::once(first).chain(listeners) {
             listener.hitbox = Some(hitbox);
-            frame
-                .mouse_listeners
-                .push(AnyMouseListener::Element(listener));
+            let listener = if listener.bubble_only {
+                AnyMouseListener::BubbleElement(listener)
+            } else {
+                AnyMouseListener::Element(listener)
+            };
+            frame.mouse_listeners.push(listener);
         }
     }
 

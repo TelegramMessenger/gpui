@@ -682,6 +682,77 @@ fn bench_overlapping_hitboxes(count: usize, listeners: HitboxListeners, cx: &mut
     assert_eq!(window.update(|_, cx| view.read(cx).renders), renders);
 }
 
+const MOVE_REGION_DEPTH: usize = 4;
+
+struct NestedMoveRegions {
+    cells: usize,
+    moves: Rc<Cell<usize>>,
+}
+
+impl Render for NestedMoveRegions {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_wrap()
+            .children((0..self.cells).map(|_| {
+                let layers = (0..MOVE_REGION_DEPTH).fold(div().size_full(), |child, _| {
+                    let moves = self.moves.clone();
+                    div()
+                        .size_full()
+                        .on_mouse_move(move |_, _, _| moves.set(moves.get() + 1))
+                        .child(child)
+                });
+                div().w(px(32.)).h(px(22.)).flex_none().child(layers)
+            }))
+    }
+}
+
+#[gpui::bench(inputs = [4usize, 64, 512], input_name = "cells", group = "NestedMoveRegions")]
+fn nested_move_regions(cells: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)));
+    let moves = Rc::new(Cell::new(0));
+    window.update(|window, cx| {
+        window.replace_root(cx, |_, _| NestedMoveRegions {
+            cells: *cells,
+            moves: moves.clone(),
+        })
+    });
+    cx.run_until_idle();
+
+    let mut x = 10.;
+    let mut dispatch = |window: &mut Window, cx: &mut App| {
+        x = 21. - x;
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: point(px(x), px(10.)),
+                ..Default::default()
+            }),
+            cx,
+        );
+    };
+    window.update(&mut dispatch);
+    assert_eq!(moves.replace(0), MOVE_REGION_DEPTH);
+    cx.run_until_idle();
+    let draw_count = |window: &mut Window, _: &mut App| {
+        window
+            .frame_duration_snapshot()
+            .draw_duration_histogram
+            .len()
+    };
+    let draws = window.update(draw_count);
+
+    let mut events = 0;
+    cx.bench_iter(|_| {
+        window.update(&mut dispatch);
+        events += 1;
+    });
+    assert!(events > 0);
+    assert_eq!(moves.get(), events * MOVE_REGION_DEPTH);
+    assert_eq!(window.update(draw_count), draws);
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -689,6 +760,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = table, interactive_rows, cached_cells, overlapping_hitboxes, overlapping_hitboxes_sparse
+    targets = table, interactive_rows, cached_cells, overlapping_hitboxes, overlapping_hitboxes_sparse, nested_move_regions
 }
 gpui::bench_main!(benches);

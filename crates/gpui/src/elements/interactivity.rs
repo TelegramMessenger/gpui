@@ -490,9 +490,9 @@ impl Interactivity {
         listener: impl Fn(&MouseMoveEvent, &mut Window, &mut App) + 'static,
     ) {
         self.mouse_listeners
-            .push(ElementMouseListener::new::<MouseMoveEvent>(
-                move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
+            .push(ElementMouseListener::new_bubble::<MouseMoveEvent>(
+                move |event, hitbox, window, cx| {
+                    if hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx);
                     }
                 },
@@ -6159,6 +6159,39 @@ mod tests {
             *events.borrow(),
             ["capture 1", "capture 2", "bubble 2", "bubble 1"]
         );
+    }
+
+    #[gpui::test]
+    fn nested_mouse_moves_bubble_in_order_and_can_stop_propagation(cx: &mut TestAppContext) {
+        struct Regions(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Regions {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let outer = self.0.clone();
+                let inner = self.0.clone();
+                div()
+                    .size(px(50.))
+                    .on_mouse_move(move |_, _, _| outer.borrow_mut().push("outer"))
+                    .child(div().size(px(25.)).on_mouse_move(move |event, _, cx| {
+                        inner.borrow_mut().push("inner");
+                        if event.position.x > px(10.) {
+                            cx.stop_propagation();
+                        }
+                    }))
+            }
+        }
+
+        let moves = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Regions(moves.clone()));
+        for (x, expected) in [
+            (5., &["inner", "outer"][..]),
+            (15., &["inner"]),
+            (30., &["outer"]),
+            (5., &["inner", "outer"]),
+        ] {
+            cx.simulate_mouse_move(point(px(x), px(5.)), None, Modifiers::none());
+            assert_eq!(moves.take(), expected);
+        }
     }
 
     #[gpui::test]
