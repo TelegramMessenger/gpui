@@ -116,6 +116,7 @@ pub(super) struct WaylandWindowState {
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
+    fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     outputs: FxHashMap<ObjectId, Option<Output>>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
@@ -629,6 +630,7 @@ impl WaylandWindowState {
         surface_state: WaylandSurfaceState,
         appearance: WindowAppearance,
         viewport: Option<wp_viewport::WpViewport>,
+        fractional_scale: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
         client: WaylandClientStatePtr,
         globals: Globals,
         gpu_context: gpui_renderer_wgpu::GpuContext,
@@ -690,6 +692,7 @@ impl WaylandWindowState {
             kde_blur: None,
             background_effects: None,
             viewport,
+            fractional_scale,
             globals,
             outputs: FxHashMap::default(),
             display: None,
@@ -870,6 +873,10 @@ impl Drop for WaylandWindow {
         // decorations are gone. layer_surface has no dependencies.
         state.surface_state.destroy();
 
+        if let Some(fractional_scale) = &state.fractional_scale {
+            fractional_scale.destroy();
+        }
+
         // Viewport must be destroyed before the wl_surface.
         // See https://wayland.app/protocols/viewporter#wp_viewport
         if let Some(viewport) = &state.viewport {
@@ -923,9 +930,9 @@ impl WaylandWindow {
             target_output,
         )?;
 
-        if let Some(fractional_scale_manager) = globals.fractional_scale_manager() {
-            fractional_scale_manager.get_fractional_scale(&surface, &globals.qh, surface.id());
-        }
+        let fractional_scale = globals
+            .fractional_scale_manager()
+            .map(|manager| manager.get_fractional_scale(&surface, &globals.qh, surface.id()));
 
         let viewport = globals
             .viewporter
@@ -941,6 +948,7 @@ impl WaylandWindow {
                 surface_state,
                 appearance,
                 viewport,
+                fractional_scale,
                 client,
                 globals,
                 gpu_context,
