@@ -2212,39 +2212,37 @@ impl X11Client {
 
     pub(crate) fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
         let state = self.0.borrow();
-        let root = state.xcb_connection.setup().roots[state.x_root_index].root;
-
-        let reply = state
-            .xcb_connection
-            .get_property(
-                false,
-                root,
-                state.atoms._NET_CLIENT_LIST_STACKING,
-                xproto::AtomEnum::WINDOW,
-                0,
-                u32::MAX,
-            )
-            .ok()?
-            .reply()
-            .ok()?;
-
-        let window_ids = reply
-            .value
-            .chunks_exact(4)
-            .filter_map(|chunk| chunk.try_into().ok().map(u32::from_ne_bytes))
-            .collect::<Vec<xproto::Window>>();
+        let screens = &state.xcb_connection.setup().roots;
+        let first = state
+            .keyboard_focused_window
+            .and_then(|window| state.windows.get(&window))
+            .map_or(state.x_root_index, |window| {
+                window.state.borrow().x_screen_index
+            });
 
         let mut handles = Vec::new();
+        // Each screen has its own back-to-front stack. Start with the focused screen.
+        for screen in screens[first..].iter().chain(&screens[..first]) {
+            let reply = state
+                .xcb_connection
+                .get_property(
+                    false,
+                    screen.root,
+                    state.atoms._NET_CLIENT_LIST_STACKING,
+                    xproto::AtomEnum::WINDOW,
+                    0,
+                    u32::MAX,
+                )
+                .ok()?
+                .reply()
+                .ok()?;
 
-        // We need to reverse, since _NET_CLIENT_LIST_STACKING has
-        // a back-to-front order.
-        // See: https://specifications.freedesktop.org/wm-spec/1.3/ar01s03.html
-        for window_ref in window_ids
-            .iter()
-            .rev()
-            .filter_map(|&win| state.windows.get(&win))
-        {
-            handles.push(window_ref.handle());
+            for chunk in reply.value.rchunks_exact(4) {
+                let id = u32::from_ne_bytes(chunk.try_into().ok()?);
+                if let Some(window) = state.windows.get(&id) {
+                    handles.push(window.handle());
+                }
+            }
         }
 
         Some(handles)

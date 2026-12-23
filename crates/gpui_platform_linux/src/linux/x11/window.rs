@@ -375,7 +375,7 @@ pub(crate) struct X11WindowState {
     executor: ForegroundExecutor,
     atoms: XcbAtoms,
     x_root_window: xproto::Window,
-    x_screen_index: usize,
+    pub(super) x_screen_index: usize,
     visual_id: u32,
     /// The colormap created for this window, unless it uses the screen's.
     colormap: Option<xproto::Colormap>,
