@@ -29,6 +29,8 @@ pub(crate) struct AppIdentity {
 
 /// What the app posted with one tag.
 struct TaggedPosts {
+    /// The first post since this tag entry was created.
+    first: u64,
     latest: u64,
     /// The post on screen, and the server's id for it.
     shown: Option<(u64, u32)>,
@@ -47,6 +49,7 @@ impl PostedNotifications {
         self.by_tag
             .entry(tag.clone())
             .or_insert(TaggedPosts {
+                first: self.posts,
                 latest: self.posts,
                 shown: None,
             })
@@ -72,6 +75,9 @@ impl PostedNotifications {
         let Some(posts) = self.by_tag.get_mut(tag) else {
             return false;
         };
+        if post < posts.first {
+            return false;
+        }
         posts.shown = Some((post, id));
         true
     }
@@ -452,6 +458,68 @@ mod tests {
         let next = posted.begin(&tag);
         assert_eq!(posted.shown_id(&tag), None);
         assert!(posted.record(&tag, next, 8));
+    }
+
+    #[test]
+    fn a_post_from_before_dismiss_is_rejected_after_the_tag_is_reposted() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let first = posted.begin(&tag);
+        assert!(posted.is_latest(&tag, first));
+        assert_eq!(posted.dismiss(&tag), None);
+
+        let second = posted.begin(&tag);
+        assert!(posted.is_latest(&tag, second));
+
+        // The worker for `first` finishes showing after the tag was dismissed and reposted.
+        assert!(!posted.record(&tag, first, 7));
+        assert_eq!(posted.shown_id(&tag), None);
+        assert!(!posted.finish(&tag, first));
+
+        // If `second` fails to show, the dismissed `first` post is not resurrected.
+        assert!(!posted.finish(&tag, second));
+        assert!(!posted.is_latest(&tag, first));
+        assert_eq!(posted.shown_id(&tag), None);
+        assert!(posted.by_tag.is_empty());
+
+        // A repost after dismiss still records and finishes normally when it succeeds.
+        let third = posted.begin(&tag);
+        assert_eq!(posted.dismiss(&tag), None);
+        let fourth = posted.begin(&tag);
+        assert!(!posted.record(&tag, third, 8));
+        assert_eq!(posted.shown_id(&tag), None);
+        assert!(posted.record(&tag, fourth, 9));
+        assert_eq!(posted.shown_id(&tag), Some(9));
+        assert!(!posted.finish(&tag, third));
+        assert!(posted.finish(&tag, fourth));
+        assert!(posted.by_tag.is_empty());
+    }
+
+    #[test]
+    fn a_pending_repost_without_dismiss_still_records_the_earlier_post() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let first = posted.begin(&tag);
+        let second = posted.begin(&tag);
+
+        // `first` finishes showing while `second` is queued without an intervening dismiss.
+        assert!(posted.record(&tag, first, 7));
+        assert_eq!(posted.shown_id(&tag), Some(7));
+
+        // If `second` fails, the non-dismissed `first` notification stays active.
+        assert!(!posted.finish(&tag, second));
+        assert!(posted.is_latest(&tag, first));
+        assert_eq!(posted.shown_id(&tag), Some(7));
+
+        // A later repost replaces the live notification in place.
+        let third = posted.begin(&tag);
+        assert_eq!(posted.shown_id(&tag), Some(7));
+        assert!(posted.record(&tag, third, 7));
+        assert!(!posted.finish(&tag, first));
+        assert!(posted.finish(&tag, third));
+        assert!(posted.by_tag.is_empty());
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
