@@ -449,18 +449,24 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         group: &[Job<'_>],
     ) -> Result<()> {
-        let size = [frame.width(), frame.height()];
-        let format = frame.pixelFormat();
-        let snapshot = self.acquire(PoolKey::Snapshot(size, format), || {
-            new_texture(
-                device,
-                size,
-                1,
-                format,
-                MTLTextureUsage::ShaderRead,
-                MTLStorageMode::Private,
-            )
-        })?;
+        let snapshot = group
+            .iter()
+            .any(|job| job.effect.steps.iter().any(EffectStep::reads_frame))
+            .then(|| {
+                let size = [frame.width(), frame.height()];
+                let format = frame.pixelFormat();
+                self.acquire(PoolKey::Snapshot(size, format), || {
+                    new_texture(
+                        device,
+                        size,
+                        1,
+                        format,
+                        MTLTextureUsage::ShaderRead,
+                        MTLStorageMode::Private,
+                    )
+                })
+            })
+            .transpose()?;
         let mut runs = Vec::with_capacity(group.len());
         for job in group {
             runs.push(Run {
@@ -471,10 +477,12 @@ impl Effects {
             });
         }
         while runs.iter().any(|run| run.step().is_some()) {
-            copy_stale_areas(command_buffer, frame, &snapshot, &mut runs)?;
-            self.run_computes(device, command_buffer, &snapshot, &mut runs)?;
-            self.run_offscreen_draws(device, command_buffer, &snapshot, &mut runs)?;
-            self.run_frame_draws(device, command_buffer, frame, &snapshot, &mut runs)?;
+            if let Some(snapshot) = &snapshot {
+                copy_stale_areas(command_buffer, frame, snapshot, &mut runs)?;
+            }
+            self.run_computes(device, command_buffer, snapshot.as_ref(), &mut runs)?;
+            self.run_offscreen_draws(device, command_buffer, snapshot.as_ref(), &mut runs)?;
+            self.run_frame_draws(device, command_buffer, frame, snapshot.as_ref(), &mut runs)?;
         }
         Ok(())
     }
@@ -712,7 +720,8 @@ impl Effects {
                 let encoder = command_buffer
                     .computeCommandEncoder()
                     .context("creating compute encoder")?;
-                let result = self.encode_compute(device, &encoder, step, None, textures, image);
+                let result =
+                    self.encode_compute(device, &encoder, step, None, textures, Some(image));
                 encoder.endEncoding();
                 result
             }
@@ -726,7 +735,7 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        snapshot: &Texture,
+        snapshot: Option<&Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -745,14 +754,7 @@ impl Effects {
         'runs: for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
-                result = self.encode_compute(
-                    device,
-                    &encoder,
-                    step,
-                    Some(snapshot),
-                    &run.textures,
-                    snapshot,
-                );
+                result = self.encode_compute(device, &encoder, step, snapshot, &run.textures, None);
                 if result.is_err() {
                     break 'runs;
                 }
@@ -770,7 +772,7 @@ impl Effects {
         step: &EffectStep,
         snapshot: Option<&Texture>,
         textures: &[Texture],
-        image: &Texture,
+        image: Option<&Texture>,
     ) -> Result<()> {
         let EffectStep::Compute {
             shader,
@@ -826,7 +828,7 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
-        snapshot: &Texture,
+        snapshot: Option<&Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         for run in runs {
@@ -835,14 +837,7 @@ impl Effects {
                 && step.target() != EffectTarget::Frame
                 && !(step.reads_frame() && run.stale.is_some())
             {
-                self.draw_offscreen(
-                    device,
-                    command_buffer,
-                    step,
-                    Some(snapshot),
-                    &run.textures,
-                    None,
-                )?;
+                self.draw_offscreen(device, command_buffer, step, snapshot, &run.textures, None)?;
                 run.next += 1;
             }
         }
@@ -887,7 +882,7 @@ impl Effects {
                 scissor,
                 snapshot,
                 textures,
-                texture,
+                Some(texture),
             ),
             None => Ok(()),
         };
@@ -900,7 +895,7 @@ impl Effects {
         device: &ProtocolObject<dyn MTLDevice>,
         command_buffer: &CommandBuffer,
         frame: &ProtocolObject<dyn MTLTexture>,
-        snapshot: &Texture,
+        snapshot: Option<&Texture>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -939,9 +934,9 @@ impl Effects {
                         step,
                         frame.pixelFormat(),
                         scissor,
-                        Some(snapshot),
-                        &run.textures,
                         snapshot,
+                        &run.textures,
+                        None,
                     );
                     if result.is_err() {
                         break 'runs;
@@ -965,7 +960,7 @@ impl Effects {
         [x, y, width, height]: [u32; 4],
         snapshot: Option<&Texture>,
         textures: &[Texture],
-        image: &Texture,
+        image: Option<&Texture>,
     ) -> Result<()> {
         let EffectStep::Draw {
             shader,
@@ -1028,7 +1023,7 @@ impl Effects {
         target: EffectTarget,
         snapshot: Option<&Texture>,
         textures: &[Texture],
-        image: &Texture,
+        image: Option<&Texture>,
     ) -> Result<Resource<'a>> {
         let texture = |index: usize| textures.get(index).context("no such effect texture");
         let resource = match binding {
@@ -1050,7 +1045,9 @@ impl Effects {
                 EffectTarget::Texture { index, mip } => {
                     Resource::Texture(mip_view(texture(index)?, mip)?)
                 }
-                EffectTarget::Image => Resource::Texture(image.clone()),
+                EffectTarget::Image => {
+                    Resource::Texture(image.context("no image to draw to")?.clone())
+                }
                 EffectTarget::Frame => anyhow::bail!("the frame can't be a storage texture"),
             },
             EffectBinding::LinearSampler => {
@@ -1518,6 +1515,38 @@ mod tests {
     const SIZE: [u32; 2] = [64, 64];
     const AREA: [f32; 4] = [8., 8., 40., 40.];
 
+    const FILL_TEXTURE: EffectShader = EffectShader {
+        label: "test_fill_texture",
+        source: "
+            @group(0) @binding(0) var target_texture: texture_storage_2d<rgba8unorm, write>;
+
+            @compute @workgroup_size(8, 8)
+            fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+                textureStore(target_texture, id.xy, vec4<f32>(1.0, 0.0, 0.0, 1.0));
+            }
+        ",
+        half_source: None,
+    };
+
+    const SAMPLE_TEXTURE: EffectShader = EffectShader {
+        label: "test_sample_texture",
+        source: "
+            @group(0) @binding(0) var source: texture_2d<f32>;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+                return textureLoad(source, vec2<i32>(position.xy), 0);
+            }
+        ",
+        half_source: None,
+    };
+
     fn frame_texture(renderer: &MetalRenderer, storage: MTLStorageMode) -> Result<Texture> {
         new_texture(
             &renderer.device,
@@ -1697,6 +1726,67 @@ mod tests {
             encoder.encode(&effect, &frame, commands)
         })?;
         assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshots_are_only_pooled_for_frame_readers() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+
+        let image_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(
+                &test_effects::image_over(test_effects::green_image(), AREA, SIZE),
+                &frame,
+                commands,
+            )
+        })?;
+        assert_eq!(encoder.pooled().1, 0);
+        assert_eq!(bgra(&image_pixels, 12, 12), [0, 255, 0, 255]);
+
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(AREA[0]), ScaledPixels(AREA[1])),
+            size: gpui::size(ScaledPixels(AREA[2]), ScaledPixels(AREA[3])),
+        };
+        let compute_draw = BackdropEffect {
+            bounds,
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![
+                EffectStep::Compute {
+                    shader: FILL_TEXTURE,
+                    entry: "fill",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: SAMPLE_TEXTURE,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds),
+                },
+            ],
+        };
+        let compute_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&compute_draw, &frame, commands)
+        })?;
+        assert_eq!(encoder.pooled().1, (64 * 64 * 4) as u64);
+        assert_eq!(bgra(&compute_pixels, 12, 12), [0, 0, 255, 255]);
+
+        let frame_pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&test_effects::inversion(AREA, SIZE), &frame, commands)
+        })?;
+        assert!(encoder.pooled().1 >= (64 * 64 * 4 * 2) as u64);
+        assert_ne!(frame_pixels, compute_pixels);
         Ok(())
     }
 
