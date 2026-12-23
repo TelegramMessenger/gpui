@@ -807,7 +807,9 @@ impl ListState {
             let item_height = item_size.map_or(px(0.), |size| size.height);
             let goal_top = (item_top + reveal_offset(item_height, height, &padding)).max(px(0.));
 
-            cursor.seek(&Height(goal_top), Bias::Left);
+            // A row that ends right at the goal is out of view. Anchoring to it would move
+            // the list when that row changes.
+            cursor.seek(&Height(goal_top), Bias::Right);
             let start_ix = cursor.start().count;
             let start_item_top = cursor.start().height;
 
@@ -6398,6 +6400,23 @@ mod test {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_revealed_item_stays_put_when_the_row_above_the_viewport_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        draw(cx);
+        state.scroll_to_reveal_item(5);
+        assert_eq!(draw(cx).last(), Some(&(5, px(80.), px(100.))));
+
+        // Row 0 ends right above the viewport.
+        state.splice(0..1, 1);
+        assert_eq!(draw(cx).last(), Some(&(5, px(80.), px(100.))));
+        assert_eq!(state.logical_scroll_top(), list_offset(1, 0.));
     }
 
     #[gpui::test]
