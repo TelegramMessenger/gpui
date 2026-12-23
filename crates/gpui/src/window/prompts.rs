@@ -182,7 +182,7 @@ impl Render for FallbackPromptRenderer {
                     .rounded_xs()
                     .cursor_pointer()
                     .text_sm()
-                    .child(action.label().clone())
+                    .child(div().overflow_hidden().child(action.label().clone()))
                     .id(ix)
                     .role(Role::Button)
                     .aria_label(action.label().clone())
@@ -315,6 +315,38 @@ mod tests {
         assert!(long > short, "{long:?} <= {short:?}");
     }
 
+    fn button_bounds(window: &Window) -> Option<crate::Bounds<crate::Pixels>> {
+        window
+            .rendered_frame
+            .scene
+            .quads
+            .iter()
+            .rfind(|quad| quad.border_color == opaque_grey(0.2, 0.5))
+            .map(|quad| quad.bounds.map(|value| px(value.0 / window.scale_factor())))
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_wraps_a_long_button_label(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut button_height = |label: &str| {
+            let mut answer = cx.update(|window, cx| {
+                cx.set_prompt_builder(fallback_prompt_renderer);
+                window.prompt(PromptLevel::Info, "message", None, &[label], cx)
+            });
+            cx.run_until_parked();
+            let button = cx
+                .update(|window, _| button_bounds(window))
+                .expect("the prompt should paint its button");
+            cx.simulate_click(button.center(), Modifiers::default());
+            assert_eq!(answer.try_recv(), Ok(Some(0)));
+            button.size.height
+        };
+
+        let short = button_height("Ok");
+        let long = button_height("Discard unsaved changes and close all open tabs");
+        assert!(long > short, "{long:?} <= {short:?}");
+    }
+
     #[gpui::test]
     fn fallback_prompt_taller_than_the_window_can_be_answered(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
@@ -330,15 +362,6 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let button_bounds = |window: &mut Window| {
-            window
-                .rendered_frame
-                .scene
-                .quads
-                .iter()
-                .rfind(|quad| quad.border_color == opaque_grey(0.2, 0.5))
-                .map(|quad| quad.bounds.map(|value| px(value.0 / window.scale_factor())))
-        };
         let viewport_size = cx.update(|window, _| {
             assert_eq!(button_bounds(window), None);
             window.viewport_size()
