@@ -13,6 +13,7 @@ pub use lyon_path::{FillRule, LineCap, LineJoin};
 
 use crate::{Bounds, Pixels, Point, ScaledPixels, point, px};
 use gpui_util::canonical_float_bits;
+use smallvec::SmallVec;
 use std::{
     hash::{Hash, Hasher},
     sync::{Arc, Mutex, Weak},
@@ -492,8 +493,12 @@ struct PathData {
     curves: Box<[PathCurve]>,
     even_odd: bool,
     // Буферами владеют только отрисованные кадры. Сам контур их не удерживает.
-    last_tiles: Mutex<Option<PaintedTiles>>,
+    last_tiles: Mutex<SmallVec<[PaintedTiles; 1]>>,
 }
+
+/// How many paints of a path to remember, the latest ones first. A waveform is painted twice in
+/// every frame: all of it, and a copy that is clipped to the played part.
+const MAX_PAINTED_TILES: usize = 4;
 
 #[derive(Debug)]
 struct PaintedTiles {
@@ -509,7 +514,7 @@ impl Path {
             data: Arc::new(PathData {
                 curves: curves.into_boxed_slice(),
                 even_odd: matches!(fill_rule, FillRule::EvenOdd),
-                last_tiles: Mutex::new(None),
+                last_tiles: Mutex::default(),
             }),
         }
     }
@@ -527,42 +532,44 @@ impl Path {
     pub(crate) fn visible_tiles(&self, scale: f32, mask: Bounds<ScaledPixels>) -> Arc<PathTiles> {
         // Один контур могут рисовать в разных окнах. При занятом кэше проще
         // пересчитать тайлы независимо, чем останавливать отрисовку.
-        if let Ok(last) = self.data.last_tiles.try_lock()
-            && let Some(PaintedTiles {
-                scale: cached_scale,
-                mask: cached_mask,
-                complete,
-                tiles,
-            }) = &*last
-            && *cached_scale == scale
-            && let Some(tiles) = tiles.upgrade()
-        {
-            if *cached_mask == mask {
-                return tiles;
-            }
+        let painted = self.data.last_tiles.try_lock().ok().and_then(|mut last| {
+            let alive =
+                |painted: &PaintedTiles| painted.scale == scale && painted.tiles.strong_count() > 0;
+            let same = last
+                .iter()
+                .position(|painted| painted.mask == mask && alive(painted));
+            let index = same.or_else(|| {
+                last.iter()
+                    .position(|painted| painted.complete && alive(painted))
+            })?;
+            last[..=index].rotate_right(1);
+            Some((last[0].tiles.upgrade()?, same.is_some()))
+        });
+        let mut tiles = match painted {
+            Some((tiles, true)) => return tiles,
             // Сужение и расширение маски безопасны, пока обе оставляют
             // исходный набор тайлов целиком. Проверяем его вне блокировки.
-            if *complete {
-                drop(last);
-                if tiles.all_visible(mask) {
-                    return tiles;
-                }
-            }
-        }
-
-        let mut tiles = self.bin(scale);
+            Some((complete, false)) if complete.all_visible(mask) => return complete,
+            Some((complete, false)) => Arc::unwrap_or_clone(complete),
+            None => self.bin(scale),
+        };
         let total = tiles.tiles().len();
         tiles.retain_visible(mask);
         let tiles = Arc::new(tiles);
         if Arc::strong_count(&self.data) > 1
             && let Ok(mut last) = self.data.last_tiles.try_lock()
         {
-            *last = Some(PaintedTiles {
-                scale,
-                mask,
-                complete: tiles.tiles().len() == total,
-                tiles: Arc::downgrade(&tiles),
-            });
+            last.retain(|painted| painted.tiles.strong_count() > 0);
+            last.truncate(MAX_PAINTED_TILES - 1);
+            last.insert(
+                0,
+                PaintedTiles {
+                    scale,
+                    mask,
+                    complete: tiles.tiles().len() == total,
+                    tiles: Arc::downgrade(&tiles),
+                },
+            );
         }
         tiles
     }
@@ -785,6 +792,63 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    fn rectangle(width: f32) -> Path {
+        let mut builder = PathBuilder::fill();
+        let corners = [(0., 0.), (width, 0.), (width, 100.), (0., 100.)];
+        builder.add_polygon(&corners.map(|(x, y)| point(px(x), px(y))), true);
+        builder.build().unwrap()
+    }
+
+    fn mask(width: f32) -> Bounds<ScaledPixels> {
+        let size = crate::size(ScaledPixels(width), ScaledPixels(200.));
+        Bounds::new(Point::default(), size)
+    }
+
+    #[test]
+    fn a_new_clip_is_cut_from_the_tiles_of_the_whole_path() {
+        // The same tiles would come from binning again, so give the path those of another one.
+        let (path, other) = (rectangle(300.), rectangle(400.));
+        let whole = Arc::new(other.bin(1.));
+        path.data.last_tiles.lock().unwrap().push(PaintedTiles {
+            scale: 1.,
+            mask: mask(500.),
+            complete: true,
+            tiles: Arc::downgrade(&whole),
+        });
+        let clipped = path.visible_tiles(1., mask(200.));
+        let mut expected = other.bin(1.);
+        expected.retain_visible(mask(200.));
+        assert_eq!(*clipped, expected);
+        assert!(clipped.tiles().len() < whole.tiles().len());
+        assert_eq!(*whole, other.bin(1.));
+        // What a clip has left is no source for another one.
+        drop(whole);
+        let wider = path.visible_tiles(1., mask(250.));
+        let mut expected = path.bin(1.);
+        expected.retain_visible(mask(250.));
+        assert_eq!(*wider, expected);
+    }
+
+    #[test]
+    fn a_path_remembers_only_a_few_paints() {
+        let path = rectangle(300.);
+        let paint = |width| path.clone().visible_tiles(1., mask(width));
+        let remembered = || {
+            let last = path.data.last_tiles.lock().unwrap();
+            last.iter().map(|painted| painted.mask).collect::<Vec<_>>()
+        };
+        let frame = (1..=20)
+            .map(|clip| paint(10. * clip as f32))
+            .collect::<Vec<_>>();
+        assert_eq!(remembered(), [200., 190., 180., 170.].map(mask));
+        assert!(Arc::ptr_eq(&frame[17], &paint(180.)));
+        assert_eq!(remembered(), [180., 200., 190., 170.].map(mask));
+        // Those that no frame owns make room.
+        drop(frame);
+        let _tiles = paint(50.);
+        assert_eq!(remembered(), [mask(50.)]);
     }
 
     #[test]

@@ -5424,6 +5424,52 @@ mod tests {
         );
     }
 
+    /// A waveform is painted like this: all bars, and a copy clipped to the played part.
+    #[test]
+    fn a_path_and_its_clipped_copies_keep_their_tiles() {
+        use crate::{PathBuilder, black, px};
+
+        let bars = || {
+            let mut builder = PathBuilder::stroke(px(2.));
+            for bar in 0..60 {
+                let x = px(10. + 3. * bar as f32);
+                builder.move_to(point(x, px(10.)));
+                builder.line_to(point(x, px(30.)));
+            }
+            builder.build().unwrap()
+        };
+        let paint = |path: &Path, width: f32| {
+            let mask = ContentMask {
+                bounds: Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(width), px(250.)),
+                },
+            };
+            PaintedPath::scaled(path.clone(), 1.25, mask.scale(1.25), black().into())
+        };
+        let path = bars();
+        let frame = |played: f32| [400., played, 50.].map(|width| paint(&path, width));
+        let assert_same = |old: &PaintedPath, new: &PaintedPath| {
+            assert!(Arc::ptr_eq(&old.tiles, &new.tiles));
+        };
+        let first = frame(90.);
+        let second = frame(90.);
+        for (old, new) in first.iter().zip(&second) {
+            assert_same(old, new);
+        }
+        let third = frame(120.);
+        assert_same(&first[0], &third[0]);
+        assert_same(&first[2], &third[2]);
+        drop((first, second));
+        let fourth = frame(90.);
+        assert_same(&third[0], &fourth[0]);
+        for (painted, width) in [(&third[0], 400.), (&third[1], 120.), (&fourth[1], 90.)] {
+            assert_eq!(*painted, paint(&bars(), width));
+        }
+        assert!(third[1].tile_count() < third[0].tile_count());
+        assert!(third[1].tile_count() > fourth[1].tile_count());
+    }
+
     #[gpui::test]
     fn uncached_root_reuses_path_tiles_across_frames(cx: &mut crate::TestAppContext) {
         use crate::{AppContext as _, IntoElement, PathBuilder, Styled as _, black, px, white};
