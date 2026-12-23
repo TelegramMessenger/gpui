@@ -94,7 +94,7 @@ pub(crate) struct WebWindowInner {
 }
 
 pub struct WebWindow {
-    inner: Rc<WebWindowInner>,
+    pub(crate) inner: Rc<WebWindowInner>,
     display: Rc<dyn PlatformDisplay>,
     lifecycle: Rc<Cell<WebWindowLifecycle>>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,

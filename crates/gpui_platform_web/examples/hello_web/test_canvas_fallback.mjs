@@ -156,6 +156,26 @@ try {
         `canvasCalls.filter(call => call.type === "fillText" && call.text === ${JSON.stringify(text)}).length`,
     );
 
+    const cursors = await evaluate(`(() => {
+        const canvas = document.querySelector("canvas");
+        const read = () => [document.body.style.cursor, getComputedStyle(canvas).cursor];
+        const mouse = { pointerType: "mouse", bubbles: true };
+        const previous = document.body.style.cursor;
+        document.body.style.cursor = "help";
+        canvas.dispatchEvent(new PointerEvent("pointerenter", mouse));
+        canvas.dispatchEvent(new PointerEvent("pointermove", mouse));
+        const hovered = read();
+        sendKey("x");
+        const hidden = read();
+        sendKey("Backspace");
+        canvas.dispatchEvent(new PointerEvent("pointerleave", mouse));
+        document.dispatchEvent(new PointerEvent("pointermove", mouse));
+        const restored = read();
+        document.body.style.cursor = previous;
+        return [hovered, hidden, restored];
+    })()`);
+    assert.deepEqual(cursors, [["help", "default"], ["help", "none"], ["help", "default"]]);
+
     await insert("Hello ©");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Bundled glyphs should not use Canvas");

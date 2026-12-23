@@ -21,7 +21,7 @@ use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext,
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 use wasm_bindgen::prelude::*;
@@ -44,6 +44,7 @@ pub struct WebPlatform {
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
+    cursor_window: CursorWindow,
     gestures: Rc<WebGestures>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
@@ -180,8 +181,10 @@ impl WebPlatform {
 
         let cursor_visible = Rc::new(Cell::new(true));
         let last_cursor_css = Rc::new(Cell::new("default"));
+        let cursor_window = CursorWindow::default();
         let cursor_restore_listeners = cursor_restore_listeners(
             &browser_window,
+            cursor_window.clone(),
             cursor_visible.clone(),
             last_cursor_css.clone(),
         );
@@ -203,6 +206,7 @@ impl WebPlatform {
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
             last_cursor_css,
+            cursor_window,
             gestures,
             clipboard_image_preferences: RefCell::default(),
             _cursor_restore_listeners: cursor_restore_listeners,
@@ -423,6 +427,15 @@ impl Platform for WebPlatform {
             Ok(window) => {
                 self.window_lifecycle.set(WebWindowLifecycle::Open);
                 *self.active_window.borrow_mut() = Some(handle);
+                *self.cursor_window.borrow_mut() = Rc::downgrade(&window.inner);
+                set_body_cursor(
+                    &self.cursor_window,
+                    if self.cursor_visible.get() {
+                        self.last_cursor_css.get()
+                    } else {
+                        "none"
+                    },
+                );
                 match window_bounds {
                     gpui::WindowBounds::Maximized(_) => window.zoom(),
                     gpui::WindowBounds::Fullscreen(_) => window.toggle_fullscreen(),
@@ -534,7 +547,7 @@ impl Platform for WebPlatform {
 
         self.last_cursor_css.set(css_cursor);
         if self.cursor_visible.get() {
-            set_body_cursor(&self.browser_window, css_cursor);
+            set_body_cursor(&self.cursor_window, css_cursor);
         }
     }
 
@@ -542,7 +555,7 @@ impl Platform for WebPlatform {
         if !self.cursor_visible.replace(false) {
             return;
         }
-        set_body_cursor(&self.browser_window, "none");
+        set_body_cursor(&self.cursor_window, "none");
     }
 
     fn is_cursor_visible(&self) -> bool {
@@ -747,13 +760,16 @@ fn log_clipboard_entry_error(type_key: &str, error: &JsValue) {
     );
 }
 
+type CursorWindow = Rc<RefCell<Weak<crate::window::WebWindowInner>>>;
+
 fn cursor_restore_listeners(
-    browser_window: &web_sys::Window,
+    dom_window: &web_sys::Window,
+    browser_window: CursorWindow,
     cursor_visible: Rc<Cell<bool>>,
     last_cursor_css: Rc<Cell<&'static str>>,
 ) -> Vec<EventListenerHandle> {
     let mut handles = Vec::new();
-    let Some(document) = browser_window.document() else {
+    let Some(document) = dom_window.document() else {
         return handles;
     };
 
@@ -773,7 +789,7 @@ fn cursor_restore_listeners(
     };
 
     let document_target: &web_sys::EventTarget = document.as_ref();
-    let window_target: &web_sys::EventTarget = browser_window.as_ref();
+    let window_target: &web_sys::EventTarget = dom_window.as_ref();
 
     // Canceling `pointerdown` on the canvas suppresses `mousemove` until the release.
     add_listener(document_target, "pointermove");
@@ -800,10 +816,9 @@ fn show_graphics_unavailable_message(browser_window: &web_sys::Window, error: &a
     body.append_child(&message).ok();
 }
 
-fn set_body_cursor(browser_window: &web_sys::Window, css_cursor: &str) {
-    if let Some(document) = browser_window.document()
-        && let Some(body) = document.body()
-        && let Err(error) = body.style().set_property("cursor", css_cursor)
+fn set_body_cursor(window: &CursorWindow, css_cursor: &str) {
+    if let Some(window) = window.borrow().upgrade()
+        && let Err(error) = window.canvas.style().set_property("cursor", css_cursor)
     {
         log::warn!("Failed to set cursor style: {error:?}");
     }
