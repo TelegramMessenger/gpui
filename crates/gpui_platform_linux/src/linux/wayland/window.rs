@@ -311,6 +311,7 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            target_output,
         }))
     }
 }
@@ -320,6 +321,20 @@ pub(super) struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    /// The output of the display that the window was opened for.
+    target_output: Option<wl_output::WlOutput>,
+}
+
+impl WaylandXdgSurfaceState {
+    /// Asks for fullscreen on the display that the window is on. The compositor knows it, unless
+    /// `display` is still unknown because the window is just opening.
+    fn set_fullscreen(&self, display: Option<&ObjectId>) {
+        let output = self
+            .target_output
+            .as_ref()
+            .filter(|output| display.is_none() && output.is_alive());
+        self.toplevel.set_fullscreen(output);
+    }
 }
 
 pub(super) struct WaylandLayerSurfaceState {
@@ -570,6 +585,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                target_output: _,
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
                 if let Some(dialog) = dialog {
@@ -2082,12 +2098,15 @@ impl PlatformWindow for WaylandWindow {
 
     fn toggle_fullscreen(&self) {
         let state = self.borrow();
-        if let Some(toplevel) = state.surface_state.toplevel() {
-            if !state.fullscreen {
-                toplevel.set_fullscreen(None);
-            } else {
-                toplevel.unset_fullscreen();
+        match &state.surface_state {
+            WaylandSurfaceState::Xdg(xdg_state) => {
+                if !state.fullscreen {
+                    xdg_state.set_fullscreen(state.display.as_ref().map(|(id, _)| id));
+                } else {
+                    xdg_state.toplevel.unset_fullscreen();
+                }
             }
+            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::Popup(_) => {}
         }
     }
 
@@ -2880,6 +2899,68 @@ mod layer_shell_exclusive_edge_tests {
                 "layer shell version {version}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_output_tests {
+    use super::*;
+    use std::{io::Read as _, os::unix::net::UnixStream};
+    use wayland_client::{
+        Connection, delegate_noop,
+        protocol::{wl_compositor, wl_registry},
+    };
+    use wayland_protocols::xdg::shell::client::xdg_wm_base;
+
+    struct State;
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+    delegate_noop!(State: ignore wl_compositor::WlCompositor);
+    delegate_noop!(State: ignore wl_output::WlOutput);
+    delegate_noop!(State: ignore wl_surface::WlSurface);
+    delegate_noop!(State: ignore xdg_wm_base::XdgWmBase);
+    delegate_noop!(State: ignore xdg_surface::XdgSurface);
+    delegate_noop!(State: ignore xdg_toplevel::XdgToplevel);
+
+    #[test]
+    fn windows_open_fullscreen_on_their_display() {
+        // A client names its objects, so no compositor has to answer.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 1, &handle, ());
+        let wm_base: xdg_wm_base::XdgWmBase = registry.bind(2, 1, &handle, ());
+        let output: wl_output::WlOutput = registry.bind(3, 3, &handle, ());
+
+        let surface = compositor.create_surface(&handle, ());
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &handle, ());
+        let window = WaylandXdgSurfaceState {
+            toplevel: xdg_surface.get_toplevel(&handle, ()),
+            xdg_surface,
+            decoration: None,
+            dialog: None,
+            target_output: Some(output.clone()),
+        };
+
+        // The request has one argument, the output, or 0 to let the compositor choose.
+        let mut requested_output = |display: Option<&ObjectId>| {
+            window.set_fullscreen(display);
+            connection.flush().unwrap();
+            let mut requests = [0; 4096];
+            let length = server.read(&mut requests).unwrap();
+            let argument = requests[..length].last_chunk().unwrap();
+            u32::from_ne_bytes(*argument)
+        };
+
+        assert_eq!(requested_output(None), output.id().protocol_id());
+
+        // The user may have moved the window since it was opened.
+        let current = output.id();
+        assert_eq!(requested_output(Some(&current)), 0);
+
+        output.release();
+        assert_eq!(requested_output(None), 0, "disconnected display");
     }
 }
 
