@@ -227,8 +227,12 @@ impl WebWindowInner {
                 return;
             }
 
-            let button = dom_mouse_button_to_gpui(event.button());
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+            let (button, press_modifiers) = crate::event_translation::mouse_press(
+                dom_mouse_button_to_gpui(event.button()),
+                modifiers,
+                this.is_mac,
+            );
             let time = js_sys::Date::now();
 
             this.pressed_button.set(Some(button));
@@ -246,7 +250,7 @@ impl WebWindowInner {
             this.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
                 button,
                 position,
-                modifiers,
+                modifiers: press_modifiers,
                 click_count,
                 first_mouse: false,
             }));
@@ -317,8 +321,13 @@ impl WebWindowInner {
                 return;
             }
 
-            let button = dom_mouse_button_to_gpui(event.button());
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
+            let (button, release_modifiers) = crate::event_translation::mouse_release(
+                this.pressed_button.get(),
+                dom_mouse_button_to_gpui(event.button()),
+                modifiers,
+                this.is_mac,
+            );
 
             this.pressed_button.set(None);
             let click_count = this.click_state.borrow().current_count;
@@ -332,7 +341,7 @@ impl WebWindowInner {
             this.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
-                modifiers,
+                modifiers: release_modifiers,
                 click_count,
             }));
 

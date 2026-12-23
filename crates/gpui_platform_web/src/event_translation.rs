@@ -98,6 +98,35 @@ pub(crate) fn css_cursor(style: CursorStyle) -> &'static str {
     }
 }
 
+/// The button and modifiers of a mouse press. On Apple platforms Ctrl+click is a right click,
+/// as in GPUI's macOS platform.
+pub(crate) fn mouse_press(
+    button: MouseButton,
+    mut modifiers: Modifiers,
+    is_mac: bool,
+) -> (MouseButton, Modifiers) {
+    if is_mac && button == MouseButton::Left && modifiers.control {
+        modifiers.control = false;
+        return (MouseButton::Right, modifiers);
+    }
+    (button, modifiers)
+}
+
+/// The button and modifiers of a release that ends a press reported as `pressed`.
+pub(crate) fn mouse_release(
+    pressed: Option<MouseButton>,
+    button: MouseButton,
+    mut modifiers: Modifiers,
+    is_mac: bool,
+) -> (MouseButton, Modifiers) {
+    // The browser names the physical button, and Control may no longer be held.
+    if is_mac && button == MouseButton::Left && pressed == Some(MouseButton::Right) {
+        modifiers.control = false;
+        return (MouseButton::Right, modifiers);
+    }
+    (button, modifiers)
+}
+
 /// The scroll delta of a wheel event with this DOM `deltaMode` in a window of `page` size.
 /// The DOM and GPUI scroll in opposite directions.
 pub(crate) fn wheel_delta(
@@ -278,5 +307,27 @@ mod tests {
         assert_eq!(pixels(0), point(px(0.), px(-1.)));
         assert_eq!(pixels(1), point(px(0.), px(-20.)));
         assert_eq!(pixels(2), point(px(0.), px(-600.)));
+    }
+
+    #[test]
+    fn control_click_on_apple_platforms_is_a_right_click() {
+        let control = Modifiers::control();
+        let none = Modifiers::none();
+        let press = mouse_press(MouseButton::Left, control, true);
+        assert_eq!(press, (MouseButton::Right, none));
+        // Control may be let go before the button is.
+        for modifiers in [control, none] {
+            let release = mouse_release(Some(press.0), MouseButton::Left, modifiers, true);
+            assert_eq!(release, (MouseButton::Right, none));
+        }
+
+        // A press without Control stays a left click when Control joins before the release.
+        let release = mouse_release(Some(MouseButton::Left), MouseButton::Left, control, true);
+        assert_eq!(release, (MouseButton::Left, control));
+        // Elsewhere Ctrl+click is a left click with Control.
+        let press = mouse_press(MouseButton::Left, control, false);
+        assert_eq!(press, (MouseButton::Left, control));
+        let press = mouse_press(MouseButton::Middle, control, true);
+        assert_eq!(press, (MouseButton::Middle, control));
     }
 }
