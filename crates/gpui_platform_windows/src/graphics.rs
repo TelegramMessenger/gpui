@@ -118,6 +118,24 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn shows(&self, _scene: &Scene, _background: WindowBackgroundAppearance) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.shows(_scene, _background),
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
+    pub(crate) fn forget_presented_frame(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.forget_presented_frame(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn render_to_image(
         &mut self,

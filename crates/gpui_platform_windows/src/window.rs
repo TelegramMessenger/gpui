@@ -1501,6 +1501,18 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let shown = self
+            .state
+            .renderer
+            .borrow()
+            .shows(scene, self.state.background_appearance.get());
+        if shown {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.state
             .renderer
@@ -2648,6 +2660,120 @@ pub(crate) mod tests {
                 ensure!(destroyed["native"].is_null());
                 ensure!(platform.debug_state()["registered_window_ids"] == serde_json::json!([]));
                 Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_scene_the_window_shows_is_not_presented_again() -> anyhow::Result<()> {
+        use crate::messages::{WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_PRESENTABILITY_CHANGED};
+        use anyhow::ensure;
+        use gpui::{
+            DrawOutcome::{Presented, Unchanged},
+            PlatformWindow, Scene, WindowBackgroundAppearance, WindowBounds,
+        };
+        use std::{borrow::Cow, mem::ManuallyDrop, rc::Rc};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SIZE_RESTORED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+            WM_SHOWWINDOW, WM_SIZE,
+        };
+
+        fn scene_with_quad(left: f32) -> Scene {
+            let bounds = Bounds::new(point(px(left), px(0.)), size(px(10.), px(10.))).scale(1.);
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: gpui::ContentMask { bounds },
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            scene.finish();
+            scene
+        }
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).context("missing window")?;
+                // Only the scenes below reach the renderer.
+                inner.state.callbacks.request_frame.take();
+                inner.state.callbacks.resize.take();
+                // The window still belongs to GPUI, so don't destroy it with this handle.
+                let window = ManuallyDrop::new(super::WindowsWindow { inner });
+                let scene = scene_with_quad(0.);
+                let shown = |scene: &Scene| {
+                    ensure!(window.draw_if_changed(scene) == Presented);
+                    ensure!(window.draw_if_changed(scene) == Unchanged);
+                    ensure!(window.draw_if_changed(scene) == Unchanged);
+                    Ok(())
+                };
+                let send = |message, wparam| {
+                    // SAFETY: The test owns this live HWND, and these messages carry no pointers.
+                    unsafe { SendMessageW(hwnd, message, Some(super::WPARAM(wparam)), None) };
+                };
+
+                shown(&scene).context("first frame")?;
+                shown(&scene_with_quad(20.)).context("another scene")?;
+                shown(&scene).context("the first scene again")?;
+
+                send(WM_SIZE, SIZE_RESTORED as usize);
+                shown(&scene).context("restored")?;
+                send(WM_SHOWWINDOW, 1);
+                shown(&scene).context("shown")?;
+                send(
+                    WM_GPUI_PRESENTABILITY_CHANGED,
+                    window.resources.validation_number,
+                );
+                shown(&scene).context("uncloaked")?;
+
+                // SAFETY: The test owns this live HWND.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        500,
+                        350,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                }
+                shown(&scene).context("resized")?;
+
+                window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+                shown(&scene).context("another background")?;
+
+                window.sprite_atlas().get_or_insert_with(
+                    gpui::AtlasKey::Image(gpui::RenderImageParams {
+                        image_id: gpui::ImageId(0),
+                        frame_index: 0,
+                    }),
+                    &mut || {
+                        let size = size(DevicePixels(1), DevicePixels(1));
+                        Ok(Some((size, Cow::Borrowed(&[0; 4]))))
+                    },
+                )?;
+                shown(&scene).context("written atlas")?;
+
+                let session = crate::graphics::GraphicsSession::new(false)?;
+                // SAFETY: The session outlives the synchronous message.
+                unsafe {
+                    SendMessageW(
+                        hwnd,
+                        WM_GPUI_GPU_DEVICE_LOST,
+                        Some(super::WPARAM(window.resources.validation_number)),
+                        Some(super::LPARAM(std::ptr::from_ref(&session) as isize)),
+                    );
+                }
+                // Nothing is presented until GPUI rebuilds the scene, so nothing counts as shown.
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                ensure!(window.draw_if_changed(&scene) == Presented);
+                window.state.renderer.borrow_mut().mark_drawable();
+                shown(&scene).context("recovered device")
             },
         )?
     }

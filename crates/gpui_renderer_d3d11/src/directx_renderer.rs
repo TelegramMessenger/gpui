@@ -11,10 +11,10 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage,
-    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedPath,
-    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba,
-    Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
-    quad_depth_scale,
+    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
+    quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{HWND, RECT, S_OK},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -139,6 +139,9 @@ pub struct D3D11Renderer {
     skip_draws: bool,
 
     damage: FrameDamage,
+
+    /// What the swap chain last presented, unless the next frame has to be presented anyway.
+    presented: Option<(WindowBackgroundAppearance, PaintedFrame)>,
 
     /// Declared last because dropping it flushes the context, which has to happen
     /// after the fields above release their resources.
@@ -438,6 +441,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             damage: FrameDamage::default(),
+            presented: None,
         })
     }
 
@@ -654,7 +658,8 @@ impl D3D11Renderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    /// Presents the back buffer. Returns whether DXGI reported nothing that would hide it.
+    fn present(&mut self) -> Result<bool> {
         let swap_chain = self
             .resources
             .as_ref()
@@ -663,7 +668,9 @@ impl D3D11Renderer {
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        // Other success codes, such as `DXGI_STATUS_OCCLUDED`, may mean nobody sees the frame.
+        Ok(result == S_OK)
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -727,6 +734,7 @@ impl D3D11Renderer {
         self.direct_composition = direct_composition;
         self.skip_draws = true;
         self.damage.reset();
+        self.presented = None;
         Ok(())
     }
 
@@ -741,8 +749,35 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let mut painted = self
+            .presented
+            .take()
+            .map(|(_, painted)| painted)
+            .unwrap_or_default();
         self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        // The frame shows the tiles as they are now. Without a GPU, `render` already took these.
+        self.atlas.take_changes();
+        if self.present()? && painted.record(scene) {
+            self.presented = Some((background_appearance, painted));
+        }
+        Ok(())
+    }
+
+    /// Whether the window already shows `scene`, so that presenting it would change nothing.
+    pub fn shows(&self, scene: &Scene, background_appearance: WindowBackgroundAppearance) -> bool {
+        !self.skip_draws
+            && !self.atlas.has_changes()
+            && self
+                .presented
+                .as_ref()
+                .is_some_and(|(appearance, painted)| {
+                    *appearance == background_appearance && painted.matches(scene)
+                })
+    }
+
+    /// Makes the next frame be presented even if its scene is the same.
+    pub fn forget_presented_frame(&mut self) {
+        self.presented = None;
     }
 
     /// Draws `scene` over `clear_color` into the render target, without presenting.
@@ -915,6 +950,7 @@ impl D3D11Renderer {
         self.render(scene, clear_color(background_appearance))?;
         // Without a present, the next frame draws into this buffer again.
         self.damage.reset();
+        self.presented = None;
         self.read_render_target(background_appearance)
     }
 
@@ -1107,6 +1143,7 @@ impl D3D11Renderer {
         self.width = width;
         self.height = height;
         self.damage.reset();
+        self.presented = None;
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;

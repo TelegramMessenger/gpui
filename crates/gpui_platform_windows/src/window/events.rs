@@ -235,6 +235,8 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_change(&self, should_resize_renderer: bool) {
+        // Present the next frame after a resize, restore or DPI change, whatever its scene is.
+        self.state.renderer.borrow_mut().forget_presented_frame();
         let Some(device_size) = self.state.sync_geometry() else {
             return;
         };
@@ -1587,6 +1589,7 @@ impl WindowsWindowInner {
     ) -> Option<isize> {
         self.report_visibility();
         if wparam.0 == 1 {
+            self.state.renderer.borrow_mut().forget_presented_frame();
             self.draw_window(handle, false);
         }
         None
@@ -1599,6 +1602,7 @@ impl WindowsWindowInner {
         if wparam.0 != self.resources.validation_number {
             return None;
         }
+        self.state.renderer.borrow_mut().forget_presented_frame();
         self.report_visibility();
         Some(0)
     }
