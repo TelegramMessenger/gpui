@@ -65,16 +65,17 @@ impl FocusId {
     /// Obtains whether the element associated with this handle contains the focused
     /// element or is itself focused.
     pub fn contains_focused(&self, window: &Window, cx: &App) -> bool {
-        window
-            .focused(cx)
-            .is_some_and(|focused| self.contains(focused.id, window))
+        window.focus.is_some_and(|focused| {
+            self.contains(focused, window) && cx.focus_handle_for_id(focused).is_some()
+        })
     }
 
     /// Obtains whether the element associated with this handle is contained within the
     /// focused element or is itself focused.
     pub fn within_focused(&self, window: &Window, cx: &App) -> bool {
-        let focused = window.focused(cx);
-        focused.is_some_and(|focused| focused.id.contains(*self, window))
+        window.focus.is_some_and(|focused| {
+            focused.contains(*self, window) && cx.focus_handle_for_id(focused).is_some()
+        })
     }
 
     /// Obtains whether this handle contains the given handle in the most recently rendered frame.
@@ -685,5 +686,188 @@ mod tests {
         cx.update(|window, cx| field.read(cx).focus_handle.clone().focus(window, cx));
         cx.run_until_parked();
         assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
+    }
+
+    #[gpui::test]
+    fn contains_and_within_focused_match_live_and_dropped_handles(cx: &mut TestAppContext) {
+        use crate::{
+            AnyElement, App, Bounds, Element, GlobalElementId, InspectorElementId, LayoutId, Style,
+        };
+
+        struct FocusContainer {
+            handle: Option<FocusHandle>,
+            child: Option<AnyElement>,
+        }
+
+        impl Element for FocusContainer {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<crate::ElementId> {
+                None
+            }
+
+            fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, Self::RequestLayoutState) {
+                let child = self
+                    .child
+                    .as_mut()
+                    .map(|child| child.request_layout(window, cx));
+                (window.request_layout(Style::default(), child, cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut Self::RequestLayoutState,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                if let Some(handle) = &self.handle {
+                    window.set_focus_handle(handle, cx);
+                }
+                if let Some(child) = &mut self.child {
+                    child.prepaint(window, cx);
+                }
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut Self::RequestLayoutState,
+                _: &mut Self::PrepaintState,
+                window: &mut Window,
+                cx: &mut App,
+            ) {
+                if let Some(child) = &mut self.child {
+                    child.paint(window, cx);
+                }
+            }
+        }
+
+        struct Tree {
+            parent: Option<FocusHandle>,
+            leaf: Option<FocusHandle>,
+            sibling: FocusHandle,
+        }
+
+        impl Render for Tree {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(FocusContainer {
+                        handle: self.parent.clone(),
+                        child: Some(
+                            FocusContainer {
+                                handle: self.leaf.clone(),
+                                child: None,
+                            }
+                            .into_any_element(),
+                        ),
+                    })
+                    .child(FocusContainer {
+                        handle: Some(self.sibling.clone()),
+                        child: None,
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| Tree {
+            parent: Some(cx.focus_handle()),
+            leaf: Some(cx.focus_handle()),
+            sibling: cx.focus_handle(),
+        });
+        let unrendered = cx.update(|_, cx| cx.focus_handle());
+        cx.run_until_parked();
+
+        let (parent_id, parent_weak, leaf_id, leaf_weak, sibling_id) =
+            view.read_with(cx, |t, _| {
+                let parent = t.parent.as_ref().unwrap();
+                let leaf = t.leaf.as_ref().unwrap();
+                (
+                    parent.id,
+                    parent.downgrade(),
+                    leaf.id,
+                    leaf.downgrade(),
+                    t.sibling.id,
+                )
+            });
+        let unrendered_id = unrendered.id;
+
+        cx.update(|window, cx| {
+            assert!(!parent_id.contains_focused(window, cx));
+            assert!(!leaf_id.within_focused(window, cx));
+        });
+
+        view.update_in(cx, |tree, window, cx| {
+            window.focus(tree.leaf.as_ref().unwrap(), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(parent_id.contains_focused(window, cx));
+            assert!(leaf_id.contains_focused(window, cx));
+            assert!(!sibling_id.contains_focused(window, cx));
+            assert!(!unrendered_id.contains_focused(window, cx));
+
+            assert!(leaf_id.within_focused(window, cx));
+            assert!(!parent_id.within_focused(window, cx));
+            assert!(!sibling_id.within_focused(window, cx));
+            assert!(!unrendered_id.within_focused(window, cx));
+        });
+
+        view.update_in(cx, |tree, window, cx| {
+            tree.leaf = None;
+            assert!(leaf_weak.upgrade().is_none());
+            assert_eq!(window.focus, Some(leaf_id));
+            assert!(parent_id.contains(leaf_id, window));
+            assert!(!parent_id.contains_focused(window, cx));
+            assert!(!leaf_id.contains_focused(window, cx));
+            assert!(!sibling_id.contains_focused(window, cx));
+            assert!(!leaf_id.within_focused(window, cx));
+            assert!(!parent_id.within_focused(window, cx));
+        });
+        cx.run_until_parked();
+
+        let leaf2 = cx.update(|_, cx| cx.focus_handle());
+        let leaf2_id = leaf2.id;
+        view.update_in(cx, |tree, window, cx| {
+            tree.leaf = Some(leaf2);
+            window.focus(tree.parent.as_ref().unwrap(), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            assert!(parent_id.contains_focused(window, cx));
+            assert!(!leaf2_id.contains_focused(window, cx));
+            assert!(parent_id.within_focused(window, cx));
+            assert!(leaf2_id.within_focused(window, cx));
+            assert!(!sibling_id.within_focused(window, cx));
+            assert!(!unrendered_id.within_focused(window, cx));
+        });
+
+        view.update_in(cx, |tree, window, cx| {
+            tree.parent = None;
+            assert!(parent_weak.upgrade().is_none());
+            assert_eq!(window.focus, Some(parent_id));
+            assert!(parent_id.contains(leaf2_id, window));
+            assert!(!parent_id.contains_focused(window, cx));
+            assert!(!parent_id.within_focused(window, cx));
+            assert!(!leaf2_id.within_focused(window, cx));
+            assert!(!sibling_id.within_focused(window, cx));
+        });
     }
 }
