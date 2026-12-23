@@ -199,7 +199,9 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
         }
     };
 
+    let criterion = proc_macro2::Ident::new("criterion", proc_macro2::Span::mixed_site());
     let benchmark = if let Some(inputs) = inputs {
+        let group = proc_macro2::Ident::new("group", proc_macro2::Span::mixed_site());
         let input_name = match input_name {
             Some(input_name) => quote! { #input_name },
             None => quote! { stringify!(#outer_fn_name) },
@@ -209,7 +211,7 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
             None => quote! { stringify!(#outer_fn_name) },
         };
         let sample_size =
-            sample_size.map(|sample_size| quote! { group.sample_size(#sample_size); });
+            sample_size.map(|sample_size| quote! { #group.sample_size(#sample_size); });
         let parameter = if takes_rng {
             quote! { format!("{}/seed-{}", input, seed) }
         } else {
@@ -221,7 +223,7 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
             let report = #report_expr;
             let parameter = #parameter;
             let report_name = format!("{}/{}/{}", #group_name, #input_name, parameter);
-            group.bench_with_input(::gpui::private::criterion::BenchmarkId::new(#input_name, &parameter), &input, {
+            #group.bench_with_input(::gpui::private::criterion::BenchmarkId::new(#input_name, &parameter), &input, {
                 let report = report.clone();
                 move |bencher, input| {
                     #routine
@@ -230,12 +232,12 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
             report.print(&report_name);
         });
         quote! {
-            let mut group = criterion.benchmark_group(#group_name);
+            let mut #group = #criterion.benchmark_group(#group_name);
             #sample_size
             for input in #inputs {
                 #run
             }
-            group.finish();
+            #group.finish();
         }
     } else {
         if let Some(input_name) = input_name {
@@ -264,7 +266,7 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
         for_each_seed(quote! {
             let report = #report_expr;
             let name = #name;
-            criterion.bench_function(&name, {
+            #criterion.bench_function(&name, {
                 let report = report.clone();
                 move |bencher| {
                     #routine
@@ -277,7 +279,7 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
     TokenStream::from(quote! {
         #inner_fn
 
-        #visibility fn #outer_fn_name(criterion: &mut ::gpui::private::criterion::Criterion<::gpui::BenchMeasurement>) {
+        #visibility fn #outer_fn_name(#criterion: &mut ::gpui::private::criterion::Criterion<::gpui::BenchMeasurement>) {
             #benchmark
         }
 
