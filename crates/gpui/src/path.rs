@@ -365,7 +365,15 @@ impl PathBuilder {
             return Ok(Vec::new());
         };
 
+        use tiny_skia_path::PathVerb;
         let mut output = Outline::default();
+        if let [PathVerb::Move, lines @ .., PathVerb::Close] = outline.verbs()
+            && lines.len() > 4
+            && outline.points().first() == outline.points().last()
+            && lines.iter().all(|verb| *verb == PathVerb::Line)
+        {
+            output.curves.reserve_exact(lines.len());
+        }
         let at = |p: tiny_skia_path::Point| point(p.x, p.y);
         for segment in outline.segments() {
             match segment {
