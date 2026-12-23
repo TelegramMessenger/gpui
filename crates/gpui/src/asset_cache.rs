@@ -13,18 +13,18 @@ use std::sync::Arc;
 
 pub(crate) struct CachedLoad<T> {
     state: Rc<RefCell<CachedLoadState<T>>>,
-    // Keep the owner outside the state so publishing a result cannot cancel its own task.
-    _task: Task<()>,
 }
 
 enum CachedLoadState<T> {
-    Loading(FxHashSet<EntityId>),
+    LoadingEmpty(Task<()>),
+    LoadingOne(EntityId, Task<()>),
+    LoadingMany(FxHashSet<EntityId>, Task<()>),
     Loaded(T),
 }
 
 impl<T: Clone + Send + 'static> CachedLoad<T> {
     pub(crate) fn new(future: impl Future<Output = T> + Send + 'static, cx: &App) -> Self {
-        let state = Rc::new(RefCell::new(CachedLoadState::Loading(FxHashSet::default())));
+        let state = Rc::new(RefCell::new(CachedLoadState::LoadingEmpty(Task::ready(()))));
         let task = cx.background_executor().spawn(future);
         let task = cx.spawn({
             let state = Rc::downgrade(&state);
@@ -35,45 +35,84 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
                 };
                 let previous =
                     mem::replace(&mut *state.borrow_mut(), CachedLoadState::Loaded(result));
-                let CachedLoadState::Loading(views) = previous else {
-                    unreachable!("a cached load completes only once");
-                };
-                cx.update(|cx| {
-                    for view in views {
-                        cx.notify(view);
+                match previous {
+                    CachedLoadState::LoadingEmpty(task) => task.detach(),
+                    CachedLoadState::LoadingOne(view, task) => {
+                        task.detach();
+                        cx.update(|cx| cx.notify(view));
                     }
-                });
+                    CachedLoadState::LoadingMany(views, task) => {
+                        task.detach();
+                        cx.update(|cx| {
+                            for view in views {
+                                cx.notify(view);
+                            }
+                        });
+                    }
+                    CachedLoadState::Loaded(_) => unreachable!("a cached load completes only once"),
+                }
             }
         });
-        Self { state, _task: task }
+        if let CachedLoadState::LoadingEmpty(slot) = &mut *state.borrow_mut() {
+            *slot = task;
+        }
+        Self { state }
     }
 
     pub(crate) fn get(&self) -> Option<T> {
         match &*self.state.borrow() {
-            CachedLoadState::Loading(_) => None,
             CachedLoadState::Loaded(result) => Some(result.clone()),
+            _ => None,
         }
     }
 
     /// Notifies the views waiting for this load, for a caller that is about to drop it.
     pub(crate) fn notify_waiting_views(&self, cx: &mut App) {
-        let views = match &mut *self.state.borrow_mut() {
-            CachedLoadState::Loading(views) => mem::take(views),
-            CachedLoadState::Loaded(_) => return,
-        };
-        if !views.is_empty() {
-            // Deferred, because a notification during a draw does not schedule a frame.
-            cx.defer(move |cx| {
-                for view in views {
-                    cx.notify(view);
-                }
-            });
+        let mut state = self.state.borrow_mut();
+        match &mut *state {
+            CachedLoadState::LoadingEmpty(_) | CachedLoadState::Loaded(_) => {}
+            CachedLoadState::LoadingOne(view, task) => {
+                let view = *view;
+                let task = mem::replace(task, Task::ready(()));
+                *state = CachedLoadState::LoadingEmpty(task);
+                drop(state);
+                // Deferred, because a notification during a draw does not schedule a frame.
+                cx.defer(move |cx| cx.notify(view));
+            }
+            CachedLoadState::LoadingMany(views, task) => {
+                let views = mem::take(views);
+                let task = mem::replace(task, Task::ready(()));
+                *state = CachedLoadState::LoadingEmpty(task);
+                drop(state);
+                // Deferred, because a notification during a draw does not schedule a frame.
+                cx.defer(move |cx| {
+                    for view in views {
+                        cx.notify(view);
+                    }
+                });
+            }
         }
     }
 
     pub(crate) fn use_by(&self, view: EntityId) -> Option<T> {
-        match &mut *self.state.borrow_mut() {
-            CachedLoadState::Loading(views) => {
+        let mut state = self.state.borrow_mut();
+        match &mut *state {
+            CachedLoadState::LoadingEmpty(task) => {
+                let task = mem::replace(task, Task::ready(()));
+                *state = CachedLoadState::LoadingOne(view, task);
+                None
+            }
+            CachedLoadState::LoadingOne(existing, _) if *existing == view => None,
+            CachedLoadState::LoadingOne(existing, task) => {
+                let existing = *existing;
+                let task = mem::replace(task, Task::ready(()));
+                let mut views = FxHashSet::default();
+                views.insert(existing);
+                views.insert(view);
+                *state = CachedLoadState::LoadingMany(views, task);
+                None
+            }
+            CachedLoadState::LoadingMany(views, _) => {
                 views.insert(view);
                 None
             }
@@ -313,6 +352,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn load_completion_notifies_single_observing_entity_once(cx: &mut TestAppContext) {
+        let (sender, receiver) = oneshot::channel::<i32>();
+        let load = cx.update(|cx| {
+            CachedLoad::new(
+                async move { receiver.await.expect("test sends a result") },
+                cx,
+            )
+        });
+        let notification_count = Rc::new(Cell::new(0));
+        let entity = cx.update(|cx| {
+            let entity = cx.new(|_| ());
+            cx.observe(&entity, {
+                let notification_count = notification_count.clone();
+                move |_, _| notification_count.set(notification_count.get() + 1)
+            })
+            .detach();
+            entity
+        });
+
+        assert_eq!(load.use_by(entity.entity_id()), None);
+        assert_eq!(load.use_by(entity.entity_id()), None);
+
+        assert!(sender.send(42).is_ok());
+        cx.run_until_parked();
+
+        assert_eq!(notification_count.get(), 1);
+        assert_eq!(load.use_by(entity.entity_id()), Some(42));
+    }
+
+    #[gpui::test]
     fn removing_pending_asset_notifies_waiting_views(cx: &mut TestAppContext) {
         let (_sender, receiver) = oneshot::channel();
         let source = TestAssetSource::new(4, [receiver]);
@@ -331,6 +400,37 @@ mod tests {
 
         cx.update(|cx| cx.remove_asset::<TestAsset>(&source));
         assert_eq!(notification_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn removing_pending_asset_notifies_multiple_waiting_views(cx: &mut TestAppContext) {
+        let (_sender, receiver) = oneshot::channel();
+        let source = TestAssetSource::new(5, [receiver]);
+        let first_count = Rc::new(Cell::new(0));
+        let second_count = Rc::new(Cell::new(0));
+        let _views = cx.update(|cx| {
+            let first = cx.new(|_| ());
+            let second = cx.new(|_| ());
+            cx.observe(&first, {
+                let first_count = first_count.clone();
+                move |_, _| first_count.set(first_count.get() + 1)
+            })
+            .detach();
+            cx.observe(&second, {
+                let second_count = second_count.clone();
+                move |_, _| second_count.set(second_count.get() + 1)
+            })
+            .detach();
+            let load = cx.asset_entry::<TestAsset>(&source);
+            assert_eq!(load.use_by(first.entity_id()), None);
+            assert_eq!(load.use_by(second.entity_id()), None);
+            assert_eq!(load.use_by(first.entity_id()), None);
+            (first, second)
+        });
+
+        cx.update(|cx| cx.remove_asset::<TestAsset>(&source));
+        assert_eq!(first_count.get(), 1);
+        assert_eq!(second_count.get(), 1);
     }
 
     struct TestAsset;
