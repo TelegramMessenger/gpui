@@ -381,14 +381,15 @@ impl ParsedSvg {
             requested_size
         };
         let pixmap = rasterize_tree(&self.tree, SvgSize::ExactSize(sample_size), MAX_SIZE)?;
-        let mut bytes = if supersample {
-            downsample_premultiplied(pixmap.data(), pixmap.width() as usize)
+        let bytes = if supersample {
+            downsample_to_premultiplied_bgra(pixmap.data(), pixmap.width() as usize)
         } else {
-            pixmap.take()
+            let mut bytes = pixmap.take();
+            for pixel in bytes.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            bytes
         };
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
         Ok((requested_size, bytes))
     }
 }
@@ -432,7 +433,7 @@ fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg
 ///
 /// Averaging premultiplied values weighs each color by its coverage, so transparent pixels
 /// don't darken the edge and two colors separated by a gap don't muddy each other.
-fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
+fn downsample_to_premultiplied_bgra(rgba: &[u8], width: usize) -> Vec<u8> {
     const { assert!(SMOOTH_SVG_SCALE_FACTOR == 2.) }
     let row = width * 4;
     let mut out = vec![0; rgba.len() / 4];
@@ -455,7 +456,7 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
             let ga = ((top >> 8) & MASK) + ((bottom >> 8) & MASK);
             let average =
                 |pair: u64| ((pair + (pair >> 32) + 0x0002_0002) >> 2) as u32 & 0x00ff_00ff;
-            *pixel = (average(rb) | (average(ga) << 8)).to_le_bytes();
+            *pixel = (average(rb).rotate_left(16) | (average(ga) << 8)).to_le_bytes();
         }
     }
     out
@@ -637,7 +638,10 @@ mod tests {
                 expected.push(((total + 2) / 4) as u8);
             }
         }
-        assert_eq!(downsample_premultiplied(&input, 2042), expected);
+        for pixel in expected.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        assert_eq!(downsample_to_premultiplied_bgra(&input, 2042), expected);
     }
 
     const IBM_PLEX_REGULAR: &[u8] =
