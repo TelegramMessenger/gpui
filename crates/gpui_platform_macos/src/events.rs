@@ -497,23 +497,32 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
 
 fn layout_key(command_layout: bool, shift: &mut bool, chars: impl Fn(u32) -> String) -> String {
     let key = chars(if command_layout { CMD_MOD } else { NO_MOD });
-    if !*shift || key.chars().all(|c| c.is_ascii_lowercase()) {
+    if !*shift || (!key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase())) {
+        return key;
+    }
+
+    let shifted = if command_layout {
+        let shifted = chars(CMD_MOD | SHIFT_MOD);
+        if shifted != key {
+            shifted
+        } else {
+            // Some layouts report the same character with and without Shift under Command.
+            let upper = key.to_ascii_uppercase();
+            if upper != key {
+                upper
+            } else {
+                chars(SHIFT_MOD)
+            }
+        }
+    } else {
+        chars(SHIFT_MOD)
+    };
+    if key.is_empty() && shifted.is_empty() {
         return key;
     }
 
     *shift = false;
-    if command_layout {
-        let shifted = chars(CMD_MOD | SHIFT_MOD);
-        if shifted != key {
-            return shifted;
-        }
-        // Some layouts report the same character with and without Shift under Command.
-        let upper = key.to_ascii_uppercase();
-        if upper != key {
-            return upper;
-        }
-    }
-    chars(SHIFT_MOD)
+    shifted
 }
 
 const NO_MOD: u32 = 0;
@@ -800,6 +809,29 @@ mod tests {
                 CMD_MOD => cmd.into(),
                 SHIFT_MOD => shifted.into(),
                 CMD_SHIFT => both.into(),
+                _ => panic!("unexpected modifier mask {mods}"),
+            });
+            assert_eq!((key.as_str(), shift), (expected, keep_shift));
+        }
+    }
+
+    #[test]
+    fn empty_unshifted_key_uses_shifted_layout() {
+        const CMD_SHIFT: u32 = CMD_MOD | SHIFT_MOD;
+
+        for (command_layout, both, shifted, expected, keep_shift) in [
+            (false, "", "A", "A", false),
+            (true, "Ö", ".", "Ö", false),
+            (true, "", "Ö", "Ö", false),
+            (false, "", "", "", true),
+            (true, "", "", "", true),
+        ] {
+            let mut shift = true;
+            let key = layout_key(command_layout, &mut shift, |mods| match mods {
+                NO_MOD if !command_layout => String::new(),
+                CMD_MOD if command_layout => String::new(),
+                CMD_SHIFT if command_layout => both.into(),
+                SHIFT_MOD => shifted.into(),
                 _ => panic!("unexpected modifier mask {mods}"),
             });
             assert_eq!((key.as_str(), shift), (expected, keep_shift));
