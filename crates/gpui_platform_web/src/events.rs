@@ -264,7 +264,7 @@ impl WebWindowInner {
                 .register_click(button, position, time);
 
             this.state.borrow_mut().mouse_position = position;
-            this.report_pointer_modifiers(modifiers);
+            this.report_modifiers(modifiers, capslock_from_pointer_event(&event));
 
             this.dispatch_input(PlatformInput::MouseDown(MouseDownEvent {
                 button,
@@ -354,7 +354,7 @@ impl WebWindowInner {
             let click_count = this.click_state.borrow().release_count(button);
 
             this.state.borrow_mut().mouse_position = position;
-            this.report_pointer_modifiers(modifiers);
+            this.report_modifiers(modifiers, capslock_from_pointer_event(&event));
 
             this.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                 button,
@@ -582,7 +582,7 @@ impl WebWindowInner {
             let modifiers = modifiers_from_mouse_event(&event, this.is_mac);
 
             this.state.borrow_mut().mouse_position = position;
-            this.report_pointer_modifiers(modifiers);
+            this.report_modifiers(modifiers, capslock_from_pointer_event(&event));
 
             this.dispatch_chorded_button(&event, position, modifiers);
 
@@ -653,7 +653,7 @@ impl WebWindowInner {
                 current_state.mouse_position = position;
                 current_state.is_hovered = false;
             }
-            this.report_pointer_modifiers(modifiers);
+            this.report_modifiers(modifiers, capslock_from_pointer_event(&event));
 
             this.dispatch_input(PlatformInput::MouseExited(MouseExitEvent {
                 position,
@@ -1338,6 +1338,12 @@ fn modifiers_from_wheel_event(event: &web_sys::MouseEvent, _is_mac: bool) -> Mod
         shift: event.shift_key(),
         platform: event.meta_key(),
         function: false,
+    }
+}
+
+fn capslock_from_pointer_event(event: &web_sys::MouseEvent) -> Capslock {
+    Capslock {
+        on: event.get_modifier_state("CapsLock"),
     }
 }
 
