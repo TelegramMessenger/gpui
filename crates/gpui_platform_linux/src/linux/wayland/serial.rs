@@ -3,7 +3,6 @@ use wayland_client::{Proxy, protocol::wl_surface};
 
 #[derive(Debug, Hash, PartialEq, Eq)]
 pub(crate) enum SerialKind {
-    DataDevice,
     InputMethod,
     MouseEnter,
     MousePress,
@@ -124,7 +123,6 @@ mod tests {
         serial_tracker.update(SerialKind::InputMethod, 5011);
         serial_tracker.update(SerialKind::KeyPress, 3787);
         serial_tracker.update(SerialKind::MouseEnter, 6000);
-        serial_tracker.update(SerialKind::DataDevice, 7000);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(3787));
     }
@@ -154,7 +152,6 @@ mod tests {
 
         serial_tracker.update(SerialKind::InputMethod, 5011);
         serial_tracker.update(SerialKind::MouseEnter, 6000);
-        serial_tracker.update(SerialKind::DataDevice, 7000);
 
         assert_eq!(raw_selection_serial(&serial_tracker), None);
     }

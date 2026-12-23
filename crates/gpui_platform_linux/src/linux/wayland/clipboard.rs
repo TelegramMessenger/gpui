@@ -80,7 +80,7 @@ impl<T: ReceiveData> DataOffer<T> {
         self.mime_types.push(mime_type)
     }
 
-    fn has_mime_type(&self, mime_type: &str) -> bool {
+    pub(super) fn has_mime_type(&self, mime_type: &str) -> bool {
         self.mime_types.iter().any(|t| t == mime_type)
     }
 
@@ -166,9 +166,13 @@ pub(super) fn push_offer<T: ReceiveData>(offers: &mut Vec<DataOffer<T>>, offer: 
     (offers.len() > 2).then(|| offers.remove(0).inner)
 }
 
-/// Stops tracking an offer that belongs to a drag, so that it cannot push out the clipboard's.
-pub(super) fn remove_offer<T: ReceiveData + PartialEq>(offers: &mut Vec<DataOffer<T>>, offer: &T) {
-    offers.retain(|tracked| tracked.inner != *offer);
+/// Take a drag's offered formats out of the list so it cannot push out the clipboard's offer.
+pub(super) fn take_drag_offer<T: ReceiveData + PartialEq>(
+    offers: &mut Vec<DataOffer<T>>,
+    offer: &T,
+) -> Option<DataOffer<T>> {
+    let index = offers.iter().position(|tracked| tracked.inner == *offer)?;
+    Some(offers.remove(index))
 }
 
 impl Clipboard {
@@ -437,7 +441,8 @@ mod tests {
         assert_eq!(push_offer(&mut offers, Offer(1)), None);
         for drag in [2, 3, 4] {
             assert_eq!(push_offer(&mut offers, Offer(drag)), None);
-            remove_offer(&mut offers, &Offer(drag));
+            let taken = take_drag_offer(&mut offers, &Offer(drag)).unwrap();
+            assert_eq!(taken.inner, Offer(drag));
         }
         assert_eq!(push_offer(&mut offers, Offer(5)), None);
         assert_eq!(push_offer(&mut offers, Offer(6)), Some(Offer(1)));

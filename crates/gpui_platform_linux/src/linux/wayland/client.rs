@@ -99,7 +99,7 @@ use crate::linux::{
     reveal_path_internal,
     wayland::{
         clipboard::{
-            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, remove_offer,
+            Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, push_offer, take_drag_offer,
         },
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
@@ -3480,7 +3480,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
         let mut state = client.borrow_mut();
 
         match event {
-            // Clipboard
+            // Both the clipboard and incoming drags start with a data offer.
             wl_data_device::Event::DataOffer { id: data_offer } => {
                 if let Some(oldest) = push_offer(&mut state.data_offers, data_offer) {
                     oldest.destroy();
@@ -3507,10 +3507,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 y,
                 id: data_offer,
             } => {
-                state.serial_tracker.update(SerialKind::DataDevice, serial);
                 state.drag.phase = DragPhase::Idle;
                 if let Some(data_offer) = data_offer {
-                    remove_offer(&mut state.data_offers, &data_offer);
+                    // The compositor announces MIME types before it tells us whether
+                    // the offer belongs to a drag or the clipboard.
+                    if !take_drag_offer(&mut state.data_offers, &data_offer)
+                        .is_some_and(|offer| offer.has_mime_type(FILE_LIST_MIME_TYPE))
+                    {
+                        data_offer.destroy();
+                        return;
+                    }
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         data_offer.destroy();
                         return;
@@ -3519,6 +3525,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let read = state.drag.begin_uri_read(Point::new(x.into(), y.into()));
                     let previous_drop = state.drag.previous_drop.clone();
                     const ACTIONS: DndAction = DndAction::Copy;
+                    data_offer.accept(serial, Some(FILE_LIST_MIME_TYPE.to_owned()));
                     data_offer.set_actions(ACTIONS, ACTIONS);
 
                     let pipe = Pipe::new().unwrap();
@@ -3644,22 +3651,13 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
 
-        if let wl_data_offer::Event::Offer { mime_type } = event {
-            // Drag and drop
-            if mime_type == FILE_LIST_MIME_TYPE {
-                let serial = state.serial_tracker.get(SerialKind::DataDevice);
-                let mime_type = mime_type.clone();
-                data_offer.accept(serial.as_raw(), Some(mime_type));
-            }
-
-            // Clipboard
-            if let Some(offer) = state
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Some(offer) = state
                 .data_offers
                 .iter_mut()
                 .find(|wrapper| wrapper.inner.id() == data_offer.id())
-            {
-                offer.add_mime_type(mime_type);
-            }
+        {
+            offer.add_mime_type(mime_type);
         }
     }
 }
@@ -6351,6 +6349,92 @@ mod tests {
         fn commit_ime_state(&self) {
             self.commit_count.set(self.commit_count.get() + 1);
         }
+    }
+
+    // The first object ID allocated by a Wayland server.
+    const OFFER_ID: u32 = 0xff00_0000;
+
+    fn client_with_offer(mime_type: &str) -> (TestClient, u32) {
+        let mut client = TestClient::connect_with(
+            &[RegistryEvent::Global(6, "wl_data_device_manager", 3)],
+            &[],
+        );
+        let device = client
+            .state()
+            .data_device
+            .as_ref()
+            .expect("a data device")
+            .id()
+            .protocol_id();
+        client.emit(device, wl_data_device::EVT_DATA_OFFER_OPCODE, &[OFFER_ID]);
+        let offer = client.state().data_offers[0].inner.clone();
+        client.send(
+            &offer,
+            wl_data_offer::Event::Offer {
+                mime_type: mime_type.to_owned(),
+            },
+        );
+        (client, device)
+    }
+
+    #[test]
+    fn file_offer_on_the_clipboard_is_not_accepted_as_a_drag() {
+        let (mut client, device) = client_with_offer(FILE_LIST_MIME_TYPE);
+        client.emit(device, wl_data_device::EVT_SELECTION_OPCODE, &[OFFER_ID]);
+        assert_eq!(
+            client.last_request(OFFER_ID, wl_data_offer::REQ_ACCEPT_OPCODE),
+            None
+        );
+    }
+
+    #[test]
+    fn file_offer_is_accepted_with_the_drag_enter_serial() {
+        let (mut client, device) = client_with_offer(FILE_LIST_MIME_TYPE);
+        let window = client.open_window();
+        let surface = window.0.surface().id().protocol_id();
+        client.emit(
+            device,
+            wl_data_device::EVT_ENTER_OPCODE,
+            &[42, surface, 0, 0, OFFER_ID],
+        );
+        let accepts = client.requests(OFFER_ID, wl_data_offer::REQ_ACCEPT_OPCODE);
+        assert_eq!(accepts.len(), 1);
+        assert_eq!(accepts[0][0], 42);
+        assert_eq!(
+            client
+                .requests(OFFER_ID, wl_data_offer::REQ_RECEIVE_OPCODE)
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn file_offer_is_not_requested_from_a_text_drag() {
+        let (mut client, device) = client_with_offer("text/plain");
+        let window = client.open_window();
+        let surface = window.0.surface().id().protocol_id();
+        client.emit(
+            device,
+            wl_data_device::EVT_ENTER_OPCODE,
+            &[42, surface, 0, 0, OFFER_ID],
+        );
+        assert_eq!(
+            client.last_request(OFFER_ID, wl_data_offer::REQ_ACCEPT_OPCODE),
+            None
+        );
+        assert_eq!(
+            client.last_request(OFFER_ID, wl_data_offer::REQ_RECEIVE_OPCODE),
+            None
+        );
+        assert_eq!(
+            client.last_request(OFFER_ID, wl_data_offer::REQ_SET_ACTIONS_OPCODE),
+            None
+        );
+        assert!(
+            client
+                .last_request(OFFER_ID, wl_data_offer::REQ_DESTROY_OPCODE)
+                .is_some()
+        );
     }
 
     #[test]
