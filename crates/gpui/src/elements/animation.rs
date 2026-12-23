@@ -409,12 +409,11 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
 
             let done = match self.playback {
                 SpringPlayback::Running => {
+                    let spring = state.spring_at_origin(state.target);
+                    // A non-finite position never settles, and no later step can leave it.
                     let done = cx.reduce_motion()
-                        || state.config.is_settled(
-                            state.spring_at_origin(state.target),
-                            0.0,
-                            self.epsilon,
-                        );
+                        || !spring.position.is_finite()
+                        || state.config.is_settled(spring, 0.0, self.epsilon);
                     if done {
                         state.snap_to(state.target);
                     }
@@ -878,6 +877,48 @@ mod tests {
         }
         assert_eq!(*rendered_values.borrow().last().unwrap(), px(10_000.0));
         assert_eq!(simulate_next_frame(&window, cx), 0);
+    }
+
+    #[gpui::test]
+    fn test_spring_recovers_from_a_non_finite_target(cx: &mut TestAppContext) {
+        struct Progress {
+            target: f32,
+            rendered_values: Rc<RefCell<Vec<f32>>>,
+        }
+
+        impl Render for Progress {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rendered_values = self.rendered_values.clone();
+                let animation =
+                    SpringAnimation::new(SpringConfig::new(100.0, 20.0, 1.0)).to(self.target);
+                div().with_spring("spring-animation", animation, move |this, value| {
+                    rendered_values.borrow_mut().push(value);
+                    this
+                })
+            }
+        }
+
+        for target in [f32::NAN, f32::INFINITY] {
+            let rendered_values = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.open_window(size(px(100.0), px(100.0)), {
+                let rendered_values = rendered_values.clone();
+                move |_, _| Progress {
+                    target,
+                    rendered_values,
+                }
+            });
+            cx.run_until_parked();
+            assert_eq!(simulate_next_frame(&window, cx), 0, "target: {target}");
+
+            window
+                .update(cx, |view, _, cx| {
+                    view.target = 10.0;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(rendered_values.borrow().last(), Some(&10.0));
+        }
     }
 
     #[gpui::test]
