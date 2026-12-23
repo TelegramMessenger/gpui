@@ -17,7 +17,7 @@ use std::{
 pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
-pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 2 * 1024 * 1024;
 
 /// Identifies an image tile in [`WindowImageAtlasCache`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1205,6 +1205,57 @@ mod tests {
             most_sprites < 60,
             "{most_sprites} sprites stayed in the atlas"
         );
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn sprites_of_past_sizes_take_less_than_4_mib(cx: &mut TestAppContext) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let extent = Rc::new(Cell::new(0.));
+        let (view, cx) = test_cx.add_window_view(|_, _| SizedSprites {
+            extent: extent.clone(),
+            child: None,
+        });
+
+        let mut added_bytes = 0;
+        let mut most_bytes = 0;
+        let mut seen = std::collections::HashSet::new();
+        for frame in 0..60 {
+            extent.set(200. + frame as f32);
+            view.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let mut keys = Vec::new();
+                window.sprite_atlas.remove_where(&mut |key| {
+                    keys.push(key.clone());
+                    false
+                });
+                let mut bytes = 0;
+                for key in keys {
+                    let tile = window
+                        .sprite_atlas
+                        .get_or_insert_with(key.clone(), &mut || Ok(None))
+                        .unwrap()
+                        .unwrap();
+                    let size = tile.bounds.size;
+                    let tile_bytes = size.width.0 as usize * size.height.0 as usize;
+                    bytes += tile_bytes;
+                    if seen.insert(key) {
+                        added_bytes += tile_bytes;
+                    }
+                }
+                most_bytes = most_bytes.max(bytes);
+            });
+        }
+        // Past sizes leave once 2 MiB are added, so they and the shown ones stay under 4 MiB.
+        let limit = 4 * 1024 * 1024;
+        assert!(added_bytes > 2 * limit, "{added_bytes} bytes were added");
+        assert!(most_bytes < limit, "{most_bytes} bytes stayed in the atlas");
         test_cx.quit();
     }
 
