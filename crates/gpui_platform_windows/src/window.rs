@@ -5678,6 +5678,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn immovable_windows_refuse_native_moves() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, TitlebarOptions, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SC_MOVE, SC_SIZE, WM_SYSCOMMAND},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                for (is_movable, moved) in [(false, Some(0)), (true, None)] {
+                    let options = WindowOptions {
+                        titlebar: Some(TitlebarOptions::default()),
+                        is_movable,
+                        show: false,
+                        ..Default::default()
+                    };
+                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    let hwnd = handle.update(cx, |_, window, _| window_hwnd(window))?;
+                    let window = platform
+                        .window_for_test(hwnd)
+                        .context("window not registered")?;
+                    // Dragging a native title bar adds its hit target to the menu's command.
+                    for (command, expected) in [
+                        (SC_MOVE, moved),
+                        (SC_MOVE | HTCAPTION, moved),
+                        (SC_SIZE, None),
+                    ] {
+                        let result = window.handle_msg(
+                            hwnd,
+                            WM_SYSCOMMAND,
+                            WPARAM(command as usize),
+                            LPARAM(0),
+                        );
+                        anyhow::ensure!(
+                            result == expected,
+                            "is_movable: {is_movable}, command {command:#x}: {result:?}"
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn interactive_move_and_resize_post_native_hit_targets() -> anyhow::Result<()> {
         use crate::messages::WM_GPUI_START_WINDOW_DRAG;
         use gpui::ResizeEdge;

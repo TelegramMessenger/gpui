@@ -77,9 +77,13 @@ fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     true
 }
 
-fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
-    let cmd = (wparam.0 & 0xFFF0) as u32;
-    cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
+fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM, is_movable: bool) -> bool {
+    match (wparam.0 & 0xFFF0) as u32 {
+        SC_KEYMENU => lparam.0 != VK_SPACE.0 as isize,
+        // Native title bars and the system menu move the window with this command.
+        SC_MOVE => !is_movable,
+        _ => false,
+    }
 }
 
 impl WindowsWindowInner {
@@ -177,7 +181,9 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
-            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
+            WM_SYSCOMMAND => {
+                should_suppress_syscommand(wparam, lparam, self.is_movable).then_some(0)
+            }
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
