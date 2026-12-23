@@ -479,8 +479,9 @@ impl TextStyle {
             // `Styled::font` overrides inherited fallbacks with an empty list.
             fallbacks: self
                 .font_fallbacks
-                .clone()
-                .filter(|fallbacks| !fallbacks.fallback_list().is_empty()),
+                .as_ref()
+                .filter(|fallbacks| !fallbacks.fallback_list().is_empty())
+                .cloned(),
             weight: self.font_weight,
             style: self.font_style,
         }

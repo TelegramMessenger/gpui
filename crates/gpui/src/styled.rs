@@ -758,7 +758,8 @@ pub trait Styled: Sized {
         text_style.font_weight = Some(weight);
         text_style.font_style = Some(style);
         // An unset refinement would keep the fallbacks of the parent's font.
-        text_style.font_fallbacks = Some(fallbacks.unwrap_or_default());
+        text_style.font_fallbacks =
+            Some(fallbacks.unwrap_or_else(crate::FontFallbacks::shared_empty));
 
         self
     }
