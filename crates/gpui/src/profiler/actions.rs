@@ -205,10 +205,9 @@ static ACTION_STATISTICS: spin::Mutex<ActionStatistics> =
 pub(crate) fn update_running_action(
     action: &(dyn Action + 'static),
     started: Instant,
-    cx: &mut crate::App,
+    _cx: &mut crate::App,
 ) -> &'static str {
-    let action = action.type_id();
-    let action = cx.actions.try_resolve_action(&action).unwrap_or("un-named");
+    let action = action.name();
     ACTION_STATISTICS
         .lock()
         .update_running_action(action, started);
@@ -236,6 +235,29 @@ pub fn take_action_stats() -> ActionStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "profiler")]
+    #[gpui::test]
+    fn unregistered_action_name_reaches_the_journal(cx: &mut crate::TestAppContext) {
+        use crate::journal::{ForegroundEvent, ForegroundJournalEntry};
+
+        #[derive(Clone, PartialEq, crate::Action)]
+        #[action(namespace = profiler_tests, no_json, no_register)]
+        struct LocalAction;
+
+        let window = cx.add_window(|_, _| crate::EmptyView);
+        let mut collector = cx.update(|cx| {
+            cx.on_action(|_: &LocalAction, _| {});
+            cx.foreground_journal().collector()
+        });
+        cx.dispatch_action(window.into(), LocalAction);
+        let entries = collector.collect_unseen().entries;
+        let name = entries.iter().find_map(|entry| match entry {
+            ForegroundJournalEntry::Event(ForegroundEvent::Action(timing)) => Some(timing.name),
+            _ => None,
+        });
+        assert_eq!(name, Some(LocalAction.name()));
+    }
 
     #[test]
     fn action_timing_runtime_saturates_when_end_precedes_start() {
