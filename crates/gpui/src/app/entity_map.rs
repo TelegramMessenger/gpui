@@ -59,6 +59,8 @@ pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Option<Box<dyn Any>>>,
     accessed_entities: RefCell<AccessedEntities>,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
+    dropped_ids_peak: usize,
+    dropped_ids_retention: BufferRetention,
 }
 
 /// The entities accessed during the current draw. An access is recorded only
@@ -105,6 +107,8 @@ impl EntityMap {
                 frame_retention: BufferRetention::default(),
                 scopes: Vec::new(),
             }),
+            dropped_ids_peak: 0,
+            dropped_ids_retention: BufferRetention::default(),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -242,6 +246,17 @@ impl EntityMap {
         ) {
             accessed_entities.frame.shrink_to(target);
         }
+
+        // Effects can drain the queue many times between draws. Sample the largest
+        // batch once per draw, including any IDs still waiting for cleanup.
+        let ids = &mut self.ref_counts.write().dropped_entity_ids;
+        let used = mem::take(&mut self.dropped_ids_peak).max(ids.len());
+        if let Some(target) =
+            self.dropped_ids_retention
+                .shrink_target(used, ids.capacity(), size_of::<EntityId>())
+        {
+            ids.shrink_to(target);
+        }
     }
 
     pub(super) fn push_access_scope(&mut self) {
@@ -284,6 +299,7 @@ impl EntityMap {
             return Vec::new();
         }
         let dropped_entity_ids = ref_counts.dropped_entity_ids.drain(..);
+        self.dropped_ids_peak = self.dropped_ids_peak.max(dropped_entity_ids.len());
         let accessed_entities = self.accessed_entities.get_mut();
 
         dropped_entity_ids
@@ -1376,6 +1392,47 @@ mod test {
             entity_map.take_accessed(),
             FxHashSet::from_iter([entity.entity_id()])
         );
+    }
+
+    #[test]
+    fn dropped_entity_ids_shrink_after_sustained_low_usage() {
+        let mut map = EntityMap::new();
+        let capacity = |map: &EntityMap| map.ref_counts.read().dropped_entity_ids.capacity();
+        let release = |map: &mut EntityMap, count| {
+            for i in 0..count {
+                let slot = map.reserve::<TestEntity>();
+                map.insert(slot, TestEntity { i });
+            }
+            assert_eq!(map.take_dropped().len(), count as usize);
+        };
+
+        release(&mut map, 16_384);
+        let peak = capacity(&map);
+        assert!(peak * size_of::<super::EntityId>() > 16 * 1024);
+        // Draining between effects must not count as drawing another frame.
+        for _ in 0..64 {
+            release(&mut map, 1);
+        }
+        map.clear_accessed();
+        assert_eq!(capacity(&map), peak);
+
+        release(&mut map, 32);
+        for _ in 0..63 {
+            release(&mut map, 1);
+            map.clear_accessed();
+            assert_eq!(capacity(&map), peak);
+        }
+
+        let slot = map.reserve::<TestEntity>();
+        let entity = map.insert(slot, TestEntity { i: 42 });
+        let id = entity.entity_id();
+        drop(entity);
+        map.clear_accessed();
+        let shrunk = capacity(&map);
+        assert!(shrunk >= 2 * 32 && shrunk < peak / 4, "capacity: {shrunk}");
+        let dropped = map.take_dropped();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].0, id);
     }
 
     #[test]
