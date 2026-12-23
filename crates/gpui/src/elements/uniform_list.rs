@@ -6,7 +6,7 @@
 
 use crate::elements::interactivity::UniformChildBounds;
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, Entity,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
     LayoutId, ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement,
     Styled, Window, element::ElementBox, geometry::PrecisePixels, point, size,
@@ -470,7 +470,12 @@ impl Element for UniformList {
             content_size,
             window,
             cx,
-            |_style, _, hitbox, window, cx| {
+            |style, _, hitbox, window, cx| {
+                // skip rows and decorations
+                if style.display == Display::None {
+                    return hitbox;
+                }
+
                 if self.item_count > 0 {
                     let mut scroll_offset = shared_scroll_offset.borrow_mut();
                     let content_width = content_size.width + padding.left + padding.right;
@@ -764,8 +769,10 @@ impl InteractiveElement for UniformList {
 #[cfg(test)]
 mod test {
     use crate::{
-        AppContext, Context, IntoElement, Pixels, Render, ScrollStrategy, Styled, TestAppContext,
-        UniformListScrollHandle, VisualTestContext, Window, canvas, point, px, size, uniform_list,
+        AppContext, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Pixels,
+        Render, ScrollStrategy, StatefulInteractiveElement, Styled, TestAppContext,
+        UniformListScrollHandle, VisualTestContext, Window, canvas, div, point, px, size,
+        uniform_list,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -1568,6 +1575,78 @@ mod test {
             });
             assert_eq!(rows.take(), [2, 1, 0]);
         }
+    }
+
+    #[gpui::test]
+    fn hidden_list_leaves_out_its_rows(cx: &mut TestAppContext) {
+        struct TabbedLists {
+            outside: FocusHandle,
+            rows: Vec<FocusHandle>,
+            hidden: bool,
+        }
+
+        impl Render for TabbedLists {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                let list = uniform_list("rows", rows.len(), move |range, _, _| {
+                    range
+                        .map(|index| {
+                            div()
+                                .id(index)
+                                .role(accesskit::Role::ListItem)
+                                .track_focus(&rows[index])
+                                .h(px(20.))
+                                .w_full()
+                        })
+                        .collect()
+                })
+                .w_full()
+                .h(px(60.));
+                div()
+                    .size_full()
+                    .child(if self.hidden { list.hidden() } else { list })
+                    .child(div().id("outside").track_focus(&self.outside).size(px(20.)))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| TabbedLists {
+            outside: cx.focus_handle().tab_stop(true),
+            rows: (0..100).map(|_| cx.focus_handle().tab_stop(true)).collect(),
+            hidden: false,
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let row_nodes = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let nodes = &window.last_a11y_tree_update().unwrap().nodes;
+                nodes
+                    .iter()
+                    .filter(|(_, node)| node.role() == accesskit::Role::ListItem)
+                    .count()
+            })
+        };
+        // The list now starts in the middle of a row.
+        wheel(cx, px(-30.));
+        assert_eq!(row_nodes(cx), 4);
+
+        view.update(cx, |view, cx| {
+            view.hidden = true;
+            cx.notify();
+        });
+        assert_eq!(row_nodes(cx), 0);
+        let outside = view.read_with(cx, |view, _| view.outside.clone());
+        cx.update(|window, cx| {
+            window.focus(&outside, cx);
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx), Some(outside));
+        });
+
+        view.update(cx, |view, cx| {
+            view.hidden = false;
+            cx.notify();
+        });
+        assert_eq!(row_nodes(cx), 4);
     }
 
     #[gpui::test]
