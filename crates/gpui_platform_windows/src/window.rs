@@ -177,7 +177,7 @@ struct WindowsWindowState {
     last_reported_modifiers: Cell<Option<Modifiers>>,
     last_reported_capslock: Cell<Option<Capslock>>,
     hovered: Cell<bool>,
-    mouse_tracking: Cell<bool>,
+    mouse_tracking: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     last_visibility: Cell<Option<WindowVisibility>>,
     direct_manipulation: DirectManipulationHandler,
 
@@ -281,7 +281,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
-            mouse_tracking: Cell::new(false),
+            mouse_tracking: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),

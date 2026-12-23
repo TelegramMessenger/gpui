@@ -388,7 +388,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_leave_msg(&self, handle: HWND) -> Option<isize> {
-        self.state.mouse_tracking.set(false);
+        self.state.mouse_tracking.set(None);
         // WM_MOUSELEAVE is sent when the mouse moves between the client and non-client area.
         // GPUI handles input in both, so it shouldn't count as leaving the window.
         let mut cursor = POINT::default();
@@ -1883,7 +1883,9 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.mouse_tracking.replace(true) {
+        // Windows tracks either the client area or the frame. The first move in the other one
+        // comes before the leave message for the last one, and it can be the only move there.
+        if self.state.mouse_tracking.replace(Some(flags)) != Some(flags) {
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,

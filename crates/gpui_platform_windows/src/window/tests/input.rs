@@ -923,6 +923,32 @@ fn drags_with_an_empty_file_list_are_refused() -> anyhow::Result<()> {
 }
 
 #[test]
+fn one_move_over_the_title_bar_is_enough_to_notice_the_exit() -> anyhow::Result<()> {
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+
+    let exits = with_custom_title_bar(|_, hwnd, _, _| {
+        let caption = Some(WPARAM(HTCAPTION as usize));
+        [
+            (WM_MOUSEMOVE, None, WM_MOUSELEAVE),
+            (WM_NCMOUSEMOVE, caption, WM_NCMOUSELEAVE),
+            (WM_MOUSEMOVE, None, WM_MOUSELEAVE),
+        ]
+        .map(|(message, hit, leave)| {
+            let mut msg = MSG::default();
+            // The pointer isn't over the hidden window, so Windows reports the exit as soon
+            // as the window asks for it.
+            // SAFETY: The messages target the live test window and carry only integers.
+            unsafe {
+                SendMessageW(hwnd, message, hit, Some(LPARAM(0x0010_0010)));
+                PeekMessageW(&mut msg, Some(hwnd), leave, leave, PM_REMOVE).as_bool()
+            }
+        })
+    })?;
+    assert_eq!(exits, [true; 3]);
+    Ok(())
+}
+
+#[test]
 fn drags_without_files_are_refused() -> anyhow::Result<()> {
     let (dropped, left) = with_custom_title_bar(|_, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
