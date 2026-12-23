@@ -381,10 +381,19 @@ impl TestWindow {
 
     /// Resizes the window in logical pixels and notifies the application.
     pub fn simulate_resize(&self, size: Size<Pixels>) {
-        let scale_factor = self.scale_factor();
+        self.notify_resize(Some(size));
+    }
+
+    fn notify_resize(&self, new_size: Option<Size<Pixels>>) {
         let mut lock = self.0.lock();
-        // Always update bounds, even if no callback is registered
-        lock.bounds.size = size;
+        if let Some(size) = new_size {
+            if lock.bounds.size == size {
+                return;
+            }
+            lock.bounds.size = size;
+        }
+        let size = lock.bounds.size;
+        let scale_factor = lock.scale_factor;
         let Some(mut callback) = lock.resize_callback.take() else {
             return;
         };
@@ -401,8 +410,7 @@ impl TestWindow {
         platform
             .foreground_executor()
             .spawn(async move {
-                let size = window.0.lock().bounds.size;
-                window.simulate_resize(size);
+                window.notify_resize(None);
             })
             .detach();
     }
@@ -410,12 +418,8 @@ impl TestWindow {
     /// Simulates a display scale change through the resize callback, preserving logical bounds.
     #[cfg(any(test, feature = "test-support"))]
     pub fn simulate_scale_factor_change(&self, scale_factor: f32) {
-        let size = {
-            let mut lock = self.0.lock();
-            lock.scale_factor = scale_factor;
-            lock.bounds.size
-        };
-        self.simulate_resize(size);
+        self.0.lock().scale_factor = scale_factor;
+        self.notify_resize(None);
     }
 
     /// How many native views are attached to the window.
@@ -1189,6 +1193,37 @@ mod tests {
             window.show_window_menu(point(px(1.), px(1.)));
             cx.reveal_path(std::path::Path::new("file.txt"));
         });
+    }
+
+    #[gpui::test]
+    fn resize_simulation_reports_only_size_changes(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let observed = Rc::new(Cell::new(None));
+        let original_size = window
+            .update(cx, {
+                let observed = observed.clone();
+                |_, window, cx| {
+                    cx.observe_window_bounds(window, move |_, window, _| {
+                        assert!(observed.replace(Some(window.viewport_size())).is_none());
+                    })
+                    .detach();
+                    window.viewport_size()
+                }
+            })
+            .unwrap();
+
+        cx.simulate_window_resize(window.into(), original_size);
+        assert_eq!(observed.take(), None);
+
+        let new_size = size(original_size.width + px(1.), original_size.height + px(1.));
+        cx.simulate_window_resize(window.into(), new_size);
+        assert_eq!(observed.take(), Some(new_size));
+
+        cx.simulate_window_resize(window.into(), new_size);
+        assert_eq!(observed.take(), None);
+
+        cx.simulate_window_scale_factor_change(window.into(), 1.5);
+        assert_eq!(observed.take(), Some(new_size));
     }
 
     #[gpui::test]
