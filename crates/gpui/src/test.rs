@@ -28,9 +28,10 @@ use crate::{Entity, Subscription, TestAppContext, TestDispatcher, calculate_seed
 use futures::StreamExt as _;
 use proptest::prelude::{Just, Strategy, any};
 use std::{
-    env,
+    env, mem,
     panic::{self, RefUnwindSafe, UnwindSafe},
     pin::Pin,
+    thread,
 };
 
 /// Strategy injected into `#[gpui::property_test]` tests to control the seed
@@ -71,6 +72,25 @@ fn init_logger() {
     env_logger::builder().is_test(true).try_init().ok();
 }
 
+fn run_attempt<R>(
+    seed: u64,
+    test_fn: impl UnwindSafe + FnOnce(TestDispatcher) -> R,
+) -> thread::Result<R> {
+    panic::catch_unwind(|| {
+        let dispatcher = TestDispatcher::new(seed);
+        let scheduler = dispatcher.scheduler().clone();
+        // Break `TestScheduler <-> Runnable/Timer` cycles when `test_fn` or
+        // `end_test` unwinds, without re-draining on normal completion.
+        let drain = mem::DropGuard::new(&scheduler, |scheduler| {
+            scheduler.drain_tasks();
+        });
+        let res = test_fn(dispatcher);
+        scheduler.end_test();
+        mem::DropGuard::dismiss(drain);
+        res
+    })
+}
+
 /// Similar to [`run_test`], but only runs the callback once, allowing
 /// [`FnOnce`] callbacks. This is intended for use with the
 /// `gpui::property_test` macro and generally should not be used directly.
@@ -82,15 +102,7 @@ pub fn run_test_once<R>(
     test_fn: Box<dyn UnwindSafe + FnOnce(TestDispatcher) -> R>,
 ) -> R {
     init_logger();
-    let result = panic::catch_unwind(|| {
-        let dispatcher = TestDispatcher::new(seed);
-        let scheduler = dispatcher.scheduler().clone();
-        let res = test_fn(dispatcher);
-        scheduler.end_test();
-        res
-    });
-
-    match result {
+    match run_attempt(seed, test_fn) {
         Ok(r) => r,
         Err(e) => panic::resume_unwind(e),
     }
@@ -115,12 +127,7 @@ pub fn run_test(
             if is_multiple_runs {
                 eprintln!("seed = {seed}");
             }
-            let result = panic::catch_unwind(|| {
-                let dispatcher = TestDispatcher::new(seed);
-                let scheduler = dispatcher.scheduler().clone();
-                test_fn(dispatcher, seed);
-                scheduler.end_test();
-            });
+            let result = run_attempt(seed, |dispatcher| test_fn(dispatcher, seed));
 
             match result {
                 Ok(_) => break,
@@ -190,4 +197,98 @@ pub fn observe<T: 'static>(entity: &Entity<T>, cx: &mut TestAppContext) -> Obser
         })
     });
     Observation::new(rx, subscription)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_test, run_test_once};
+    use crate::{AppContext as _, TestAppContext, TestDispatcher};
+    use gpui_scheduler::TestScheduler;
+    use std::{
+        mem::DropGuard,
+        panic::{self, AssertUnwindSafe},
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    #[test]
+    fn run_test_drains_tasks_before_retry() {
+        let attempts = AtomicUsize::new(0);
+        let failed_seed = AtomicU64::new(0);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let prev = AssertUnwindSafe(Mutex::new(None::<Weak<TestScheduler>>));
+
+        let mut test_fn = |dispatcher: TestDispatcher, seed| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                failed_seed.store(seed, Ordering::SeqCst);
+                let cx = TestAppContext::build(dispatcher.clone(), Some("retry_drain"));
+                *prev.0.lock().unwrap() = Some(Arc::downgrade(dispatcher.scheduler()));
+                let guard = DropGuard::new(dropped.clone(), |f| f.store(true, Ordering::SeqCst));
+                cx.spawn(async move |cx| {
+                    let _guard = guard;
+                    cx.background_executor()
+                        .timer(Duration::from_secs(60))
+                        .await;
+                })
+                .detach();
+                cx.run_until_parked();
+                panic!("attempt 0 failed");
+            }
+            if attempt == 1 {
+                assert_eq!(seed, failed_seed.load(Ordering::SeqCst));
+                assert!(dropped.load(Ordering::SeqCst));
+                assert!(prev.0.lock().unwrap().as_ref().unwrap().upgrade().is_none());
+            }
+        };
+
+        run_test(1, &[], 1, &mut test_fn, None);
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn run_test_once_drains_only_on_panic_and_preserves_failure() {
+        let scheduler = run_test_once(
+            0,
+            Box::new(|dispatcher| {
+                dispatcher.foreground_executor().spawn(async {}).detach();
+                dispatcher.scheduler().clone()
+            }),
+        );
+        assert!(scheduler.has_pending_tasks());
+        scheduler.drain_tasks();
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let prev = Arc::new(AssertUnwindSafe(Mutex::new(None)));
+        let (dropped_clone, prev_clone) = (dropped.clone(), prev.clone());
+        let err = panic::catch_unwind(AssertUnwindSafe(move || {
+            run_test_once(
+                0,
+                Box::new(move |dispatcher| {
+                    let mut cx = TestAppContext::build(dispatcher.clone(), Some("panic_drain"));
+                    *prev_clone.0.lock().unwrap() = Some(Arc::downgrade(dispatcher.scheduler()));
+                    let held = (cx.clone(), cx.new(|_| ()));
+                    let guard = DropGuard::new(dropped_clone, |f| f.store(true, Ordering::SeqCst));
+                    cx.spawn(async move |_cx| {
+                        let _guard = guard;
+                        futures::future::pending::<()>().await;
+                        drop(held);
+                    })
+                    .detach();
+                    panic!("original failure");
+                }),
+            );
+        }))
+        .expect_err("panic should propagate");
+
+        assert_eq!(
+            err.downcast_ref::<&str>().copied(),
+            Some("original failure")
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(prev.0.lock().unwrap().as_ref().unwrap().upgrade().is_none());
+    }
 }
