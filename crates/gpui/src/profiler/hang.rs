@@ -60,25 +60,43 @@ const PASSIVE_INPUT_KINDS: [&str; 3] = ["mouse_move", "mouse_exited", "mouse_pre
 /// by a system suspend.
 #[derive(Default)]
 struct ActiveUse {
-    /// Start and end times of recent deliberate input, oldest first, for
-    /// [`Self::was_active_during`].
+    /// Disjoint active windows in chronological order, including the minute after input.
     recent_inputs: std::collections::VecDeque<(Instant, Instant)>,
     accounted_until: Option<Instant>,
     suspended: bool,
 }
 
 impl ActiveUse {
-    fn observe(&mut self, entry: &ForegroundJournalEntry) {
+    fn observe(&mut self, entry: &ForegroundJournalEntry) -> Option<Instant> {
         match entry {
             ForegroundJournalEntry::Event(ForegroundEvent::Input(input))
                 if !PASSIVE_INPUT_KINDS.contains(&input.kind) =>
             {
-                self.recent_inputs.push_back((input.start, input.end));
+                let mut start = input.start;
+                let mut end = (input.end + ACTIVE_USE_WINDOW).max(start);
+                let windows = &mut self.recent_inputs;
+                let first = windows.partition_point(|&(_, until)| until < start);
+                let mut last = first;
+                while let Some(&(from, until)) = windows.get(last) {
+                    if from > end {
+                        break;
+                    }
+                    start = start.min(from);
+                    end = end.max(until);
+                    last += 1;
+                }
+                windows.drain(first..last);
+                windows.insert(first, (start, end));
+                Some(input.start)
+            }
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at }) => {
+                Some(*ended_at)
             }
             ForegroundJournalEntry::Boundary(IntervalBoundary::PowerTransition { .. }) => {
                 self.suspended = true;
+                None
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -86,53 +104,36 @@ impl ActiveUse {
     /// `start` to `end`: deliberate input during that span or within
     /// [`ACTIVE_USE_WINDOW`] before it.
     fn was_active_during(&self, start: Instant, end: Instant) -> bool {
-        self.recent_inputs.iter().any(|(input_start, input_end)| {
-            *input_end + ACTIVE_USE_WINDOW >= start && *input_start <= end
-        })
+        self.recent_inputs
+            .iter()
+            .any(|&(from, until)| until >= start && from <= end)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        let Some(retained_since) = now.checked_sub(ACTIVE_USE_WINDOW * 10) else {
+            return;
+        };
+        let cutoff = self
+            .accounted_until
+            .map_or(retained_since, |since| since.min(retained_since));
+        while self
+            .recent_inputs
+            .front()
+            .is_some_and(|&(_, end)| end < cutoff)
+        {
+            self.recent_inputs.pop_front();
+        }
     }
 
     fn take(&mut self, now: Instant, max_elapsed: Duration) -> Duration {
-        // Incidents are judged soon after they end; inputs older than this
-        // can't be within the active window of anything still being sealed.
-        let retained_since = now.checked_sub(ACTIVE_USE_WINDOW * 10);
         let since = self.accounted_until.replace(now);
-        let active = if let (Some(since), false) = (since, std::mem::take(&mut self.suspended)) {
-            let mut windows: Vec<_> = self
-                .recent_inputs
-                .iter()
-                .filter_map(|(input_start, input_end)| {
-                    let start = (*input_start).max(since);
-                    let end = (*input_end + ACTIVE_USE_WINDOW).min(now);
-                    (start < end).then_some((start, end))
-                })
-                .collect();
-            windows.sort_unstable_by_key(|(start, _)| *start);
-            let mut active = Duration::ZERO;
-            let mut merged = None;
-            for (window_start, window_end) in windows {
-                if let Some((merged_start, merged_end)) = merged {
-                    if window_start > merged_end {
-                        active += merged_end.duration_since(merged_start);
-                        merged = Some((window_start, window_end));
-                    } else {
-                        merged = Some((merged_start, merged_end.max(window_end)));
-                    }
-                } else {
-                    merged = Some((window_start, window_end));
-                }
+        let mut active = Duration::ZERO;
+        if let (Some(since), false) = (since, std::mem::take(&mut self.suspended)) {
+            for &(start, end) in &self.recent_inputs {
+                active += end.min(now).saturating_duration_since(start.max(since));
             }
-            if let Some((start, end)) = merged {
-                active += end.duration_since(start);
-            }
-            active
-        } else {
-            Duration::ZERO
-        };
-        while self.recent_inputs.front().is_some_and(|(_, end)| {
-            retained_since.is_some_and(|since| *end + ACTIVE_USE_WINDOW < since)
-        }) {
-            self.recent_inputs.pop_front();
         }
+        self.prune(now);
         active.min(max_elapsed)
     }
 }
@@ -231,29 +232,29 @@ impl HangDetector {
     /// Drains newly recorded events and returns the incidents sealed since
     /// the previous poll.
     pub fn poll(&mut self) -> Vec<HangIncident> {
-        let drained = self.collector.collect_unseen();
-        for entry in &drained.entries {
-            self.activity.observe(entry);
-        }
-        if self.first_present_at.is_none() {
-            self.first_present_at = drained.entries.iter().find_map(|entry| match entry {
-                ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(presented)) => {
-                    Some(presented.presentation.present_end)
+        let mut incidents = Vec::new();
+        for entry in self.collector.collect_unseen().entries {
+            let prune_at = self.activity.observe(&entry);
+            if self.first_present_at.is_none()
+                && let ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(presented)) =
+                    &entry
+            {
+                self.first_present_at = Some(presented.presentation.present_end);
+            }
+            for snapshot in self.sealer.push_entries(std::iter::once(entry)) {
+                if let Some(mut incident) =
+                    HangIncident::detect(snapshot, self.threshold, self.frame_budget)
+                {
+                    let (start, end) = incident.active_window();
+                    incident.during_active_use = self.activity.was_active_during(start, end);
+                    incidents.push(incident);
                 }
-                _ => None,
-            });
+            }
+            if let Some(at) = prune_at {
+                self.activity.prune(at);
+            }
         }
-        self.sealer
-            .push_entries(drained.entries)
-            .into_iter()
-            .filter_map(|snapshot| {
-                let mut incident =
-                    HangIncident::detect(snapshot, self.threshold, self.frame_budget)?;
-                let (start, end) = incident.active_window();
-                incident.during_active_use = self.activity.was_active_during(start, end);
-                Some(incident)
-            })
-            .collect()
+        incidents
     }
 }
 
@@ -1329,6 +1330,111 @@ mod tests {
     }
 
     #[test]
+    fn active_use_is_independent_of_poll_schedule() {
+        use crate::profiler::journal;
+
+        let (executor, clock) = journal::test_executor();
+        let (journal, _guard) = install_test_foreground_journal(64, 4, executor);
+        let detector = || HangDetector::new(journal.clone(), HANG_THRESHOLD, FRAME_BUDGET);
+        let mut frequent = detector();
+        let mut incremental = detector();
+        let mut batched = detector();
+        let scroll = || {
+            journal::begin_foreground_turn();
+            journal::record_input(InputTiming {
+                kind: "scroll_wheel",
+                start: clock.now(),
+                end: clock.now(),
+                caused_invalidation: false,
+            });
+            journal::end_foreground_turn();
+        };
+        let poll = |detector: &mut HangDetector| {
+            detector
+                .poll()
+                .into_iter()
+                .map(|incident| {
+                    let (start, end) = incident.active_window();
+                    (incident.trigger, end - start, incident.during_active_use)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        scroll();
+        frequent.poll();
+        incremental.poll();
+        clock.advance(Duration::from_secs(1));
+        journal::begin_foreground_turn();
+        let start = clock.now();
+        journal::begin_foreground_turn();
+        clock.advance(Duration::from_secs(700));
+        assert!(frequent.poll().is_empty());
+        clock.advance(Duration::from_secs(1));
+        journal::finish_action("example", start, clock.now());
+        journal::end_foreground_turn();
+
+        let mut incidents = poll(&mut incremental);
+        assert_eq!(poll(&mut frequent), incidents);
+        assert_eq!(
+            incidents,
+            [(HangTrigger::Threshold, Duration::from_secs(701), true)]
+        );
+        assert!(frequent.activity.recent_inputs.is_empty());
+        assert!(incremental.activity.recent_inputs.is_empty());
+
+        journal::begin_foreground_turn();
+        let start = clock.now();
+        clock.advance(Duration::from_secs(1));
+        journal::finish_action("example", start, clock.now());
+        incidents.extend(poll(&mut incremental));
+        assert_eq!(
+            incidents[1],
+            (HangTrigger::Threshold, Duration::from_secs(1), false)
+        );
+        scroll();
+        assert_eq!(poll(&mut batched), incidents);
+    }
+
+    #[test]
+    fn active_use_bounds_input_history_between_polls() {
+        let (executor, clock) = crate::profiler::journal::test_executor();
+        let (journal, _guard) = install_test_foreground_journal(64, 4, executor);
+        let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
+        let input = || {
+            crate::profiler::journal::record_input(InputTiming {
+                kind: "scroll_wheel",
+                start: clock.now(),
+                end: clock.now(),
+                caused_invalidation: false,
+            });
+        };
+        for _ in 0..3000 {
+            input();
+            detector.poll();
+            clock.advance(Duration::from_millis(1));
+        }
+        let dense = detector.activity.recent_inputs.len();
+        for _ in 0..120 {
+            clock.advance(Duration::from_secs(120));
+            input();
+            detector.poll();
+        }
+        assert_eq!((dense, detector.activity.recent_inputs.len()), (1, 6));
+
+        assert_eq!(
+            detector.take_active_time(clock.now(), Duration::MAX),
+            Duration::ZERO
+        );
+        clock.advance(Duration::from_secs(700));
+        detector.poll();
+        assert_eq!(
+            detector.take_active_time(clock.now(), Duration::MAX),
+            Duration::from_secs(60)
+        );
+        assert!(detector.activity.recent_inputs.is_empty());
+    }
+
+    #[test]
     fn active_use_merges_input_windows_and_overlaps_incidents() {
         let start = gpui_scheduler::Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
@@ -1380,6 +1486,30 @@ mod tests {
         assert_eq!(
             activity.take(at(700), Duration::from_secs(1_000)),
             Duration::from_secs(60)
+        );
+
+        let mut activity = super::ActiveUse::default();
+        activity.take(at(0), Duration::MAX);
+        activity.observe(&input(130, 130));
+        activity.observe(&input(15, 20));
+        activity.observe(&input(10, 30));
+        activity.observe(&input(70, 70));
+        activity.observe(&input(200, 200));
+        assert_eq!(activity.recent_inputs.len(), 2);
+        assert!(activity.was_active_during(at(190), at(190)));
+        assert!(!activity.was_active_during(at(191), at(199)));
+        assert!(activity.was_active_during(at(199), at(200)));
+        assert_eq!(
+            activity.take(at(210), Duration::MAX),
+            Duration::from_secs(190)
+        );
+        activity.observe(&ForegroundJournalEntry::Boundary(
+            IntervalBoundary::PowerTransition { ended_at: at(211) },
+        ));
+        assert_eq!(activity.take(at(220), Duration::MAX), Duration::ZERO);
+        assert_eq!(
+            activity.take(at(270), Duration::MAX),
+            Duration::from_secs(40)
         );
     }
 
