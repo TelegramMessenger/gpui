@@ -150,11 +150,11 @@ impl GroupTargetPool {
     }
 
     pub(super) fn release_unused(&mut self, device: &wgpu::Device) {
-        let _ = device.poll(wgpu::PollType::Poll);
-        self.retired
-            .retain(|batch| !batch.done.load(Ordering::Acquire));
+        self.retired.clear();
         self.free.clear();
         self.last_frame.clear();
+        self.last_submission = None;
+        let _ = device.poll(wgpu::PollType::Poll);
     }
 
     #[cfg(test)]
@@ -264,6 +264,31 @@ mod tests {
             depth: 1,
             parent: None,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn release_unused_drops_pending_retired_targets_without_reusing_them() -> anyhow::Result<()> {
+        let (context, format) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
+        let groups = [group(12.)];
+
+        pool.prepare(&context.device, format, 8192, &groups)?;
+        let first_id = pool.live[0].id;
+        let done = Arc::new(AtomicBool::new(false));
+        pool.retired.push(RetiredGroupTargets {
+            done: Arc::clone(&done),
+            targets: std::mem::take(&mut pool.live),
+        });
+
+        pool.release_unused(&context.device);
+        assert_eq!(pool.cached_target_count(), 0);
+        assert!(pool.retired.is_empty());
+
+        done.store(true, Ordering::Release);
+        pool.prepare(&context.device, format, 8192, &groups)?;
+        assert_ne!(pool.live[0].id, first_id);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
