@@ -360,6 +360,14 @@ impl WmState {
         }
     }
 
+    fn zoom_action(&self) -> WmHintPropertyState {
+        if self.maximized_vertical != self.maximized_horizontal {
+            WmHintPropertyState::Add
+        } else {
+            WmHintPropertyState::Toggle
+        }
+    }
+
     fn is_maximized(&self) -> bool {
         // Iconifying a maximized window adds _NET_WM_STATE_HIDDEN without
         // clearing either maximization atom.
@@ -1067,8 +1075,7 @@ impl Drop for X11Window {
 }
 
 enum WmHintPropertyState {
-    // Remove = 0,
-    // Add = 1,
+    Add = 1,
     Toggle = 2,
 }
 
@@ -1950,7 +1957,7 @@ impl PlatformWindow for X11Window {
         let state = self.0.state.borrow();
         self.set_wm_hints(
             || "X11 SendEvent to maximize a window failed.",
-            WmHintPropertyState::Toggle,
+            state.wm_state.zoom_action(),
             state.atoms._NET_WM_STATE_MAXIMIZED_VERT,
             state.atoms._NET_WM_STATE_MAXIMIZED_HORZ,
         )
@@ -2610,6 +2617,27 @@ mod tests {
                 let rect = Bounds::new(point(px(-1.), px(5.)), size(px(width), px(height)));
                 assert!(input_region_bounds(rect, scale).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn zoom_completes_single_axis_maximization() {
+        let atoms = XcbAtoms {
+            _NET_WM_STATE_MAXIMIZED_VERT: 1,
+            _NET_WM_STATE_MAXIMIZED_HORZ: 2,
+            ..Default::default()
+        };
+        let vertical = atoms._NET_WM_STATE_MAXIMIZED_VERT;
+        let horizontal = atoms._NET_WM_STATE_MAXIMIZED_HORZ;
+
+        for (values, action) in [
+            (&[][..], 2),
+            (&[vertical], 1),
+            (&[horizontal], 1),
+            (&[vertical, horizontal], 2),
+        ] {
+            let state = WmState::from_atoms(&atoms, values.iter().copied());
+            assert_eq!(state.zoom_action() as u32, action, "state atoms {values:?}");
         }
     }
 
