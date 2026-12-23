@@ -422,6 +422,9 @@ impl EntityInputHandler for TextInput {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        if range.is_empty() {
+            return caret_bounds(last_layout, range.start, bounds);
+        }
         Some(Bounds::from_corners(
             point(
                 bounds.left() + last_layout.x_for_index(range.start),
@@ -501,6 +504,18 @@ impl EntityInputHandler for TextInput {
         )?;
         Some(self.offset_to_utf16(utf8))
     }
+}
+
+fn caret_bounds(line: &ShapedLine, index: usize, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    let mut caret = line.caret_bounds_for_index(index, bounds.size.height)?;
+    // At a bidi boundary, prefer the trailing edge if a click there selects the end.
+    if index == line.len()
+        && caret.origin.x != line.width()
+        && line.closest_index_for_x(line.width()) == index
+    {
+        caret.origin.x = line.width();
+    }
+    Some(caret + bounds.origin)
 }
 
 struct TextElement {
@@ -600,12 +615,10 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let (selection, cursor) = if selected_range.is_empty() {
-            let cursor =
-                line.caret_bounds_for_index(cursor, bounds.size.height)
-                    .map(|mut caret| {
-                        caret.size.width = px(2.);
-                        fill(caret + bounds.origin, gpui::blue())
-                    });
+            let cursor = caret_bounds(&line, cursor, bounds).map(|mut caret| {
+                caret.size.width = px(2.);
+                fill(caret, gpui::blue())
+            });
             (None, cursor)
         } else {
             (
@@ -938,6 +951,52 @@ mod tests {
                 assert_eq!(input.content, "AZ");
                 assert_eq!(input.marked_range, None);
                 assert_eq!(input.selected_range, 1..1);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn ime_caret_round_trips_through_hit_testing(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| input("", cx));
+        window
+            .update(cx, |input, window, cx| {
+                let bounds = Bounds::new(point(px(12.), px(8.)), size(px(200.), px(24.)));
+                for (text, indices, end_x) in [
+                    ("אבג", &[4, 2, 0][..], px(0.)),
+                    ("abcאב", &[0, 1, 2, 5, 3][..], px(50.)),
+                ] {
+                    input.content = text.into();
+                    let mut line = ShapedLine::default();
+                    line.text = input.content.clone();
+                    let layout = std::sync::Arc::get_mut(&mut line).unwrap();
+                    layout.len = text.len();
+                    layout.width = px(10. * indices.len() as f32);
+                    layout.runs.push(gpui::ShapedRun {
+                        font_id: gpui::FontId(0),
+                        glyphs: indices
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &index)| gpui::ShapedGlyph {
+                                id: gpui::GlyphId(0),
+                                position: point(px(10. * i as f32), px(0.)),
+                                index,
+                                is_emoji: false,
+                            })
+                            .collect(),
+                    });
+                    input.last_layout = Some(line);
+                    input.last_bounds = Some(bounds);
+                    input.end(&End, window, cx);
+                    let range = input.selected_text_range(false, window, cx).unwrap().range;
+                    let caret = input
+                        .bounds_for_range(range.clone(), bounds, window, cx)
+                        .unwrap();
+                    assert_eq!(caret.origin, bounds.origin + point(end_x, px(0.)), "{text}");
+                    assert_eq!(
+                        input.character_index_for_point(caret.origin, window, cx),
+                        Some(range.start)
+                    );
+                }
             })
             .unwrap();
     }
