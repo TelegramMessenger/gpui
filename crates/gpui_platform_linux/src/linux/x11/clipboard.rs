@@ -21,6 +21,7 @@
 use std::{
     cell::RefCell,
     collections::hash_map::Entry,
+    os::fd::{AsRawFd, RawFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -214,6 +215,33 @@ fn is_selection_reply(
     target: Atom,
 ) -> bool {
     event.requestor == requestor && event.selection == selection && event.target == target
+}
+
+fn wait_for_readable(fd: RawFd, deadline: Instant) -> std::io::Result<bool> {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
+        }
+        let timeout = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: pollfd is writable and lives for the entire call, which polls one descriptor.
+        let result = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if result >= 0 {
+            return Ok(result > 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(false)
 }
 
 impl Inner {
@@ -432,7 +460,7 @@ impl Inner {
                 Time::CURRENT_TIME,
             )
             .map_err(into_unknown)?;
-        reader.conn.sync().map_err(into_unknown)?;
+        reader.conn.flush().map_err(into_unknown)?;
 
         log::trace!("Finished `convert_selection`");
 
@@ -445,7 +473,11 @@ impl Inner {
             let event = match event {
                 Some(e) => e,
                 None => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if !wait_for_readable(reader.conn.stream().as_raw_fd(), deadline)
+                        .map_err(into_unknown)?
+                    {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -1452,6 +1484,22 @@ impl Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_for_readable_preserves_the_pending_byte() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        assert!(!wait_for_readable(fd, Instant::now() + Duration::from_millis(1)).unwrap());
+
+        writer.write_all(b"x").unwrap();
+        assert!(wait_for_readable(fd, Instant::now() + LONG_TIMEOUT_DUR).unwrap());
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+    }
 
     #[test]
     fn late_targets_reply_does_not_finish_the_text_request() {
