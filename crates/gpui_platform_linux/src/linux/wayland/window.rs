@@ -766,29 +766,22 @@ impl WaylandWindowState {
     }
 
     fn primary_output_scale(&mut self) -> Option<i32> {
-        let mut ready = self
-            .outputs
-            .iter()
-            .filter_map(|(id, output)| output.as_ref().map(|output| (id, output)))
-            .peekable();
-        let has_ready_output = ready.peek().is_some();
-        // Пока новых данных нет, окно помнит последний дисплей.
-        let mut current_output = self.display.take().filter(|(id, _)| {
-            !has_ready_output || self.outputs.get(id).is_some_and(Option::is_some)
-        });
-        let mut scale = 1;
-        for (id, output) in ready {
-            if let Some((_, output_data)) = &current_output {
-                if output.scale > output_data.scale {
-                    current_output = Some((id.clone(), output.clone()));
-                }
-            } else {
-                current_output = Some((id.clone(), output.clone()));
+        let previous = self.display.as_ref().map(|(id, _)| id);
+        let mut primary: Option<(&ObjectId, &Output)> = None;
+        for (id, output) in &self.outputs {
+            let Some(output) = output else { continue };
+            if primary.is_none_or(|(_, current)| {
+                output.scale > current.scale
+                    || (output.scale == current.scale && Some(id) == previous)
+            }) {
+                primary = Some((id, output));
             }
-            scale = scale.max(output.scale);
         }
-        self.display = current_output;
-        (has_ready_output || self.outputs.is_empty()).then_some(scale)
+        let Some((id, output)) = primary else {
+            return self.outputs.is_empty().then_some(1);
+        };
+        self.display = Some((id.clone(), output.clone()));
+        Some(output.scale.max(1))
     }
 
     /// Tells the compositor which part of a surface of `size` is the window. The rest is the
@@ -1826,11 +1819,6 @@ impl WaylandWindowStatePtr {
             return;
         };
         *entered = Some(output.clone());
-        if let Some((display_id, display)) = &mut state.display
-            && display_id == id
-        {
-            *display = output.clone();
-        }
         drop(state);
         self.outputs_changed(None);
     }

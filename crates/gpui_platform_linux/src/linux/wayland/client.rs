@@ -4430,6 +4430,27 @@ mod tests {
         assert_eq!(topology_changes.get(), 1);
         client.send(&external, wl_output::Event::Done);
         assert_eq!(change_counts(), [1, 0]);
+
+        let surface = windows[0].0.surface();
+        client.send(
+            &surface,
+            wl_surface::Event::Leave {
+                output: external.clone(),
+            },
+        );
+        client.send(
+            &external,
+            wl_output::Event::Mode {
+                flags: WEnum::Value(wl_output::Mode::Current),
+                width: 1280,
+                height: 720,
+                refresh: 60_000,
+            },
+        );
+        client.send(&external, wl_output::Event::Done);
+        client.send(&surface, wl_surface::Event::Enter { output: external });
+        assert_eq!(windows[0].display().unwrap().bounds().size.width, px(1280.));
+        assert_eq!(change_counts(), [1, 0]);
     }
 
     #[test]
