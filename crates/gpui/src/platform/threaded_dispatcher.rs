@@ -40,21 +40,26 @@ pub struct ThreadedDispatcher {
 /// [`ThreadedDispatcher::run_until_idle`] knows when to stop waiting.
 #[derive(Default)]
 struct IdleTracker {
-    inflight: Mutex<usize>,
+    state: Mutex<IdleState>,
     condvar: Condvar,
+}
+
+#[derive(Default)]
+struct IdleState {
+    inflight: usize,
+    generation: u64,
 }
 
 impl IdleTracker {
     fn increment(&self) {
-        *self.inflight.lock() += 1;
+        self.state.lock().inflight += 1;
     }
 
     fn decrement(&self) {
-        let mut inflight = self.inflight.lock();
-        *inflight -= 1;
-        if *inflight == 0 {
-            self.condvar.notify_all();
-        }
+        let mut state = self.state.lock();
+        state.inflight -= 1;
+        state.generation = state.generation.wrapping_add(1);
+        self.condvar.notify_all();
     }
 
     /// Returns a guard that decrements the in-flight count when dropped, so
@@ -67,7 +72,7 @@ impl IdleTracker {
     /// re-checks its wake conditions under this lock before waiting, so the
     /// notification can't slip between its check and its wait and be lost.
     fn notify_under_lock(&self) {
-        let _inflight = self.inflight.lock();
+        let _state = self.state.lock();
         self.condvar.notify_all();
     }
 }
@@ -240,20 +245,20 @@ impl ThreadedDispatcher {
             if self.has_due_timer() {
                 // Poll briefly: a firing timer leaves the heap just before it
                 // registers as in-flight.
-                let mut inflight = self.idle.inflight.lock();
+                let mut state = self.idle.state.lock();
                 self.idle
                     .condvar
-                    .wait_for(&mut inflight, Duration::from_millis(1));
+                    .wait_for(&mut state, Duration::from_millis(1));
                 continue;
             }
 
-            let mut inflight = self.idle.inflight.lock();
+            let mut state = self.idle.state.lock();
             // Re-checked under the lock that `dispatch_on_main_thread`
             // notifies under, so the notification can't be lost.
             if self.main_queue_has_work() {
                 continue;
             }
-            if *inflight == 0 {
+            if state.inflight == 0 {
                 // Main-thread sends happen before in-flight decrements, and
                 // decrements happen under this lock, so the check above
                 // observed all completed work.
@@ -261,7 +266,7 @@ impl ThreadedDispatcher {
             }
             // Woken when main-thread work arrives or the in-flight count
             // reaches zero; both notify under this lock.
-            self.idle.condvar.wait(&mut inflight);
+            self.idle.condvar.wait(&mut state);
         }
     }
 
@@ -346,6 +351,7 @@ impl ThreadedDispatcher {
             "main tasks must run on the main thread"
         );
         loop {
+            let generation = self.idle.state.lock().generation;
             if let Some(result) = ready() {
                 return result;
             }
@@ -360,11 +366,11 @@ impl ThreadedDispatcher {
                 continue;
             }
 
-            let mut inflight = self.idle.inflight.lock();
-            if self.main_queue_has_work() {
+            let mut state = self.idle.state.lock();
+            if self.main_queue_has_work() || state.generation != generation {
                 continue;
             }
-            self.idle.condvar.wait(&mut inflight);
+            self.idle.condvar.wait(&mut state);
         }
     }
 
@@ -389,7 +395,7 @@ impl ThreadedDispatcher {
     /// Describes the dispatcher's idle-tracking state, for diagnosing
     /// workloads that fail to reach quiescence.
     pub fn debug_state(&self) -> String {
-        let inflight = *self.idle.inflight.lock();
+        let inflight = self.idle.state.lock().inflight;
         let timers = self.timers.state.lock().heap.len();
         let main_queue_has_work = self.main_queue_has_work();
         format!(
@@ -403,7 +409,7 @@ impl ThreadedDispatcher {
     /// that aren't due yet are ignored, as in [`Self::run_until_idle`].
     #[cfg(any(test, feature = "bench-support"))]
     pub(crate) fn is_idle(&self) -> bool {
-        !self.main_queue_has_work() && !self.has_due_timer() && *self.idle.inflight.lock() == 0
+        !self.main_queue_has_work() && !self.has_due_timer() && self.idle.state.lock().inflight == 0
     }
 
     fn has_due_timer(&self) -> bool {
@@ -671,6 +677,109 @@ mod tests {
         dispatcher.run_until(|| completed.load(Ordering::SeqCst).then_some(()));
         sender_thread.join().expect("sender thread should finish");
         assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_until_wakes_when_decrement_follows_readiness_poll() {
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let dispatcher = ThreadedDispatcher::new();
+            dispatcher.idle.increment();
+            let completed = Arc::new(AtomicBool::new(false));
+            let (release_sender, release_receiver) = std::sync::mpsc::channel();
+            let (done_sender, done_receiver) = std::sync::mpsc::channel();
+            let (worker_sender, worker_receiver) = std::sync::mpsc::channel();
+            let idle = dispatcher.idle.clone();
+            let completed_for_worker = completed.clone();
+            let mut release_receiver = Some(release_receiver);
+            let mut done_sender = Some(done_sender);
+            let mut polls = 0;
+            dispatcher.run_until_with_frames(
+                move || {
+                    polls += 1;
+                    if completed.load(Ordering::SeqCst) {
+                        return Some(());
+                    }
+                    if polls == 2 {
+                        let idle = idle.clone();
+                        let completed = completed_for_worker.clone();
+                        let release_receiver = release_receiver.take().unwrap();
+                        let done_sender = done_sender.take().unwrap();
+                        let worker = thread::spawn(move || {
+                            release_receiver.recv().unwrap();
+                            completed.store(true, Ordering::SeqCst);
+                            idle.decrement();
+                            done_sender.send(()).unwrap();
+                        });
+                        worker_sender.send(worker).unwrap();
+                        release_sender.send(()).unwrap();
+                        done_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+                    }
+                    None
+                },
+                || false,
+            );
+            worker_receiver.recv().unwrap().join().unwrap();
+            result_sender.send(()).unwrap();
+        });
+        result_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_until should wake after the in-flight generation changes");
+    }
+
+    #[test]
+    fn run_until_wakes_when_one_of_two_tasks_completes() {
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let dispatcher = ThreadedDispatcher::new();
+            dispatcher.idle.increment();
+            dispatcher.idle.increment();
+
+            let (release_a_sender, release_a_receiver) = std::sync::mpsc::channel();
+            let (release_b_sender, release_b_receiver) = std::sync::mpsc::channel();
+            let (a_sender, a_receiver) = std::sync::mpsc::channel();
+            let idle_b = dispatcher.idle.clone();
+            let b = thread::spawn(move || {
+                release_b_receiver.recv().unwrap();
+                idle_b.decrement();
+            });
+
+            let completed = Arc::new(AtomicBool::new(false));
+            let idle_a = dispatcher.idle.clone();
+            let completed_for_a = completed.clone();
+            let mut release_a_receiver = Some(release_a_receiver);
+            let mut polls = 0;
+            dispatcher.run_until_with_frames(
+                move || {
+                    polls += 1;
+                    if completed.load(Ordering::SeqCst) {
+                        return Some(());
+                    }
+                    if polls == 2 {
+                        let idle_a = idle_a.clone();
+                        let completed_for_a = completed_for_a.clone();
+                        let release_a_receiver = release_a_receiver.take().unwrap();
+                        let a = thread::spawn(move || {
+                            release_a_receiver.recv().unwrap();
+                            thread::sleep(Duration::from_millis(10));
+                            completed_for_a.store(true, Ordering::SeqCst);
+                            idle_a.decrement();
+                        });
+                        a_sender.send(a).unwrap();
+                        release_a_sender.send(()).unwrap();
+                    }
+                    None
+                },
+                || false,
+            );
+            a_receiver.recv().unwrap().join().unwrap();
+            release_b_sender.send(()).unwrap();
+            b.join().unwrap();
+            result_sender.send(()).unwrap();
+        });
+        result_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_until should wake when the first of two tasks completes");
     }
 
     #[test]
