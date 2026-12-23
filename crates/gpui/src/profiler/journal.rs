@@ -725,6 +725,26 @@ impl ForegroundJournalWriter {
         ));
     }
 
+    /// Seals retained work for a redrawn frame skipped as unchanged and retires
+    /// the completed frame's pending demand, restoring pending state when the
+    /// window was invalidated again before presentation.
+    fn record_unchanged_frame(
+        &mut self,
+        window_id: WindowId,
+        at: Instant,
+        next_dirty_at: Option<Instant>,
+    ) {
+        let _ = self.clear_pending_frame(window_id);
+        self.record_frame_skipped(FrameSkipped {
+            window_id,
+            at,
+            reason: FrameSkipReason::Unchanged,
+        });
+        if let Some(dirty_at) = next_dirty_at {
+            self.record_frame_pending(window_id, dirty_at);
+        }
+    }
+
     fn record_frame_pending(&mut self, window_id: WindowId, dirty_at: Instant) {
         let window = self
             .windows
@@ -1312,6 +1332,14 @@ pub(crate) fn record_frame_skipped(window_id: WindowId, at: Instant, reason: Fra
     });
 }
 
+pub(crate) fn record_unchanged_frame(
+    window_id: WindowId,
+    at: Instant,
+    next_dirty_at: Option<Instant>,
+) {
+    with_journal(|journal| journal.record_unchanged_frame(window_id, at, next_dirty_at));
+}
+
 pub(crate) fn record_frame_pending(window_id: WindowId, dirty_at: Instant) {
     with_journal(|journal| journal.record_frame_pending(window_id, dirty_at));
 }
@@ -1865,6 +1893,406 @@ mod tests {
                 "pending demand must still block idle boundaries"
             );
         }
+    }
+
+    #[test]
+    fn unchanged_frame_updates_only_its_window_pending_demand() {
+        let start = Instant::now();
+        let at = start + Duration::from_millis(10);
+        let window_id = WindowId::from(1);
+        let other_window = WindowId::from(2);
+        let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
+
+        writer.begin_turn();
+        writer.record_frame_pending(window_id, start);
+        writer.record_event(ForegroundEvent::Input(InputTiming {
+            kind: "test",
+            start,
+            end: start + Duration::from_millis(2),
+            caused_invalidation: true,
+        }));
+        writer.record_unchanged_frame(window_id, at, None);
+        writer.end_turn(at);
+
+        let entries = collector.collect_unseen().entries;
+        assert!(entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::Boundary(IntervalBoundary::FrameSkipped(skipped))
+                    if skipped.window_id == window_id
+                        && skipped.at == at
+                        && skipped.reason == FrameSkipReason::Unchanged
+            )
+        }));
+
+        // Subsequent non-frame work within `FRAME_DEADLINE` seals at idle.
+        let idle_end = at + Duration::from_millis(20);
+        writer.begin_turn();
+        writer.record_event(ForegroundEvent::Action(ActionTiming {
+            name: "test.action",
+            start: at + Duration::from_millis(5),
+            end: idle_end,
+        }));
+        writer.end_turn(idle_end);
+        assert!(has_boundary_at(
+            &collector.collect_unseen().entries,
+            idle_end
+        ));
+
+        // Re-invalidating the same window within `FRAME_DEADLINE` records fresh pending state.
+        let next_dirty = idle_end + Duration::from_millis(5);
+        writer.record_frame_pending(window_id, next_dirty);
+        assert!(collector.collect_unseen().entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::FrameState(FrameStateChange::Pending {
+                    window_id: pending_window,
+                    dirty_at,
+                }) if *pending_window == window_id && *dirty_at == next_dirty
+            )
+        }));
+
+        // Skipping one window as unchanged leaves another pending window intact.
+        writer.record_frame_pending(other_window, next_dirty);
+        writer.begin_turn();
+        writer.record_event(ForegroundEvent::Input(InputTiming {
+            kind: "test",
+            start: next_dirty,
+            end: next_dirty + Duration::from_millis(1),
+            caused_invalidation: false,
+        }));
+        writer.record_unchanged_frame(window_id, next_dirty + Duration::from_millis(2), None);
+        writer.record_event(ForegroundEvent::Input(InputTiming {
+            kind: "test",
+            start: next_dirty + Duration::from_millis(3),
+            end: next_dirty + Duration::from_millis(4),
+            caused_invalidation: false,
+        }));
+        writer.end_turn(next_dirty + Duration::from_millis(4));
+        assert!(!has_boundary_at(
+            &collector.collect_unseen().entries,
+            next_dirty + Duration::from_millis(4)
+        ));
+
+        // An unchanged skip without retained work still clears pending demand
+        // without emitting an empty boundary.
+        let (mut writer, mut collector) = test_journal(ForegroundRunnableCounter::new());
+        writer.record_frame_pending(other_window, start);
+        collector.collect_unseen();
+        writer.record_unchanged_frame(other_window, at, None);
+        assert!(!writer.has_unexpired_pending_frame(at));
+        assert!(collector.collect_unseen().entries.is_empty());
+
+        // Mid-draw re-invalidation retires the stale timestamp and records the new
+        // pending demand after the unchanged boundary with its own deadline.
+        let reinv_at = start + Duration::from_millis(600);
+        let unchanged_at = reinv_at + Duration::from_millis(2);
+        writer.begin_turn();
+        writer.record_frame_pending(window_id, start);
+        writer.record_event(ForegroundEvent::Input(InputTiming {
+            kind: "test",
+            start,
+            end: start + Duration::from_millis(1),
+            caused_invalidation: true,
+        }));
+        writer.record_unchanged_frame(window_id, unchanged_at, Some(reinv_at));
+        writer.end_turn(unchanged_at);
+
+        let entries = collector.collect_unseen().entries;
+        let skip_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::Boundary(IntervalBoundary::FrameSkipped(skipped))
+                        if skipped.window_id == window_id
+                            && skipped.at == unchanged_at
+                            && skipped.reason == FrameSkipReason::Unchanged
+                )
+            })
+            .expect("unchanged boundary");
+        let pending_index = entries
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::FrameState(FrameStateChange::Pending {
+                        window_id: pending_window,
+                        dirty_at,
+                    }) if *pending_window == window_id && *dirty_at == reinv_at
+                )
+            })
+            .expect("fresh pending entry after unchanged skip");
+        assert!(skip_index < pending_index);
+
+        // Past `start + FRAME_DEADLINE`, the new `reinv_at` deadline still blocks idle.
+        let past_stale_deadline = start + FRAME_DEADLINE + Duration::from_millis(100);
+        assert!(writer.has_unexpired_pending_frame(past_stale_deadline));
+        assert!(!writer.has_unexpired_pending_frame(reinv_at + FRAME_DEADLINE));
+
+        // Hidden windows do not restore pending demand on unchanged skips.
+        writer.set_visibility(other_window, WindowVisibility::Hidden, reinv_at);
+        writer.record_unchanged_frame(other_window, unchanged_at, Some(reinv_at));
+        assert!(!writer.has_unexpired_pending_frame(unchanged_at));
+    }
+
+    #[gpui::test]
+    fn unchanged_frame_allows_subsequent_hang_to_seal_at_idle(cx: &mut crate::TestAppContext) {
+        use super::super::hang::{HangDetector, HangTrigger};
+        use crate::RequestFrameOptions;
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, _| crate::Empty);
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+
+        let threshold = Duration::from_millis(10);
+        let (journal, _guard) = install_test_foreground_journal(128, 8, cx.executor().into());
+        let mut collector = journal.collector();
+        let mut detector = HangDetector::new(journal, threshold, threshold);
+
+        let submitted_before = platform_window.draw_count();
+        platform_window.keep_unchanged_frames(true);
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("refresh window");
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: false,
+            ..Default::default()
+        });
+        assert_eq!(platform_window.draw_count(), submitted_before);
+        assert!(detector.poll().is_empty());
+
+        let clock = cx.dispatcher.scheduler().clock();
+        clock.advance(Duration::from_millis(10));
+        begin_foreground_turn();
+        let start = clock.now();
+        clock.advance(Duration::from_millis(20));
+        finish_action("unchanged_test::SlowAction", start, clock.now());
+
+        let incidents = detector.poll();
+        let [incident] = incidents.as_slice() else {
+            panic!(
+                "expected one idle-sealed hang incident, got {}",
+                incidents.len()
+            );
+        };
+        assert_eq!(incident.trigger, HangTrigger::Threshold);
+        assert!(matches!(
+            incident.snapshot.boundary,
+            IntervalBoundary::Idle { .. }
+        ));
+        assert_eq!(
+            incident.contributors[0].duration(),
+            Duration::from_millis(20)
+        );
+
+        // Re-invalidating within `FRAME_DEADLINE` records a fresh pending entry.
+        collector.collect_unseen();
+        clock.advance(Duration::from_millis(5));
+        let expected_dirty_at = clock.now();
+        window
+            .update(cx, |_, window, _| window.refresh())
+            .expect("refresh window again");
+        assert!(collector.collect_unseen().entries.iter().any(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::FrameState(FrameStateChange::Pending {
+                    window_id,
+                    dirty_at,
+                }) if *window_id == window.window_id() && *dirty_at == expected_dirty_at
+            )
+        }));
+    }
+
+    #[gpui::test]
+    fn mid_draw_invalidation_before_unchanged_keeps_frame_pending(cx: &mut crate::TestAppContext) {
+        use super::super::hang::{HangDetector, HangTrigger};
+        use crate::{
+            Context, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+            RequestFrameOptions, Styled, Window, div, px, red,
+        };
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct FocusForwarder {
+            a: FocusHandle,
+            b: FocusHandle,
+        }
+
+        impl crate::Render for FocusForwarder {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(div().size(px(50.)).track_focus(&self.a))
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .track_focus(&self.b)
+                            .focus(|style| style.bg(red())),
+                    )
+            }
+        }
+
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let b_focus_count = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let b_focus_count = b_focus_count.clone();
+            move |window, cx| {
+                let a = cx.focus_handle();
+                let b = cx.focus_handle();
+                cx.on_focus(&a, window, |this: &mut FocusForwarder, window, cx| {
+                    let b = this.b.clone();
+                    window.focus(&b, cx);
+                })
+                .detach();
+                cx.on_focus(&b, window, move |_, _, _| {
+                    b_focus_count.set(b_focus_count.get() + 1);
+                })
+                .detach();
+                FocusForwarder { a, b }
+            }
+        });
+        let platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_active_status_change(true);
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        });
+
+        let threshold = Duration::from_millis(10);
+        let (journal, _guard) = install_test_foreground_journal(256, 8, cx.executor().into());
+        let mut collector = journal.collector();
+        let mut detector = HangDetector::new(journal, threshold, threshold);
+        let clock = cx.dispatcher.scheduler().clock();
+
+        let submitted_before = platform_window.draw_count();
+        platform_window.keep_unchanged_frames(true);
+        window
+            .update(cx, |this, window, cx| {
+                let a = this.a.clone();
+                window.focus(&a, cx);
+            })
+            .expect("focus a");
+
+        // Advance well inside `FRAME_DEADLINE`, then draw: focusing `a` makes no visual
+        // change (`Unchanged`), while its focus listener forwards focus to `b` and
+        // calls `window.refresh()` before `present`.
+        clock.advance(Duration::from_millis(600));
+        let reinv_at = clock.now();
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: false,
+            ..Default::default()
+        });
+        assert_eq!(platform_window.draw_count(), submitted_before);
+        assert_eq!(b_focus_count.get(), 0);
+        window
+            .update(cx, |this, window, _| assert!(this.b.is_focused(window)))
+            .expect("b focused by listener");
+        assert!(detector.poll().is_empty());
+
+        let entries = collector.collect_unseen().entries;
+        let skip_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::Boundary(IntervalBoundary::FrameSkipped(skipped))
+                        if skipped.window_id == window.window_id()
+                            && skipped.reason == FrameSkipReason::Unchanged
+                )
+            })
+            .expect("unchanged boundary");
+        let pending_index = entries
+            .iter()
+            .rposition(|entry| {
+                matches!(
+                    entry,
+                    ForegroundJournalEntry::FrameState(FrameStateChange::Pending {
+                        window_id,
+                        dirty_at,
+                    }) if *window_id == window.window_id() && *dirty_at == reinv_at
+                )
+            })
+            .expect("re-recorded pending entry after unchanged skip");
+        assert!(skip_index < pending_index);
+
+        // Work before the follow-up redraw must not seal prematurely at idle.
+        clock.advance(Duration::from_millis(10));
+        begin_foreground_turn();
+        let first_stall = clock.now();
+        clock.advance(Duration::from_millis(20));
+        finish_action(
+            "unchanged_test::StallBeforeRedraw",
+            first_stall,
+            clock.now(),
+        );
+        assert!(
+            detector.poll().is_empty(),
+            "pending redraw must prevent premature idle sealing"
+        );
+
+        // Even past the original `focus(&a)` deadline, the refreshed `reinv_at`
+        // deadline must keep the follow-up frame pending.
+        clock.advance(Duration::from_millis(500));
+        begin_foreground_turn();
+        let second_stall = clock.now();
+        clock.advance(Duration::from_millis(20));
+        finish_action(
+            "unchanged_test::StallPastOriginalDeadline",
+            second_stall,
+            clock.now(),
+        );
+        assert!(
+            detector.poll().is_empty(),
+            "stale deadline from the skipped frame must not expire the re-invalidated frame"
+        );
+
+        // Once the follow-up frame draws and presents `b`, the interval seals at
+        // presentation and pending demand is retired.
+        platform_window.keep_unchanged_frames(false);
+        platform_window.simulate_frame_request(RequestFrameOptions {
+            require_presentation: false,
+            ..Default::default()
+        });
+        assert_eq!(platform_window.draw_count(), submitted_before + 1);
+        assert_eq!(b_focus_count.get(), 1);
+
+        let incidents = detector.poll();
+        let [presented_incident] = incidents.as_slice() else {
+            panic!(
+                "expected one presentation-sealed hang incident, got {}",
+                incidents.len()
+            );
+        };
+        assert!(matches!(
+            presented_incident.snapshot.boundary,
+            IntervalBoundary::Presented(_)
+        ));
+
+        // Subsequent non-frame work now seals at idle.
+        clock.advance(Duration::from_millis(10));
+        begin_foreground_turn();
+        let post_redraw = clock.now();
+        clock.advance(Duration::from_millis(20));
+        finish_action("unchanged_test::AfterRedraw", post_redraw, clock.now());
+
+        let incidents = detector.poll();
+        let [idle_incident] = incidents.as_slice() else {
+            panic!(
+                "expected one idle-sealed hang incident after redraw, got {}",
+                incidents.len()
+            );
+        };
+        assert_eq!(idle_incident.trigger, HangTrigger::Threshold);
+        assert!(matches!(
+            idle_incident.snapshot.boundary,
+            IntervalBoundary::Idle { .. }
+        ));
     }
 
     /// Platforms that request a frame every refresh skip most of them while

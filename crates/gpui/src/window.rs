@@ -5215,12 +5215,15 @@ impl Window {
             crate::DrawOutcome::Unchanged => {
                 #[cfg(feature = "profiler")]
                 {
+                    let now = self.window_profiler.now();
+                    let next_dirty_at = {
+                        let invalidator = self.invalidator.inner.borrow();
+                        invalidator
+                            .dirty
+                            .then(|| invalidator.frame_dirty.dirty_at.unwrap_or(now))
+                    };
                     self.window_profiler.discard_unchanged_frame();
-                    profiler::journal::record_frame_skipped(
-                        self.handle.id,
-                        self.window_profiler.now(),
-                        profiler::journal::FrameSkipReason::Unchanged,
-                    );
+                    profiler::journal::record_unchanged_frame(self.handle.id, now, next_dirty_at);
                 }
                 self.needs_present.set(false);
             }
