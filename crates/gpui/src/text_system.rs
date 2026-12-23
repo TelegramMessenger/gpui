@@ -1211,7 +1211,10 @@ impl WindowTextSystem {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
-        if let [run] = runs {
+        let text_is_empty = text.as_ref().is_empty();
+        if let [run] = runs
+            && (run.len > 0 || text_is_empty)
+        {
             return self.line_layout_cache.layout_line(
                 text,
                 font_size,
@@ -1219,7 +1222,7 @@ impl WindowTextSystem {
                 force_width,
             );
         }
-        let font_runs = self.font_runs(runs);
+        let font_runs = self.font_runs(runs, !text_is_empty);
         self.track_font_runs(font_runs.len());
         let layout = self
             .line_layout_cache
@@ -1235,12 +1238,15 @@ impl WindowTextSystem {
         }
     }
 
-    fn font_runs(&self, runs: &[TextRun]) -> Vec<FontRun> {
+    fn font_runs(&self, runs: &[TextRun], skip_empty: bool) -> Vec<FontRun> {
         let mut last_run = None::<&TextRun>;
         let mut font_runs = self.font_runs_buffer.take();
         font_runs.clear();
 
         for run in runs.iter() {
+            if skip_empty && run.len == 0 {
+                continue;
+            }
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
@@ -1983,6 +1989,166 @@ pub(crate) mod font_resolution_tests {
         ];
         let merged = system.layout_line(text, px(14.), &split, width);
         assert!(Arc::ptr_eq(&line, &merged));
+    }
+
+    #[test]
+    fn layout_line_skips_zero_length_runs_on_non_empty_text() {
+        struct RecordingTextSystem {
+            primary: Font,
+            resolved_fonts: Mutex<Vec<Font>>,
+            recorded_runs: Mutex<Vec<Vec<FontRun>>>,
+        }
+
+        impl PlatformTextSystem for RecordingTextSystem {
+            fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+                Ok(())
+            }
+            fn all_font_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+                self.resolved_fonts.lock().push(descriptor.clone());
+                if *descriptor == self.primary {
+                    Ok(FontId(1))
+                } else {
+                    Ok(FontId(2))
+                }
+            }
+            fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+                NoopTextSystem::new().font_metrics(font_id)
+            }
+            fn typographic_bounds(
+                &self,
+                font_id: FontId,
+                glyph_id: GlyphId,
+            ) -> Result<Bounds<f32>> {
+                NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+            }
+            fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+                NoopTextSystem::new().advance(font_id, glyph_id)
+            }
+            fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+                NoopTextSystem::new().glyph_for_char(font_id, ch)
+            }
+            fn glyph_raster_bounds(
+                &self,
+                params: &RenderGlyphParams,
+            ) -> Result<Bounds<DevicePixels>> {
+                NoopTextSystem::new().glyph_raster_bounds(params)
+            }
+            fn rasterize_glyph(
+                &self,
+                params: &RenderGlyphParams,
+                raster_bounds: Bounds<DevicePixels>,
+            ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+                NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+            }
+            fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+                self.recorded_runs.lock().push(runs.to_vec());
+                NoopTextSystem::new().layout_line(text, font_size, runs)
+            }
+            fn recommended_rendering_mode(
+                &self,
+                font_id: FontId,
+                font_size: Pixels,
+            ) -> TextRenderingMode {
+                NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+            }
+        }
+
+        let primary = font("Lilex");
+        let unused = font("Unused Tall Font");
+        let platform = Arc::new(RecordingTextSystem {
+            primary: primary.clone(),
+            resolved_fonts: Mutex::new(Vec::new()),
+            recorded_runs: Mutex::new(Vec::new()),
+        });
+        let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let base = TextRun {
+            len: 3,
+            font: primary.clone(),
+            color: crate::black(),
+            ..Default::default()
+        };
+        let with_empty = [
+            TextRun {
+                len: 0,
+                font: unused.clone(),
+                color: crate::white(),
+                ..Default::default()
+            },
+            TextRun {
+                len: 1,
+                ..base.clone()
+            },
+            TextRun {
+                len: 0,
+                font: primary.clone(),
+                color: crate::white(),
+                ..Default::default()
+            },
+            TextRun {
+                len: 2,
+                ..base.clone()
+            },
+            TextRun {
+                len: 0,
+                font: unused.clone(),
+                color: crate::white(),
+                ..Default::default()
+            },
+        ];
+
+        let _ = system.shape_line("===".into(), px(16.), &with_empty, None);
+        assert_eq!(
+            platform.recorded_runs.lock().drain(..).collect::<Vec<_>>(),
+            vec![vec![FontRun {
+                len: 3,
+                font_id: FontId(1),
+            }]]
+        );
+
+        let single = system.layout_line(">>>", px(16.), std::slice::from_ref(&base), None);
+        assert_eq!(
+            platform.recorded_runs.lock().drain(..).collect::<Vec<_>>(),
+            vec![vec![FontRun {
+                len: 3,
+                font_id: FontId(1),
+            }]]
+        );
+
+        let merged = system.layout_line(">>>", px(16.), &with_empty, None);
+        assert!(Arc::ptr_eq(&single, &merged));
+        assert!(platform.recorded_runs.lock().is_empty());
+
+        let only_empty = [TextRun {
+            len: 0,
+            font: unused.clone(),
+            ..Default::default()
+        }];
+        let _ = system.layout_line("x", px(16.), &only_empty, None);
+        assert_eq!(
+            platform.recorded_runs.lock().drain(..).collect::<Vec<_>>(),
+            vec![Vec::<FontRun>::new()]
+        );
+        assert!(
+            !platform.resolved_fonts.lock().contains(&unused),
+            "zero-length runs on non-empty text should not resolve their fonts"
+        );
+
+        let empty_line_run = [TextRun {
+            len: 0,
+            font: primary,
+            ..Default::default()
+        }];
+        let _ = system.layout_line("", px(16.), &empty_line_run, None);
+        assert_eq!(
+            platform.recorded_runs.lock().drain(..).collect::<Vec<_>>(),
+            vec![vec![FontRun {
+                len: 0,
+                font_id: FontId(1),
+            }]]
+        );
     }
 
     #[test]
