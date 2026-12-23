@@ -146,23 +146,30 @@ pub fn read_credentials(server: &str) -> Result<Option<(String, Vec<u8>)>, Keych
         .map_err(|_| KeychainError::InvalidResponse("keychain item was not a dictionary"))?;
     // SAFETY: Security returns CFType keys and values; each value is downcast below.
     let result = unsafe { result.cast_unchecked::<CFType, CFType>() };
+    credentials_from_item(&result).map(Some)
+}
+
+fn credentials_from_item(
+    item: &CFDictionary<CFType, CFType>,
+) -> Result<(String, Vec<u8>), KeychainError> {
     // SAFETY: Reading immutable constants exported by the Security framework.
     let (account_key, data_key) = unsafe { (kSecAttrAccount, kSecValueData) };
-    let account = result
-        .get(account_key)
-        .ok_or(KeychainError::InvalidResponse(
-            "account was missing from keychain item",
-        ))?
-        .downcast::<CFString>()
-        .map_err(|_| KeychainError::InvalidResponse("account was not a string"))?;
-    let password = result
+    // The macOS file-based keychain omits kSecAttrAccount for an empty username.
+    let account = match item.get(account_key) {
+        Some(value) => value
+            .downcast::<CFString>()
+            .map_err(|_| KeychainError::InvalidResponse("account was not a string"))?
+            .to_string(),
+        None => String::new(),
+    };
+    let password = item
         .get(data_key)
         .ok_or(KeychainError::InvalidResponse(
             "password was missing from keychain item",
         ))?
         .downcast::<CFData>()
         .map_err(|_| KeychainError::InvalidResponse("password was not data"))?;
-    Ok(Some((account.to_string(), password.to_vec())))
+    Ok((account, password.to_vec()))
 }
 
 pub fn delete_credentials(server: &str) -> Result<(), KeychainError> {
@@ -211,6 +218,18 @@ fn check_status(operation: KeychainOperation, status: i32) -> Result<(), Keychai
 mod tests {
     use super::*;
     use objc2_security::errSecAuthFailed;
+
+    #[test]
+    fn reads_empty_username_when_keychain_omits_account() {
+        // SAFETY: Reading an immutable constant exported by the Security framework.
+        let data_key = unsafe { kSecValueData };
+        let password = CFData::from_bytes(b"secret");
+        let item = CFDictionary::<CFType, CFType>::from_slices(&[data_key], &[&password]);
+        assert_eq!(
+            credentials_from_item(&item),
+            Ok((String::new(), b"secret".to_vec()))
+        );
+    }
 
     #[test]
     fn read_distinguishes_absence_and_cancellation_from_errors() {
