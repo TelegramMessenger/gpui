@@ -296,10 +296,13 @@ impl Window {
         else {
             return false;
         };
+        let pending = self.pending_input_keystrokes();
+        if pending.is_none() && view.reserved_actions.borrow().is_empty() {
+            return false;
+        }
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
-        let pending = self.pending_input_keystrokes();
         let is_pending = pending.is_some();
         let continues_pending = pending.is_some_and(|pending| {
             let mut input = pending.to_vec();
@@ -426,7 +429,6 @@ mod tests {
         let platform_window = cx.platform().expect_window(window.into());
         window
             .update(cx, |view, window, cx| {
-                view.native_view.reserve_action::<Reserved>();
                 window.focus(&view.native_view.focus_handle(cx), cx);
             })
             .unwrap();
@@ -442,6 +444,16 @@ mod tests {
                 .unwrap()
         };
 
+        assert!(!platform_window.simulate_key_down_before_native_view(press("cmd-k")));
+        cx.simulate_keystrokes(window.into(), "cmd-k");
+        assert!(platform_window.simulate_key_down_before_native_view(press("o")));
+        assert_eq!(actions(cx), ["ordinary"]);
+
+        window
+            .update(cx, |view, _, _| {
+                view.native_view.reserve_action::<Reserved>()
+            })
+            .unwrap();
         assert!(platform_window.simulate_key_down_before_native_view(press("cmd-r")));
         assert_eq!(actions(cx), ["reserved"]);
 
