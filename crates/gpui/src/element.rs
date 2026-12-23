@@ -39,6 +39,7 @@ use crate::{
     key_dispatch::DispatchNodeId, util::FluentBuilder, window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
+use hashbrown::Equivalent;
 use std::{
     any::Any,
     fmt::{self, Debug, Display},
@@ -281,6 +282,26 @@ impl GlobalElementId {
 
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
         accesskit::NodeId(self.hash.0)
+    }
+}
+
+/// Finds the [`GlobalElementId`] of a path in a map without building one.
+pub(crate) struct GlobalElementIdRef<'a> {
+    pub(crate) ids: &'a [ElementId],
+    pub(crate) hash: PathHash,
+}
+
+impl std::hash::Hash for GlobalElementIdRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Self { ids: _, hash } = self;
+        state.write_u64(hash.0);
+    }
+}
+
+impl Equivalent<GlobalElementId> for GlobalElementIdRef<'_> {
+    fn equivalent(&self, id: &GlobalElementId) -> bool {
+        let Self { ids, hash } = self;
+        *hash == id.hash && **ids == *id.ids
     }
 }
 
@@ -935,7 +956,7 @@ impl Element for Empty {
 #[inline(never)]
 fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalElementId {
     window.element_id_stack.push(element_id);
-    window.element_id_stack.global_id()
+    window.current_global_id()
 }
 
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -967,6 +988,7 @@ fn a11y_device_rect(bounds: Bounds<Pixels>, scale: f32) -> accesskit::Rect {
 #[cfg(test)]
 mod global_element_id_tests {
     use super::*;
+    use gpui_util::collections::FxBuildHasher;
     use std::hash::{Hash, Hasher};
 
     fn path(depth: usize, leaf: u64) -> Vec<ElementId> {
@@ -998,6 +1020,93 @@ mod global_element_id_tests {
         assert_eq!(&*a, path(8, 1).as_slice());
         assert_eq!(a.to_string(), b.to_string());
         assert_eq!(GlobalElementId::default(), GlobalElementId::new(&[]));
+    }
+
+    #[test]
+    fn a_path_is_found_by_its_ids_even_when_hashes_collide() {
+        let id = GlobalElementId::new(&path(8, 1));
+        let known = hashbrown::HashSet::<_, FxBuildHasher>::from_iter([id.clone()]);
+        let find = |ids: &[ElementId]| {
+            let hash = id.hash;
+            known.get(&GlobalElementIdRef { ids, hash }).cloned()
+        };
+        let found = find(&path(8, 1)).unwrap();
+        assert!(Arc::ptr_eq(&found.ids, &id.ids));
+        assert!(find(&path(8, 2)).is_none());
+    }
+
+    #[crate::test]
+    fn an_element_with_state_shares_its_path_between_frames(cx: &mut crate::TestAppContext) {
+        use crate::{InteractiveElement as _, ParentElement as _, div};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Stateful(Rc<RefCell<Vec<GlobalElementId>>>);
+
+        impl Element for Stateful {
+            type RequestLayoutState = ();
+            type PrepaintState = ();
+
+            fn id(&self) -> Option<ElementId> {
+                Some("stateful".into())
+            }
+
+            fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+                None
+            }
+
+            fn request_layout(
+                &mut self,
+                global_id: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> (LayoutId, ()) {
+                let global_id = global_id.unwrap();
+                window.with_element_state_mut(global_id, |draws: &mut Option<usize>, _| {
+                    *draws.get_or_insert_default() += 1;
+                    assert_eq!(*draws, Some(self.0.borrow().len() + 1));
+                });
+                self.0.borrow_mut().push(global_id.clone());
+                (window.request_layout(Style::default(), None, cx), ())
+            }
+
+            fn prepaint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+
+            fn paint(
+                &mut self,
+                _: Option<&GlobalElementId>,
+                _: Option<&InspectorElementId>,
+                _: Bounds<Pixels>,
+                _: &mut (),
+                _: &mut (),
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let drawn = Rc::new(RefCell::new(Vec::new()));
+        for _ in 0..3 {
+            cx.draw(
+                Point::default(),
+                crate::size(crate::px(10.), crate::px(10.)),
+                |_, _| div().id("parent").child(Stateful(drawn.clone())),
+            );
+        }
+        let drawn = drawn.borrow();
+        assert_eq!(&*drawn[0], ["parent".into(), "stateful".into()].as_slice());
+        assert!(Arc::ptr_eq(&drawn[0].ids, &drawn[1].ids));
+        assert!(Arc::ptr_eq(&drawn[0].ids, &drawn[2].ids));
     }
 
     /// A window of `items` columns of `depth` nested stateful divs — the

@@ -28,7 +28,7 @@ use crate::{
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::{AccessRecording, Effect},
     arena::Arena,
-    element::PathHash,
+    element::{GlobalElementIdRef, PathHash},
     elements::{EnclosingGroup, GroupHitboxes},
     key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
@@ -51,7 +51,7 @@ use futures::channel::oneshot;
 use gpui_scheduler::Instant;
 use gpui_util::{
     ResultExt,
-    collections::{FxHashMap, FxHashSet},
+    collections::{FxBuildHasher, FxHashMap, FxHashSet},
     measure, post_inc,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -950,6 +950,13 @@ impl ElementIdStack {
         GlobalElementId::with_hash(&self.ids, self.hash())
     }
 
+    fn global_id_ref(&self) -> GlobalElementIdRef<'_> {
+        GlobalElementIdRef {
+            ids: &self.ids,
+            hash: self.hash(),
+        }
+    }
+
     pub(crate) fn to_boxed_slice(&self) -> Box<[ElementId]> {
         self.ids.as_slice().into()
     }
@@ -1284,7 +1291,8 @@ pub(crate) struct Frame {
     focus: Option<FocusId>,
     window_active: bool,
     pub(crate) element_states: CompactSlotMap<ElementStateId, ElementStateSlot>,
-    element_state_ids: FxHashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>>,
+    element_state_ids:
+        hashbrown::HashMap<GlobalElementId, SmallVec<[(TypeId, ElementStateId); 1]>, FxBuildHasher>,
     element_state_ids_retention: BufferRetention,
     pub(crate) records: FrameRecords,
     dispatch_tree: DispatchTree,
@@ -1448,7 +1456,7 @@ impl Frame {
             focus: None,
             window_active: false,
             element_states: CompactSlotMap::new(),
-            element_state_ids: FxHashMap::default(),
+            element_state_ids: hashbrown::HashMap::default(),
             element_state_ids_retention: BufferRetention::default(),
             records: FrameRecords::default(),
             dispatch_tree,
@@ -4409,10 +4417,22 @@ impl Window {
         f: impl FnOnce(&GlobalElementId, &mut Self) -> R,
     ) -> R {
         self.with_id(element_id, |this| {
-            let global_id = this.element_id_stack.global_id();
+            let global_id = this.current_global_id();
 
             f(&global_id, this)
         })
+    }
+
+    /// The identifier of the path on the element ID stack. Shares the path with the
+    /// element's state if it has any, so it is neither copied nor compared again.
+    pub(crate) fn current_global_id(&self) -> GlobalElementId {
+        self.rendered_frame
+            .element_state_ids
+            .get_key_value(&self.element_id_stack.global_id_ref())
+            .map_or_else(
+                || self.element_id_stack.global_id(),
+                |(global_id, _)| global_id.clone(),
+            )
     }
 
     /// Calls the provided closure with the element ID pushed on the stack.
