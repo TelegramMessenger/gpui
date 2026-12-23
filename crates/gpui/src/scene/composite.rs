@@ -44,7 +44,6 @@ pub(super) struct OpenCompositeGroup {
     pub(super) index: usize,
     pub(super) clip: Option<Bounds<ScaledPixels>>,
     pub(super) opacity: f32,
-    pub(super) content_bounds: Bounds<ScaledPixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +55,7 @@ pub(super) struct CompositeState {
     pub(super) visible_clip: Option<Bounds<ScaledPixels>>,
     pub(super) open_groups: Vec<OpenCompositeGroup>,
     pub(super) groups: Vec<CompositeGroup>,
+    own_content_bounds: Vec<Bounds<ScaledPixels>>,
     pub(super) counters: CompositeCounters,
 }
 
@@ -65,7 +65,6 @@ impl Default for OpenCompositeGroup {
             index: 0,
             clip: None,
             opacity: 1.0,
-            content_bounds: Bounds::default(),
         }
     }
 }
@@ -86,6 +85,7 @@ impl CompositeState {
             visible_clip: None,
             open_groups: Vec::new(),
             groups: Vec::new(),
+            own_content_bounds: Vec::new(),
             counters: CompositeCounters::default(),
         }
     }
@@ -145,11 +145,11 @@ impl CompositeState {
             depth: (self.open_groups.len() as u32) + 1,
             parent: parent.map(|group| group.index),
         });
+        self.own_content_bounds.push(Bounds::default());
         self.open_groups.push(OpenCompositeGroup {
             index,
             clip,
             opacity,
-            content_bounds: Bounds::default(),
         });
     }
 
@@ -157,18 +157,15 @@ impl CompositeState {
         let Some(group) = self.open_groups.pop() else {
             return;
         };
-        if let Some(parent) = self.open_groups.last_mut() {
-            parent.content_bounds = join_bounds(parent.content_bounds, group.content_bounds);
-            if let Some(parent_group) = self.groups.get_mut(parent.index) {
-                parent_group.content_bounds = parent.content_bounds;
-            }
-        }
-        if let Some(finished) = self.groups.get_mut(group.index) {
-            finished.clip = group.clip;
-            finished.opacity = group.opacity;
-            finished.content_bounds = group.content_bounds;
-        }
         self.visible_clip = conservative_visible_clip(self.current_clip(), self.viewport);
+        if group.opacity <= 0.0 {
+            return;
+        }
+        if let Some(parent) = self.open_groups.last() {
+            let child = self.groups[group.index].content_bounds;
+            let parent = &mut self.groups[parent.index];
+            parent.content_bounds = join_bounds(parent.content_bounds, child);
+        }
     }
 
     pub(super) fn intersect_open_clip(&mut self, clip: Bounds<ScaledPixels>) {
@@ -210,11 +207,11 @@ impl CompositeState {
     }
 
     pub(super) fn record_content(&mut self, bounds: Bounds<ScaledPixels>) {
-        if let Some(group) = self.open_groups.last_mut() {
-            group.content_bounds = join_bounds(group.content_bounds, bounds);
-            if let Some(finished) = self.groups.get_mut(group.index) {
-                finished.content_bounds = group.content_bounds;
-            }
+        if let Some(group) = self.open_groups.last() {
+            let own = &mut self.own_content_bounds[group.index];
+            *own = join_bounds(*own, bounds);
+            let aggregate = &mut self.groups[group.index].content_bounds;
+            *aggregate = join_bounds(*aggregate, bounds);
         }
     }
 }
@@ -391,23 +388,37 @@ impl Scene {
             }
             bounds
         });
-        for index in 0..self.composite.groups.len() {
-            let mut visible = self.composite.groups[index].content_bounds;
-            if let Some(clip) = self.composite.groups[index].clip {
-                visible = visible.intersect(&clip);
+        let groups = &mut self.composite.groups;
+        for index in 0..groups.len() {
+            let (ancestors, rest) = groups.split_at_mut(index);
+            let group = &mut rest[0];
+            group.hidden = group.opacity <= 0.0;
+            if let Some(parent) = group.parent {
+                let parent = &ancestors[parent];
+                group.hidden |= parent.hidden;
+                group.clip = conservative_visible_clip(group.clip, parent.clip);
             }
-            visible = visible.intersect(&viewport);
-            let mut parent_hidden = false;
-            if let Some(parent) = self.composite.groups[index].parent {
-                visible = visible.intersect(&self.composite.groups[parent].visible_bounds);
-                parent_hidden = self.composite.groups[parent].hidden;
-            }
-            let group = &mut self.composite.groups[index];
-            group.visible_bounds = visible;
-            group.hidden = visible.is_empty() || group.opacity <= 0.0 || parent_hidden;
+            group.visible_bounds = if group.hidden {
+                Bounds::default()
+            } else {
+                let clip = group
+                    .clip
+                    .map_or(viewport, |clip| clip.intersect(&viewport));
+                self.composite.own_content_bounds[index].intersect(&clip)
+            };
         }
-        self.composite.counters =
-            count_groups(&self.composite.groups, self.composite.path, viewport);
+        for index in (0..groups.len()).rev() {
+            let (ancestors, rest) = groups.split_at_mut(index);
+            let group = &mut rest[0];
+            group.hidden |= group.visible_bounds.is_empty();
+            if !group.hidden
+                && let Some(parent) = group.parent
+            {
+                let parent = &mut ancestors[parent];
+                parent.visible_bounds = join_bounds(parent.visible_bounds, group.visible_bounds);
+            }
+        }
+        self.composite.counters = count_groups(groups, self.composite.path, viewport);
     }
 
     /// Rasterizes solid quads with premultiplied source-over blending.
@@ -975,6 +986,53 @@ mod tests {
         assert!(scene.quads.is_empty());
         assert_eq!(scene.culled_primitives(), 1);
         assert!(scene.composite_groups()[0].hidden);
+    }
+
+    #[test]
+    fn parent_with_only_a_transparent_child_is_hidden() {
+        for path in [CompositePath::Reference, CompositePath::Optimized] {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_composite_path(path);
+            scene.set_viewport(viewport());
+            scene.push_composite_group();
+            scene.push_composite_group();
+            scene.set_open_layer_opacity(0.0);
+            insert_visible_quad(&mut scene, 4., 4.);
+            scene.pop_composite_group();
+            scene.pop_composite_group();
+            scene.finish();
+
+            assert!(scene.composite_groups()[0].hidden);
+            assert_eq!(
+                scene.composite_counters_for(CompositePath::Optimized, viewport()),
+                CompositeCounters {
+                    passes: 1,
+                    ..Default::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parent_bounds_exclude_children_outside_the_final_viewport() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.push_composite_group();
+        let clip = mask(0., 0., 100., 100.);
+        scene.insert_primitive(quad(0., 0., 10., 10., Hsla::black(), clip));
+        scene.push_composite_group();
+        scene.insert_primitive(quad(80., 80., 10., 10., Hsla::black(), clip));
+        scene.pop_composite_group();
+        scene.pop_composite_group();
+        scene.set_viewport(viewport());
+        scene.finish();
+
+        assert_eq!(
+            scene.composite_groups()[0].visible_bounds,
+            viewport_bounds(10, 10)
+        );
+        assert_eq!(scene.composite_counters().offscreen_pixels, 100);
     }
 
     #[test]
