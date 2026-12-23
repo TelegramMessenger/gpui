@@ -186,7 +186,7 @@ impl App {
 
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
         let window_id = window.window_handle().window_id();
-        if self.drag.pointer_window.is_some_and(|id| id != window_id) {
+        if window.pointer_left || self.drag.pointer_window.is_some_and(|id| id != window_id) {
             return None;
         }
         self.with_active_drag_hidden(|drag, cx| {

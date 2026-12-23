@@ -6236,6 +6236,21 @@ mod tests {
         );
         assert!(source.debug_bounds("preview").is_some());
 
+        source.simulate_event(crate::MouseExitEvent {
+            position: point(px(-1.), px(30.)),
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        assert!(source.update(|_, cx| cx.has_active_drag()));
+        assert!(source.debug_bounds("preview").is_none());
+
+        source.simulate_mouse_move(
+            point(px(30.), px(30.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert!(source.debug_bounds("preview").is_some());
+
         // The other window redraws for a reason of its own while the drag goes on.
         other.update(|window, _| window.refresh());
         assert!(other.debug_bounds("preview").is_none());
