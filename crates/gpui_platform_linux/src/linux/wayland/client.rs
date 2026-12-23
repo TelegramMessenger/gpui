@@ -1695,7 +1695,7 @@ impl WaylandConnection {
         });
 
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
             handle,
@@ -3841,6 +3841,38 @@ mod tests {
         // Older clients are not told about the keys that the compositor repeats.
         assert_eq!(wl_seat_version(10).expect("latest seat version"), 10);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn a_window_after_a_failed_one_prefers_the_gpu_of_the_compositor() {
+        let client = TestClient::connect();
+        client.wayland.0.borrow_mut().compositor_gpu = Some(CompositorGpuHint {
+            vendor_id: 0x8086,
+            device_id: 0x46a6,
+        });
+
+        // Without layer shell support, an application opens an ordinary window instead.
+        let layer_shell = client.wayland.open_window(
+            gpui::WindowHandle::<gpui::EmptyView>::new(1.into()).into(),
+            WindowParams {
+                window_bounds: gpui::WindowBounds::Windowed(Bounds::default()),
+                titlebar: None,
+                kind: WindowKind::LayerShell(Default::default()),
+                is_movable: true,
+                app_owns_titlebar_drag: false,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: true,
+                show: true,
+                icon: None,
+                display_id: None,
+                app_id: None,
+                window_min_size: None,
+            },
+        );
+        assert!(layer_shell.is_err());
+        let hint = client.state().compositor_gpu;
+        assert_eq!(hint.map(|gpu| gpu.device_id), Some(0x46a6));
     }
 
     #[test]
