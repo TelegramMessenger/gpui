@@ -478,10 +478,11 @@ mod statistics_display_tests {
     fn task_statistics_name_the_spawn_line() {
         let location = std::panic::Location::caller();
         let line = line!() - 1;
-        let timing = TaskTiming {
+        let mut timing = TaskTiming {
             location,
             ..TaskTiming::placeholder()
         };
+        timing.end.0 += Duration::from_millis(1);
         let stats = TaskStatistics {
             longest_poll_times: [timing; 5],
             longest_runtimes: [timing; 5],
@@ -489,6 +490,22 @@ mod statistics_display_tests {
         };
         let report = stats.to_string();
         assert!(report.contains(&format!("{}:{line}", file!())), "{report}");
+    }
+
+    #[test]
+    fn task_statistics_list_recorded_tasks_longest_first() {
+        let task = TaskTiming::placeholder();
+        let mut stats = TaskStatistics::default();
+        for millis in [1, 3, 2] {
+            let end = YieldTime(task.start + Duration::from_millis(millis));
+            stats.record(TaskTiming { end, ..task }, TaskKind::Cooperative);
+        }
+        let report = stats.to_string();
+        let durations: Vec<_> = report
+            .lines()
+            .filter_map(|line| Some(line.split_once(" - ")?.0.trim_end()))
+            .collect();
+        assert_eq!(durations, ["3ms", "2ms", "1ms", "3ms", "2ms", "1ms"]);
     }
 }
 
@@ -510,25 +527,31 @@ pub struct TaskStatistics {
 impl std::fmt::Display for TaskStatistics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Tasks that blocked the longest before yielding\n")?;
-        for timing in self.longest_poll_times {
-            f.write_fmt(format_args!(
-                "{:<20} - {}:{}\n",
-                format!("{:?}", timing.poll_duration()),
-                timing.location.file(),
-                timing.location.line()
-            ))?;
-        }
+        write_longest_tasks(f, &self.longest_poll_times, TaskTiming::poll_duration)?;
         f.write_str("Tasks that ran the longest\n")?;
-        for timing in self.longest_runtimes {
-            f.write_fmt(format_args!(
-                "{:<20} - {}:{}\n",
-                format!("{:?}", timing.since_spawn()),
-                timing.location.file(),
-                timing.location.line()
-            ))?;
-        }
-        Ok(())
+        write_longest_tasks(f, &self.longest_runtimes, TaskTiming::since_spawn)
     }
+}
+
+/// Writes the recorded tasks, longest first, without the placeholders of unused slots.
+fn write_longest_tasks(
+    f: &mut std::fmt::Formatter<'_>,
+    tasks: &[TaskTiming],
+    duration: fn(&TaskTiming) -> Duration,
+) -> std::fmt::Result {
+    for timing in tasks
+        .iter()
+        .filter(|timing| !duration(timing).is_zero())
+        .sorted_by_key(|timing| std::cmp::Reverse(duration(timing)))
+    {
+        f.write_fmt(format_args!(
+            "{:<20} - {}:{}\n",
+            format!("{:?}", duration(timing)),
+            timing.location.file(),
+            timing.location.line()
+        ))?;
+    }
+    Ok(())
 }
 
 const MIN_TRACKED_DURATION: Duration = Duration::from_micros(100);
