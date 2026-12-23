@@ -643,7 +643,7 @@ impl Scene {
     ) -> bool {
         self.has_activity = true;
         if self.composite.recording {
-            return self.try_insert_recorded_primitive(primitive);
+            return self.try_insert_recorded_primitive(primitive, animated_bounds);
         }
 
         let clipped_bounds = match animated_bounds {
@@ -682,21 +682,23 @@ impl Scene {
         true
     }
 
-    fn try_insert_recorded_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
-        if !self.recorded_primitive_is_visible(primitive.as_ref()) {
+    fn try_insert_recorded_primitive(
+        &mut self,
+        primitive: Cow<'_, Primitive>,
+        animated_bounds: Option<Bounds<ScaledPixels>>,
+    ) -> bool {
+        let bounds = animated_bounds.unwrap_or_else(|| {
+            primitive
+                .transformation()
+                .transform_bounds(*primitive.bounds())
+        });
+        if !self.recorded_primitive_is_visible(primitive.as_ref(), bounds) {
             self.record_culled_primitive();
             return false;
         }
         let mut primitive = primitive.into_owned();
-        if !self.apply_nested_clip(&mut primitive) {
-            self.record_culled_primitive();
-            return false;
-        }
-        let clipped_bounds = primitive.clipped_bounds();
-        if clipped_bounds.is_empty() {
-            self.record_culled_primitive();
-            return false;
-        }
+        self.apply_nested_clip(&mut primitive);
+        let clipped_bounds = bounds.intersect(&primitive.content_mask().bounds);
         self.record_composite_content(clipped_bounds);
 
         let kind = primitive.kind();
@@ -3233,13 +3235,11 @@ mod tests {
         assert!(scene.monochrome_sprites[0].transformation.translation[0] > 100.0);
     }
 
-    #[test]
-    fn animated_sprite_stays_below_a_later_quad_it_moves_under() {
+    fn insert_sliding_sprite(scene: &mut Scene) {
         use crate::{AtlasTextureKind, Transformation, px};
         let bounds = square(0.);
         let timed = TimedTransformation::new(Duration::from_secs(1))
             .to(Transformation::translate(point(px(50.), px(0.))));
-        let mut scene = Scene::default();
         scene.insert_animated_sprite(
             MonochromeSprite {
                 order: 0,
@@ -3262,11 +3262,41 @@ mod tests {
             },
             SpriteAnimation::new(timed, point(px(5.), px(5.)), 1.),
         );
+    }
+
+    #[test]
+    fn animated_sprite_stays_below_a_later_quad_it_moves_under() {
+        let mut scene = Scene::default();
+        insert_sliding_sprite(&mut scene);
         scene.insert_primitive(quad(50.));
         assert_eq!(
             batch_labels(&mut scene),
             ["monochrome sprites (1) on atlas 0", "quads (1)"]
         );
+    }
+
+    #[test]
+    fn recorded_group_keeps_an_animated_sprite_that_moves_into_its_clip() {
+        for path in [CompositePath::Reference, CompositePath::Optimized] {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_composite_path(path);
+            let clip = ContentMask {
+                bounds: square(50.),
+            };
+            scene.push_composite_group();
+            scene.set_open_layer_clip(clip);
+            insert_sliding_sprite(&mut scene);
+            scene.pop_composite_group();
+            scene.insert_primitive(quad(50.));
+
+            assert_eq!(
+                batch_labels(&mut scene),
+                ["monochrome sprites (1) on atlas 0", "quads (1)"]
+            );
+            assert_eq!(scene.monochrome_sprites[0].content_mask, clip);
+            assert_eq!(scene.composite_groups()[0].visible_bounds, clip.bounds);
+        }
     }
 
     #[test]
