@@ -152,15 +152,8 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         _flag: xim::ForwardEventFlag,
         xev: C::XEvent,
     ) -> Result<(), ClientError> {
-        match xev.response_type {
-            x11rb::protocol::xproto::KEY_PRESS_EVENT => {
-                self.last_callback_event = Some(XimCallbackEvent::XimXEvent(Event::KeyPress(xev)));
-            }
-            x11rb::protocol::xproto::KEY_RELEASE_EVENT => {
-                self.last_callback_event =
-                    Some(XimCallbackEvent::XimXEvent(Event::KeyRelease(xev)));
-            }
-            _ => {}
+        if let Some(event) = forwarded_key_event(xev) {
+            self.last_callback_event = Some(XimCallbackEvent::XimXEvent(event));
         }
         Ok(())
     }
@@ -259,9 +252,51 @@ fn preedit_caret(text: &str, caret: i32) -> Option<Range<usize>> {
     Some(offset..offset)
 }
 
+/// Bit 7 of X11's `response_type` marks synthetic events from `SendEvent`.
+fn forwarded_key_event(xev: xproto::KeyPressEvent) -> Option<Event> {
+    match xev.response_type & 0x7f {
+        xproto::KEY_PRESS_EVENT => Some(Event::KeyPress(xev)),
+        xproto::KEY_RELEASE_EVENT => Some(Event::KeyRelease(xev)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_synthetic_key_events_are_dispatched() {
+        let key_event = |response_type: u8, detail: u8| xproto::KeyPressEvent {
+            response_type,
+            detail,
+            event: 42,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            forwarded_key_event(key_event(xproto::KEY_PRESS_EVENT, 38)),
+            Some(Event::KeyPress(ev))
+                if ev.detail == 38 && ev.response_type == xproto::KEY_PRESS_EVENT
+        ));
+        assert!(matches!(
+            forwarded_key_event(key_event(xproto::KEY_PRESS_EVENT | 0x80, 38)),
+            Some(Event::KeyPress(ev))
+                if ev.detail == 38 && ev.response_type == (xproto::KEY_PRESS_EVENT | 0x80)
+        ));
+        assert!(matches!(
+            forwarded_key_event(key_event(xproto::KEY_RELEASE_EVENT, 38)),
+            Some(Event::KeyRelease(ev))
+                if ev.detail == 38 && ev.response_type == xproto::KEY_RELEASE_EVENT
+        ));
+        assert!(matches!(
+            forwarded_key_event(key_event(xproto::KEY_RELEASE_EVENT | 0x80, 38)),
+            Some(Event::KeyRelease(ev))
+                if ev.detail == 38 && ev.response_type == (xproto::KEY_RELEASE_EVENT | 0x80)
+        ));
+        assert!(forwarded_key_event(key_event(xproto::FOCUS_IN_EVENT, 0)).is_none());
+        assert!(forwarded_key_event(key_event(xproto::FOCUS_IN_EVENT | 0x80, 0)).is_none());
+    }
 
     fn assert_preedit_event(
         handler: &mut XimHandler,
