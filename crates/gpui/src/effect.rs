@@ -330,24 +330,15 @@ impl EffectImages {
     /// Replaces what is kept with the images of `scene`.
     pub(crate) fn keep(&mut self, scene: &Scene) {
         self.0.clear();
-        self.0.extend(
-            scene
-                .customs
-                .iter()
-                .filter_map(crate::PaintCustom::effect)
-                .flat_map(|placed| &placed.effect.steps)
-                .flat_map(EffectStep::bindings)
-                .filter_map(|binding| match binding {
-                    EffectBinding::Image(image) => Some(Rc::downgrade(image)),
-                    EffectBinding::Frame
-                    | EffectBinding::Texture(_)
-                    | EffectBinding::TextureMip(..)
-                    | EffectBinding::LinearSampler
-                    | EffectBinding::Uniform(_)
-                    | EffectBinding::Storage(_)
-                    | EffectBinding::Target => None,
-                }),
-        );
+        for placed in scene.customs.iter().filter_map(crate::PaintCustom::effect) {
+            for step in &placed.effect.steps {
+                for binding in step.bindings() {
+                    if let EffectBinding::Image(image) = binding {
+                        self.0.push(Rc::downgrade(image));
+                    }
+                }
+            }
+        }
     }
 }
 
