@@ -8,7 +8,7 @@
 //! - Touch-based input instead of mouse
 //! - System keyboard handling differs significantly
 
-use super::{CallbackSlot, application::IosApplicationState};
+use super::{CallbackSlot, application::IosApplicationState, pasteboard};
 use super::{IosDisplay, IosWindow};
 use anyhow::anyhow;
 use block2::RcBlock;
@@ -390,17 +390,11 @@ impl Platform for IosPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        let pasteboard = UIPasteboard::generalPasteboard();
-        if let Some(text) = item.text() {
-            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
-        }
+        pasteboard::write(&UIPasteboard::generalPasteboard(), &item);
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        let pasteboard = UIPasteboard::generalPasteboard();
-        Some(ClipboardItem::new_string(
-            unsafe { pasteboard.string() }?.to_string(),
-        ))
+        pasteboard::read(&UIPasteboard::generalPasteboard())
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -503,4 +497,51 @@ impl SFSafariViewController {
         #[unsafe(method_family = init)]
         unsafe fn init_with_url(this: objc2::rc::Allocated<Self>, url: &NSURL) -> Retained<Self>;
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Image, ImageFormat};
+    use objc2::{
+        ClassType,
+        runtime::{AnyClass, Imp, Sel},
+        sel,
+    };
+
+    /// Reading the general pasteboard can wait for the user's permission.
+    fn use_private_pasteboard() {
+        thread_local! {
+            static PASTEBOARD: Retained<UIPasteboard> = UIPasteboard::pasteboardWithUniqueName();
+        }
+        extern "C-unwind" fn private_pasteboard(_: &AnyClass, _: Sel) -> *mut UIPasteboard {
+            Retained::autorelease_return(PASTEBOARD.with(Clone::clone))
+        }
+        let method = UIPasteboard::class()
+            .class_method(sel!(generalPasteboard))
+            .expect("UIKit has a general pasteboard");
+        // SAFETY: The replacement has the signature of `+generalPasteboard`.
+        unsafe {
+            method.set_implementation(std::mem::transmute::<
+                extern "C-unwind" fn(&AnyClass, Sel) -> *mut UIPasteboard,
+                Imp,
+            >(private_pasteboard));
+        }
+    }
+
+    #[test]
+    fn clipboard_keeps_images_and_text_metadata() {
+        use_private_pasteboard();
+        let platform = IosPlatform::new();
+        for item in [
+            ClipboardItem::new_string("plain".into()),
+            ClipboardItem::new_string_with_metadata("rich".into(), "{\"bold\":true}".into()),
+            ClipboardItem::new_image(&Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3])),
+            ClipboardItem::new_image(&Image::from_bytes(ImageFormat::WEBP, vec![4, 5, 6])),
+            ClipboardItem::new_string("after the image".into()),
+        ] {
+            platform.write_to_clipboard(item.clone());
+            assert_eq!(platform.read_from_clipboard(), Some(item));
+        }
+    }
 }
