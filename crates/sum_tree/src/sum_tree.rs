@@ -1201,7 +1201,9 @@ impl<T: KeyedItem> SumTree<T> {
         item: T,
         cx: <T::Summary as Summary>::Context<'b>,
     ) -> Option<T> {
-        self.insert_sorted(std::iter::once(item), cx).pop()
+        let mut removed = None;
+        self.insert_sorted_collect(std::iter::once(item), &mut |old| removed = Some(old), cx);
+        removed
     }
 
     pub fn remove(&mut self, key: &T::Key, cx: <T::Summary as Summary>::Context<'_>) -> Option<T> {
@@ -1307,8 +1309,18 @@ impl<T: KeyedItem> SumTree<T> {
         cx: <T::Summary as Summary>::Context<'_>,
     ) -> Vec<T> {
         let mut removed = Vec::new();
+        self.insert_sorted_collect(items, &mut |item| removed.push(item), cx);
+        removed
+    }
+
+    fn insert_sorted_collect(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        replaced: &mut impl FnMut(T),
+        cx: <T::Summary as Summary>::Context<'_>,
+    ) {
         let mut items = items.map(|item| (item.key(), item)).peekable();
-        let siblings = self.insert_recursive(&mut items, T::Key::zero(cx), None, &mut removed, cx);
+        let siblings = self.insert_recursive(&mut items, T::Key::zero(cx), None, replaced, cx);
         if !siblings.is_empty() {
             let mut height = self.0.height();
             let mut nodes = vec![self.clone()];
@@ -1321,7 +1333,6 @@ impl<T: KeyedItem> SumTree<T> {
                 *self = root;
             }
         }
-        removed
     }
 
     /// Inserts the leading `items` with keys up to `bound` into this subtree, which starts at
@@ -1331,7 +1342,7 @@ impl<T: KeyedItem> SumTree<T> {
         items: &mut std::iter::Peekable<I>,
         mut position: T::Key,
         bound: Option<&T::Key>,
-        removed: &mut Vec<T>,
+        replaced: &mut impl FnMut(T),
         cx: <T::Summary as Summary>::Context<'_>,
     ) -> Vec<SumTree<T>> {
         let node = Arc::make_mut(&mut self.0);
@@ -1359,7 +1370,7 @@ impl<T: KeyedItem> SumTree<T> {
                     };
                     if child_bound.is_none_or(|bound| key <= bound) {
                         let siblings =
-                            child_tree.insert_recursive(items, position, child_bound, removed, cx);
+                            child_tree.insert_recursive(items, position, child_bound, replaced, cx);
                         *child_summary = child_tree.summary().clone();
                         if !siblings.is_empty() {
                             splits.push((index, siblings));
@@ -1399,7 +1410,7 @@ impl<T: KeyedItem> SumTree<T> {
                         }
                         let item_summary = item.summary(cx);
                         if old_key.as_ref() == Some(&key) {
-                            removed.push(mem::replace(&mut old_items[index], item));
+                            replaced(mem::replace(&mut old_items[index], item));
                             item_summaries[index] = item_summary;
                             old_key = old_items.get(index + 1).map(T::key);
                         } else if old_items.is_full() {
@@ -2215,6 +2226,71 @@ mod tests {
         assert!(tree.iter().map(|entry| entry.1).eq([2, 3, 10, 6, 8]));
         assert_eq!(snapshot.summary().sum, 20);
         assert!(snapshot.iter().map(|entry| entry.1).eq([2, 4, 6, 8]));
+    }
+
+    #[test]
+    fn replacement_preserves_other_items_with_the_same_key() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Entry(u8, u8);
+
+        impl Item for Entry {
+            type Summary = IntegersSummary;
+
+            fn summary(&self, (): ()) -> IntegersSummary {
+                IntegersSummary {
+                    max: self.0,
+                    ..self.1.summary(())
+                }
+            }
+        }
+
+        impl KeyedItem for Entry {
+            type Key = u8;
+
+            fn key(&self) -> u8 {
+                self.0
+            }
+        }
+
+        let snapshot = SumTree::from_iter(
+            [
+                Entry(1, 1),
+                Entry(3, 10),
+                Entry(3, 11),
+                Entry(5, 5),
+                Entry(7, 7),
+            ],
+            (),
+        );
+        let mut single = snapshot.clone();
+        let mut batch = snapshot.clone();
+        let replacement = Entry(3, 20);
+
+        assert_eq!(
+            single.insert_or_replace(replacement.clone(), ()),
+            Some(Entry(3, 10))
+        );
+        assert_eq!(
+            batch.edit(vec![Edit::Insert(replacement)], ()),
+            [Entry(3, 10)]
+        );
+        assert!(single == batch);
+        assert!(single.iter().any(|entry| *entry == Entry(3, 11)));
+        assert_eq!(snapshot.summary().sum, 34);
+
+        assert_eq!(
+            single.insert_or_replace(Entry(3, 21), ()),
+            Some(Entry(3, 20))
+        );
+        assert_eq!(
+            single.edit(
+                vec![Edit::Insert(Entry(3, 22)), Edit::Insert(Entry(7, 70))],
+                ()
+            ),
+            [Entry(3, 21), Entry(7, 7)]
+        );
+        assert_eq!(single.summary().sum, 109);
+        assert_eq!(snapshot.summary().sum, 34);
     }
 
     #[test]
