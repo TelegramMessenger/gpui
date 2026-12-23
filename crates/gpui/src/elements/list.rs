@@ -1025,6 +1025,30 @@ fn replace_item(items: &mut SumTree<ListItem>, index: usize, replacement: ListIt
     }
 }
 
+/// The position `distance` away from `from`, over rows whose heights are all known.
+fn offset_from(items: &SumTree<ListItem>, from: ListOffset, distance: Pixels) -> ListOffset {
+    let mut cursor = items.cursor::<ListItemSummary>(());
+    cursor.seek(&Count(from.item_ix), Bias::Right);
+    let mut offset = from.offset_in_item + distance;
+    while offset < px(0.) && cursor.start().count > 0 {
+        cursor.prev();
+        offset += cursor
+            .item()
+            .and_then(ListItem::size_hint)
+            .map_or(px(0.), |size| size.height);
+    }
+    while let Some(size) = cursor.item().and_then(ListItem::size_hint)
+        && offset >= size.height
+    {
+        offset -= size.height;
+        cursor.next();
+    }
+    ListOffset {
+        item_ix: cursor.start().count,
+        offset_in_item: offset.max(px(0.)),
+    }
+}
+
 fn replace_item_range(
     items: &SumTree<ListItem>,
     range: Range<usize>,
@@ -1107,11 +1131,16 @@ impl StateInner {
         let mut cursor = self.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(current.item_ix), Bias::Right);
         let mut from_end = false;
+        let mut start = current;
         let current_scroll_top = if let Some(PendingScroll::FromEnd(distance)) =
             self.scroll_anchor.and_then(|anchor| anchor.pending)
         {
             // Another gesture can arrive before the preceding row is measured.
             from_end = true;
+            start = ListOffset {
+                item_ix: current.item_ix + 1,
+                offset_in_item: -distance,
+            };
             cursor.next();
             cursor.start().height - distance
         } else if current.item_ix == self.items.summary().count
@@ -1192,7 +1221,22 @@ impl StateInner {
         }
         drop(cursor);
 
-        let moved = boundary.is_some() || new_scroll_top != effective_current;
+        // Far down a long list, `Pixels` can't add a small delta to the distance from
+        // the start, so move from the current row instead.
+        let stays_in_range = if delta > px(0.) {
+            target > px(0.) && current_scroll_top <= scroll_max
+        } else {
+            target < scroll_max
+        };
+        let nearby = (stays_in_range
+            && delta.abs() <= height
+            && boundary.is_none()
+            && current.item_ix < self.items.summary().count
+            && !self.items.summary().has_unknown_height)
+            .then(|| offset_from(&self.items, start, -delta));
+        at_end &= nearby.is_none();
+
+        let moved = boundary.is_some() || nearby.is_some() || new_scroll_top != effective_current;
         let changed = moved || (delta > px(0.) && self.follow_state.is_following());
         let scroll_top = if let Some((item_ix, pending)) = boundary {
             let position = ListOffset {
@@ -1206,7 +1250,7 @@ impl StateInner {
             });
             position
         } else {
-            let position = self.list_offset_at_y(new_scroll_top);
+            let position = nearby.unwrap_or_else(|| self.list_offset_at_y(new_scroll_top));
             let at_rest = match self.alignment {
                 // With every row in view there is no position to keep.
                 ListAlignment::Top => {
@@ -2950,6 +2994,34 @@ mod test {
             });
             assert_eq!(draw(cx)[0], first);
         }
+    }
+
+    #[gpui::test]
+    fn small_wheel_deltas_move_distant_list_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // 9.6M pixels of rows, where `Pixels` can only hold whole numbers.
+        let state = ListState::new(100_000, crate::ListAlignment::Bottom, px(0.))
+            .with_uniform_item_height(px(96.));
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 200., |_| div().h(px(96.)).into_any(), cx);
+        };
+        let wheel = |dy, cx: &mut VisualTestContext| {
+            for _ in 0..4 {
+                // Two events can arrive before the next frame.
+                simulate_wheel(dy, cx);
+                simulate_wheel(dy, cx);
+                draw(cx);
+            }
+            state.logical_scroll_top()
+        };
+
+        draw(cx);
+        assert_eq!(wheel(0.5, cx), list_offset(99_997, 84.));
+
+        state.scroll_to(list_offset(99_900, 94.));
+        draw(cx);
+        assert_eq!(wheel(-0.5, cx), list_offset(99_901, 2.));
+        assert_eq!(wheel(0.5, cx), list_offset(99_900, 94.));
     }
 
     #[gpui::test]
