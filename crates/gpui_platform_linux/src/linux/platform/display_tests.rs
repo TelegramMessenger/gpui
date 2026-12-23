@@ -1396,6 +1396,10 @@ fn check_selection(cx: &AsyncApp) {
             assert_eq!(cx.read_from_clipboard(), Some(item));
         }
 
+        let item = ClipboardItem::new_string_with_json_metadata(text.into(), vec![3, 4]);
+        cx.write_to_primary(item.clone());
+        assert_eq!(cx.read_from_primary(), Some(item));
+
         let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
         cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
