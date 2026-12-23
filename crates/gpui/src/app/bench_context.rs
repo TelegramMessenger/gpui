@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 pub use bench_metrics::{BenchMeasurement, CountingAllocator, MetricReport};
+use futures::FutureExt as _;
 use hdrhistogram::Histogram;
 
 use crate::{
@@ -867,15 +868,20 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
                 iterations.set(iterations.get() + 1);
                 let task = benchmark(&mut measured_input.input, &mut benchmark_context);
                 benchmark_context.dispatch_pending_frames(|| true);
-                let output = Rc::new(RefCell::new(None));
-                let completion = foreground_executor.spawn({
-                    let output = output.clone();
-                    async move {
-                        *output.borrow_mut() = Some(task.await);
-                    }
-                });
-                let output = benchmark_context.run_until(|| output.borrow_mut().take());
-                drop(completion);
+                let output = if task.is_ready() {
+                    task.now_or_never().expect("task is ready")
+                } else {
+                    let output = Rc::new(RefCell::new(None));
+                    let completion = foreground_executor.spawn({
+                        let output = output.clone();
+                        async move {
+                            *output.borrow_mut() = Some(task.await);
+                        }
+                    });
+                    let output = benchmark_context.run_until(|| output.borrow_mut().take());
+                    drop(completion);
+                    output
+                };
                 MeasuredTaskOutput {
                     trace_scope: measured_input.trace_scope.take(),
                     platform: measured_input.platform.take(),
@@ -1577,6 +1583,26 @@ mod tests {
             values.iter().all(|value| *value == 11),
             "PerIteration batches should sum to one per-iteration value: {values:?}"
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[ignore = "runs a full Criterion benchmark; run by hand"]
+    fn ready_task_excludes_unrelated_queued_work() {
+        let values = secondary_values_per_iteration(Arc::new(AtomicU64::new(0)), |cx, counter| {
+            cx.bench_task(|cx| {
+                counter.fetch_add(11, Ordering::SeqCst);
+                let counter = counter.clone();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        counter.fetch_add(1_000, Ordering::SeqCst);
+                    })
+                    .detach();
+                Task::ready(())
+            });
+        });
+        assert!(!values.is_empty());
+        assert!(values.iter().all(|value| *value == 11), "{values:?}");
     }
 
     #[test]
