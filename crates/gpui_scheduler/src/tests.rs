@@ -1072,6 +1072,35 @@ fn test_background_priority_scheduling() {
 }
 
 #[test]
+fn rendezvous_wakes_waiter_when_sender_drops() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let (task, sender) = Task::<()>::rendezvous();
+    let waiter = scheduler.background().spawn(task.fallible());
+    scheduler.run();
+    assert!(!waiter.is_ready());
+
+    drop(sender);
+    scheduler.run();
+    assert_eq!(waiter.now_or_never(), Some(None));
+}
+
+#[test]
+#[should_panic(expected = "Task polled after completion")]
+fn rendezvous_panics_when_sender_drops_before_poll() {
+    let (task, sender) = Task::<()>::rendezvous();
+    drop(sender);
+    assert!(task.is_ready());
+    let _ = task.now_or_never();
+}
+
+#[test]
+fn rendezvous_preserves_delivered_task() {
+    let (task, sender) = Task::rendezvous();
+    sender.deliver(Task::ready(42));
+    assert_eq!(task.now_or_never(), Some(42));
+}
+
+#[test]
 fn test_spawn_dedicated_basic_round_trip() {
     let result = TestScheduler::once(async |scheduler| {
         scheduler
