@@ -211,3 +211,76 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert!(cx.update(|cx| cx.is_cursor_visible()));
     }
 }
+
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires a private X11 display with a window manager"]
+fn x11_clears_preedit_before_window_deactivation() {
+    use super::{LinuxPlatform, run_app, x11_window};
+    use futures::{FutureExt as _, channel::oneshot};
+    use gpui::WindowingModes;
+    use std::time::Duration;
+
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            let timeout = cx.background_executor().timer(Duration::from_secs(15));
+            let check = async {
+                let (source, mut edits) = field(cx).await;
+                let (target, _) = field(cx).await;
+                let source_id = x11_window(source, cx);
+                let target_id = x11_window(target, cx);
+                let activate = async |id: &str| {
+                    let output = async_process::Command::new("xdotool")
+                        .args(["windowactivate", "--sync", id, "getwindowfocus"])
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(output.status.success(), "{:?}", output.stderr);
+                    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), id);
+                };
+                activate(&source_id).await;
+                assert!(
+                    async_process::Command::new("xdotool")
+                        .args(["key", "dead_acute"])
+                        .status()
+                        .await
+                        .unwrap()
+                        .success()
+                );
+                assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+
+                let (send, deactivated) = oneshot::channel();
+                let mut send = Some(send);
+                let _subscription = source
+                    .update(cx, |_, window, cx| {
+                        cx.observe_window_activation(window, move |field, window, _| {
+                            if !window.is_window_active()
+                                && let Some(send) = send.take()
+                            {
+                                let _ = send.send(field.client.marked.borrow().clone());
+                            }
+                        })
+                    })
+                    .unwrap();
+                activate(&target_id).await;
+                assert_eq!(
+                    deactivated.await.unwrap(),
+                    None,
+                    "the deactivation observer saw unfinished preedit"
+                );
+                assert_eq!(
+                    edits.next().await,
+                    Some(Edit::Commit(Some(0..1), String::new()))
+                );
+            };
+            futures::select! {
+                _ = check.fuse() => {},
+                _ = timeout.fuse() => panic!("timed out waiting for managed X11 focus"),
+            }
+        })
+    });
+}

@@ -1414,9 +1414,9 @@ impl X11Client {
                 state.reset_compose();
                 state.restore_cursor_after_hide();
                 drop(state);
-                window.set_active(false);
                 self.reset_ime();
                 window.handle_ime(ImeInput::DeleteText);
+                window.set_active(false);
             }
             Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_) => {
                 let mut state = self.0.borrow_mut();

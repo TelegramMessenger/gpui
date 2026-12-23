@@ -61,6 +61,7 @@ if [[ "$1" == x11 ]]; then
     for _ in {1..100}; do
         if [[ -f "$XDG_RUNTIME_DIR/openbox-ready" ]]; then
             cargo test "${platform[@]}" --test native -- --ignored
+            cargo test "${backend[@]}" x11_clears_preedit_before_window_deactivation -- --ignored
             exit
         fi
         kill -0 "$wm_pid" || break
