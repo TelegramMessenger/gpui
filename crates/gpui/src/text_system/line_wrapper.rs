@@ -470,36 +470,33 @@ impl LineWrapper {
                 }
             }
             TruncateFrom::Middle => {
-                let total_width: Pixels = line
-                    .grapheme_indices(true)
-                    .map(|(ix, grapheme)| {
-                        self.added_width(line, line_start, ix, grapheme, Kept::Before, fonts)
-                    })
-                    .sum();
+                let content_budget = truncate_width - suffix_width;
+                let front_budget = content_budget * (2.0 / 3.0);
+                let mut total_width = px(0.);
+                let mut front_width = px(0.);
+                let mut front_end_ix = 0usize;
+                let mut front_open = content_budget > px(0.);
+                for (ix, grapheme) in line.grapheme_indices(true) {
+                    let grapheme_width =
+                        self.added_width(line, line_start, ix, grapheme, Kept::Before, fonts);
+                    total_width += grapheme_width;
+                    if front_open {
+                        if front_width + grapheme_width > front_budget {
+                            front_open = false;
+                        } else {
+                            front_width += grapheme_width;
+                            front_end_ix = ix + grapheme.len();
+                        }
+                    }
+                }
                 if total_width <= truncate_width {
                     return None;
                 }
-
-                let content_budget = truncate_width - suffix_width;
                 if content_budget <= px(0.) {
                     return Some(0..line.len());
                 }
 
-                let front_budget = content_budget * (2.0 / 3.0);
                 let back_budget = content_budget - front_budget;
-
-                let mut front_width = px(0.);
-                let mut front_end_ix = 0usize;
-                for (ix, grapheme) in line.grapheme_indices(true) {
-                    let grapheme_width =
-                        self.added_width(line, line_start, ix, grapheme, Kept::Before, fonts);
-                    if front_width + grapheme_width > front_budget {
-                        break;
-                    }
-                    front_width += grapheme_width;
-                    front_end_ix = ix + grapheme.len();
-                }
-
                 let mut back_width = px(0.);
                 let mut back_start_ix = line.len();
                 for (ix, grapheme) in line.grapheme_indices(true).rev() {
@@ -1003,36 +1000,94 @@ impl LineWrapper {
         max_lines: usize,
         fonts: &mut RunFonts,
     ) -> bool {
-        let text = format!("{affix}{}", &text[cut..]);
+        let tail = &text[cut..];
+        if affix.contains('\n') || (affix.ends_with('\r') && tail.starts_with('\n')) {
+            let combined = format!("{affix}{tail}");
+            let mut rows = 0;
+            let mut next_line_start = 0;
+            let mut lines = combined
+                .split_inclusive('\n')
+                .chain(combined.ends_with('\n').then_some(""));
+            return lines.all(|line| {
+                if rows >= max_lines {
+                    return false;
+                }
+                let line_start = next_line_start;
+                next_line_start += line.len();
+                let line = line
+                    .strip_suffix("\r\n")
+                    .or_else(|| line.strip_suffix('\n'))
+                    .unwrap_or(line);
+                let soft_breaks = self
+                    .wrap_line_with_widths(
+                        &[LineFragment::text(line)],
+                        wrap_width,
+                        IndentAdjustment::NoIndent,
+                        |ix, grapheme| {
+                            let source_ix = match (line_start + ix).checked_sub(affix.len()) {
+                                Some(kept_ix) => cut + kept_ix,
+                                None => cut.saturating_sub(1),
+                            };
+                            fonts.grapheme_width(source_ix, grapheme)
+                        },
+                    )
+                    .take(max_lines - rows)
+                    .count();
+                rows += 1 + soft_breaks;
+                rows <= max_lines
+            });
+        }
+
         let mut rows = 0;
-        let mut next_line_start = 0;
-        // Splitting inclusively omits the empty row after a final break.
-        let mut lines = text
-            .split_inclusive('\n')
-            .chain(text.ends_with('\n').then_some(""));
+        let mut next_tail_start = 0;
+        let mut prefix = affix;
+        let mut lines = (!tail.is_empty())
+            .then(|| {
+                tail.split_inclusive('\n')
+                    .chain(tail.ends_with('\n').then_some(""))
+            })
+            .into_iter()
+            .flatten()
+            .chain((tail.is_empty() && !affix.is_empty()).then_some(""));
         lines.all(|line| {
-            let line_start = next_line_start;
-            next_line_start += line.len();
+            if rows >= max_lines {
+                return false;
+            }
+            let tail_start = next_tail_start;
+            next_tail_start += line.len();
             let line = line
                 .strip_suffix("\r\n")
                 .or_else(|| line.strip_suffix('\n'))
                 .unwrap_or(line);
-            let soft_breaks = self
-                .wrap_line_with_widths(
-                    &[LineFragment::text(line)],
+            let current_prefix = std::mem::take(&mut prefix);
+            let soft_breaks = if current_prefix.is_empty() && line.is_empty() {
+                0
+            } else {
+                let two = [LineFragment::text(current_prefix), LineFragment::text(line)];
+                let one = [LineFragment::text(line)];
+                let fragments = if current_prefix.is_empty() {
+                    &one[..]
+                } else if line.is_empty() {
+                    &two[..1]
+                } else {
+                    &two[..]
+                };
+                let prefix_len = current_prefix.len();
+                self.wrap_line_with_widths(
+                    fragments,
                     wrap_width,
                     IndentAdjustment::NoIndent,
                     |ix, grapheme| {
-                        // The affix takes the style of the last character it replaces.
-                        let source_ix = match (line_start + ix).checked_sub(affix.len()) {
-                            Some(kept_ix) => cut + kept_ix,
+                        let source_ix = match ix.checked_sub(prefix_len) {
+                            Some(kept_ix) => cut + tail_start + kept_ix,
                             None => cut.saturating_sub(1),
                         };
                         fonts.grapheme_width(source_ix, grapheme)
                     },
                 )
-                .take(max_lines)
-                .count();
+                .take(max_lines - rows)
+                .count()
+            };
             rows += 1 + soft_breaks;
             rows <= max_lines
         })
@@ -3325,5 +3380,354 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[Boundary::new(4, 0), Boundary::new(8, 0)]
         );
+    }
+
+    fn reference_wraps_within(
+        wrapper: &mut LineWrapper,
+        text: &str,
+        cut: usize,
+        affix: &str,
+        wrap_width: Pixels,
+        max_lines: usize,
+        fonts: &mut RunFonts,
+    ) -> bool {
+        let text = format!("{affix}{}", &text[cut..]);
+        let mut rows = 0;
+        let mut next_line_start = 0;
+        let mut lines = text
+            .split_inclusive('\n')
+            .chain(text.ends_with('\n').then_some(""));
+        lines.all(|line| {
+            let line_start = next_line_start;
+            next_line_start += line.len();
+            let line = line
+                .strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(line);
+            let soft_breaks = wrapper
+                .wrap_line_with_widths(
+                    &[LineFragment::text(line)],
+                    wrap_width,
+                    IndentAdjustment::NoIndent,
+                    |ix, grapheme| {
+                        let source_ix = match (line_start + ix).checked_sub(affix.len()) {
+                            Some(kept_ix) => cut + kept_ix,
+                            None => cut.saturating_sub(1),
+                        };
+                        fonts.grapheme_width(source_ix, grapheme)
+                    },
+                )
+                .take(max_lines)
+                .count();
+            rows += 1 + soft_breaks;
+            rows <= max_lines
+        })
+    }
+
+    fn reference_truncate_middle_range(
+        wrapper: &mut LineWrapper,
+        line: &str,
+        line_start: usize,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        fonts: &mut RunFonts,
+    ) -> Option<Range<usize>> {
+        let suffix_width =
+            wrapper.line_affix_width(truncation_affix, fonts, line_start..line_start + line.len());
+        let total_width: Pixels = line
+            .grapheme_indices(true)
+            .map(|(ix, grapheme)| {
+                wrapper.added_width(line, line_start, ix, grapheme, Kept::Before, fonts)
+            })
+            .sum();
+        if total_width <= truncate_width {
+            return None;
+        }
+        let content_budget = truncate_width - suffix_width;
+        if content_budget <= px(0.) {
+            return Some(0..line.len());
+        }
+        let front_budget = content_budget * (2.0 / 3.0);
+        let back_budget = content_budget - front_budget;
+        let mut front_width = px(0.);
+        let mut front_end_ix = 0usize;
+        for (ix, grapheme) in line.grapheme_indices(true) {
+            let grapheme_width =
+                wrapper.added_width(line, line_start, ix, grapheme, Kept::Before, fonts);
+            if front_width + grapheme_width > front_budget {
+                break;
+            }
+            front_width += grapheme_width;
+            front_end_ix = ix + grapheme.len();
+        }
+        let mut back_width = px(0.);
+        let mut back_start_ix = line.len();
+        for (ix, grapheme) in line.grapheme_indices(true).rev() {
+            let grapheme_width =
+                wrapper.added_width(line, line_start, ix, grapheme, Kept::After, fonts);
+            if back_width + grapheme_width > back_budget {
+                break;
+            }
+            back_width += grapheme_width;
+            back_start_ix = ix;
+        }
+        if front_end_ix >= back_start_ix {
+            return Some(0..line.len());
+        }
+        Some(front_end_ix..back_start_ix)
+    }
+
+    #[test]
+    fn test_wraps_within_matches_reference_across_newlines_affixes_and_runs() {
+        let mut wrapper = build_wrapper();
+        let samples = [
+            "",
+            "\n",
+            "\r\n",
+            "\n\n",
+            "hello world",
+            "hello\nworld\n",
+            "alpha\r\nbeta\r\ngamma\r\n",
+            "a bbb cc dd\neee ffff",
+            "lead\n\ntrail",
+            "one-two three/four",
+            "👨‍👩‍👧‍👦 family café",
+            "مرحبا بالعالم\nسطر ثاني",
+        ];
+        let affixes = ["", "…", "...", "a\nb", "r\r"];
+        let char_w = wrapper.width_for_grapheme("m");
+        let widths = [char_w * 3.0, char_w * 6.0, char_w * 10.0, char_w * 20.0];
+
+        for text in samples {
+            let runs = if text.len() >= 3 {
+                generate_test_runs(&[text.floor_char_boundary(text.len() / 2), text.len() - text.floor_char_boundary(text.len() / 2)])
+            } else {
+                generate_test_runs(&[text.len()])
+            };
+            let mut fonts = wrapper.run_fonts(&runs);
+            let mut cuts: Vec<usize> = text.grapheme_indices(true).map(|(ix, _)| ix).collect();
+            cuts.push(text.len());
+            for cut in cuts {
+                for affix in affixes {
+                    for width in widths {
+                        for max_lines in 0..=4 {
+                            let actual = wrapper.wraps_within(
+                                text,
+                                cut,
+                                affix,
+                                width,
+                                max_lines,
+                                &mut fonts,
+                            );
+                            let expected = reference_wraps_within(
+                                &mut wrapper,
+                                text,
+                                cut,
+                                affix,
+                                width,
+                                max_lines,
+                                &mut fonts,
+                            );
+                            assert_eq!(
+                                actual, expected,
+                                "text={text:?} cut={cut} affix={affix:?} width={width:?} max_lines={max_lines}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_truncate_wrapped_line_start_matches_reference_fuzz() {
+        let mut wrapper = build_wrapper();
+        let tokens = [
+            "a", "bb", "ccc", "dddd", " ", "  ", "-", "/", "\n", "\r\n", "é", "👨‍👩‍👧‍👦", "م", "مرحبا",
+        ];
+        let affixes = ["…", "...", ""];
+        let char_w = wrapper.width_for_grapheme("m");
+        let widths = [char_w * 4.0, char_w * 7.0, char_w * 11.0, char_w * 16.0];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for case_ix in 0..500 {
+            let token_count = 1 + (next_u64() as usize % 12);
+            let mut text = String::new();
+            for _ in 0..token_count {
+                let token = tokens[next_u64() as usize % tokens.len()];
+                text.push_str(token);
+            }
+            let wrap_width = widths[next_u64() as usize % widths.len()];
+            let max_lines = 1 + (next_u64() as usize % 4);
+            let affix = affixes[next_u64() as usize % affixes.len()];
+            let runs = generate_test_runs(&[text.len()]);
+            let shared = SharedString::from(text.clone());
+
+            let (actual_text, actual_runs, actual_cuts) = wrapper.truncate_wrapped_line_with_cuts(
+                shared,
+                wrap_width,
+                max_lines,
+                affix,
+                &runs,
+                TruncateFrom::Start,
+            );
+
+            let hard_cut = text
+                .rmatch_indices('\n')
+                .nth(max_lines - 1)
+                .map_or(0, |(ix, _)| ix + 1);
+            let budget = wrap_width * max_lines;
+            let mut fonts = wrapper.run_fonts(&runs);
+            let affix_width = wrapper.affix_width(affix, &mut fonts, text.len());
+            let mut width = Pixels::ZERO;
+            let mut min_cut = text.len();
+            let mut can_keep_all = true;
+            for (ix, grapheme) in text[hard_cut..].grapheme_indices(true).rev() {
+                if !matches!(grapheme, "\n" | "\r\n") {
+                    let grapheme_width = wrapper.added_width(
+                        &text,
+                        0,
+                        hard_cut + ix,
+                        grapheme,
+                        Kept::After,
+                        &mut fonts,
+                    );
+                    if grapheme_width > wrap_width {
+                        can_keep_all = false;
+                        break;
+                    }
+                    width += grapheme_width;
+                }
+                if width.floor() > budget {
+                    can_keep_all = false;
+                    break;
+                }
+                if (width + affix_width).floor() <= budget {
+                    min_cut = hard_cut + ix;
+                }
+            }
+            let expected = if can_keep_all
+                && (hard_cut == 0 || text[..hard_cut].trim().is_empty())
+                && reference_wraps_within(
+                    &mut wrapper,
+                    &text,
+                    hard_cut,
+                    "",
+                    wrap_width,
+                    max_lines,
+                    &mut fonts,
+                ) {
+                if hard_cut == 0 {
+                    (SharedString::from(text.clone()), runs.clone(), Vec::new())
+                } else {
+                    let removed = 0..hard_cut;
+                    let expected_runs = truncate_runs(&runs, removed.clone(), "", TruncateFrom::Start);
+                    (
+                        SharedString::new(&text[hard_cut..]),
+                        expected_runs,
+                        vec![removed],
+                    )
+                }
+            } else {
+                let cut = text[min_cut..]
+                    .grapheme_indices(true)
+                    .map(|(ix, _)| min_cut + ix)
+                    .find(|&end| {
+                        end > 0
+                            && reference_wraps_within(
+                                &mut wrapper,
+                                &text,
+                                end,
+                                affix,
+                                wrap_width,
+                                max_lines,
+                                &mut fonts,
+                            )
+                    })
+                    .unwrap_or(text.len());
+                let removed = 0..cut;
+                let expected_runs =
+                    truncate_runs(&runs, removed.clone(), affix, TruncateFrom::Start);
+                (
+                    SharedString::from(format!("{affix}{}", &text[cut..])),
+                    expected_runs,
+                    vec![removed],
+                )
+            };
+
+            assert_eq!(
+                (actual_text, actual_runs.into_owned(), actual_cuts.to_vec()),
+                expected,
+                "case={case_ix} text={text:?} width={wrap_width:?} max_lines={max_lines} affix={affix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_truncate_middle_single_pass_matches_three_pass_reference() {
+        let mut wrapper = build_wrapper();
+        let samples = [
+            "",
+            "a",
+            "hello world",
+            "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz",
+            "👨‍👩‍👧‍👦🚀🎉 café naïve résumé",
+            "مرحبا بالعالم هذا نص عربي طويل للاختبار",
+            "mix مرحبا abc 👨‍👩‍👧‍👦 end",
+        ];
+        let affixes = ["…", "...", ""];
+        let char_w = wrapper.width_for_grapheme("m");
+        let widths = [
+            px(0.),
+            px(1.),
+            char_w * 0.5,
+            char_w * 1.5,
+            char_w * 3.0,
+            char_w * 6.0,
+            char_w * 10.0,
+            char_w * 20.0,
+            char_w * 100.0,
+        ];
+
+        for text in samples {
+            let runs = if text.len() >= 6 {
+                let first = text.floor_char_boundary(text.len() / 3);
+                let second = text.floor_char_boundary((text.len() * 2) / 3);
+                generate_test_runs(&[first, second - first, text.len() - second])
+            } else {
+                generate_test_runs(&[text.len()])
+            };
+            let mut fonts = wrapper.run_fonts(&runs);
+            for affix in affixes {
+                for width in widths {
+                    let actual = wrapper.truncation_range_in_fonts(
+                        text,
+                        0,
+                        width,
+                        affix,
+                        &mut fonts,
+                        TruncateFrom::Middle,
+                    );
+                    let expected = reference_truncate_middle_range(
+                        &mut wrapper,
+                        text,
+                        0,
+                        width,
+                        affix,
+                        &mut fonts,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "text={text:?} affix={affix:?} width={width:?}"
+                    );
+                }
+            }
+        }
     }
 }

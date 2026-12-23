@@ -1343,14 +1343,13 @@ impl Scene {
         if groups.is_empty() {
             sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
         } else if !self.quads.is_sorted_by_key(|q| q.order) {
-            // Draw orders can be shared. Move group identities with the same stable permutation.
-            let mut indices: Vec<_> = (0..self.quads.len() as u32).collect();
-            sort_in_place(&mut indices, scratch, |&i| {
-                (self.quads[i as usize].order, 0)
-            });
             groups.resize(self.quads.len(), None);
-            apply_permutation(groups, &mut indices.clone());
-            apply_permutation(&mut self.quads, &mut indices);
+            sort_unsorted_in_place(
+                &mut self.quads,
+                Some(groups.as_mut_slice()),
+                scratch,
+                |quad| (quad.order, 0),
+            );
         }
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, scratch, |underline| {
@@ -1711,6 +1710,15 @@ fn sort_in_place<T: Copy>(
         return;
     }
 
+    sort_unsorted_in_place::<T, ()>(primitives, None, scratch, key);
+}
+
+fn sort_unsorted_in_place<T: Copy, U: Copy>(
+    primitives: &mut [T],
+    paired: Option<&mut [U]>,
+    scratch: &mut SortScratch,
+    key: impl Fn(&T) -> (u32, u32),
+) {
     let len = primitives.len();
     let (mut min_major, mut min_minor) = key(&primitives[0]);
     let (mut max_major, mut max_minor) = (min_major, min_minor);
@@ -1782,7 +1790,11 @@ fn sort_in_place<T: Copy>(
             }
         }
 
-        apply_permutation(primitives, perm);
+        if let Some(paired) = paired {
+            apply_permutation_pair(primitives, paired, perm);
+        } else {
+            apply_permutation(primitives, perm);
+        }
         return;
     }
 
@@ -1795,17 +1807,52 @@ fn sort_in_place<T: Copy>(
     scratch.frame_peak_keys = scratch.frame_peak_keys.max(keys.len());
     keys.sort_unstable();
 
-    // `keys[target].1` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..len {
-        if keys[start].1 as usize == start {
+    if let Some(paired) = paired {
+        apply_permutation_pair(primitives, paired, keys);
+    } else {
+        apply_permutation(primitives, keys);
+    }
+}
+
+trait PermSlot {
+    fn index(&self) -> u32;
+    fn set_index(&mut self, index: u32);
+}
+
+impl PermSlot for u32 {
+    #[inline(always)]
+    fn index(&self) -> u32 {
+        *self
+    }
+
+    #[inline(always)]
+    fn set_index(&mut self, index: u32) {
+        *self = index;
+    }
+}
+
+impl PermSlot for (u64, u32) {
+    #[inline(always)]
+    fn index(&self) -> u32 {
+        self.1
+    }
+
+    #[inline(always)]
+    fn set_index(&mut self, index: u32) {
+        self.1 = index;
+    }
+}
+
+fn apply_permutation<T: Copy, P: PermSlot>(primitives: &mut [T], perm: &mut [P]) {
+    for start in 0..primitives.len() {
+        if perm[start].index() as usize == start {
             continue;
         }
         let displaced = primitives[start];
         let mut target = start;
         loop {
-            let source = keys[target].1 as usize;
-            keys[target].1 = target as u32;
+            let source = perm[target].index() as usize;
+            perm[target].set_index(target as u32);
             if source == start {
                 primitives[target] = displaced;
                 break;
@@ -1816,23 +1863,30 @@ fn sort_in_place<T: Copy>(
     }
 }
 
-fn apply_permutation<T: Copy>(primitives: &mut [T], perm: &mut [u32]) {
-    // `perm[target]` is the source index for `target`. Follow each cycle of that
-    // permutation, marking visited slots by pointing them at themselves.
-    for start in 0..primitives.len() {
-        if perm[start] as usize == start {
+fn apply_permutation_pair<T: Copy, U: Copy, P: PermSlot>(
+    primary: &mut [T],
+    secondary: &mut [U],
+    perm: &mut [P],
+) {
+    debug_assert_eq!(primary.len(), secondary.len());
+    debug_assert_eq!(primary.len(), perm.len());
+    for start in 0..primary.len() {
+        if perm[start].index() as usize == start {
             continue;
         }
-        let displaced = primitives[start];
+        let displaced_primary = primary[start];
+        let displaced_secondary = secondary[start];
         let mut target = start;
         loop {
-            let source = perm[target] as usize;
-            perm[target] = target as u32;
+            let source = perm[target].index() as usize;
+            perm[target].set_index(target as u32);
             if source == start {
-                primitives[target] = displaced;
+                primary[target] = displaced_primary;
+                secondary[target] = displaced_secondary;
                 break;
             }
-            primitives[target] = primitives[source];
+            primary[target] = primary[source];
+            secondary[target] = secondary[source];
             target = source;
         }
     }
@@ -5750,5 +5804,138 @@ mod tests {
         assert_eq!(direct.native_views[0].order, staged.native_views[0].order);
         assert_eq!(direct.customs.len(), 1);
         assert_eq!(direct.customs[0].order, staged.customs[0].order);
+    }
+
+    #[test]
+    fn sort_unsorted_in_place_paired_matches_stable_sort_across_paths() {
+        let mut scratch = SortScratch::default();
+        let cases: [Vec<(u32, Option<usize>)>; 3] = [
+            (0..10)
+                .map(|i| (((i * 7) % 4) as u32 + 1, Some(i)))
+                .collect(),
+            (0..64)
+                .map(|i| (((i * 19) % 7) as u32 + 1, (i % 3 != 0).then_some(i)))
+                .collect(),
+            (0..32)
+                .map(|i| {
+                    let order = match i % 5 {
+                        0 => u32::MAX,
+                        1 => 0,
+                        2 => u32::MAX - 1,
+                        3 => 500_000,
+                        _ => 0,
+                    };
+                    (order, Some(i))
+                })
+                .collect(),
+        ];
+
+        for case in cases {
+            let mut quads: Vec<Quad> = case
+                .iter()
+                .enumerate()
+                .map(|(i, &(order, _))| {
+                    let mut quad = test_quad(i as f32 * 2., 0., 1., 1., 0.5);
+                    quad.order = order;
+                    quad
+                })
+                .collect();
+            let mut groups: Vec<Option<usize>> = case.iter().map(|&(_, group)| group).collect();
+            let mut oracle: Vec<(Quad, Option<usize>)> =
+                quads.iter().copied().zip(groups.iter().copied()).collect();
+            oracle.sort_by_key(|(quad, _)| quad.order);
+
+            sort_unsorted_in_place(&mut quads, Some(groups.as_mut_slice()), &mut scratch, |q| {
+                (q.order, 0)
+            });
+
+            let expected_quads: Vec<Quad> = oracle.iter().map(|(quad, _)| *quad).collect();
+            let expected_groups: Vec<Option<usize>> = oracle.iter().map(|(_, g)| *g).collect();
+            assert_eq!(quads, expected_quads);
+            assert_eq!(groups, expected_groups);
+        }
+    }
+
+    #[test]
+    fn composite_quad_groups_stay_aligned_after_scene_finish_with_duplicate_orders() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        let mut oracle: Vec<(Quad, Option<usize>)> = Vec::new();
+
+        scene.push_layer();
+        for i in 0..8 {
+            let mut q = test_quad(i as f32 * 20., 0., 10., 10., 0.5);
+            q.order = ((i * 5) % 4) + 1;
+            oracle.push((q, Some(0)));
+            scene.quads.push(q);
+            scene.composite.quad_groups.push(Some(0));
+        }
+        scene.push_layer();
+        for i in 0..16 {
+            let mut q = test_quad(i as f32 * 20., 20., 10., 10., 0.5);
+            q.order = ((i * 3) % 4) + 1;
+            oracle.push((q, Some(1)));
+            scene.quads.push(q);
+            scene.composite.quad_groups.push(Some(1));
+        }
+        scene.push_layer();
+        for i in 0..12 {
+            let mut q = test_quad(i as f32 * 20., 40., 10., 10., 0.5);
+            q.order = ((i * 7) % 4) + 1;
+            let group = (i % 3 != 0).then_some(2);
+            oracle.push((q, group));
+            scene.quads.push(q);
+            scene.composite.quad_groups.push(group);
+        }
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.pop_layer();
+
+        scene.finish();
+        oracle.sort_by_key(|(q, _)| q.order);
+        let expected_quads: Vec<Quad> = oracle.iter().map(|(q, _)| *q).collect();
+        let expected_groups: Vec<Option<usize>> = oracle.iter().map(|(_, g)| *g).collect();
+        assert_eq!(scene.quads, expected_quads);
+        assert_eq!(scene.composite.quad_groups, expected_groups);
+
+        let mut sparse_scene = Scene::default();
+        sparse_scene.set_composite_recording(true);
+        let mut sparse_oracle: Vec<(Quad, Option<usize>)> = Vec::new();
+        sparse_scene.push_layer();
+        sparse_scene.push_layer();
+        let sparse_orders = [
+            u32::MAX,
+            0,
+            u32::MAX - 1,
+            100_000,
+            0,
+            u32::MAX,
+            42,
+            100_000,
+            1,
+            u32::MAX - 1,
+        ];
+        for (i, &order) in sparse_orders.iter().enumerate() {
+            let mut q = test_quad(i as f32 * 20., 0., 10., 10., 0.5);
+            q.order = order;
+            let group = match i % 3 {
+                0 => Some(0),
+                1 => Some(1),
+                _ => None,
+            };
+            sparse_oracle.push((q, group));
+            sparse_scene.quads.push(q);
+            sparse_scene.composite.quad_groups.push(group);
+        }
+        sparse_scene.pop_layer();
+        sparse_scene.pop_layer();
+
+        sparse_scene.finish();
+        sparse_oracle.sort_by_key(|(q, _)| q.order);
+        let expected_sparse_quads: Vec<Quad> = sparse_oracle.iter().map(|(q, _)| *q).collect();
+        let expected_sparse_groups: Vec<Option<usize>> =
+            sparse_oracle.iter().map(|(_, g)| *g).collect();
+        assert_eq!(sparse_scene.quads, expected_sparse_quads);
+        assert_eq!(sparse_scene.composite.quad_groups, expected_sparse_groups);
     }
 }
