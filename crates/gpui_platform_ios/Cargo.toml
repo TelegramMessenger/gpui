@@ -41,6 +41,11 @@ path = "tests/keyboard_insets.rs"
 harness = false
 
 [[test]]
+name = "typed_keys"
+path = "tests/typed_keys.rs"
+harness = false
+
+[[test]]
 name = "touch_modifiers"
 path = "tests/touch_modifiers.rs"
 harness = false

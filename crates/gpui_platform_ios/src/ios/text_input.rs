@@ -9,7 +9,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSCopying, NSDictionary,
-    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSString,
+    NSObjectNSDelayedPerforming, NSObjectProtocol, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::*;
 use std::{
@@ -125,6 +125,7 @@ pub(super) struct TextInputIvars {
     selection_changed: Cell<bool>,
     content_changed: Cell<bool>,
     native_edit: Cell<bool>,
+    press_modifiers: Cell<UIKeyModifierFlags>,
 }
 
 define_class!(
@@ -198,6 +199,27 @@ define_class!(
 
     }
 
+    impl TextInputView {
+        // `insertText:` carries no modifiers, but the hardware key press before it does.
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            self.ivars().press_modifiers.set(
+                event.map_or(UIKeyModifierFlags::empty(), |event| event.modifierFlags()),
+            );
+            unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] }
+        }
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            self.ivars().press_modifiers.set(UIKeyModifierFlags::empty());
+            unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] }
+        }
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            self.ivars().press_modifiers.set(UIKeyModifierFlags::empty());
+            unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] }
+        }
+    }
+
     unsafe impl UIKeyInput for TextInputView {
         #[unsafe(method(hasText))]
         fn has_text(&self) -> bool {
@@ -205,7 +227,10 @@ define_class!(
         }
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            self.edit(|handler| handler.replace_text_in_range(None, &text.to_string()));
+            let text = text.to_string();
+            if !self.dispatch_typed_key(&text) {
+                self.edit(|handler| handler.replace_text_in_range(None, &text));
+            }
         }
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
@@ -575,6 +600,7 @@ impl TextInputView {
             selection_changed: Cell::new(false),
             content_changed: Cell::new(false),
             native_edit: Cell::new(false),
+            press_modifiers: Cell::new(UIKeyModifierFlags::empty()),
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -666,6 +692,29 @@ impl TextInputView {
             .window
             .with_window(|window| window.with_input_handler(callback))
             .flatten()
+    }
+
+    /// UIKit reports Return and Tab only as inserted text, so they are offered to
+    /// GPUI's key bindings first. Returns whether a binding took the key.
+    fn dispatch_typed_key(&self, text: &str) -> bool {
+        let key = match text {
+            "\n" => "enter",
+            "\t" => "tab",
+            _ => return false,
+        };
+        // An input method that is composing keeps the key.
+        if self
+            .with_handler(|handler| handler.marked_text_range())
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        let modifiers = self.ivars().press_modifiers.get();
+        self.ivars()
+            .window
+            .with_window(|window| window.dispatch_typed_key(key, text, modifiers))
+            .unwrap_or(false)
     }
 
     fn edit(&self, callback: impl FnOnce(&mut PlatformInputHandler)) {

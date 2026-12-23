@@ -14,12 +14,12 @@ use super::text_input::TextInputView;
 use super::{CallbackSlot, IosDisplay, platform::IosPlatformState};
 use gpui::{
     AnyWindowHandle, BackGestureEvent, BackGesturePhase, Bounds, Capslock, Corners, DevicePixels,
-    DispatchEventResult, DisplayId, Edges, GpuSpecs, Modifiers, ModifiersChangedEvent, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
-    TextInputStateChange, TouchEvent, TouchId, TouchPhase, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams, WindowVisibility, px,
-    size,
+    DispatchEventResult, DisplayId, Edges, GpuSpecs, KeyDownEvent, KeyUpEvent, Keystroke,
+    Modifiers, ModifiersChangedEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    Scene, Size, TextInputConfiguration, TextInputStateChange, TouchEvent, TouchId, TouchPhase,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowInsets, WindowParams,
+    WindowVisibility, px, size,
 };
 use gpui_platform_apple::main_thread_marker;
 use gpui_renderer_metal::{Context as MetalContext, MetalRenderer};
@@ -39,10 +39,10 @@ use objc2_ui_kit::{
 };
 use objc2_ui_kit::{
     UICornerConfiguration, UICornerRadius, UIEvent, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIPanGestureRecognizer, UIRectCorner, UIRectEdge, UIScreen,
-    UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITraitCollection,
-    UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle, UIView,
-    UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
+    UIGestureRecognizerDelegate, UIKeyModifierFlags, UIPanGestureRecognizer, UIRectCorner,
+    UIRectEdge, UIScreen, UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch,
+    UITraitCollection, UITraitEnvironment, UIUserInterfaceLayoutDirection, UIUserInterfaceStyle,
+    UIView, UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene,
 };
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, UiKitDisplayHandle, UiKitWindowHandle};
@@ -582,6 +582,34 @@ impl IosWindowState {
                 capslock: Capslock { on: false },
             }))
         });
+    }
+
+    /// Delivers a key press and release for a key that UIKit reported as inserted
+    /// text, returning whether GPUI handled the press.
+    pub(super) fn dispatch_typed_key(
+        &self,
+        key: &str,
+        text: &str,
+        flags: UIKeyModifierFlags,
+    ) -> bool {
+        let keystroke = Keystroke {
+            modifiers: modifiers(flags),
+            key: key.into(),
+            key_char: Some(text.into()),
+        };
+        let handled = self
+            .input_callback
+            .with(|callback| {
+                callback(PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }))
+            })
+            .is_some_and(|result| !result.propagate);
+        self.input_callback
+            .with(|callback| callback(PlatformInput::KeyUp(KeyUpEvent { keystroke })));
+        handled
     }
 
     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
