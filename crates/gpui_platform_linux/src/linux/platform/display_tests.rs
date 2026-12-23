@@ -684,8 +684,18 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
     let image = atom("image/png");
     let timestamp = atom("TIMESTAMP");
     let targets = atom("TARGETS");
+    let save_targets = atom("SAVE_TARGETS");
     let mut pairs = [
-        image, image, text, text, timestamp, timestamp, targets, targets,
+        image,
+        image,
+        text,
+        text,
+        timestamp,
+        timestamp,
+        targets,
+        targets,
+        save_targets,
+        save_targets,
     ];
     let acquired_at = Cell::new(None);
     xfixes::query_version(&connection, 1, 0)
@@ -712,9 +722,9 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
         )
         .unwrap();
     let clipboard = atom("CLIPBOARD");
-    let request = |target, property| {
+    let request_selection = |selection, target, property| {
         connection
-            .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
+            .convert_selection(window, selection, target, property, x11rb::CURRENT_TIME)
             .unwrap();
         connection.flush().unwrap();
         let asked = Instant::now();
@@ -730,10 +740,26 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
+    let request = |target, property| request_selection(clipboard, target, property);
     let read = |property| {
         let cookie = connection.get_property(true, window, property, AtomEnum::ANY, 0, 1024);
         cookie.unwrap().reply().unwrap()
     };
+
+    // SAVE_TARGETS on CLIPBOARD acknowledges a marker without copying any data.
+    let null = atom("NULL");
+    assert_eq!(request(targets, targets), targets);
+    assert!(read(targets).value32().unwrap().any(|t| t == save_targets));
+    assert_eq!(request(save_targets, text), text);
+    let reply = read(text);
+    assert_eq!(reply.type_, null);
+    assert!(reply.value.is_empty());
+
+    cx.update(|cx| cx.write_to_primary(ClipboardItem::new_string(TEXT.into())));
+    let primary = atom("PRIMARY");
+    assert_eq!(request_selection(primary, targets, targets), targets);
+    assert!(!read(targets).value32().unwrap().any(|t| t == save_targets));
+    assert_eq!(request_selection(primary, save_targets, text), x11rb::NONE);
 
     // Older clients omit the destination property for a single target.
     assert_eq!(request(text, x11rb::NONE), text);
@@ -743,6 +769,9 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
     // MULTIPLE still needs a list, even when one exists under the target's name.
     assert_eq!(request(multiple, x11rb::NONE), x11rb::NONE);
     assert_eq!(request(multiple, multiple), multiple, "the request failed");
+    let reply = read(save_targets);
+    assert_eq!(reply.type_, null);
+    assert!(reply.value.is_empty());
     assert_eq!(read(text).value, TEXT.as_bytes());
     let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
     pairs[0] = x11rb::NONE;

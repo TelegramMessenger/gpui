@@ -76,6 +76,7 @@ x11rb::atom_manager! {
 
         CLIPBOARD_MANAGER,
         SAVE_TARGETS,
+        NULL,
         TARGETS,
         TIMESTAMP,
         MULTIPLE,
@@ -901,7 +902,9 @@ impl Inner {
             let mut targets = Vec::with_capacity(10);
             targets.push(self.atoms.TARGETS);
             targets.push(self.atoms.MULTIPLE);
-            targets.push(self.atoms.SAVE_TARGETS);
+            if event.selection == self.atoms.CLIPBOARD {
+                targets.push(self.atoms.SAVE_TARGETS);
+            }
             if self.selection_of(selection).acquired_at.lock().is_some() {
                 targets.push(self.atoms.TIMESTAMP);
             }
@@ -926,6 +929,22 @@ impl Inner {
                 )
                 .map_err(into_unknown)?;
             self.server.conn.flush().map_err(into_unknown)?;
+            return Ok(true);
+        } else if event.target == self.atoms.SAVE_TARGETS && event.selection == self.atoms.CLIPBOARD
+        {
+            // On CLIPBOARD this is only a marker. The request to save the
+            // data goes to CLIPBOARD_MANAGER when the application exits.
+            // https://www.freedesktop.org/specifications/clipboard-manager-spec/
+            self.server
+                .conn
+                .change_property8(
+                    PropMode::REPLACE,
+                    event.requestor,
+                    event.property,
+                    self.atoms.NULL,
+                    &[],
+                )
+                .map_err(into_unknown)?;
             return Ok(true);
         } else if event.target == self.atoms.TIMESTAMP {
             let Some(time) = *self.selection_of(selection).acquired_at.lock() else {
@@ -1341,6 +1360,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 if event.selection == context.atoms.CLIPBOARD
                     && event.target != context.atoms.TARGETS
                     && event.target != context.atoms.TIMESTAMP
+                    && event.target != context.atoms.SAVE_TARGETS
                     && *context.handover_state.lock() == ManagerHandoverState::InProgress
                 {
                     handover_requestor = Some(event.requestor);
