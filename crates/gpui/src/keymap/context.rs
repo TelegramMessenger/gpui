@@ -62,13 +62,27 @@ impl KeyContext {
     /// - or a key value pair, such as `mode = visible`
     /// - separated by whitespace, such as `StatusBar mode = visible`
     pub fn parse(source: &str) -> Result<Self> {
+        fn identifier(source: &str) -> (&str, &str) {
+            let Some(end) = source
+                .bytes()
+                .position(|b| !b.is_ascii() || !is_identifier_char(char::from(b)))
+            else {
+                return (source, "");
+            };
+            if !source.as_bytes()[end].is_ascii() {
+                return take_identifier(source, is_identifier_char);
+            }
+            let (key, rest) = source.split_at(end);
+            (key, rest.trim_start())
+        }
+
         let mut context = Self::default();
         let mut source = skip_whitespace(source);
         while !source.is_empty() {
-            let (key, rest) = take_identifier(source, is_identifier_char);
+            let (key, rest) = identifier(source);
             anyhow::ensure!(!key.is_empty(), "unexpected character in {rest:?}");
             if let Some(suffix) = rest.strip_prefix('=') {
-                let (value, rest) = take_identifier(skip_whitespace(suffix), is_identifier_char);
+                let (value, rest) = identifier(skip_whitespace(suffix));
                 anyhow::ensure!(!value.is_empty(), "unexpected character in {rest:?}");
                 context.set(key, value);
                 source = rest;
