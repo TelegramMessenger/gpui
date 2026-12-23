@@ -1372,16 +1372,12 @@ impl CosmicTextSystemState {
             // cosmic-text lays a right-to-left line out from its right edge, so
             // its glyphs come back in right-to-left order. GPUI's wrapping and
             // painting expect visual order, left to right, as DirectWrite and
-            // Core Text return. Reverse the clusters, keeping each cluster's
-            // glyphs in order.
+            // Core Text return.
             layout.glyphs.reverse();
-            for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
-                cluster.reverse();
-            }
         }
 
-        // GPUI takes the edge of a cluster from its first glyph. A mark can come before its
-        // letter, and is placed away from that edge.
+        // GPUI takes the edge of a cluster from its first glyph, so the glyphs that take up space
+        // stay in visual order. A mark can come before its letter, and is placed away from that edge.
         for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
             cluster.sort_by_key(|glyph| glyph.w == 0.);
         }
@@ -2920,6 +2916,58 @@ mod tests {
             layout_line("\u{5d0} x \u{5d0}").x_for_index(3),
         ];
         assert_eq!(marked, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn clusters_in_right_to_left_lines_start_at_their_leftmost_letter() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf"
+            )),
+        ])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Hebrew".into(),
+                "Noto Sans Devanagari".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        // The vowel sign is drawn before its consonant, and no font here joins the emoji.
+        for (text, cluster) in [
+            ("\u{5d0} नि \u{5d1}", "नि"),
+            (
+                "\u{5d0} \u{1f469}\u{200d}\u{1f469} \u{5d1}",
+                "\u{1f469}\u{200d}\u{1f469}",
+            ),
+        ] {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = text_system.layout_line(text, gpui::px(16.), &runs);
+            let start = text.find(cluster).unwrap();
+            let glyphs = layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| glyph.index == start)
+                .collect::<Vec<_>>();
+            assert!(glyphs.len() > 1, "{text:?}: {glyphs:?}");
+            let left = glyphs.iter().map(|glyph| glyph.position.x);
+            let left = left.reduce(Pixels::min).unwrap();
+            assert_eq!(layout.x_for_index(start), left, "{text:?}: {glyphs:?}");
+
+            let selected = layout.selection_bounds_for_range(0..text.len(), gpui::px(20.));
+            let selected_width: Pixels = selected.iter().map(|bounds| bounds.size.width).sum();
+            assert!(
+                (selected_width - layout.width).abs() < gpui::px(0.01),
+                "{text:?}: {selected_width} of {} is selected",
+                layout.width
+            );
+        }
         Ok(())
     }
 
