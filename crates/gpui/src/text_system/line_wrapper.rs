@@ -782,7 +782,11 @@ impl LineWrapper {
             // Collapse blank lines, but keep the hard break when the first
             // grapheme on the last line doesn't fit beside the affix.
             let start = if saw_content { hard_line_start } else { 0 };
-            let cut = start + trim_truncation_end(&text[start..truncate_ix]).len();
+            let cut = if truncation_affix.is_empty() {
+                truncate_ix
+            } else {
+                start + trim_truncation_end(&text[start..truncate_ix]).len()
+            };
             let result = SharedString::from(format!("{}{truncation_affix}", &text[..cut]));
             let removed = cut..text.len();
             let runs = truncate_runs(runs, removed.clone(), truncation_affix, TruncateFrom::End);

@@ -2311,6 +2311,27 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_keeps_punctuation_when_clamped_without_an_affix(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (source, width) in [("C++\nRust", 160.), ("C++ libraries", 36.)] {
+            for (affix, expected) in [("", "C++"), ("…", "C…")] {
+                let text = StyledText::new(source);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .line_clamp(1)
+                        .text_overflow(TextOverflow::Truncate(affix.into()))
+                        .child(text)
+                });
+
+                assert_eq!(layout.text(), expected, "{source:?}, affix {affix:?}");
+            }
+        }
+    }
+
+    #[crate::test]
     fn text_layout_keeps_a_clamped_row_that_fits_with_its_ellipsis(cx: &mut TestAppContext) {
         // At 20px a character is 12px wide, less half a pixel of kerning.
         let text_system = Arc::new(TestTextSystem {
