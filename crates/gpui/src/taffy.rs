@@ -1235,16 +1235,18 @@ fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) ->
     })
 }
 
+#[inline]
 fn border_widths_to_taffy(
     widths: &Edges<AbsoluteLength>,
     rem_size: Pixels,
     scale_factor: f32,
 ) -> TaffyRect<taffy::style::LengthPercentage> {
     let snap = |w: &AbsoluteLength| {
-        taffy::style::LengthPercentage::length(round_stroke_to_device_pixel(
-            w.to_pixels(rem_size).0,
-            scale_factor,
-        ))
+        taffy::style::LengthPercentage::length(if w.is_zero() {
+            0.0
+        } else {
+            round_stroke_to_device_pixel(w.to_pixels(rem_size).0, scale_factor)
+        })
     };
     TaffyRect {
         top: snap(&widths.top),
@@ -1285,6 +1287,23 @@ fn to_grid_line(placement: &Range<crate::GridPlacement>) -> taffy::Line<taffy::G
     }
 }
 
+#[inline]
+fn grid_line_matches(
+    existing: &taffy::Line<taffy::GridPlacement>,
+    placement: Option<&Range<crate::GridPlacement>>,
+) -> bool {
+    match placement {
+        None => matches!(
+            existing,
+            taffy::Line {
+                start: taffy::GridPlacement::Auto,
+                end: taffy::GridPlacement::Auto,
+            }
+        ),
+        Some(placement) => *existing == to_grid_line(placement),
+    }
+}
+
 fn grid_template_track(min_size: crate::GridTemplateMinSize) -> taffy::TrackSizingFunction {
     use taffy::style_helpers::{fr, length, minmax};
 
@@ -1310,6 +1329,7 @@ fn to_grid_repeat<T: taffy::style::CheapCloneStr>(
     .unwrap_or_default()
 }
 
+#[inline]
 fn grid_repeat_matches<T: taffy::style::CheapCloneStr>(
     existing: &[taffy::GridTemplateComponent<T>],
     unit: &Option<GridTemplate>,
@@ -1326,6 +1346,7 @@ fn grid_repeat_matches<T: taffy::style::CheapCloneStr>(
     }
 }
 
+#[inline]
 fn resolved_taffy_size(
     request: LayoutRequest<'_>,
     rem_size: Pixels,
@@ -1349,6 +1370,7 @@ fn resolved_taffy_size(
 /// container, such as three thirds, can add up to slightly more than its size in `f32`,
 /// and Taffy then moves the last one to another line. A slightly narrower gap absorbs that
 /// error until Taffy does: <https://github.com/DioxusLabs/taffy/pull/1319>
+#[inline]
 fn gap_to_taffy(
     style: &Style,
     wraps_fractions: bool,
@@ -1390,6 +1412,7 @@ fn is_fractional_along(style: &Style, axis: Axis) -> bool {
 /// As in CSS, a ratio that isn't a positive number behaves as `auto`, and a ratio only
 /// sizes an `auto` side. Taffy would still grow the height of a childless node to fit it
 /// when both sides are set. Percentages keep it, since they can behave as `auto`.
+#[inline]
 fn used_aspect_ratio(request: LayoutRequest<'_>) -> Option<f32> {
     let style = request.style;
     let is_length = |side: Length| matches!(side, Length::Definite(DefiniteLength::Absolute(_)));
@@ -1471,18 +1494,32 @@ taffy_style_fields! {
         flex_basis: style.flex_basis.to_taffy(rem_size, scale_factor),
         flex_grow: style.flex_grow,
         flex_shrink: style.flex_shrink,
-        grid_row: style
-            .grid_location
-            .as_ref()
-            .map(|location| to_grid_line(&location.row))
-            .unwrap_or_default(),
-        grid_column: style
-            .grid_location
-            .as_ref()
-            .map(|location| to_grid_line(&location.column))
-            .unwrap_or_default(),
     }
     custom {
+        grid_row:
+            build = style
+                .grid_location
+                .as_ref()
+                .map(|location| to_grid_line(&location.row))
+                .unwrap_or_default(),
+            matches = |existing| {
+                grid_line_matches(
+                    existing,
+                    style.grid_location.as_ref().map(|location| &location.row),
+                )
+            },
+        grid_column:
+            build = style
+                .grid_location
+                .as_ref()
+                .map(|location| to_grid_line(&location.column))
+                .unwrap_or_default(),
+            matches = |existing| {
+                grid_line_matches(
+                    existing,
+                    style.grid_location.as_ref().map(|location| &location.column),
+                )
+            },
         grid_template_rows:
             build = to_grid_repeat(&style.grid_rows),
             matches = |existing| grid_repeat_matches(existing, &style.grid_rows),
@@ -1500,12 +1537,23 @@ fn main_axis(direction: crate::FlexDirection) -> Axis {
 }
 
 impl ToTaffy<f32> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        // Every field of every style gets here, and most lengths are zero.
+        if self.is_zero() {
+            return 0.0;
+        }
+        snapped_length(*self, rem_size, scale_factor)
     }
 }
 
+#[inline(never)]
+fn snapped_length(length: AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
+    round_to_device_pixel(length.to_pixels(rem_size).0, scale_factor)
+}
+
 impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
+    #[inline]
     fn to_taffy(
         &self,
         rem_size: Pixels,
@@ -1519,6 +1567,7 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
 }
 
 impl ToTaffy<taffy::style::Dimension> for Length {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::prelude::Dimension {
         match self {
             Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
@@ -1528,6 +1577,7 @@ impl ToTaffy<taffy::style::Dimension> for Length {
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1539,6 +1589,7 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1550,6 +1601,7 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1559,18 +1611,21 @@ impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
         taffy::style::LengthPercentage::length(self.to_taffy(rem_size, scale_factor))
     }
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
         taffy::style::LengthPercentageAuto::length(self.to_taffy(rem_size, scale_factor))
     }
 }
 
 impl ToTaffy<taffy::style::Dimension> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
         taffy::style::Dimension::length(self.to_taffy(rem_size, scale_factor))
     }
@@ -1605,6 +1660,7 @@ impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
         TaffySize {
             width: self.width.to_taffy(rem_size, scale_factor),
@@ -1617,6 +1673,7 @@ impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffyRect<U> {
         TaffyRect {
             top: self.top.to_taffy(rem_size, scale_factor),
@@ -1725,10 +1782,11 @@ impl From<Size<Pixels>> for Size<AvailableSpace> {
 mod tests {
     use super::*;
     use crate::{
-        AnyElement, AnyWindowHandle, AppContext as _, Context, Element, ElementId, GlobalElementId,
-        InspectorElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-        Styled as _, StyledText, TestAppContext, TextAlign, TextLayout, container_query, div,
-        point, px,
+        AlignContent, AlignItems, AlignSelf, AnyElement, AnyWindowHandle, AppContext as _, Context,
+        Display, Element, ElementId, FlexDirection, FlexWrap, GlobalElementId, GridPlacement,
+        GridTemplateMinSize, InspectorElementId, InteractiveElement as _, IntoElement,
+        JustifyContent, Overflow, ParentElement as _, Position, Render, Styled as _, StyledText,
+        TestAppContext, TextAlign, TextLayout, container_query, div, point, px,
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         relative, rems,
     };
@@ -2710,6 +2768,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_change_of_a_layout_style_is_detected() {
+        fn sides<T: Clone + Debug + Default + PartialEq>(edges: &mut Edges<T>) -> [&mut T; 4] {
+            [
+                &mut edges.top,
+                &mut edges.right,
+                &mut edges.bottom,
+                &mut edges.left,
+            ]
+        }
+        fn axes<T: Clone + Debug + Default + PartialEq>(size: &mut Size<T>) -> [&mut T; 2] {
+            [&mut size.width, &mut size.height]
+        }
+        fn lines(style: &mut Style) -> [&mut GridPlacement; 4] {
+            let location = style.grid_location.get_or_insert_default();
+            [
+                &mut location.row.start,
+                &mut location.row.end,
+                &mut location.column.start,
+                &mut location.column.end,
+            ]
+        }
+        let matches = |existing: &Style, style: &Style| {
+            let existing = to_taffy_style(existing.into(), false, px(16.), 1.5);
+            taffy_style_matches(&existing, style.into(), false, px(16.), 1.5)
+        };
+
+        let mut styles = vec![Style::default()];
+        let mut add = |change: &dyn Fn(&mut Style)| {
+            let mut style = Style::default();
+            change(&mut style);
+            styles.push(style);
+        };
+        add(&|style| style.display = Display::Grid);
+        add(&|style| style.overflow.x = Overflow::Hidden);
+        add(&|style| style.overflow.y = Overflow::Hidden);
+        add(&|style| style.scrollbar_width = px(3.).into());
+        add(&|style| style.position = Position::Absolute);
+        add(&|style| style.aspect_ratio = Some(2.));
+        add(&|style| style.align_items = Some(AlignItems::Center));
+        add(&|style| style.align_self = Some(AlignSelf::Center));
+        add(&|style| style.align_content = Some(AlignContent::Center));
+        add(&|style| style.justify_content = Some(JustifyContent::Center));
+        add(&|style| style.flex_direction = FlexDirection::Column);
+        add(&|style| style.flex_wrap = FlexWrap::Wrap);
+        add(&|style| style.flex_basis = px(3.).into());
+        add(&|style| style.flex_grow = 2.);
+        add(&|style| style.flex_shrink = 2.);
+        for repeat in [2, 3] {
+            let template = GridTemplate {
+                repeat,
+                min_size: GridTemplateMinSize::Zero,
+            };
+            add(&|style| style.grid_rows = Some(template));
+            add(&|style| style.grid_cols = Some(template));
+        }
+        for line in 0..4 {
+            add(&|style| *lines(style)[line] = GridPlacement::Line(2));
+            add(&|style| *lines(style)[line] = GridPlacement::Span(2));
+        }
+        for length in [AbsoluteLength::from(px(3.)), px(4.).into(), rems(1.).into()] {
+            for axis in 0..2 {
+                add(&|style| *axes(&mut style.size)[axis] = length.into());
+                add(&|style| *axes(&mut style.min_size)[axis] = length.into());
+                add(&|style| *axes(&mut style.max_size)[axis] = length.into());
+                add(&|style| *axes(&mut style.gap)[axis] = length.into());
+            }
+            for side in 0..4 {
+                add(&|style| *sides(&mut style.inset)[side] = length.into());
+                add(&|style| *sides(&mut style.margin)[side] = length.into());
+                add(&|style| *sides(&mut style.padding)[side] = length.into());
+                add(&|style| *sides(&mut style.border_widths)[side] = length);
+            }
+        }
+
+        for (index, existing) in styles.iter().enumerate() {
+            for (other_index, style) in styles.iter().enumerate() {
+                assert_eq!(
+                    matches(existing, style),
+                    index == other_index,
+                    "{existing:?} {style:?}"
+                );
+            }
+        }
+
+        // The same layout, written in another way.
+        let mut same = Style::default();
+        lines(&mut same);
+        same.padding.top = rems(0.).into();
+        same.border_widths.top = rems(0.).into();
+        assert!(matches(&Style::default(), &same));
+        assert!(matches(&same, &Style::default()));
     }
 
     #[test]
