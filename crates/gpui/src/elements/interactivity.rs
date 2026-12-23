@@ -14,7 +14,7 @@ use crate::{
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
-    window::{DeferredOpacityScope, ElementMouseListener},
+    window::{DeferredOpacityScope, ElementMouseListener, HitboxBinding},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -3815,10 +3815,10 @@ impl Interactivity {
         hitbox: Option<&Hitbox>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<GroupHitbox> {
+    ) -> Option<HitboxBinding> {
         GroupHitboxes::get(name, window, cx).or_else(|| {
             let hitbox = hitbox.filter(|_| self.group.as_ref() == Some(name))?;
-            Some(GroupHitbox::Static(hitbox.id))
+            Some(HitboxBinding::Static(hitbox.id))
         })
     }
 
@@ -3866,7 +3866,7 @@ impl Interactivity {
             .drag_over_styles
             .iter()
             .any(|(state_type, _)| *state_type == dragged_type);
-        let group_hitboxes: SmallVec<[GroupHitbox; 1]> = drag
+        let group_hitboxes: SmallVec<[HitboxBinding; 1]> = drag
             .group_drag_over_styles
             .iter()
             .filter(|(state_type, _)| *state_type == dragged_type)
@@ -3878,8 +3878,10 @@ impl Interactivity {
 
         let hitbox_id = hitbox.id;
         let is_dragged_over = move |window: &Window| {
-            (styles_element && hitbox_id.is_hovered(window))
-                || group_hitboxes.iter().any(|group| group.is_hovered(window))
+            (styles_element && hitbox_id.is_hovered_ignoring_last_input(window))
+                || group_hitboxes
+                    .iter()
+                    .any(|group| group.is_hovered_ignoring_last_input(window))
         };
         let was_dragged_over = is_dragged_over(window);
         let current_view = window.current_view();
@@ -4136,7 +4138,7 @@ impl Interactivity {
                     .iter()
                     .any(|(state_type, _)| *state_type == dragged_type)
                 {
-                    window.record_drag_over_hover(hitbox.id, dragged_type);
+                    window.record_drag_over_hover(HitboxBinding::Static(hitbox.id), dragged_type);
                 }
                 if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
@@ -4148,17 +4150,16 @@ impl Interactivity {
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
                         && *state_type == dragged_type
                     {
-                        // A group outside the cached view is checked before the view is reused.
-                        if let GroupHitbox::Static(group_hitbox_id) = group_hitbox {
-                            window.record_drag_over_hover(group_hitbox_id, dragged_type);
-                        }
-                        if group_hitbox.is_hovered(window) {
+                        window.record_drag_over_hover(group_hitbox.clone(), dragged_type);
+                        if group_hitbox.is_hovered_ignoring_last_input(window) {
                             style.refine(&group_drag_style.style);
                         }
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == dragged_type && hitbox.is_hovered(window) {
+                    if *state_type == dragged_type
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
@@ -4345,21 +4346,6 @@ pub struct ElementHoverState {
     pub element: bool,
 }
 
-#[derive(Clone)]
-enum GroupHitbox {
-    Static(HitboxId),
-    Dynamic(Rc<Cell<HitboxId>>),
-}
-
-impl GroupHitbox {
-    fn is_hovered(&self, window: &Window) -> bool {
-        match self {
-            Self::Static(id) => id.is_hovered(window),
-            Self::Dynamic(cell) => cell.get().is_hovered(window),
-        }
-    }
-}
-
 /// A `.group()` hitbox around the element being prepainted, kept for draws deferred from it.
 #[derive(Clone)]
 pub(crate) struct EnclosingGroup {
@@ -4386,7 +4372,7 @@ pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[(HitboxId, usi
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
-    fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<GroupHitbox> {
+    fn get(name: &SharedString, window: &mut Window, cx: &mut App) -> Option<HitboxBinding> {
         let Some((hitbox_id, push_depth, contains_mouse)) = cx
             .default_global::<Self>()
             .0
@@ -4411,9 +4397,9 @@ impl GroupHitboxes {
                 contains_mouse,
                 was_hovered,
             );
-            Some(GroupHitbox::Dynamic(cell))
+            Some(HitboxBinding::Dynamic(cell))
         } else {
-            Some(GroupHitbox::Static(hitbox_id))
+            Some(HitboxBinding::Static(hitbox_id))
         }
     }
 
@@ -6417,6 +6403,214 @@ mod tests {
             }
             cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::none());
         }
+    }
+
+    #[gpui::test]
+    fn stationary_drag_target_tracks_modifiers_without_changing_focus_visible(
+        cx: &mut TestAppContext,
+    ) {
+        struct Targets {
+            focus: FocusHandle,
+            dropped: Rc<Cell<Option<u32>>>,
+        }
+
+        impl Render for Targets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let dropped = self.dropped.clone();
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(50.))
+                            .track_focus(&self.focus)
+                            .focus_visible(|style| style.bg(crate::blue()))
+                            .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .can_drop(|_, window, _| !window.modifiers().shift)
+                            .drag_over::<u32>(|style, _, _, _| style.bg(crate::red()))
+                            .on_drop(move |value: &u32, _, _| dropped.set(Some(*value))),
+                    )
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(None));
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let (targets, cx) = cx.add_window_view(|_, cx| Targets {
+            focus: cx.focus_handle(),
+            dropped: dropped.clone(),
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            let focus = targets.read(cx).focus.clone();
+            focus.focus(window, cx);
+            let keys = keys.clone();
+            cx.observe_keystrokes(move |event, window, _| {
+                keys.borrow_mut().push((
+                    event.keystroke.key.clone(),
+                    window.last_input_was_keyboard(),
+                ));
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+
+        let assert_styles = |cx: &mut VisualTestContext, keyboard, drag_over| {
+            cx.update(|window, _| {
+                let quads = window.painted_quads();
+                let has_fill = |color| {
+                    quads
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(color))
+                };
+                assert_eq!(window.last_input_was_keyboard(), keyboard, "input modality");
+                assert_eq!(has_fill(crate::blue()), keyboard, "focus_visible");
+                assert_eq!(has_fill(crate::red()), drag_over, "drag_over");
+            });
+        };
+        let source = point(px(10.), px(10.));
+        let target = point(px(60.), px(10.));
+        let outside = point(px(120.), px(10.));
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        let start_drag = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(source, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+            assert_styles(cx, false, true);
+        };
+
+        start_drag(cx);
+        cx.simulate_modifiers_change(shift);
+        assert_styles(cx, false, false);
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_styles(cx, true, true);
+        assert_eq!(*keys.borrow(), [("shift".to_owned(), true)]);
+
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        assert_styles(cx, false, false);
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert_styles(cx, false, true);
+
+        cx.simulate_keystrokes("left");
+        assert_styles(cx, true, true);
+        assert_eq!(
+            *keys.borrow(),
+            [("shift".to_owned(), true), ("left".to_owned(), true)]
+        );
+
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_styles(cx, false, false);
+        assert_eq!(dropped.take(), Some(7));
+
+        start_drag(cx);
+        cx.simulate_keystrokes("left");
+        assert_styles(cx, true, true);
+        cx.simulate_modifiers_change(shift);
+        assert_styles(cx, true, false);
+        cx.simulate_mouse_up(target, MouseButton::Left, shift);
+        assert_styles(cx, false, false);
+        assert_eq!(dropped.get(), None);
+
+        start_drag(cx);
+        assert!(cx.update(|window, cx| cx.stop_active_drag(window)));
+        cx.run_until_parked();
+        assert_styles(cx, false, false);
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert_eq!(dropped.get(), None);
+    }
+
+    #[gpui::test]
+    fn cached_drag_over_tracks_an_outer_group_during_keyboard_input(cx: &mut TestAppContext) {
+        struct Target;
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .group_drag_over::<u32>("target", |style| style.bg(crate::red()))
+            }
+        }
+
+        struct Root {
+            target: Entity<Target>,
+            covered: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(50.))
+                            .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty)),
+                    )
+                    .child(
+                        div().group("target").size(px(50.)).child(
+                            AnyView::from(self.target.clone())
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                    )
+                    .when(self.covered, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left(px(50.))
+                                .top_0()
+                                .size(px(50.))
+                                .occlude(),
+                        )
+                    })
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            target: cx.new(|_| Target),
+            covered: false,
+        });
+        cx.run_until_parked();
+        let highlighted = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(crate::red()))
+            })
+        };
+
+        let source = point(px(10.), px(10.));
+        let target = point(px(60.), px(10.));
+        let outside = point(px(120.), px(10.));
+        cx.simulate_mouse_down(source, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert!(highlighted(cx));
+
+        cx.simulate_keystrokes("left");
+        assert!(highlighted(cx));
+        for covered in [true, false] {
+            root.update(cx, |root, cx| {
+                root.covered = covered;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            assert!(cx.update(|window, _| window.last_input_was_keyboard()));
+            assert_eq!(highlighted(cx), !covered);
+        }
+
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+        assert!(!highlighted(cx));
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+        assert!(highlighted(cx));
+        cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+        assert!(!highlighted(cx));
     }
 
     #[gpui::test]

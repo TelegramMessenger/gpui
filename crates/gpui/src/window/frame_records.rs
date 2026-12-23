@@ -39,7 +39,7 @@ use std::{
 
 pub(super) struct DragOverHoverBinding {
     pub(super) owner: EntityId,
-    pub(super) hitbox_id: HitboxId,
+    pub(super) hitbox: super::HitboxBinding,
     pub(super) dragged_type: TypeId,
     pub(super) was_hovered: bool,
 }

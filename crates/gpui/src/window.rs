@@ -641,6 +641,29 @@ pub enum WindowControlArea {
     Min,
 }
 
+#[derive(Clone)]
+pub(crate) enum HitboxBinding {
+    Static(HitboxId),
+    Dynamic(Rc<Cell<HitboxId>>),
+}
+
+impl HitboxBinding {
+    fn id(&self) -> HitboxId {
+        match self {
+            Self::Static(id) => *id,
+            Self::Dynamic(cell) => cell.get(),
+        }
+    }
+
+    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
+        self.id().is_hovered(window)
+    }
+
+    pub(crate) fn is_hovered_ignoring_last_input(&self, window: &Window) -> bool {
+        self.id().is_hovered_ignoring_last_input(window)
+    }
+}
+
 impl HitboxId {
     /// Checks if the hitbox with this ID is currently hovered. Returns `false` during keyboard
     /// input modality so that keyboard navigation suppresses hover highlights. Except when handling
@@ -5871,17 +5894,17 @@ impl Window {
         }
     }
 
-    pub(crate) fn record_drag_over_hover(&mut self, hitbox_id: HitboxId, dragged_type: TypeId) {
+    pub(crate) fn record_drag_over_hover(&mut self, hitbox: HitboxBinding, dragged_type: TypeId) {
         if self.invalidator.is_paint()
             && !self.rendered_frame.records.is_at_root()
             && let Some(owner) = self.rendered_entity_stack.last().copied()
         {
-            let was_hovered = hitbox_id.is_hovered(self);
+            let was_hovered = hitbox.is_hovered_ignoring_last_input(self);
             self.rendered_frame
                 .records
                 .record_drag_over_hover(DragOverHoverBinding {
                     owner,
-                    hitbox_id,
+                    hitbox,
                     dragged_type,
                     was_hovered,
                 });
@@ -5899,7 +5922,7 @@ impl Window {
             .flat_map(|bindings| &bindings.hitboxes)
         {
             if binding.dragged_type == dragged_type
-                && binding.hitbox_id.is_hovered(self) != binding.was_hovered
+                && binding.hitbox.is_hovered_ignoring_last_input(self) != binding.was_hovered
             {
                 pending.insert(binding.owner);
             }
@@ -8231,6 +8254,12 @@ impl Window {
                 PlatformInput::MouseExited(mouse_exited)
             }
             PlatformInput::ModifiersChanged(modifiers_changed) => {
+                if cx.has_active_drag()
+                    && (self.modifiers != modifiers_changed.modifiers
+                        || self.capslock != modifiers_changed.capslock)
+                {
+                    self.refresh();
+                }
                 if self.capslock != modifiers_changed.capslock {
                     self.pending_modifier.reset(modifiers_changed.modifiers);
                 }
