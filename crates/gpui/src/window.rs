@@ -6950,6 +6950,18 @@ impl Window {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         let update_count_before = self.invalidator.update_count();
+        // A wheel, a trackpad or a mouse press takes over from a touch fling. Scrolls with a
+        // touch source are the fling's own steps, forwarded by a listener.
+        if matches!(
+            event,
+            PlatformInput::Scroll(crate::ScrollEvent {
+                source: crate::ScrollSource::Pointer,
+                ..
+            }) | PlatformInput::MouseDown(_)
+        ) && let Some(scroll_end) = self.touch_gestures.end_momentum()
+        {
+            self.dispatch_recognized_touch_gesture(scroll_end, cx);
+        }
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
         // doesn't show hover highlights on the item under the mouse cursor.
@@ -13252,6 +13264,80 @@ mod tests {
                 expected_clicks,
                 "list: {is_list}, content height: {content_height:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn a_wheel_or_mouse_press_stops_a_touch_fling(cx: &mut TestAppContext) {
+        use crate::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, ScrollSource};
+
+        struct Scroller {
+            scrolls: Rc<RefCell<Vec<(ScrollSource, TouchPhase)>>>,
+            presses: Rc<Cell<usize>>,
+        }
+
+        impl Render for Scroller {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let scrolls = self.scrolls.clone();
+                let presses = self.presses.clone();
+                div()
+                    .id("scroller")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .on_scroll(move |event, _, _| {
+                        scrolls.borrow_mut().push((event.source, event.touch_phase))
+                    })
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        presses.set(presses.get() + 1)
+                    })
+                    .child(div().h(px(9000.)))
+            }
+        }
+
+        let position = point(px(50.), px(50.));
+        for press in [false, true] {
+            let scrolls = Rc::new(RefCell::new(Vec::new()));
+            let presses = Rc::new(Cell::new(0));
+            let (_, cx) = cx.add_window_view(|_, _| Scroller {
+                scrolls: scrolls.clone(),
+                presses: presses.clone(),
+            });
+            let start = gpui_scheduler::Instant::now() - Duration::from_millis(40);
+            for (phase, y, millis) in [
+                (TouchPhase::Started, 90., 0),
+                (TouchPhase::Moved, 60., 10),
+                (TouchPhase::Moved, 30., 20),
+                (TouchPhase::Ended, 30., 30),
+            ] {
+                cx.simulate_event(TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position: point(px(50.), px(y)),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: Some(start + Duration::from_millis(millis)),
+                });
+            }
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            scrolls.borrow_mut().clear();
+
+            if press {
+                cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            } else {
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(10.))),
+                    ..Default::default()
+                });
+            }
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+
+            let mut expected = vec![(ScrollSource::Touch, TouchPhase::Ended)];
+            if !press {
+                expected.push((ScrollSource::Pointer, TouchPhase::Moved));
+            }
+            assert_eq!(*scrolls.borrow(), expected, "press: {press}");
+            assert_eq!(presses.get(), usize::from(press));
         }
     }
 

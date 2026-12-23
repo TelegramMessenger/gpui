@@ -1014,6 +1014,17 @@ impl TouchGestureRecognizer {
         }
     }
 
+    /// Stops a fling that other input interrupts, returning the step that closes its scroll
+    /// stream.
+    pub(crate) fn end_momentum(&mut self) -> Option<RecognizedTouchGesture> {
+        let momentum = self.momentum.take()?;
+        Some(RecognizedTouchGesture::Scroll(scroll_event(
+            momentum.position,
+            Point::default(),
+            TouchPhase::Ended,
+        )))
+    }
+
     /// Advances post-fling momentum by one frame, returning the scroll step
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
