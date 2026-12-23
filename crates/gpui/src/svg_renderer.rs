@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use usvg::{FontData, FontKey, FontResolver};
@@ -141,7 +141,7 @@ impl SvgRenderer {
         resolve_string: usvg::ImageHrefStringResolverFn<'_>,
     ) -> Result<ParsedSvg, usvg::Error> {
         let contains_raster_image = AtomicBool::new(false);
-        let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+        let resolve_data = nesting_limited_data_resolver();
         let resolvers = usvg::Resolvers {
             font: &SvgFonts(&self.text_system),
             image_href: usvg::ImageHrefResolver {
@@ -541,6 +541,26 @@ fn rasterize_tree(
     resvg::render(tree, transform, &mut pixmap.as_mut());
 
     Ok(pixmap)
+}
+
+/// usvg parses an SVG inside an SVG recursively without a depth limit, and overflowing the
+/// stack aborts the process.
+fn nesting_limited_data_resolver() -> usvg::ImageHrefDataResolverFn<'static> {
+    // A debug build overflows a 512 KiB thread stack at 19 levels.
+    const MAX_NESTING: usize = 8;
+
+    let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
+    let depth = AtomicUsize::new(0);
+    Box::new(move |mime, bytes, options, resolvers| {
+        if depth.load(Ordering::Relaxed) >= MAX_NESTING {
+            log::warn!("Skipped an SVG image nested more than {MAX_NESTING} levels deep");
+            return None;
+        }
+        depth.fetch_add(1, Ordering::Relaxed);
+        let image = resolve_data(mime, bytes, options, resolvers);
+        depth.fetch_sub(1, Ordering::Relaxed);
+        image
+    })
 }
 
 struct SvgFonts<'a>(&'a TextSystem);
@@ -1124,6 +1144,43 @@ mod tests {
         let image = test_renderer().render_single_frame(&svgz, 1.)?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(6), DevicePixels(4)));
+        Ok(())
+    }
+
+    #[test]
+    fn svg_images_omit_svgs_nested_too_deeply() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = |content: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">{content}</svg>"#
+            )
+        };
+        let image = |svg: &str| {
+            let data = svg
+                .replace('%', "%25")
+                .replace('<', "%3C")
+                .replace('"', "%22");
+            format!(r#"<image width="1" height="1" href="data:image/svg+xml,{data}"/>"#)
+        };
+        // A filled pixel inside `levels` SVG images, each in the next.
+        let alpha = |levels: usize| -> Result<u8> {
+            let mut document = svg(r#"<rect width="1" height="1"/>"#);
+            for _ in 0..levels {
+                document = svg(&image(&document));
+            }
+            let image = renderer.render_single_frame(document.as_bytes(), 1.0)?;
+            Ok(image.as_bytes(0).unwrap()[3])
+        };
+
+        assert_eq!(alpha(8)?, 255);
+        assert_eq!(alpha(9)?, 0);
+        // Following all of these overflows a 2 MiB stack in a debug build.
+        assert_eq!(alpha(100)?, 0);
+
+        // Images next to each other don't add to the depth.
+        let siblings = svg(&image(&svg("")).repeat(9));
+        let ParsedSvg { tree, .. } = renderer.parse_svg(siblings.as_bytes())?;
+        assert_eq!(tree.root().children().len(), 9);
         Ok(())
     }
 
