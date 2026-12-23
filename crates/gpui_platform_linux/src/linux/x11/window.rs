@@ -468,6 +468,9 @@ where
         .with_context(failure_context)
 }
 
+type WmStateRequest<'a> =
+    Result<Cookie<'a, Rc<XCBConnection>, xproto::GetPropertyReply>, ConnectionError>;
+
 pub(crate) fn get_reply<E, F, C, O>(
     failure_context: F,
     result: Result<Cookie<'_, C, O>, ConnectionError>,
@@ -1226,19 +1229,19 @@ impl X11WindowStatePtr {
         Ok(())
     }
 
-    fn query_wm_state(&self, atoms: &XcbAtoms) -> anyhow::Result<WmState> {
-        let reply = get_reply(
-            || "X11 GetProperty for _NET_WM_STATE failed.",
-            self.xcb.get_property(
-                false,
-                self.x_window,
-                atoms._NET_WM_STATE,
-                xproto::AtomEnum::ATOM,
-                0,
-                u32::MAX,
-            ),
-        )?;
+    fn request_wm_state(&self, atoms: &XcbAtoms) -> WmStateRequest<'_> {
+        self.xcb.get_property(
+            false,
+            self.x_window,
+            atoms._NET_WM_STATE,
+            xproto::AtomEnum::ATOM,
+            0,
+            u32::MAX,
+        )
+    }
 
+    fn read_wm_state(request: WmStateRequest, atoms: &XcbAtoms) -> anyhow::Result<WmState> {
+        let reply = get_reply(|| "X11 GetProperty for _NET_WM_STATE failed.", request)?;
         let values = reply
             .value
             .chunks_exact(4)
@@ -1250,7 +1253,7 @@ impl X11WindowStatePtr {
         &self,
         mut state: std::cell::RefMut<X11WindowState>,
     ) -> anyhow::Result<()> {
-        let wm_state = self.query_wm_state(&state.atoms)?;
+        let wm_state = Self::read_wm_state(self.request_wm_state(&state.atoms), &state.atoms)?;
         let was_active = state.wm_state.active;
         let was_maximized = state.wm_state.is_maximized();
         state.wm_state = wm_state;
@@ -1393,12 +1396,15 @@ impl X11WindowStatePtr {
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
         let (did_move, is_resize, content_size, scale_factor) = {
             let mut state = self.state.borrow_mut();
-            // Real events are parent-relative. Queue both requests before waiting for either reply.
+            // Real events are parent-relative. Queue all requests before waiting for a reply.
             let translation = (!is_synthetic).then(|| {
                 self.xcb
                     .translate_coordinates(self.x_window, state.x_root_window, 0, 0)
             });
             let geometry = self.xcb.get_geometry(self.x_window);
+            // The window manager can change the geometry before the PropertyNotify for
+            // the new state arrives, so ask for the state now.
+            let wm_state = self.request_wm_state(&state.atoms);
             let bounds = configure_bounds(
                 bounds,
                 translation.map(|cookie| get_reply(|| "X11 TranslateCoordinates failed.", cookie)),
@@ -1410,9 +1416,7 @@ impl X11WindowStatePtr {
             state.bounds = bounds;
 
             if did_move || is_resize {
-                // The window manager can change the geometry before the PropertyNotify for
-                // the new state arrives, so ask for the state now.
-                let wm_state = self.query_wm_state(&state.atoms)?;
+                let wm_state = Self::read_wm_state(wm_state, &state.atoms)?;
                 if !wm_state.fullscreen && !wm_state.is_maximized() {
                     state.restore_bounds = state.bounds;
                 }
