@@ -7,7 +7,8 @@ Usage: script/gpui-bench-compare BASELINE CANDIDATE
 The invoking checkout's benchmark files, randomized tree fixture and bench
 macro are used for BOTH revisions, so both revisions must provide the GPUI
 benchmark APIs they call. Sources, build artifacts, binaries, raw logs, Criterion
-samples and summary.json persist under target/gpui-bench-compare. Nothing
+samples and summary.json persist under target/gpui-bench-compare. The summary
+records elapsed process time per target, revision and repetition. Nothing
 switches the invoking checkout or publishes a branch.
 
 The default core suite keeps the mixed workload (plain and with cached views),
@@ -253,9 +254,9 @@ def measure_batch(binary, identifiers, directory, environment, timeout, slow):
             "instructions": statistics.median(counts),
             "sample_min": min(counts), "sample_max": max(counts),
             "wall_seconds": float(wall[1]) * units[wall[2]],
-            "elapsed_seconds": elapsed / len(identifiers), "iterations": sum(sample["iters"]),
+            "iterations": sum(sample["iters"]),
         }
-    return measured
+    return measured, elapsed
 
 
 def spread(values):
@@ -339,20 +340,24 @@ def main():
                      "--measurement-time", "0.3"], cwd=output, environment=environment,
                     log=output / f"smoke-{index}-{target}{mode}.log", timeout=args.timeout)
     results = {}
+    batch_elapsed_seconds = {}
     print("Measuring sequentially (batched per target & repetition); instructions are foreground retired instructions per frame/operation.",
           flush=True)
     print(f"{'benchmark':76} {'base M':>9} {'new M':>9} {'change':>9} "
-          f"{'spread B/N':>14} {'wall ms B/N':>17} {'run s B/N':>13}", flush=True)
+          f"{'spread B/N':>14} {'wall ms B/N':>17}", flush=True)
     for target, identifiers in cases.items():
         if not identifiers:
             continue
         target_results = {identifier: [[], []] for identifier in identifiers}
+        target_elapsed_seconds = [[], []]
+        batch_elapsed_seconds[target] = target_elapsed_seconds
         for repetition in range(args.repetitions):
             for index in ([0, 1] if repetition % 2 == 0 else [1, 0]):
                 revision = revisions[index]
                 directory = output / f"{target}-{repetition}-{index}"
-                batch = measure_batch(revision["binaries"][target], identifiers, directory,
-                                      environment, args.timeout, args.slow)
+                batch, elapsed = measure_batch(revision["binaries"][target], identifiers, directory,
+                                               environment, args.timeout, args.slow)
+                target_elapsed_seconds[index].append(elapsed)
                 for identifier, metrics in batch.items():
                     target_results[identifier][index].append(metrics)
         for identifier in identifiers:
@@ -361,14 +366,12 @@ def main():
             instruction_runs = [[value["instructions"] for value in side] for side in pair]
             baseline, candidate = map(statistics.median, instruction_runs)
             walls = [statistics.median(value["wall_seconds"] for value in side) * 1000 for side in pair]
-            durations = [statistics.median(value["elapsed_seconds"] for value in side) for side in pair]
             noise = (f"{spread(instruction_runs[0]):5.2f}/{spread(instruction_runs[1]):5.2f}%"
                      if args.repetitions > 1 else "           n/a")
             print(f"{identifier:76} {baseline / 1e6:9.3f} {candidate / 1e6:9.3f} "
                   f"{(candidate / baseline - 1) * 100:+8.2f}% "
                   f"{noise} "
-                  f"{walls[0]:7.3f}/{walls[1]:7.3f} "
-                  f"{durations[0]:5.2f}/{durations[1]:5.2f}", flush=True)
+                  f"{walls[0]:7.3f}/{walls[1]:7.3f}", flush=True)
             if args.repetitions > 1 and any(spread(values) > 1 for values in instruction_runs):
                 print("  NOTE: >1% instruction spread; confirm this case with --slow before judging a change.",
                       flush=True)
@@ -387,19 +390,18 @@ def main():
                           for revision in revisions],
             "results": results,
             "cases": cases,
+            "batch_elapsed_seconds": batch_elapsed_seconds,
             "environment": {name: value for name, value in environment.items()
                             if name in ("BENCH_MEASUREMENT", "SEED", "ITERATIONS",
                                         "RUSTFLAGS")},
         }
         (output / "summary.json").write_text(json.dumps(summary, indent=2, default=str) + "\n")
     for index, revision in enumerate(revisions):
-        seconds = sum(value["elapsed_seconds"] for pair in results.values() for value in pair[index])
+        seconds = sum(sum(batch[index]) for batch in batch_elapsed_seconds.values())
         print(f"{revision['commit'][:12]}: build {revision['build_seconds']:.2f}s, "
               f"measured processes {seconds:.2f}s ({args.repetitions} runs/case)")
-        for target, identifiers in cases.items():
-            seconds = sum(value["elapsed_seconds"] for identifier in identifiers
-                          for value in results[identifier][index])
-            print(f"  {target}: {seconds:.2f}s")
+        for target, batch in batch_elapsed_seconds.items():
+            print(f"  {target}: {sum(batch[index]):.2f}s")
     print(f"Total including builds, discovery, smoke and quick checks: {time.monotonic() - started:.2f}s")
     print(f"Raw samples, frame reports and summary: {output}")
 
