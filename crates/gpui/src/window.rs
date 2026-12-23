@@ -1803,6 +1803,8 @@ impl PendingInputTimeout {
 
 #[derive(Debug)]
 struct PendingKeyFlags {
+    // A tapped modifier is pending without a key press.
+    is_key_down: bool,
     is_held: bool,
     prefer_character_input: bool,
 }
@@ -7987,6 +7989,7 @@ impl Window {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
             currently_pending.key_flags.push(PendingKeyFlags {
+                is_key_down: key_down.is_some(),
                 is_held: key_down.is_some_and(|event| event.is_held),
                 prefer_character_input,
             });
@@ -8373,9 +8376,11 @@ impl Window {
             }
         }
 
-        self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-        if !cx.is_propagating() {
-            return;
+        if flags.is_key_down {
+            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            if !cx.is_propagating() {
+                return;
+            }
         }
         cx.dispatch_keystroke_observers(
             &replay.keystroke,

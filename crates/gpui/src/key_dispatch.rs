@@ -2099,6 +2099,53 @@ mod tests {
     }
 
     #[crate::test]
+    fn a_replayed_modifier_tap_is_not_a_key_press(cx: &mut TestAppContext) {
+        struct View {
+            focus: FocusHandle,
+            presses: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::InteractiveElement as _;
+                let presses = self.presses.clone();
+                crate::div()
+                    .track_focus(&self.focus)
+                    .on_key_down(move |event, _, _| {
+                        presses.borrow_mut().push(event.keystroke.key.clone());
+                    })
+            }
+        }
+
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            window.activate_window();
+            View {
+                focus,
+                presses: presses.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert!(presses.borrow().is_empty());
+
+        cx.update(|_, cx| cx.bind_keys([KeyBinding::new("shift shift", TestAction, None)]));
+        // The chord times out.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        assert!(presses.borrow().is_empty(), "{presses:?}");
+
+        // Another key breaks the chord.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        cx.simulate_keystrokes("x");
+        assert_eq!(*presses.borrow(), ["x"]);
+    }
+
+    #[crate::test]
     fn test_replayed_unbound_keystrokes_are_observed(cx: &mut TestAppContext) {
         let (cx, _, _) = setup_pending_input_test(
             cx,
