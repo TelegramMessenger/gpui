@@ -1216,8 +1216,8 @@ impl MetalRenderer {
                 );
             }
         }
-        let quads = prepared.quads.as_slice();
-        let depth_scale = quad_depth_scale(quads.len());
+        let quad_count = prepared.quads.len();
+        let depth_scale = quad_depth_scale(quad_count);
         set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
 
         let mut backdrops = scene
@@ -1230,13 +1230,8 @@ impl MetalRenderer {
                     .partition_point(|quad| quad.order <= custom.order);
                 prepared.quads.compact_range(0..original).end
             });
-        let mut painted = backdrops.next().unwrap_or(quads.len());
-        self.draw_opaque_quads(
-            0..painted,
-            quads.len(),
-            &instance_bindings,
-            &command_encoder,
-        );
+        let mut painted = backdrops.next().unwrap_or(quad_count);
+        self.draw_opaque_quads(0..painted, quad_count, &instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.pipelines.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
@@ -1325,7 +1320,7 @@ impl MetalRenderer {
                                         texture,
                                     )?),
                                 }
-                                painted = backdrops.next().unwrap_or(quads.len());
+                                painted = backdrops.next().unwrap_or(quad_count);
                             }
                             if !effects.is_empty() {
                                 self.effects.run(
@@ -1346,7 +1341,7 @@ impl MetalRenderer {
                             set_global_inputs(&command_encoder, &viewport_size, &depth_scale);
                             self.draw_opaque_quads(
                                 start..painted,
-                                quads.len(),
+                                quad_count,
                                 &instance_bindings,
                                 &command_encoder,
                             );
@@ -1948,6 +1943,13 @@ impl DamageRect {
         bounds: Bounds<ScaledPixels>,
         content_mask: &gpui::ContentMask<ScaledPixels>,
     ) -> bool {
+        if bounds.origin.y.0 >= self.bottom
+            || bounds.origin.y.0 + bounds.size.height.0 <= self.top
+            || bounds.origin.x.0 >= self.right
+            || bounds.origin.x.0 + bounds.size.width.0 <= self.left
+        {
+            return false;
+        }
         let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
         let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
         let right = (bounds.origin.x.0 + bounds.size.width.0)
@@ -2269,26 +2271,52 @@ fn new_core_video_texture_cache(
     Ok(unsafe { CFRetained::from_raw(cache) })
 }
 
-enum PreparedSlice<'scene, 'scratch, T> {
-    Original(&'scene [T]),
+enum PreparedSlice<'a, T> {
+    Original(&'a [T]),
+    Contiguous {
+        items: &'a [T],
+        start: usize,
+    },
     Filtered {
-        items: &'scratch [T],
-        offsets: &'scratch [usize],
+        items: &'a [T],
+        offsets: &'a [usize],
     },
 }
 
-impl<'scene, 'scratch, T> PreparedSlice<'scene, 'scratch, T> {
-    fn as_slice(&self) -> &[T] {
+impl<T> PreparedSlice<'_, T> {
+    fn len(&self) -> usize {
         match self {
-            Self::Original(items) => items,
-            Self::Filtered { items, .. } => items,
+            Self::Original(items) | Self::Contiguous { items, .. } => items.len(),
+            Self::Filtered { offsets, .. } => offsets[offsets.len() - 1],
         }
     }
 
     fn compact_range(&self, range: Range<usize>) -> Range<usize> {
         match self {
             Self::Original(_) => range,
+            Self::Contiguous { items, start } => {
+                let local = |i: usize| i.saturating_sub(*start).min(items.len());
+                local(range.start)..local(range.end)
+            }
             Self::Filtered { offsets, .. } => offsets[range.start]..offsets[range.end],
+        }
+    }
+
+    fn upload(&self, writer: &mut InstanceBufferWriter) -> Result<InstanceBinding>
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Original(items) | Self::Contiguous { items, .. } => writer.write(items),
+            Self::Filtered { items, offsets } => {
+                let (binding, destination) = writer.allocate::<T>(self.len())?;
+                for (item, step) in items.iter().zip(offsets.windows(2)) {
+                    if step[0] != step[1] {
+                        destination[step[0]].write(*item);
+                    }
+                }
+                Ok(binding)
+            }
         }
     }
 }
@@ -2302,76 +2330,80 @@ struct PathScratch {
 
 #[derive(Default)]
 struct PartialInstanceScratch {
-    quads: Vec<gpui::Quad>,
     quad_offsets: Vec<usize>,
-    shadows: Vec<gpui::Shadow>,
     shadow_offsets: Vec<usize>,
-    underlines: Vec<gpui::Underline>,
     underline_offsets: Vec<usize>,
-    monochrome_sprites: Vec<gpui::MonochromeSprite>,
     monochrome_offsets: Vec<usize>,
-    polychrome_sprites: Vec<gpui::PolychromeSprite>,
     polychrome_offsets: Vec<usize>,
 }
 
-fn prepare_slice<'scene, 'scratch, T: Copy>(
-    items: &'scene [T],
+fn prepare_slice<'a, T>(
+    items: &'a [T],
     rect: DamageRect,
-    scratch: &'scratch mut Vec<T>,
-    offsets: &'scratch mut Vec<usize>,
+    offsets: &'a mut Vec<usize>,
     mut visible: impl FnMut(&T, DamageRect) -> bool,
-) -> PreparedSlice<'scene, 'scratch, T> {
-    scratch.clear();
+) -> PreparedSlice<'a, T> {
     offsets.clear();
-    offsets.reserve(items.len() + 1);
-    offsets.push(0);
-    for item in items {
+    let mut start = 0;
+    let mut count = 0;
+    for (index, item) in items.iter().enumerate() {
         if visible(item, rect) {
-            scratch.push(*item);
+            if count == 0 {
+                start = index;
+            } else if offsets.is_empty() && index != start + count {
+                offsets.reserve(items.len() + 1);
+                offsets.resize(start + 1, 0);
+                offsets.extend(1..=count);
+                offsets.resize(index + 1, count);
+            }
+            count += 1;
         }
-        offsets.push(scratch.len());
+        if !offsets.is_empty() {
+            offsets.push(count);
+        }
     }
-    PreparedSlice::Filtered {
-        items: scratch,
-        offsets,
+    if offsets.is_empty() {
+        PreparedSlice::Contiguous {
+            items: &items[start..start + count],
+            start,
+        }
+    } else {
+        PreparedSlice::Filtered { items, offsets }
     }
 }
 
-struct PreparedInstances<'scene, 'scratch> {
-    quads: PreparedSlice<'scene, 'scratch, gpui::Quad>,
-    shadows: PreparedSlice<'scene, 'scratch, gpui::Shadow>,
-    underlines: PreparedSlice<'scene, 'scratch, gpui::Underline>,
-    monochrome_sprites: PreparedSlice<'scene, 'scratch, gpui::MonochromeSprite>,
-    polychrome_sprites: PreparedSlice<'scene, 'scratch, gpui::PolychromeSprite>,
+struct PreparedInstances<'a> {
+    quads: PreparedSlice<'a, gpui::Quad>,
+    shadows: PreparedSlice<'a, gpui::Shadow>,
+    underlines: PreparedSlice<'a, gpui::Underline>,
+    monochrome_sprites: PreparedSlice<'a, gpui::MonochromeSprite>,
+    polychrome_sprites: PreparedSlice<'a, gpui::PolychromeSprite>,
 }
 
-fn write_instances<'scene, 'scratch>(
-    scene: &'scene Scene,
+fn write_instances<'a>(
+    scene: &'a Scene,
     writer: &mut InstanceBufferWriter,
-    scratch: &'scratch mut PartialInstanceScratch,
+    scratch: &'a mut PartialInstanceScratch,
     paths: &mut PathScratch,
     damage: Option<DamageRect>,
-) -> Result<(InstanceBindings, PreparedInstances<'scene, 'scratch>)> {
+) -> Result<(InstanceBindings, PreparedInstances<'a>)> {
     let prepared = if let Some(rect) = damage {
         PreparedInstances {
             quads: prepare_slice(
                 &scene.quads,
                 rect,
-                &mut scratch.quads,
                 &mut scratch.quad_offsets,
                 |quad, rect| rect.intersects_clipped(quad.bounds, &quad.content_mask),
             ),
             shadows: prepare_slice(
                 &scene.shadows,
                 rect,
-                &mut scratch.shadows,
                 &mut scratch.shadow_offsets,
                 |shadow, rect| rect.intersects_clipped(shadow.bounds, &shadow.content_mask),
             ),
             underlines: prepare_slice(
                 &scene.underlines,
                 rect,
-                &mut scratch.underlines,
                 &mut scratch.underline_offsets,
                 |underline, rect| {
                     rect.intersects_clipped(underline.bounds, &underline.content_mask)
@@ -2380,7 +2412,6 @@ fn write_instances<'scene, 'scratch>(
             monochrome_sprites: prepare_slice(
                 &scene.monochrome_sprites,
                 rect,
-                &mut scratch.monochrome_sprites,
                 &mut scratch.monochrome_offsets,
                 |sprite, rect| {
                     rect.intersects_clipped(
@@ -2392,7 +2423,6 @@ fn write_instances<'scene, 'scratch>(
             polychrome_sprites: prepare_slice(
                 &scene.polychrome_sprites,
                 rect,
-                &mut scratch.polychrome_sprites,
                 &mut scratch.polychrome_offsets,
                 |sprite, rect| rect.intersects_clipped(sprite.bounds, &sprite.content_mask),
             ),
@@ -2413,14 +2443,14 @@ fn write_instances<'scene, 'scratch>(
         path.append_to(&mut paths.paints, &mut paths.curves, &mut paths.tiles);
     }
     let bindings = InstanceBindings {
-        quads: writer.write(prepared.quads.as_slice())?,
+        quads: prepared.quads.upload(writer)?,
         path_tiles: writer.write(&paths.tiles)?,
         path_curves: writer.write(&paths.curves)?,
         path_paints: writer.write(&paths.paints)?,
-        shadows: writer.write(prepared.shadows.as_slice())?,
-        underlines: writer.write(prepared.underlines.as_slice())?,
-        monochrome_sprites: writer.write(prepared.monochrome_sprites.as_slice())?,
-        polychrome_sprites: writer.write(prepared.polychrome_sprites.as_slice())?,
+        shadows: prepared.shadows.upload(writer)?,
+        underlines: prepared.underlines.upload(writer)?,
+        monochrome_sprites: prepared.monochrome_sprites.upload(writer)?,
+        polychrome_sprites: prepared.polychrome_sprites.upload(writer)?,
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
             bounds: surface.bounds,
             content_mask: surface.content_mask,
@@ -3927,6 +3957,50 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let mut all = Vec::new();
         for_each_visible_run(&quads, 0..quads.len(), None, |_| false, |r| all.push(r));
         assert_eq!(all, vec![0..5]);
+    }
+
+    #[test]
+    fn one_visible_run_uploads_from_the_scene_without_offsets() {
+        let source = [0, 1, 2, 3, 4, 5];
+        let mut offsets = Vec::new();
+        let rect = DamageRect::from_device_bounds(Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            size(DevicePixels(8), DevicePixels(8)),
+        ));
+        let selected = prepare_slice(&source, rect, &mut offsets, |&i, _| (2..5).contains(&i));
+        let PreparedSlice::Contiguous { items, start } = selected else {
+            panic!("expected a slice of the scene")
+        };
+        assert_eq!(start, 2);
+        assert!(std::ptr::eq(items, &source[2..5]));
+        assert_eq!(offsets.capacity(), 0);
+    }
+
+    #[test]
+    fn partial_uploads_preserve_every_batch_boundary() {
+        let source = [0, 1, 2, 3, 4, 5, 6, 7];
+        let mut offsets = Vec::new();
+        let rect = DamageRect::from_device_bounds(Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            size(DevicePixels(8), DevicePixels(8)),
+        ));
+        for len in 0..=source.len() {
+            let source = &source[..len];
+            for mask in 0..(1_u32 << len) {
+                let visible = |&i: &u32| mask & (1_u32 << i) != 0;
+                let prepared = prepare_slice(source, rect, &mut offsets, |item, _| visible(item));
+                let expected = |end: usize| source[..end].iter().copied().filter(visible).count();
+                assert_eq!(prepared.len(), expected(len));
+                for start in 0..=len {
+                    for end in start..=len {
+                        assert_eq!(
+                            prepared.compact_range(start..end),
+                            expected(start)..expected(end)
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
