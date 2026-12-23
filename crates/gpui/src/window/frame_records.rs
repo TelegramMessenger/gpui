@@ -1026,19 +1026,15 @@ impl FrameRecords {
             let Some(record) = self.records.get(id) else {
                 continue;
             };
-            if hidden_paint_clear {
+            let reused = record.last_used_frame == self.frame_generation;
+            if reused && record.painted {
+                continue;
+            }
+            if hidden_paint_clear || reused {
                 self.clear_record_paint_output(id, freed);
-                peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
-                continue;
+            } else {
+                self.remove_record_single(id, id == prev_root, freed, true);
             }
-            if record.last_used_frame == self.frame_generation {
-                if !record.painted {
-                    self.clear_record_paint_output(id, freed);
-                    peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
-                }
-                continue;
-            }
-            self.remove_record_single(id, id == prev_root, freed, true);
             peak_sweep_stack = peak_sweep_stack.max(self.sweep_stack.len());
         }
         freed.note_usage();
@@ -2432,6 +2428,53 @@ mod tests {
             assert_eq!(custom.effect().expect("an effect").clip.bounds, visible);
             assert_eq!(scene.composite_groups()[0].visible_bounds, visible);
         }
+    }
+
+    #[test]
+    fn hiding_parent_preserves_child_painted_elsewhere() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let prev = records.begin_frame();
+        let parent = records.begin_prepaint();
+        let child = records.begin_prepaint();
+        records.end_record();
+        let hidden_child = records.begin_prepaint();
+        records.end_record();
+        records.end_record();
+
+        records.begin_paint(parent);
+        for id in [child, hidden_child] {
+            records.begin_paint(id);
+            records.push_layer();
+            records.pop_layer();
+            records
+                .current()
+                .mouse_listeners
+                .push(AnyMouseListener::Window(Box::new(|_, _, _, _| {})));
+            records.push_tab_stop(TabStopOperation::Cover);
+            records.end_record();
+        }
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+
+        freed.clear();
+        let prev = records.begin_frame();
+        records.reuse_prepaint(parent);
+        records.reuse_prepaint(child);
+        records.reuse_paint(child);
+        records.finish_frame(prev, &mut freed);
+
+        let visible = records.get(child).unwrap();
+        assert!(visible.painted);
+        assert_eq!(visible.paint_operations.operations.len(), 2);
+        assert_eq!(visible.mouse_listeners.len(), 1);
+        assert_eq!(records.tab_stops[&child].len(), 1);
+
+        let hidden = records.get(hidden_child).unwrap();
+        assert!(!hidden.painted);
+        assert!(hidden.paint_operations.operations.is_empty());
+        assert!(hidden.mouse_listeners.is_empty());
+        assert!(!records.tab_stops.contains_key(&hidden_child));
     }
 
     #[test]
