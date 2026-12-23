@@ -75,6 +75,10 @@ pub(crate) struct ImeMirror {
     /// to the caret; deliberately element-local, never document
     /// coordinates, which go stale in a collaborative document.
     selection: Cell<(u32, u32)>,
+    /// Track changes on the app side, not differences from the DOM. A browser
+    /// selection is imported as an ordered range without its direction, so
+    /// its active end can differ from the app's until the app moves it.
+    app_reversed: Cell<bool>,
     /// Document offset where the mirror window starts — as a *hint only*.
     /// It is never trusted for edits: every use first re-verifies the
     /// stored window text against the document at this alignment, so a
@@ -148,6 +152,7 @@ impl ImeMirror {
             element,
             text: RefCell::new(String::new()),
             selection: Cell::new((0, 0)),
+            app_reversed: Cell::new(false),
             window_hint: Cell::new(0),
             sync_scheduled: Cell::new(false),
             selection_import_rejected: Cell::new(false),
@@ -283,6 +288,14 @@ impl ImeMirror {
         self.element.selection_end().ok().flatten()
     }
 
+    fn selection_matches(&self, start: u32, end: u32, direction: Option<&str>) -> bool {
+        self.selection_start() == Some(start)
+            && self.element_selection_end() == Some(end)
+            && (start == end
+                || direction.is_none()
+                || self.element.selection_direction().ok().flatten().as_deref() == direction)
+    }
+
     pub(crate) fn stored_text(&self) -> String {
         self.text.borrow().clone()
     }
@@ -306,6 +319,7 @@ impl ImeMirror {
             .flatten()
             .unwrap_or(selection_start);
         self.selection.set((selection_start, selection_end));
+        self.app_reversed.set(false);
     }
 
     /// Records that an element selection move could not be imported, so
@@ -413,9 +427,19 @@ impl ImeMirror {
                 .with_input_handler(|handler| handler.text_input_editable_range())
                 .flatten();
 
+            let direction = if selection.range.is_empty() {
+                "none"
+            } else if selection.reversed {
+                "backward"
+            } else {
+                "forward"
+            };
+            let direction_changed =
+                mirror.app_reversed.replace(selection.reversed) != selection.reversed;
             if is_consistent(
                 window,
                 &selection.range,
+                direction_changed.then_some(direction),
                 editable_range.as_ref(),
                 MIN_EDGE_CHARS,
             ) {
@@ -430,6 +454,7 @@ impl ImeMirror {
             if move_selection_within_window(
                 window,
                 &selection.range,
+                direction,
                 editable_range.as_ref(),
                 MIN_EDGE_CHARS,
             ) {
@@ -462,12 +487,10 @@ impl ImeMirror {
             mirror.window_hint.set(window_start);
             let selection_start = selection.range.start.saturating_sub(window_start) as u32;
             let selection_end = selection.range.end.saturating_sub(window_start) as u32;
-            if mirror.element.selection_start().ok().flatten() != Some(selection_start)
-                || mirror.element.selection_end().ok().flatten() != Some(selection_end)
-            {
+            if !mirror.selection_matches(selection_start, selection_end, Some(direction)) {
                 mirror
                     .element
-                    .set_selection_range(selection_start, selection_end)
+                    .set_selection_range_with_direction(selection_start, selection_end, direction)
                     .ok();
             }
             // Read the selection back rather than trusting the computed
@@ -495,6 +518,7 @@ impl ImeMirror {
 fn move_selection_within_window(
     window: &WebWindowInner,
     app_selection: &std::ops::Range<usize>,
+    direction: &str,
     editable_range: Option<&std::ops::Range<usize>>,
     min_edge: usize,
 ) -> bool {
@@ -520,7 +544,7 @@ fn move_selection_within_window(
 
     mirror
         .element
-        .set_selection_range(selection_start, selection_end)
+        .set_selection_range_with_direction(selection_start, selection_end, direction)
         .ok();
     let actual_start = mirror.element.selection_start().ok().flatten();
     let actual_end = mirror.element.selection_end().ok().flatten();
@@ -539,6 +563,7 @@ fn move_selection_within_window(
 fn is_consistent(
     window: &WebWindowInner,
     app_selection: &std::ops::Range<usize>,
+    direction: Option<&str>,
     editable_range: Option<&std::ops::Range<usize>>,
     min_edge: usize,
 ) -> bool {
@@ -549,9 +574,7 @@ fn is_consistent(
         return false;
     }
     // The element's real selection must match what we believe it is.
-    if mirror.element.selection_start().ok().flatten() != Some(element_selection_start)
-        || mirror.element.selection_end().ok().flatten() != Some(element_selection_end)
-    {
+    if !mirror.selection_matches(element_selection_start, element_selection_end, direction) {
         return false;
     }
     window_is_consistent(
