@@ -864,8 +864,7 @@ pub trait Styled: Sized {
 
     /// Sets the column span of this element.
     fn col_span(mut self, span: u16) -> Self {
-        let grid_location = self.style().grid_location_mut();
-        grid_location.column = GridPlacement::Span(span)..GridPlacement::Span(span);
+        set_grid_span(&mut self.style().grid_location_mut().column, span);
         self
     }
 
@@ -906,8 +905,7 @@ pub trait Styled: Sized {
 
     /// Sets the row span of this element.
     fn row_span(mut self, span: u16) -> Self {
-        let grid_location = self.style().grid_location_mut();
-        grid_location.row = GridPlacement::Span(span)..GridPlacement::Span(span);
+        set_grid_span(&mut self.style().grid_location_mut().row, span);
         self
     }
 
@@ -933,10 +931,24 @@ pub trait Styled: Sized {
     }
 }
 
+fn set_grid_span(line: &mut std::ops::Range<GridPlacement>, span: u16) {
+    match (&line.start, &line.end) {
+        (GridPlacement::Line(_), GridPlacement::Auto | GridPlacement::Span(_)) => {
+            line.end = GridPlacement::Span(span);
+        }
+        (GridPlacement::Auto | GridPlacement::Span(_), GridPlacement::Line(_)) => {
+            line.start = GridPlacement::Span(span);
+        }
+        _ => {
+            *line = GridPlacement::Span(span)..GridPlacement::Span(span);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Div, IntoElement, Modifiers, Render, StyleRefinement, TestAppContext,
+        Bounds, Context, Div, IntoElement, Modifiers, Render, StyleRefinement, TestAppContext,
         VisualTestContext, Window, div, point, prelude::*, px, red, size,
     };
 
@@ -1069,5 +1081,70 @@ mod tests {
         });
 
         assert_eq!(underline_count(cx), 1);
+    }
+
+    #[gpui::test]
+    fn grid_span_keeps_line_placement_set_before_it(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut item_bounds = |place: fn(Div) -> Div| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                div()
+                    .grid()
+                    .grid_cols(5)
+                    .grid_rows(5)
+                    .size(px(100.))
+                    .child(place(div().size_full().debug_selector(|| "item".into())))
+            });
+            cx.debug_bounds("item").expect("item bounds")
+        };
+
+        assert_eq!(
+            item_bounds(|item| item.col_start(2).col_span(3)),
+            Bounds::new(point(px(20.), px(0.)), size(px(60.), px(20.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_start(2).col_span(3)),
+            item_bounds(|item| item.col_span(3).col_start(2))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_start(2).col_span(3).col_span(2)),
+            Bounds::new(point(px(20.), px(0.)), size(px(40.), px(20.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_end(5).col_span(2)),
+            Bounds::new(point(px(40.), px(0.)), size(px(40.), px(20.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_end(5).col_span(2)),
+            item_bounds(|item| item.col_span(2).col_end(5))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_end(5).col_span(2).col_span(3)),
+            Bounds::new(point(px(20.), px(0.)), size(px(60.), px(20.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.row_start(2).row_span(3)),
+            Bounds::new(point(px(0.), px(20.)), size(px(20.), px(60.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.row_start(2).row_span(3)),
+            item_bounds(|item| item.row_span(3).row_start(2))
+        );
+        assert_eq!(
+            item_bounds(|item| item.row_end(5).row_span(2)),
+            Bounds::new(point(px(0.), px(40.)), size(px(20.), px(40.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.row_end(5).row_span(2)),
+            item_bounds(|item| item.row_span(2).row_end(5))
+        );
+        assert_eq!(
+            item_bounds(|item| item.col_span_full().col_span(2)),
+            Bounds::new(point(px(0.), px(0.)), size(px(40.), px(20.)))
+        );
+        assert_eq!(
+            item_bounds(|item| item.row_span_full().row_span(2)),
+            Bounds::new(point(px(0.), px(0.)), size(px(20.), px(40.)))
+        );
     }
 }
