@@ -374,6 +374,10 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners, corner_curv
     let corner_radius = pick_corner_radius(center_to_point, corner_radii);
     let corner_to_point = abs(center_to_point) - half_size;
     if (corner_curve == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0) {
+        let edge = max(corner_to_point.x, corner_to_point.y);
+        if (edge <= -2.0 * corner_radius) {
+            return edge;
+        }
         return continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
     }
     let corner_center_to_point = corner_to_point + corner_radius;
