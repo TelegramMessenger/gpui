@@ -626,69 +626,6 @@ struct TextElision {
     resume_index: usize,
 }
 
-impl TextElision {
-    /// Finds the affix for which `shown` is `source` with a single part replaced.
-    fn find(source: &str, shown: &str, affix: &str, truncate_from: TruncateFrom) -> Option<Self> {
-        // Unlike `match_indices`, this also finds an affix that overlaps the text before
-        // it, as in "a." + "..." + "b".
-        let mut starts = (0..=shown.len()).filter(|&start| {
-            shown
-                .get(start..)
-                .is_some_and(|rest| rest.starts_with(affix))
-        });
-        starts.find_map(|start| {
-            let affix = start..start + affix.len();
-            let resume_index = source.len().checked_sub(shown.len() - affix.end)?;
-            (start <= resume_index
-                && source.starts_with(&shown[..start])
-                && source.ends_with(&shown[affix.end..]))
-            .then(|| Self {
-                affix,
-                affix_source_index: match truncate_from {
-                    TruncateFrom::Start => {
-                        source.floor_char_boundary(resume_index.saturating_sub(1))
-                    }
-                    TruncateFrom::End | TruncateFrom::Middle => start,
-                },
-                resume_index,
-            })
-        })
-    }
-
-    /// Finds the affixes in text that was truncated as a whole or in each hard line.
-    fn find_all(
-        source: &str,
-        shown: &str,
-        affix: &str,
-        truncate_from: TruncateFrom,
-    ) -> SmallVec<[Self; 1]> {
-        if let Some(elision) = Self::find(source, shown, affix, truncate_from) {
-            return SmallVec::from_buf([elision]);
-        }
-        let mut elisions = SmallVec::new();
-        let (mut source_start, mut shown_start) = (0, 0);
-        for (source, shown) in source.split('\n').zip(shown.split('\n')) {
-            if source != shown
-                && let Some(elision) = Self::find(source, shown, affix, truncate_from)
-            {
-                let Self {
-                    affix,
-                    affix_source_index,
-                    resume_index,
-                } = elision;
-                elisions.push(Self {
-                    affix: shown_start + affix.start..shown_start + affix.end,
-                    affix_source_index: source_start + affix_source_index,
-                    resume_index: source_start + resume_index,
-                });
-            }
-            source_start += source.len() + 1;
-            shown_start += shown.len() + 1;
-        }
-        elisions
-    }
-}
-
 #[derive(Clone, Copy)]
 struct TextPlacement {
     bounds: Bounds<Pixels>,
@@ -824,9 +761,12 @@ impl TextMeasure {
             };
         }
 
-        let mut end_elisions = SmallVec::new();
-        let (text, runs, end_cut) = if text_style.line_clamp == Some(0) {
-            (SharedString::default(), Cow::Borrowed(&[][..]), None)
+        let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
+            (
+                SharedString::default(),
+                Cow::Borrowed(&[][..]),
+                SmallVec::new(),
+            )
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
@@ -846,7 +786,7 @@ impl TextMeasure {
                     })
                 });
             if let Some((text, runs)) = fitting {
-                (text, Cow::Owned(runs), None)
+                (text, Cow::Owned(runs), SmallVec::new())
             } else {
                 let (text, runs) = line_wrapper.truncate_at_hard_break(
                     text,
@@ -855,9 +795,8 @@ impl TextMeasure {
                     &truncation_affix,
                     runs,
                 );
-                let end_cut =
-                    (!truncation_affix.is_empty()).then(|| text.len() - truncation_affix.len());
-                (text, Cow::Owned(runs), end_cut)
+                let removed = text.len() - truncation_affix.len()..source.len();
+                (text, Cow::Owned(runs), SmallVec::from_buf([removed]))
             }
         } else if truncate_width.is_some()
             && let Some(max_lines) = text_style.line_clamp
@@ -881,7 +820,11 @@ impl TextMeasure {
         {
             // The truncation below sums per-character advances, which can cut
             // text that fits once shaped.
-            (text.clone(), Cow::Borrowed(runs.as_slice()), None)
+            (
+                text.clone(),
+                Cow::Borrowed(runs.as_slice()),
+                SmallVec::new(),
+            )
         } else if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -889,7 +832,7 @@ impl TextMeasure {
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
             {
-                line_wrapper.truncate_wrapped_line_with_end_cut(
+                line_wrapper.truncate_wrapped_line_with_cuts(
                     text.clone(),
                     wrap_width,
                     max_lines,
@@ -906,27 +849,14 @@ impl TextMeasure {
                     .shape_text(text.clone(), font_size, &runs, None, None)
                     .log_err()
             {
-                let (text, runs, end_cuts) = line_wrapper.truncate_hard_lines(
+                line_wrapper.truncate_hard_lines(
                     text,
                     &lines,
                     truncate_width,
                     &truncation_affix,
                     &runs,
                     truncate_from,
-                );
-                let mut shown_end = 0;
-                let mut source_end = 0;
-                for removed in end_cuts.into_iter().rev() {
-                    let shown_start = shown_end + (removed.start - source_end);
-                    shown_end = shown_start + truncation_affix.len();
-                    source_end = removed.end;
-                    end_elisions.push(TextElision {
-                        affix: shown_start..shown_end,
-                        affix_source_index: removed.start,
-                        resume_index: source_end,
-                    });
-                }
-                (text, runs, None)
+                )
             } else if let Some(unclipped) = window
                 .text_system()
                 .shape_text(text.clone(), font_size, &runs, None, None)
@@ -941,9 +871,13 @@ impl TextMeasure {
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()), None)
+                (
+                    text.clone(),
+                    Cow::Borrowed(runs.as_slice()),
+                    SmallVec::new(),
+                )
             } else {
-                line_wrapper.truncate_line_with_end_cut(
+                line_wrapper.truncate_line_with_cuts(
                     text.clone(),
                     truncate_width,
                     &truncation_affix,
@@ -952,24 +886,29 @@ impl TextMeasure {
                 )
             }
         } else {
-            (text.clone(), Cow::Borrowed(runs.as_slice()), None)
+            (
+                text.clone(),
+                Cow::Borrowed(runs.as_slice()),
+                SmallVec::new(),
+            )
         };
-        let elisions = match truncate_from {
-            TruncateFrom::Start | TruncateFrom::Middle if text != *source => {
-                TextElision::find_all(source, &text, &truncation_affix, truncate_from)
-            }
-            TruncateFrom::End => {
-                if let Some(cut) = end_cut {
-                    end_elisions.push(TextElision {
-                        affix: cut..cut + truncation_affix.len(),
-                        affix_source_index: cut,
-                        resume_index: source.len(),
-                    });
-                }
-                end_elisions
-            }
-            TruncateFrom::Start | TruncateFrom::Middle => SmallVec::new(),
-        };
+        let mut elisions = SmallVec::new();
+        let mut shown_end = 0;
+        let mut source_end = 0;
+        for removed in cuts.into_iter().rev() {
+            let shown_start = shown_end + (removed.start - source_end);
+            shown_end = shown_start + truncation_affix.len();
+            source_end = removed.end;
+            let affix_source_index = match truncate_from {
+                TruncateFrom::Start => source.floor_char_boundary(removed.end.saturating_sub(1)),
+                TruncateFrom::End | TruncateFrom::Middle => removed.start,
+            };
+            elisions.push(TextElision {
+                affix: shown_start..shown_end,
+                affix_source_index,
+                resume_index: source_end,
+            });
+        }
         // Text that fails to shape is measured as empty.
         let lines = window
             .text_system()
@@ -2493,6 +2432,53 @@ mod tests {
             let expected: &[_] = if first_visible { &[1, 0] } else { &[1] };
             assert_eq!(*links.clicks.borrow(), expected, "{shown}");
         }
+    }
+
+    #[crate::test]
+    fn interactive_text_uses_the_actual_middle_cut_between_matching_ellipses(
+        cx: &mut TestAppContext,
+    ) {
+        let source = "abc…first link…xy";
+        let cut = "abc…".len();
+        let second = source.rfind('…').unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source,
+            ranges: vec![cut..second, second..source.len()],
+            overflow: Some(TextOverflow::TruncateMiddle("…".into())),
+            ..Default::default()
+        });
+        cx.simulate_resize(size(px(70.), px(100.)));
+        cx.run_until_parked();
+        let links = view.read_with(cx, |links, _| links.clone());
+        assert_eq!(links.layout.text(), "abc……xy");
+
+        let ellipsis = links.at(cut);
+        cx.simulate_mouse_move(ellipsis, None, Default::default());
+        cx.simulate_click(ellipsis, Default::default());
+        assert_eq!(*links.clicks.borrow(), [0]);
+        assert_eq!(*links.hovers.borrow(), [Some(cut)]);
+    }
+
+    #[crate::test]
+    fn interactive_text_keeps_links_on_both_sides_of_an_empty_middle_affix(
+        cx: &mut TestAppContext,
+    ) {
+        let source = "README → README";
+        let second = source.rfind("README").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source,
+            ranges: vec![0.."README".len(), second..source.len()],
+            overflow: Some(TextOverflow::TruncateMiddle("".into())),
+            ..Default::default()
+        });
+        cx.simulate_resize(size(px(60.), px(100.)));
+        cx.run_until_parked();
+        let links = view.read_with(cx, |links, _| links.clone());
+        assert_eq!(links.layout.text(), "README");
+
+        cx.simulate_click(links.at(0), Default::default());
+        cx.simulate_click(links.at(5), Default::default());
+        assert_eq!(*links.clicks.borrow(), [0, 1]);
     }
 
     #[crate::test]
