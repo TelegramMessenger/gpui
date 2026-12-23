@@ -2060,7 +2060,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     is_emoji,
                 }
             });
-            let glyphs = if is_rtl {
+            let mut glyphs: ShapedGlyphs = if is_rtl {
                 // Reversed, the glyphs go from left to right. A letter still comes before its marks,
                 // because GPUI takes the edge of a cluster from its first glyph.
                 let mut glyphs: Vec<_> = glyphs.collect();
@@ -2069,6 +2069,20 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             } else {
                 glyphs.collect()
             };
+            if glyphs.iter().any(|glyph| glyph.is_emoji)
+                && let Some(space) = context.text_system.fonts[font_id.0].glyph_for_char(' ')
+            {
+                let mut with_edges = glyphs.into_vec();
+                add_emoji_edges(
+                    &mut with_edges,
+                    glyph_utf16_starts,
+                    glyph_advances,
+                    baselineoriginx,
+                    is_rtl,
+                    space,
+                );
+                glyphs = ShapedGlyphs::from_vec(with_edges);
+            }
             let (left, right) = if is_rtl {
                 (baselineoriginx - advance, baselineoriginx)
             } else {
@@ -2135,6 +2149,47 @@ fn reorder_rtl_glyphs(glyphs: &mut [ShapedGlyph], advances: &[f32]) {
     }
     glyphs[start..].reverse();
     glyphs.reverse();
+}
+
+/// GPUI takes the edge of a cluster from its first glyph, but a font can draw the first part of an
+/// emoji away from the edge. Such a cluster gets a `space` glyph at its edge, which draws nothing.
+///
+/// `glyphs` go from left to right, and `starts` and `advances` in the order of the glyph run.
+fn add_emoji_edges(
+    glyphs: &mut Vec<ShapedGlyph>,
+    starts: &[usize],
+    advances: &[f32],
+    origin: f32,
+    is_rtl: bool,
+    space: GlyphId,
+) {
+    let mut pen = origin;
+    let mut advances = advances.iter();
+    let mut first = if is_rtl { glyphs.len() } else { 0 };
+    for cluster in starts.chunk_by(|a, b| a == b) {
+        let width: f32 = advances.by_ref().take(cluster.len()).sum();
+        if is_rtl {
+            pen -= width;
+            first -= cluster.len();
+        }
+        let glyph = &glyphs[first];
+        if glyph.is_emoji && (glyph.position.x - px(pen)).abs() > px(0.01) {
+            let edge = ShapedGlyph {
+                id: space,
+                position: point(px(pen), px(0.0)),
+                index: glyph.index,
+                is_emoji: false,
+            };
+            glyphs.insert(first, edge);
+            if !is_rtl {
+                first += 1;
+            }
+        }
+        if !is_rtl {
+            pen += width;
+            first += cluster.len();
+        }
+    }
 }
 
 /// The advances the font gives `glyphs`, in DIPs, before kerning and mark positioning.
@@ -3535,7 +3590,8 @@ mod tests {
         let ids = |text: &str| -> Result<Vec<GlyphId>> {
             let layout = shape("Segoe UI", text)?;
             let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
-            Ok(glyphs.map(|glyph| glyph.id).collect())
+            let people = glyphs.filter(|glyph| glyph.is_emoji);
+            Ok(people.map(|glyph| glyph.id).collect())
         };
         let (people, rtl) = (ids(family)?, ids(&format!("א{family}ב"))?);
         if let [_man, woman, _girl, boy] = people[..] {
@@ -3543,6 +3599,121 @@ mod tests {
             assert!(place(woman) < place(boy), "{people:?} became {rtl:?}");
         }
         Ok(())
+    }
+
+    /// Segoe UI Emoji on Windows 10 draws the first person of a family away from the edge.
+    #[test]
+    fn emoji_start_at_the_edge_of_their_cluster() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        let shape = |text: &str| {
+            let run = FontRun {
+                len: text.len(),
+                font_id,
+            };
+            system.layout_line(text, px(16.), &[run])
+        };
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+        let couple = "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}";
+        // DirectWrite splits the couple into two clusters, so from the right it starts at its middle.
+        for (left, emoji, right) in [
+            ("a", family, "b"),
+            ("ב", family, "א"),
+            ("a", couple, "b"),
+            ("a", "\u{1f600}", "b"),
+            ("ב", "\u{1f600}", "א"),
+        ] {
+            let (before, after) = if left == "a" {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let text = format!("{before}{emoji}{emoji}{after}");
+            let layout = shape(&text);
+            let (left, width) = (shape(left).width, shape(emoji).width);
+
+            let mut edges = [0, emoji.len()].map(|ix| layout.x_for_index(before.len() + ix));
+            edges.sort_by(|a, b| a.as_f32().total_cmp(&b.as_f32()));
+            for (edge, expected) in edges.into_iter().zip([left, left + width]) {
+                assert!(
+                    (edge - expected).abs() < px(0.01),
+                    "an emoji of {text:?} starts at {edge:?}, expected {expected:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_edges_leave_the_emoji_in_place() {
+        let glyph = |id, x: f32, index, is_emoji| gpui::ShapedGlyph {
+            id: GlyphId(id),
+            position: gpui::point(px(x), px(0.)),
+            index,
+            is_emoji,
+        };
+        let edges =
+            |glyphs: &[gpui::ShapedGlyph], starts: &[usize], advances: &[f32], origin, rtl| {
+                let mut glyphs = glyphs.to_vec();
+                super::add_emoji_edges(&mut glyphs, starts, advances, origin, rtl, GlyphId(9));
+                glyphs
+                    .iter()
+                    .map(|glyph| {
+                        (
+                            glyph.id.0,
+                            glyph.position.x.as_f32(),
+                            glyph.index,
+                            glyph.is_emoji,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+        // An emoji of two glyphs, one that starts at its edge, and a letter.
+        assert_eq!(
+            edges(
+                &[
+                    glyph(1, 2., 0, true),
+                    glyph(2, 5., 0, true),
+                    glyph(3, 10., 8, true),
+                    glyph(4, 21., 12, false),
+                ],
+                &[0, 0, 4, 6],
+                &[4., 6., 10., 5.],
+                0.,
+                false,
+            ),
+            [
+                (9, 0., 0, false),
+                (1, 2., 0, true),
+                (2, 5., 0, true),
+                (3, 10., 8, true),
+                (4, 21., 12, false),
+            ]
+        );
+        assert_eq!(
+            edges(
+                &[
+                    glyph(4, 1., 12, false),
+                    glyph(3, 5., 8, true),
+                    glyph(2, 17., 0, true),
+                    glyph(1, 20., 0, true),
+                ],
+                &[0, 0, 4, 6],
+                &[4., 6., 10., 5.],
+                25.,
+                true,
+            ),
+            [
+                (4, 1., 12, false),
+                (3, 5., 8, true),
+                (9, 15., 0, false),
+                (2, 17., 0, true),
+                (1, 20., 0, true),
+            ]
+        );
     }
 
     #[test]
