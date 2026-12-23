@@ -2416,6 +2416,8 @@ impl Interactivity {
             },
         );
 
+        self.update_scroll_anchor(bounds.origin, window);
+
         if let Some(focus_handle) = self.tracked_focus_handle.as_ref() {
             window.set_focus_handle(focus_handle, cx);
 
@@ -2619,7 +2621,7 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
-    pub(super) fn update_scroll_anchor(&self, origin: Point<Pixels>, window: &Window) {
+    fn update_scroll_anchor(&self, origin: Point<Pixels>, window: &Window) {
         let Some(anchor) = &self.scroll_anchor else {
             return;
         };
@@ -8245,6 +8247,66 @@ mod tests {
             assert_eq!(inner.offset().y, px(-95.));
             assert_eq!(target.get(), inner.bounds().top());
         }
+    }
+
+    #[gpui::test]
+    fn scroll_anchor_reaches_images_svgs_and_uniform_lists(cx: &mut TestAppContext) {
+        struct Targets {
+            handle: ScrollHandle,
+            anchors: [ScrollAnchor; 3],
+        }
+
+        impl Render for Targets {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [image, icon, rows] = self.anchors.clone();
+                div()
+                    .id("container")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().h(px(200.)))
+                    .child(
+                        crate::img("missing.png")
+                            .id("image")
+                            .block()
+                            .size(px(50.))
+                            .anchor_scroll(Some(image)),
+                    )
+                    .child(
+                        crate::svg()
+                            .id("icon")
+                            .block()
+                            .size(px(50.))
+                            .anchor_scroll(Some(icon)),
+                    )
+                    .child(
+                        uniform_list("rows", 2, |range, _, _| {
+                            range.map(|_| div().h(px(25.))).collect::<Vec<_>>()
+                        })
+                        .h(px(50.))
+                        .id("rows")
+                        .anchor_scroll(Some(rows)),
+                    )
+                    .child(div().h(px(200.)))
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let anchors = [(); 3].map(|_| ScrollAnchor::for_handle(handle.clone()));
+        let (_, cx) = cx.add_window_view(|_, _| Targets {
+            handle: handle.clone(),
+            anchors: anchors.clone(),
+        });
+
+        let offsets = anchors.map(|anchor| {
+            cx.update(|window, cx| {
+                anchor.scroll_to(window, cx);
+                window.simulate_next_frame(cx);
+                window.draw(cx).clear(cx);
+            });
+            handle.offset().y
+        });
+        assert_eq!(offsets, [px(-200.), px(-250.), px(-300.)]);
     }
 
     #[gpui::test]

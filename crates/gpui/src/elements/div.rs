@@ -209,8 +209,6 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
-        self.interactivity
-            .update_scroll_anchor(bounds.origin, window);
         let scroll_handle = self.interactivity.tracked_scroll_handle.as_ref();
         let report_bounds = self.prepaint_listener.is_some() || scroll_handle.is_some();
         let mut children_bounds = Vec::new();
