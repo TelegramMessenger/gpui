@@ -1312,9 +1312,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 // notifying us that we should delete our data now.
                 log::trace!("Somebody else owns the clipboard now");
 
-                if let Some(selection) = context.kind_of(event.selection) {
-                    let selection = context.selection_of(selection);
+                if let Some(kind) = context.kind_of(event.selection) {
+                    let selection = context.selection_of(kind);
                     let mut data_guard = selection.data.write();
+                    // A newer write can reclaim ownership before an earlier SelectionClear is read.
+                    if context.is_owner(kind)? {
+                        continue;
+                    }
                     *data_guard = None;
 
                     // It is important that this mutex is locked at the time of calling
@@ -1673,7 +1677,7 @@ mod tests {
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize},
+        atomic::{AtomicU16, AtomicU32, AtomicUsize},
         mpsc,
     };
     use x11rb::x11_utils::Serialize;
@@ -1737,6 +1741,9 @@ mod tests {
         connection: mpsc::Receiver<TcpStream>,
         get_property_count: Arc<AtomicUsize>,
         incr_atom: Arc<AtomicU32>,
+        selection_owner: Arc<AtomicU32>,
+        last_sequence: Arc<AtomicU16>,
+        notify_properties: mpsc::Receiver<Atom>,
     }
 
     impl MockX11 {
@@ -1746,16 +1753,28 @@ mod tests {
                 .unwrap();
             let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
             let (sender, connection) = mpsc::channel();
+            let (notify_sender, notify_properties) = mpsc::channel();
             let get_property_count = Arc::new(AtomicUsize::new(0));
             let incr_atom = Arc::new(AtomicU32::new(0));
+            let selection_owner = Arc::new(AtomicU32::new(0));
+            let last_sequence = Arc::new(AtomicU16::new(0));
             let server_get_property_count = get_property_count.clone();
             let server_incr_atom = incr_atom.clone();
+            let server_selection_owner = selection_owner.clone();
+            let server_last_sequence = last_sequence.clone();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + LONG_TIMEOUT_DUR;
                 if wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
                     let (mut stream, _) = listener.accept().unwrap();
                     sender.send(stream.try_clone().unwrap()).unwrap();
-                    Self::serve(&mut stream, server_get_property_count, server_incr_atom);
+                    Self::serve(
+                        &mut stream,
+                        server_get_property_count,
+                        server_incr_atom,
+                        server_selection_owner,
+                        server_last_sequence,
+                        notify_sender,
+                    );
                 }
             });
             Self {
@@ -1763,6 +1782,9 @@ mod tests {
                 connection,
                 get_property_count,
                 incr_atom,
+                selection_owner,
+                last_sequence,
+                notify_properties,
             }
         }
 
@@ -1775,6 +1797,9 @@ mod tests {
             stream: &mut TcpStream,
             get_property_count: Arc<AtomicUsize>,
             incr_atom: Arc<AtomicU32>,
+            selection_owner: Arc<AtomicU32>,
+            last_sequence: Arc<AtomicU16>,
+            notify_sender: mpsc::Sender<Atom>,
         ) {
             use std::io::{Read, Write};
             use x11rb::protocol::xproto::*;
@@ -1808,6 +1833,7 @@ mod tests {
                 let [opcode, _, lo, hi] = header;
                 let mut body = vec![0; usize::from(u16::from_ne_bytes([lo, hi])) * 4 - 4];
                 stream.read_exact(&mut body).unwrap();
+                last_sequence.store(sequence, Ordering::Release);
                 let mut reply = [0; 32];
                 reply[0] = 1;
                 reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
@@ -1825,11 +1851,22 @@ mod tests {
                             continue;
                         }
                     }
-                    QUERY_EXTENSION_REQUEST
-                    | GET_SELECTION_OWNER_REQUEST
-                    | GET_INPUT_FOCUS_REQUEST => {}
+                    GET_SELECTION_OWNER_REQUEST => {
+                        reply[8..12].copy_from_slice(
+                            &selection_owner.load(Ordering::Acquire).to_ne_bytes(),
+                        );
+                    }
+                    QUERY_EXTENSION_REQUEST | GET_INPUT_FOCUS_REQUEST => {}
                     INTERN_ATOM_REQUEST => {
                         reply[8..12].copy_from_slice(&u32::from(sequence).to_ne_bytes())
+                    }
+                    SEND_EVENT_REQUEST => {
+                        if body.len() >= 32 && body[8] == SELECTION_NOTIFY_EVENT {
+                            let property =
+                                u32::from_ne_bytes([body[28], body[29], body[30], body[31]]);
+                            let _ = notify_sender.send(property);
+                        }
+                        continue;
                     }
                     DESTROY_WINDOW_REQUEST => {
                         reply[0] = DESTROY_NOTIFY_EVENT;
@@ -1841,6 +1878,105 @@ mod tests {
                 stream.write_all(&reply).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn stale_selection_clear_does_not_discard_reclaimed_selection() {
+        use std::io::Write;
+        use x11rb::protocol::xproto::{
+            SELECTION_CLEAR_EVENT, SELECTION_REQUEST_EVENT, SelectionClearEvent,
+        };
+
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        let mut stream = mock.connection.recv().unwrap();
+        let server_win = clipboard.inner.server.win_id;
+        let selection = clipboard.inner.atoms.CLIPBOARD;
+        let utf8 = clipboard.inner.atoms.UTF8_STRING;
+
+        mock.selection_owner.store(server_win, Ordering::Release);
+        clipboard
+            .set(
+                &ClipboardItem::new_string("reclaimed".into()),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+        *clipboard.inner.clipboard.acquired_at.lock() = Some(42);
+        assert!(clipboard.is_owner(ClipboardKind::Clipboard));
+
+        let send_clear_then_request = |stream: &mut TcpStream, property: Atom, time, req| {
+            let sequence = mock.last_sequence.load(Ordering::Acquire);
+            let pad_event = |bytes: &[u8]| {
+                let mut packet = [0u8; 32];
+                packet[..bytes.len()].copy_from_slice(bytes);
+                packet
+            };
+            let mut batch = [0u8; 64];
+            batch[..32].copy_from_slice(&pad_event(
+                &SelectionClearEvent {
+                    response_type: SELECTION_CLEAR_EVENT,
+                    sequence,
+                    time,
+                    owner: server_win,
+                    selection,
+                }
+                .serialize(),
+            ));
+            batch[32..].copy_from_slice(&pad_event(
+                &SelectionRequestEvent {
+                    response_type: SELECTION_REQUEST_EVENT,
+                    sequence,
+                    time: req,
+                    owner: server_win,
+                    requestor: 0x99,
+                    selection,
+                    target: utf8,
+                    property,
+                }
+                .serialize(),
+            ));
+            stream.write_all(&batch).unwrap();
+        };
+
+        // A SelectionClear from an earlier ownership loss arrives after a newer write
+        // already reclaimed the selection on the X server.
+        send_clear_then_request(&mut stream, 0x88, 10, 43);
+        assert_eq!(
+            mock.notify_properties
+                .recv_timeout(LONG_TIMEOUT_DUR)
+                .unwrap(),
+            0x88
+        );
+        assert_eq!(
+            clipboard
+                .get_any(
+                    ClipboardKind::Clipboard,
+                    &ClipboardImagePreferences::new(&[]),
+                )
+                .unwrap()
+                .text()
+                .as_deref(),
+            Some("reclaimed")
+        );
+        assert_eq!(*clipboard.inner.clipboard.acquired_at.lock(), Some(42));
+
+        // Once another client actually owns the selection, SelectionClear clears our data.
+        mock.selection_owner.store(0x1234, Ordering::Release);
+        send_clear_then_request(&mut stream, 0x89, 44, 50);
+        assert_eq!(
+            mock.notify_properties
+                .recv_timeout(LONG_TIMEOUT_DUR)
+                .unwrap(),
+            NONE
+        );
+        assert!(clipboard.inner.clipboard.data.read().is_none());
+        assert!(clipboard.inner.clipboard.acquired_at.lock().is_none());
+
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
     }
 
     #[test]
