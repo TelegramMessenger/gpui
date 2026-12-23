@@ -179,6 +179,28 @@ try {
     await delay(200);
     assert.equal(await rasterCount("🕸"), 1, "Caret movement should not rerasterize text-default emoji");
 
+    // The caret goes to the nearer side of a character. The middle of "H" isn't at a whole pixel,
+    // so two presses in one pixel can end on different sides.
+    await replaceAll("Hello!");
+    const selectFrom = async x => {
+        const mouse = (type, x) => call("Input.dispatchMouseEvent", {
+            type, x, y: 50, button: "left", buttons: 1, clickCount: 1,
+        });
+        await mouse("mousePressed", x);
+        await mouse("mouseMoved", 1000);
+        await mouse("mouseReleased", 1000);
+        await key("c", true);
+        return evaluate("copiedText");
+    };
+    let [before, after] = [4, 20];
+    assert.deepEqual([await selectFrom(before), await selectFrom(after)], ["Hello!", "ello!"]);
+    while (after - before > 0.1) {
+        const x = (before + after) / 2;
+        if (await selectFrom(x) === "Hello!") before = x;
+        else after = x;
+    }
+    assert.equal(Math.floor(before), Math.floor(after), `A press is cut to whole pixels at ${after}`);
+
     const text = "A中文 が か\u3099 각 각 🕸 🕸\uFE0F 🕸\uFE0E 🕸 😀 ❤️ 👍🏽 🇯🇵 1️⃣ 👩‍💻 👨‍👩‍👧‍👦Z";
     await key("a", true);
     await insert(text);

@@ -1461,8 +1461,8 @@ fn predicted_pointer_position(
     let (_, predicted) = best?;
     let lead = predicted.time_stamp() - event.time_stamp();
     let scale = (MAX_PREDICTION_LEAD_MS / lead).min(1.) as f32;
-    let event: &web_sys::MouseEvent = event.as_ref();
-    let predicted: &web_sys::MouseEvent = predicted.as_ref();
+    let event: &EventPosition = event.unchecked_ref();
+    let predicted: &EventPosition = predicted.unchecked_ref();
     Some(point(
         position.x + px((predicted.client_x() - event.client_x()) as f32 * scale),
         position.y + px((predicted.client_y() - event.client_y()) as f32 * scale),
@@ -1481,7 +1481,26 @@ fn event_sampled_at(event: &web_sys::Event) -> Option<Instant> {
     Instant::now().checked_sub(age)
 }
 
+#[wasm_bindgen]
+extern "C" {
+    /// The position of a mouse event, which `web_sys` cuts to whole pixels.
+    type EventPosition;
+
+    #[wasm_bindgen(method, getter, js_name = "offsetX")]
+    fn offset_x(this: &EventPosition) -> f64;
+
+    #[wasm_bindgen(method, getter, js_name = "offsetY")]
+    fn offset_y(this: &EventPosition) -> f64;
+
+    #[wasm_bindgen(method, getter, js_name = "clientX")]
+    fn client_x(this: &EventPosition) -> f64;
+
+    #[wasm_bindgen(method, getter, js_name = "clientY")]
+    fn client_y(this: &EventPosition) -> f64;
+}
+
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
+    let event: &EventPosition = event.unchecked_ref();
     // offset_x/offset_y give position relative to the target element's padding edge
     point(px(event.offset_x() as f32), px(event.offset_y() as f32))
 }
