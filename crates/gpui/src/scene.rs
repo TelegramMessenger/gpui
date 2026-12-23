@@ -682,7 +682,11 @@ impl Scene {
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
-            layer.bounds = layer.bounds.join(&clipped_bounds);
+            layer.bounds = if layer.bounds.is_empty() {
+                clipped_bounds
+            } else {
+                union_bounds(&layer.bounds, &clipped_bounds)
+            };
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
             layer.has_barrier |= primitive.is_barrier();
@@ -3199,6 +3203,42 @@ mod tests {
             .map(|native_view| native_view.bounds)
             .collect::<Vec<_>>();
         assert_eq!(shown, [square(0.)]);
+    }
+
+    #[test]
+    fn text_layer_bounds_only_include_its_visible_glyphs_after_transform() {
+        let mut scene = Scene::default();
+        for _ in 0..2 {
+            scene.clear();
+            scene.push_layer();
+            scene.push_layer();
+            scene.insert_primitive(quad(160.));
+            scene.pop_layer();
+            scene.insert_primitive(make_mono_at(-20., 0., 0));
+            let mut first = make_mono_at(10., 0., 0);
+            first.content_mask.bounds = square(12.);
+            scene.insert_primitive(first);
+            let mut last = make_mono_at(20., 0., 0);
+            last.transformation.translation = [6., 0.];
+            scene.insert_primitive(last);
+            let layer = &scene.layers[0];
+            assert_eq!(
+                layer.bounds.origin,
+                point(ScaledPixels(12.), ScaledPixels(0.))
+            );
+            assert_eq!(layer.bounds.size, size(ScaledPixels(22.), ScaledPixels(8.)));
+            scene.pop_layer();
+            scene.insert_primitive(quad(32.));
+            scene.finish();
+            assert_eq!(scene.monochrome_sprites.len(), 2);
+            assert_eq!(scene.culled_primitives(), 1);
+            let after = scene
+                .quads
+                .iter()
+                .find(|q| q.bounds == square(32.))
+                .unwrap();
+            assert!(after.order > scene.monochrome_sprites[1].order);
+        }
     }
 
     #[test]
