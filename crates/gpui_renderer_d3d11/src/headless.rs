@@ -1010,4 +1010,574 @@ mod tests {
         assert!(stats.vertex_shader_invocations.is_empty());
         Ok(())
     }
+
+    fn warp_devices() -> Result<DirectXDevices> {
+        use windows::Win32::{
+            Foundation::HMODULE,
+            Graphics::{
+                Direct3D::{
+                    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_11_1,
+                },
+                Direct3D11::{
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+                    ID3D11Device, ID3D11DeviceContext,
+                },
+                Dxgi::{
+                    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6,
+                },
+            },
+        };
+
+        // SAFETY: creating a DXGI factory and enumerating its WARP adapter have no preconditions.
+        let dxgi_factory: IDXGIFactory6 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS::default()) }?;
+        // SAFETY: `dxgi_factory` is a live COM object.
+        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumWarpAdapter() }?;
+        let mut device: Option<ID3D11Device> = None;
+        let mut device_context: Option<ID3D11DeviceContext> = None;
+        // SAFETY: `adapter` is a live WARP adapter, so `D3D_DRIVER_TYPE_UNKNOWN` is required, and
+        // the output slots live for the duration of the call.
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[
+                    D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                ]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut device_context),
+            )?;
+        }
+        Ok(DirectXDevices {
+            adapter,
+            dxgi_factory,
+            device: device.context("WARP D3D11CreateDevice returned no device")?,
+            device_context: device_context.context("WARP D3D11CreateDevice returned no context")?,
+        })
+    }
+
+    fn test_renderers(
+        font_params: FontRenderingParams,
+        size: Size<DevicePixels>,
+    ) -> Result<Vec<(&'static str, D3D11Renderer)>> {
+        let mut renderers = Vec::with_capacity(2);
+        for (name, devices) in [
+            ("default", DirectXDevices::new()?),
+            ("warp", warp_devices()?),
+        ] {
+            let mut renderer = D3D11Renderer::new_offscreen(&devices, font_params)?;
+            renderer.try_resize(size)?;
+            renderers.push((name, renderer));
+        }
+        Ok(renderers)
+    }
+
+    /// Rounded polychrome sprites skip `poly_sprites` and `quad_sdf` across their interior, and
+    /// unrounded sprites skip the shaped branch altogether. Extending the sprite below its clip
+    /// mask with a large clipped-off bottom radius forces every visible pixel through `quad_sdf`
+    /// while `pick_corner_radius` still sees only the top corners.
+    #[test]
+    fn polychrome_sprites_look_the_same_with_and_without_their_shortcuts() -> Result<()> {
+        use gpui::{CornerCurve, PolychromeSprite, WindowBackgroundAppearance};
+
+        let target_size = device_size(80, 72);
+        for (backend, mut renderer) in
+            test_renderers(headless_font_rendering_params(), target_size)?
+        {
+            let straight_tile = insert_image(&renderer, &image_key(1), [40, 110, 220, 180])?;
+            let premul_tile = insert_image(&renderer, &image_key(2), [28, 78, 156, 180])?;
+            let backdrop = solid_quad(0.0, 0.0, 80.0, 72.0, gpui::green().opacity(0.6));
+
+            let mut draw = |sprite: PolychromeSprite| -> Result<gpui::BgraImage> {
+                let sc = scene(&[backdrop.into(), sprite.into()]);
+                renderer.render(&sc, CLEAR_COLOR)?;
+                renderer.read_render_target(WindowBackgroundAppearance::Opaque)
+            };
+
+            // 1. Unrounded shortcut (`SIMPLE_PRIMITIVE_FLAG`) vs invisibly small corner radius.
+            for (premultiplied, tile) in [(false, straight_tile), (true, premul_tile)] {
+                for opacity in [1.0, 0.7] {
+                    let bounds = scaled_bounds(6.0, 8.0, 48.0, 36.0);
+                    let make_sprite = |radius: f32, grayscale: bool| {
+                        let sprite = PolychromeSprite {
+                            order: 1,
+                            corner_curve: CornerCurve::Circular,
+                            pad: 0,
+                            tile,
+                            grayscale: grayscale.into(),
+                            opacity,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            corner_radii: Corners::all(radius.into()),
+                        };
+                        if premultiplied {
+                            sprite.with_premultiplied_alpha()
+                        } else {
+                            sprite
+                        }
+                    };
+                    let fast = draw(make_sprite(0.0, false))?;
+                    let slow = draw(make_sprite(1e-6, false))?;
+                    assert!(
+                        fast == slow,
+                        "{backend}: unrounded premul={premultiplied} opacity={opacity}"
+                    );
+                    assert!(
+                        fast != draw(make_sprite(0.0, true))?,
+                        "{backend}: grayscale should alter color"
+                    );
+                }
+            }
+
+            // 2. Rounded interior shortcut vs forced full-frame `quad_sdf` across circular and
+            // continuous corners, integer and fractional positions, color and grayscale, and
+            // straight and premultiplied alpha.
+            for (x, y, width, vis_height) in [(5.0, 6.0, 54.0, 34.0), (5.35, 6.65, 53.5, 33.4)] {
+                let content_mask = ContentMask {
+                    bounds: scaled_bounds(x, y, width, vis_height),
+                };
+                // Full height is more than twice `vis_height`, so every pixel in `content_mask`
+                // stays in the upper half (`center_to_point.y < 0`) and never selects a bottom
+                // corner radius.
+                let bounds = scaled_bounds(x, y, width, 96.0);
+                for corner_curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+                    for grayscale in [false, true] {
+                        for (premultiplied, tile) in [(false, straight_tile), (true, premul_tile)] {
+                            let make_rounded = |bottom_left: f32| {
+                                let sprite = PolychromeSprite {
+                                    order: 1,
+                                    corner_curve,
+                                    pad: 0,
+                                    tile,
+                                    grayscale: grayscale.into(),
+                                    opacity: 0.85,
+                                    bounds,
+                                    content_mask,
+                                    corner_radii: Corners {
+                                        top_left: 12.0.into(),
+                                        top_right: 7.5.into(),
+                                        bottom_right: 0.0.into(),
+                                        bottom_left: bottom_left.into(),
+                                    },
+                                };
+                                if premultiplied {
+                                    sprite.with_premultiplied_alpha()
+                                } else {
+                                    sprite
+                                }
+                            };
+                            let interior_fast = draw(make_rounded(0.0))?;
+                            let forced_sdf = draw(make_rounded(120.0))?;
+                            assert!(
+                                interior_fast == forced_sdf,
+                                "{backend}: {corner_curve:?} at ({x}, {y}), grayscale={grayscale}, premul={premultiplied}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_sprites_apply_precomputed_contrast_and_gamma() -> Result<()> {
+        use gpui::{
+            FontId, GlyphId, MonochromeSprite, Pixels, Point, RenderGlyphParams, SubpixelSprite,
+            TransformationMatrix, WindowBackgroundAppearance,
+        };
+        use std::borrow::Cow;
+
+        let target_size = device_size(48, 32);
+        for is_bgr in [false, true] {
+            let params = FontRenderingParams {
+                gamma_ratios: gpui::get_gamma_correction_ratios(1.9),
+                grayscale_enhanced_contrast: 1.0,
+                subpixel_enhanced_contrast: 0.6,
+                is_bgr,
+            };
+            let sw_alpha = |sample: f32, brightness: f32, contrast_factor: f32| -> f32 {
+                let mult = (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
+                let k = contrast_factor * mult;
+                let a = sample * (k + 1.0) / (sample * k + 1.0);
+                let g = params.gamma_ratios;
+                let corr = (g[0] * brightness + g[1]) * a + (g[2] * brightness + g[3]);
+                a + a * (1.0 - a) * corr
+            };
+
+            for (backend, mut renderer) in test_renderers(params, target_size)? {
+                let mono_sample = 140u8;
+                let sub_texel = [80u8, 150u8, 210u8, 255u8];
+                let mono_key = AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(1),
+                    font_size: Pixels::from(14.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                });
+                let sub_key = AtlasKey::Glyph(RenderGlyphParams {
+                    subpixel_rendering: true,
+                    ..match &mono_key {
+                        AtlasKey::Glyph(p) => p.clone(),
+                        _ => unreachable!(),
+                    }
+                });
+                let mono_tile = renderer
+                    .sprite_atlas()
+                    .get_or_insert_with(mono_key, &mut || {
+                        Ok(Some((
+                            device_size(8, 8),
+                            Cow::Owned(vec![mono_sample; 8 * 8]),
+                        )))
+                    })?
+                    .context("inserting monochrome glyph tile")?;
+                let sub_tile = renderer
+                    .sprite_atlas()
+                    .get_or_insert_with(sub_key, &mut || {
+                        Ok(Some((
+                            device_size(8, 8),
+                            Cow::Owned(sub_texel.repeat(8 * 8)),
+                        )))
+                    })?
+                    .context("inserting subpixel glyph tile")?;
+
+                let content_mask = ContentMask {
+                    bounds: scaled_bounds(0.0, 0.0, 48.0, 32.0),
+                };
+                let bg_rgb = [50u8, 100u8, 180u8];
+                let bg_hsla = gpui::Rgba {
+                    r: bg_rgb[0] as f32 / 255.0,
+                    g: bg_rgb[1] as f32 / 255.0,
+                    b: bg_rgb[2] as f32 / 255.0,
+                    a: 1.0,
+                }
+                .into();
+                let backdrop = solid_quad(0.0, 0.0, 48.0, 32.0, bg_hsla);
+
+                for (fg_rgb, fg_a) in [
+                    ([20u8, 20u8, 20u8], 1.0f32),
+                    ([245u8, 245u8, 245u8], 1.0f32),
+                    ([230u8, 70u8, 120u8], 0.75f32),
+                ] {
+                    let fg_f = fg_rgb.map(|c| c as f32 / 255.0);
+                    let fg_hsla: gpui::Hsla = gpui::Rgba {
+                        r: fg_f[0],
+                        g: fg_f[1],
+                        b: fg_f[2],
+                        a: fg_a,
+                    }
+                    .into();
+                    let rgba = gpui::Rgba::from(fg_hsla);
+                    let rgb = [rgba.r, rgba.g, rgba.b];
+                    let brightness = 0.30 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2];
+
+                    // Monochrome glyph check against exact contrast + gamma formula.
+                    let mono_sc = scene(&[
+                        backdrop.into(),
+                        MonochromeSprite {
+                            order: 1,
+                            animation: Default::default(),
+                            tile: mono_tile,
+                            bounds: scaled_bounds(4.0, 4.0, 8.0, 8.0),
+                            content_mask,
+                            color: fg_hsla,
+                            transformation: TransformationMatrix::unit(),
+                        }
+                        .into(),
+                    ]);
+                    renderer.render(&mono_sc, CLEAR_COLOR)?;
+                    let mono_img =
+                        renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                    let px_bgra = mono_img.pixels()[8 * 48 + 8];
+                    let a_corr = rgba.a
+                        * sw_alpha(
+                            mono_sample as f32 / 255.0,
+                            brightness,
+                            params.grayscale_enhanced_contrast,
+                        );
+                    for (ch, &bg_c) in [2usize, 1, 0].into_iter().zip(&bg_rgb) {
+                        let c_idx = 2 - ch;
+                        let expected = ((rgb[c_idx] * a_corr
+                            + (bg_c as f32 / 255.0) * (1.0 - a_corr))
+                            * 255.0)
+                            .round() as u8;
+                        assert!(
+                            px_bgra[ch].abs_diff(expected) <= 1,
+                            "{backend} mono is_bgr={is_bgr} fg={fg_rgb:?}: got {:?}, expected channel {ch}={expected}",
+                            px_bgra
+                        );
+                    }
+
+                    // Subpixel glyph check against exact per-channel ClearType contrast + gamma.
+                    if fg_a == 1.0 {
+                        let sub_sc = scene(&[
+                            backdrop.into(),
+                            SubpixelSprite {
+                                order: 1,
+                                pad: 0,
+                                tile: sub_tile,
+                                bounds: scaled_bounds(20.0, 4.0, 8.0, 8.0),
+                                content_mask,
+                                color: fg_hsla,
+                                transformation: TransformationMatrix::unit(),
+                            }
+                            .into(),
+                        ]);
+                        renderer.render(&sub_sc, CLEAR_COLOR)?;
+                        let sub_img =
+                            renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                        let sub_bgra = sub_img.pixels()[8 * 48 + 24];
+                        let raw_samples = if is_bgr {
+                            [sub_texel[2], sub_texel[1], sub_texel[0]]
+                        } else {
+                            [sub_texel[0], sub_texel[1], sub_texel[2]]
+                        };
+                        let mult = (4.0 * (0.75 - brightness)).clamp(0.0, 1.0);
+                        let k = params.subpixel_enhanced_contrast * mult;
+                        let g = params.gamma_ratios;
+                        for (c_idx, bgra_slot) in [(0usize, 2usize), (1, 1), (2, 0)] {
+                            let s = raw_samples[c_idx] as f32 / 255.0;
+                            let a = s * (k + 1.0) / (s * k + 1.0);
+                            let corr = (g[0] * rgb[c_idx] + g[1]) * a + (g[2] * rgb[c_idx] + g[3]);
+                            let ac = a + a * (1.0 - a) * corr;
+                            let expected = ((rgb[c_idx] * ac
+                                + (bg_rgb[c_idx] as f32 / 255.0) * (1.0 - ac))
+                                * 255.0)
+                                .round() as u8;
+                            assert!(
+                                sub_bgra[bgra_slot].abs_diff(expected) <= 1,
+                                "{backend} subpixel is_bgr={is_bgr} fg={fg_rgb:?}: got {:?}, expected slot {bgra_slot}={expected}",
+                                sub_bgra
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shadows_draw_blurred_unblurred_and_inset_shapes() -> Result<()> {
+        use gpui::{CornerCurve, Shadow, WindowBackgroundAppearance};
+
+        let target_size = device_size(96, 80);
+        let full_mask = ContentMask {
+            bounds: scaled_bounds(0.0, 0.0, 96.0, 80.0),
+        };
+        for (backend, mut renderer) in
+            test_renderers(headless_font_rendering_params(), target_size)?
+        {
+            for corner_curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+                let radii = Corners {
+                    top_left: 12.0.into(),
+                    top_right: 6.0.into(),
+                    bottom_right: 14.0.into(),
+                    bottom_left: 0.0.into(),
+                };
+                let aligned_shape = scaled_bounds(18.0, 15.0, 56.0, 46.0);
+
+                // 1. Unblurred non-inset shadow (`SHADOW_UNBLURRED_FLAG`) on integer bounds matches
+                // a borderless quad of the exact same shape and translucent color.
+                let color = gpui::red().opacity(0.65);
+                let unblurred_shadow = Shadow {
+                    order: 0,
+                    blur_radius: 0.0.into(),
+                    bounds: scaled_bounds(0.0, 0.0, 96.0, 80.0),
+                    corner_radii: Corners::default(),
+                    content_mask: full_mask,
+                    color,
+                    shape_bounds: aligned_shape,
+                    shape_corner_radii: radii,
+                    inset: false.into(),
+                    corner_curve,
+                    pad: 0,
+                };
+                let matching_quad = gpui::Quad {
+                    corner_curve,
+                    corner_radii: radii,
+                    border_color: gpui::Hsla::default(),
+                    ..solid_quad(18.0, 15.0, 56.0, 46.0, color)
+                };
+                renderer.render(&scene(&[unblurred_shadow.into()]), CLEAR_COLOR)?;
+                let shadow_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                renderer.render(&scene(&[matching_quad.into()]), CLEAR_COLOR)?;
+                let quad_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                assert!(
+                    shadow_img == quad_img,
+                    "{backend}: unblurred {corner_curve:?} shadow differed from matching quad"
+                );
+
+                // 2. Drop shadows and inset shadows (`SHADOW_INSET_FLAG`) are exact complements
+                // inside an unrounded element for both unblurred and blurred fractional shapes,
+                // while an inset shadow is clipped outside `bounds`.
+                let shape_bounds = scaled_bounds(18.3, 14.6, 56.5, 46.2);
+                let element_bounds = scaled_bounds(10.0, 8.0, 76.0, 64.0);
+                for blur_radius in [0.0f32, 6.0f32] {
+                    let drop_shadow = Shadow {
+                        order: 0,
+                        blur_radius: blur_radius.into(),
+                        bounds: element_bounds,
+                        corner_radii: Corners::default(),
+                        content_mask: full_mask,
+                        color: gpui::white(),
+                        shape_bounds,
+                        shape_corner_radii: radii,
+                        inset: false.into(),
+                        corner_curve,
+                        pad: 0,
+                    };
+                    let inset_shadow = Shadow {
+                        inset: true.into(),
+                        ..drop_shadow
+                    };
+                    renderer.render(&scene(&[drop_shadow.into()]), CLEAR_COLOR)?;
+                    let drop_img =
+                        renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                    renderer.render(&scene(&[inset_shadow.into()]), CLEAR_COLOR)?;
+                    let inset_img =
+                        renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+
+                    // Center of shape is bright in drop shadow and dark in inset shadow.
+                    let center_idx = 37 * 96 + 46;
+                    assert!(drop_img.pixels()[center_idx][0] > 230, "{backend}");
+                    assert!(inset_img.pixels()[center_idx][0] < 25, "{backend}");
+                    // Outside `element_bounds`, inset shadow is clipped to black.
+                    assert_eq!(inset_img.pixels()[2 * 96 + 2], [0, 0, 0, 255], "{backend}");
+
+                    for y in 9..71usize {
+                        for x in 11..85usize {
+                            let d = drop_img.pixels()[y * 96 + x][0] as i32;
+                            let ins = inset_img.pixels()[y * 96 + x][0] as i32;
+                            assert!(
+                                (d + ins - 255).abs() <= 1,
+                                "{backend} {corner_curve:?} blur={blur_radius} at ({x}, {y}): drop={d}, inset={ins}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn underlines_and_paths_match_across_fast_and_general_branches() -> Result<()> {
+        use gpui::{
+            FillOptions, FillRule, PaintedPath, PathBuilder, PathStyle, Underline,
+            WindowBackgroundAppearance,
+        };
+
+        let target_size = device_size(96, 64);
+        let full_mask = ContentMask {
+            bounds: scaled_bounds(0.0, 0.0, 96.0, 64.0),
+        };
+        let path_mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(96.0), gpui::px(64.0)),
+            },
+        };
+        for (backend, mut renderer) in
+            test_renderers(headless_font_rendering_params(), target_size)?
+        {
+            // 1. Straight underline (`SIMPLE_PRIMITIVE_FLAG`) matches a solid quad of the same
+            // bounds and color, while a wavy underline draws an undulating wave instead.
+            let ul_bounds = scaled_bounds(8.0, 12.0, 80.0, 6.0);
+            let ul_color = gpui::blue().opacity(0.8);
+            let straight = Underline {
+                order: 0,
+                wave_thickness: 2.0.into(),
+                bounds: ul_bounds,
+                content_mask: full_mask,
+                color: ul_color,
+                thickness: 2.0.into(),
+                wavy: false.into(),
+            };
+            let wavy = Underline {
+                wavy: true.into(),
+                ..straight
+            };
+            let quad = gpui::Quad {
+                border_color: gpui::Hsla::default(),
+                ..solid_quad(8.0, 12.0, 80.0, 6.0, ul_color)
+            };
+            renderer.render(&scene(&[straight.into()]), CLEAR_COLOR)?;
+            let straight_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            renderer.render(&scene(&[quad.into()]), CLEAR_COLOR)?;
+            let quad_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            renderer.render(&scene(&[wavy.into()]), CLEAR_COLOR)?;
+            let wavy_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            assert!(straight_img == quad_img, "{backend}: straight underline");
+            assert!(wavy_img != straight_img, "{backend}: wavy underline");
+
+            // 2. Solid-color filled path (exercising both solid interior `curve_box` tiles and
+            // solid curve-edge tiles without loading `path_paints`) matches a degenerate uniform
+            // gradient path (which takes the general `background_color` branch), and honors
+            // `PATH_EVEN_ODD_FLAG` on nested contours.
+            let build_donut = |fill_rule: FillRule| -> Result<gpui::Path> {
+                let mut b =
+                    PathBuilder::fill().with_style(PathStyle::Fill(FillOptions { fill_rule }));
+                // Outer contour (clockwise) covering 4..92 x 4..60 (large enough to span interior
+                // tiles outside `curve_box`).
+                b.move_to(gpui::point(gpui::px(12.0), gpui::px(4.0)));
+                b.line_to(gpui::point(gpui::px(84.0), gpui::px(4.0)));
+                b.curve_to(
+                    gpui::point(gpui::px(92.0), gpui::px(12.0)),
+                    gpui::point(gpui::px(92.0), gpui::px(4.0)),
+                );
+                b.line_to(gpui::point(gpui::px(92.0), gpui::px(52.0)));
+                b.line_to(gpui::point(gpui::px(4.0), gpui::px(52.0)));
+                b.line_to(gpui::point(gpui::px(4.0), gpui::px(12.0)));
+                b.curve_to(
+                    gpui::point(gpui::px(12.0), gpui::px(4.0)),
+                    gpui::point(gpui::px(4.0), gpui::px(4.0)),
+                );
+                b.close();
+                // Inner contour with the SAME winding direction: hollow under EvenOdd, filled
+                // under NonZero.
+                b.move_to(gpui::point(gpui::px(38.0), gpui::px(20.0)));
+                b.line_to(gpui::point(gpui::px(58.0), gpui::px(20.0)));
+                b.line_to(gpui::point(gpui::px(58.0), gpui::px(36.0)));
+                b.line_to(gpui::point(gpui::px(38.0), gpui::px(36.0)));
+                b.close();
+                b.build()
+            };
+
+            let fill_color = gpui::red();
+            let uniform_grad = gpui::linear_gradient(
+                0.0,
+                gpui::linear_color_stop(fill_color, 0.0),
+                gpui::linear_color_stop(fill_color, 1.0),
+            );
+            for rule in [FillRule::EvenOdd, FillRule::NonZero] {
+                let solid_path =
+                    PaintedPath::new(build_donut(rule)?, 1.0, path_mask, fill_color.into());
+                let grad_path = PaintedPath::new(build_donut(rule)?, 1.0, path_mask, uniform_grad);
+                renderer.render(&scene(&[solid_path.into()]), CLEAR_COLOR)?;
+                let solid_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                renderer.render(&scene(&[grad_path.into()]), CLEAR_COLOR)?;
+                let grad_img = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+                assert_nearly_equal(&solid_img, &grad_img, &format!("{backend} {rule:?}"));
+
+                let hole_pixel = solid_img.pixels()[28 * 96 + 48];
+                if rule == FillRule::EvenOdd {
+                    assert_eq!(hole_pixel, [0, 0, 0, 255], "{backend}: even-odd hole");
+                } else {
+                    assert_eq!(hole_pixel, [0, 0, 255, 255], "{backend}: non-zero fill");
+                }
+            }
+        }
+        Ok(())
+    }
 }
