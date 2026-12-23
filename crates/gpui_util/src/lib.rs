@@ -392,7 +392,7 @@ fn log_error_with_caller(
     let file = file.map(|(_, file)| format!("crates/{file}"));
     log::logger().log(
         &log::Record::builder()
-            .target(module_path.as_deref().unwrap_or(""))
+            .target(module_path.as_deref().unwrap_or(module_path!()))
             .module_path(file.as_deref())
             .args(arguments)
             .file(Some(caller.file()))
