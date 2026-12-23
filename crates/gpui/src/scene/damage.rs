@@ -197,6 +197,7 @@ impl FrameDamage {
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
     pub fn reset(&mut self) {
         self.target = None;
+        self.painted = Vec::new();
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
@@ -217,8 +218,12 @@ impl FrameDamage {
             right: target.width as i32,
             bottom: target.height as i32,
         };
-        let painted = painted_in_order(scene);
         let has_outside_content = has_outside_content(scene);
+        let painted = if has_outside_content {
+            Vec::new()
+        } else {
+            painted_in_order(scene)
+        };
         if has_outside_content || self.target != Some(target) {
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
@@ -655,10 +660,13 @@ mod tests {
             clear_color,
             ..TARGET
         };
-        assert_eq!(advance(&mut damage, &[], target, 1), whole);
-        assert!(advance(&mut damage, &[], target, 1).is_empty());
+        let quads = [quad(5.0, 10.0)];
+        assert_eq!(advance(&mut damage, &quads, target, 1), whole);
+        assert!(advance(&mut damage, &quads, target, 1).is_empty());
+        assert_eq!(damage.painted.len(), 1);
         damage.reset();
-        assert_eq!(advance(&mut damage, &[], target, 1), whole);
+        assert_eq!(damage.painted.capacity(), 0);
+        assert_eq!(advance(&mut damage, &quads, target, 1), whole);
     }
 
     #[test]
@@ -682,6 +690,42 @@ mod tests {
         }
         assert_eq!(advance(&mut damage, &[], TARGET, 1), whole);
         assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
+    }
+
+    #[test]
+    fn a_backdrop_effect_discards_the_snapshot_until_regular_frames_resume() {
+        let tile = quad(10.0, 10.0);
+        let mut mixed = Scene::default();
+        mixed.insert_primitive(tile);
+        mixed.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(crate::BackdropEffect {
+                bounds: tile.bounds,
+                textures: Vec::new(),
+                steps: Vec::new(),
+            }),
+            tile.content_mask,
+        ));
+        mixed.finish();
+
+        let whole = region(0, 0, 100, 100);
+        for buffers in [0, 1, 3] {
+            let mut damage = FrameDamage::default();
+            advance(&mut damage, &[tile], TARGET, buffers);
+            let expected = if buffers == 0 {
+                DamageRegion::default()
+            } else {
+                whole
+            };
+            for _ in 0..2 {
+                let changes = damage.advance(&mixed, &AtlasChanges::default(), TARGET, buffers);
+                assert_eq!(changes.bounds, expected);
+                assert_eq!(damage.painted.capacity(), 0);
+            }
+            for _ in 0..buffers {
+                assert_eq!(advance(&mut damage, &[tile], TARGET, buffers), whole);
+            }
+            assert!(advance(&mut damage, &[tile], TARGET, buffers).is_empty());
+        }
     }
 
     #[test]
