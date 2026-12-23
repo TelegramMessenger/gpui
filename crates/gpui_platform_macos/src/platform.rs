@@ -626,10 +626,16 @@ impl Platform for MacPlatform {
             done
             app_path="$1"
             shift
+            # LaunchServices can still list the exited process, and `open` would then only
+            # activate it. `-n` starts a bundle regardless.
+            new_instance=
+            if [[ $app_path == *.app ]]; then
+                new_instance=-n
+            fi
             if (($# > 0)); then
-                open "$app_path" --args "$@"
+                open $new_instance "$app_path" --args "$@"
             else
-                open "$app_path"
+                open $new_instance "$app_path"
             fi
         "#;
 
