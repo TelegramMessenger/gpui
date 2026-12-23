@@ -1047,21 +1047,31 @@ impl LineLayout {
         }
         let tail_join = join - tail_start;
         let offset = self.glyph_x_at(join)? - tail.glyph_x_at(tail_join)?;
-        let same_glyphs = self
-            .glyphs_between(tail_start, join)
-            .zip_longest(tail.glyphs_between(0, tail_join))
-            .all(|pair| {
-                let Some(((old_font, old), (new_font, new))) = pair.both() else {
-                    return false;
-                };
-                old_font == new_font
-                    && old.id == new.id
-                    && old.index == new.index + tail_start
-                    && old.is_emoji == new.is_emoji
-                    && (old.position.x - new.position.x - offset).abs() <= JOIN_TOLERANCE
-                    && (old.position.y - new.position.y).abs() <= JOIN_TOLERANCE
-            });
-        if !same_glyphs {
+        let mut tail_runs = tail.glyphs_between(0, tail_join);
+        let (mut font, mut new) = tail_runs.next()?;
+        for (old_font, mut old) in self.glyphs_between(tail_start, join) {
+            while !old.is_empty() {
+                if new.is_empty() {
+                    (font, new) = tail_runs.next()?;
+                }
+                if old_font != font {
+                    return None;
+                }
+                let count = old.len().min(new.len());
+                if !old[..count].iter().zip(&new[..count]).all(|(a, b)| {
+                    a.id == b.id
+                        && a.index == b.index + tail_start
+                        && a.is_emoji == b.is_emoji
+                        && (a.position.x - b.position.x - offset).abs() <= JOIN_TOLERANCE
+                        && (a.position.y - b.position.y).abs() <= JOIN_TOLERANCE
+                }) {
+                    return None;
+                }
+                old = &old[count..];
+                new = &new[count..];
+            }
+        }
+        if !new.is_empty() || tail_runs.next().is_some() {
             return None;
         }
 
@@ -1133,26 +1143,40 @@ impl LineLayout {
             })
     }
 
-    /// The glyphs of a line in byte order with indices from `start` to `end`, both included.
+    /// Nonempty slices of a byte-ordered line from `start` to `end`, both included.
     fn glyphs_between(
         &self,
         start: usize,
         end: usize,
-    ) -> impl Iterator<Item = (FontId, &ShapedGlyph)> {
-        self.runs.iter().flat_map(move |run| {
-            let first = run.glyphs.partition_point(|glyph| glyph.index < start);
-            let last = run.glyphs.partition_point(|glyph| glyph.index <= end);
-            run.glyphs[first..last]
-                .iter()
-                .map(|glyph| (run.font_id, glyph))
+    ) -> impl Iterator<Item = (FontId, &[ShapedGlyph])> {
+        self.runs.iter().filter_map(move |run| {
+            let glyphs = &run.glyphs;
+            let last = glyphs.last()?.index;
+            if last < start || glyphs[0].index > end {
+                return None;
+            }
+            let from = if glyphs[0].index < start {
+                glyphs.partition_point(|glyph| glyph.index < start)
+            } else {
+                0
+            };
+            let to = if last > end {
+                glyphs.partition_point(|glyph| glyph.index <= end)
+            } else {
+                glyphs.len()
+            };
+            (from < to).then_some((run.font_id, &glyphs[from..to]))
         })
     }
 
     /// The position of the first glyph of the cluster that starts at `index`.
     fn glyph_x_at(&self, index: usize) -> Option<Pixels> {
         self.runs.iter().find_map(|run| {
+            if run.glyphs.last()?.index < index {
+                return None;
+            }
             let glyph_ix = run.glyphs.partition_point(|glyph| glyph.index < index);
-            let glyph = run.glyphs.get(glyph_ix)?;
+            let glyph = &run.glyphs[glyph_ix];
             (glyph.index == index).then_some(glyph.position.x)
         })
     }
