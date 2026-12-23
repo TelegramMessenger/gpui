@@ -2831,14 +2831,8 @@ impl Interactivity {
                                     #[cfg(debug_assertions)]
                                     this.paint_debug_info(global_id, hitbox, style, window, cx);
 
-                                    if cx.has_active_drag() {
-                                        if let Some(mouse_cursor) = cx.active_drag_cursor_style() {
-                                            window.set_window_cursor_style(mouse_cursor);
-                                        }
-                                    } else {
-                                        if let Some(mouse_cursor) = style.mouse_cursor {
-                                            window.set_cursor_style(mouse_cursor, hitbox);
-                                        }
+                                    if let Some(mouse_cursor) = style.mouse_cursor {
+                                        window.set_cursor_style(mouse_cursor, hitbox);
                                     }
 
                                     if let Some(area) = this.window_control {
@@ -4125,8 +4119,9 @@ impl Interactivity {
             style.refine(hover_style);
         }
 
-        if let Some(hitbox) = hitbox
-            && let Some(cursor_style) = cx.style_drag_over(|value, cx| {
+        if let Some(hitbox) = hitbox {
+            let cursor_style = style.mouse_cursor;
+            cx.style_drag_over(|value, cx| {
                 let Some(drag) = &self.drag_drop else {
                     return;
                 };
@@ -4162,8 +4157,7 @@ impl Interactivity {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
-            })
-        {
+            });
             style.mouse_cursor = cursor_style;
         }
 

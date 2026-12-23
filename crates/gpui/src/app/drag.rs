@@ -194,14 +194,8 @@ impl App {
     }
 
     /// Evaluates drag-over styles with the drag hidden from callbacks, then restores it.
-    pub(crate) fn style_drag_over(
-        &mut self,
-        style: impl FnOnce(&dyn Any, &mut App),
-    ) -> Option<Option<CursorStyle>> {
-        self.with_active_drag_hidden(|drag, cx| {
-            style(drag.value.as_ref(), cx);
-            drag.cursor_style
-        })
+    pub(crate) fn style_drag_over(&mut self, style: impl FnOnce(&dyn Any, &mut App)) {
+        self.with_active_drag_hidden(|drag, cx| style(drag.value.as_ref(), cx));
     }
 
     fn with_active_drag_hidden<R>(

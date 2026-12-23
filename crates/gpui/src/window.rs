@@ -8064,7 +8064,6 @@ impl Window {
 
     fn reset_cursor_style(&self, cx: &mut App) {
         if self.is_window_hovered() {
-            // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
                 .or_else(|| self.rendered_frame.cursor_style(self))
@@ -17910,7 +17909,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_drag_cursor_applies_before_next_paint(cx: &mut TestAppContext) {
+    fn test_drag_cursor_updates_before_next_paint(cx: &mut TestAppContext) {
         struct ResizeHandle;
 
         impl Render for ResizeHandle {
@@ -17969,6 +17968,10 @@ mod tests {
             );
 
             window.draw(cx).clear(cx);
+            assert_eq!(
+                cursor_observer.platform().cursor_style(),
+                CursorStyle::ResizeColumn
+            );
             window.dispatch_event(
                 MouseUpEvent {
                     position: drag_position,
@@ -17977,6 +17980,11 @@ mod tests {
                 }
                 .to_platform_input(),
                 cx,
+            );
+            assert!(!cx.has_active_drag());
+            assert_eq!(
+                cursor_observer.platform().cursor_style(),
+                CursorStyle::IBeam
             );
             window.draw(cx).clear(cx);
         });
