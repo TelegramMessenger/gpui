@@ -106,19 +106,32 @@ pub(super) fn show(view: &AnyObject, url: &NSURL, dismiss_keystrokes: Vec<Keybin
             return;
         }
         let is_key: bool = msg_send![window, isKeyWindow];
-        if !is_key {
-            return;
-        }
-        let Some(panel_class) = *PANEL_CLASS else {
-            log::warn!("Quick Look preview panel is unavailable");
-            return;
+        let panel_class = if is_key {
+            let Some(panel_class) = *PANEL_CLASS else {
+                log::warn!("Quick Look preview panel is unavailable");
+                return;
+            };
+            panel_class
+        } else {
+            let Some(&Some(panel_class)) = LazyLock::get(&PANEL_CLASS) else {
+                return;
+            };
+            let exists: bool = msg_send![panel_class, sharedPreviewPanelExists];
+            if !exists {
+                return;
+            }
+            panel_class
         };
         let panel: Retained<AnyObject> = msg_send![panel_class, sharedPreviewPanel];
         let was_visible: bool = msg_send![&*panel, isVisible];
-        if was_visible
-            && controls_panel(view, &panel)
-            && item(view).cast::<NSURL>().as_ref() == Some(url)
-        {
+        let controls = controls_panel(view, &panel);
+        if !is_key {
+            let panel_is_key: bool = msg_send![&*panel, isKeyWindow];
+            if !(was_visible && panel_is_key && controls) {
+                return;
+            }
+        }
+        if was_visible && controls && item(view).cast::<NSURL>().as_ref() == Some(url) {
             let _: () = msg_send![&*panel, close];
             return;
         }
@@ -135,6 +148,13 @@ pub(super) fn show(view: &AnyObject, url: &NSURL, dismiss_keystrokes: Vec<Keybin
         if ptr::eq(controller, view) {
             DISMISS_KEYSTROKES.set(dismiss_keystrokes);
             let _: () = msg_send![&*panel, reloadData];
+            // `makeKeyAndOrderFront:` leaves an already visible panel non-key.
+            if was_visible {
+                let panel_is_key: bool = msg_send![&*panel, isKeyWindow];
+                if !panel_is_key {
+                    let _: () = msg_send![&*panel, makeKeyWindow];
+                }
+            }
         } else {
             set_item(view, None);
             if !was_visible && controller.is_null() {
