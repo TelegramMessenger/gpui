@@ -1818,6 +1818,7 @@ impl StateInner {
             border_clip,
         } = *viewport;
         let item_width = bounds.size.width - padding.along(Axis::Horizontal);
+        let border = window.element_border();
         window.transact(|window| {
             match self.measuring_behavior {
                 ListMeasuringBehavior::Measure(false) => {
@@ -1880,7 +1881,7 @@ impl StateInner {
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
                         && autoscroll
                     {
-                        if autoscroll_bounds.top() < bounds.top() {
+                        if autoscroll_bounds.top() < bounds.top() + border.top {
                             let mut item_ix = item.index;
                             let mut offset_in_item = autoscroll_bounds.top() - item_origin.y;
 
@@ -1912,7 +1913,7 @@ impl StateInner {
                                 item_ix,
                                 offset_in_item,
                             });
-                        } else if autoscroll_bounds.bottom() > bounds.bottom() {
+                        } else if autoscroll_bounds.bottom() > bounds.bottom() - border.bottom {
                             let mut cursor = items.cursor::<Count>(());
                             cursor.seek(&Count(item.index), Bias::Right);
                             let mut height = bounds.size.height - padding.top - padding.bottom;
@@ -5196,6 +5197,44 @@ mod test {
         assert_eq!(draw(cx), [(2, px(0.), px(100.))]);
         state.splice(3..3, 1);
         assert_eq!(draw(cx), [(3, px(0.), px(100.))]);
+    }
+
+    #[gpui::test]
+    fn test_child_autoscroll_stops_inside_the_border(cx: &mut TestAppContext) {
+        struct Rows(ListState);
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |ix, _, _| {
+                    canvas(
+                        move |bounds, window, _| {
+                            if ix == 4 {
+                                window.request_autoscroll(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .h(px(20.))
+                    .w_full()
+                    .into_any()
+                })
+                .size_full()
+                .border(px(10.))
+                .border_color(black())
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.)).measure_all();
+        // Row 4 starts under the bottom border, then under the top one.
+        for (offset, expected) in [(15., px(90.)), (85., px(30.))] {
+            state.scroll_to(list_offset(0, 0.));
+            state.scroll_by(px(offset));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| Rows(state.clone())).into_any_element()
+            });
+            assert_eq!(state.bounds_for_item(4).unwrap().bottom(), expected);
+        }
     }
 
     #[gpui::test]
