@@ -1557,7 +1557,9 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Set the heading level of this element.
+    /// Set the 1-based heading or nesting level of this element (WAI-ARIA
+    /// `aria-level`: `1` is the top level; `0` is ignored), converted to
+    /// AccessKit's 0-based `level`.
     fn aria_level(mut self, level: usize) -> Self {
         self.interactivity().aria_mut().level = Some(level);
         self
@@ -3485,7 +3487,7 @@ impl AriaProperties {
         if let Some(orientation) = self.orientation {
             node.set_orientation(orientation);
         }
-        if let Some(level) = self.level {
+        if let Some(level) = self.level.and_then(|level| level.checked_sub(1)) {
             node.set_level(level);
         }
         if let Some(position) = self.position_in_set.and_then(|p| p.checked_sub(1)) {
@@ -6680,6 +6682,19 @@ mod tests {
         let mut list_node = accesskit::Node::new(accesskit::Role::List);
         list.write_a11y_info(&mut list_node);
         assert_eq!(list_node.size_of_set(), Some(3));
+    }
+
+    #[test]
+    fn test_write_a11y_info_level() {
+        for (level, expected) in [(1, Some(0)), (3, Some(2)), (0, None)] {
+            let heading = div()
+                .id("heading")
+                .role(accesskit::Role::Heading)
+                .aria_level(level);
+            let mut node = accesskit::Node::new(accesskit::Role::Heading);
+            heading.write_a11y_info(&mut node);
+            assert_eq!(node.level(), expected, "aria_level({level})");
+        }
     }
 
     #[gpui::test]
