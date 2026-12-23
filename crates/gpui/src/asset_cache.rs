@@ -1,4 +1,4 @@
-use crate::{App, EntityId, SharedString, SharedUri, Task};
+use crate::{App, Entity, EntityId, SharedString, SharedUri, Task};
 use futures::{Future, TryFutureExt};
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
 
@@ -18,13 +18,38 @@ pub(crate) struct CachedLoad<T> {
 }
 
 enum CachedLoadState<T> {
-    Loading(FxHashSet<EntityId>),
+    Loading {
+        waiting: FxHashSet<EntityId>,
+        /// Frames that use the load list this among the entities they read.
+        frame_use: Option<Entity<()>>,
+    },
     Loaded(T),
 }
 
 impl<T: Clone + Send + 'static> CachedLoad<T> {
     pub(crate) fn new(future: impl Future<Output = T> + Send + 'static, cx: &App) -> Self {
-        let state = Rc::new(RefCell::new(CachedLoadState::Loading(FxHashSet::default())));
+        Self::start(future, None, cx)
+    }
+
+    /// Like [`Self::new`], but completion only notifies the waiting views if a window's last
+    /// frame used the load. Each use has to record [`Self::frame_use`] as an entity read.
+    pub(crate) fn for_frames(
+        future: impl Future<Output = T> + Send + 'static,
+        frame_use: Entity<()>,
+        cx: &App,
+    ) -> Self {
+        Self::start(future, Some(frame_use), cx)
+    }
+
+    fn start(
+        future: impl Future<Output = T> + Send + 'static,
+        frame_use: Option<Entity<()>>,
+        cx: &App,
+    ) -> Self {
+        let state = Rc::new(RefCell::new(CachedLoadState::Loading {
+            waiting: FxHashSet::default(),
+            frame_use,
+        }));
         let task = cx.background_executor().spawn(future);
         let task = cx.spawn({
             let state = Rc::downgrade(&state);
@@ -35,11 +60,14 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
                 };
                 let previous =
                     mem::replace(&mut *state.borrow_mut(), CachedLoadState::Loaded(result));
-                let CachedLoadState::Loading(views) = previous else {
+                let CachedLoadState::Loading { waiting, frame_use } = previous else {
                     unreachable!("a cached load completes only once");
                 };
                 cx.update(|cx| {
-                    for view in views {
+                    if frame_use.is_some_and(|load| !cx.was_read_by_last_frame(load.entity_id())) {
+                        return;
+                    }
+                    for view in waiting {
                         cx.notify(view);
                     }
                 });
@@ -50,15 +78,22 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
 
     pub(crate) fn get(&self) -> Option<T> {
         match &*self.state.borrow() {
-            CachedLoadState::Loading(_) => None,
+            CachedLoadState::Loading { .. } => None,
             CachedLoadState::Loaded(result) => Some(result.clone()),
+        }
+    }
+
+    pub(crate) fn frame_use(&self) -> Option<EntityId> {
+        match &*self.state.borrow() {
+            CachedLoadState::Loading { frame_use, .. } => frame_use.as_ref().map(Entity::entity_id),
+            CachedLoadState::Loaded(_) => None,
         }
     }
 
     /// Notifies the views waiting for this load, for a caller that is about to drop it.
     pub(crate) fn notify_waiting_views(&self, cx: &mut App) {
         let views = match &mut *self.state.borrow_mut() {
-            CachedLoadState::Loading(views) => mem::take(views),
+            CachedLoadState::Loading { waiting, .. } => mem::take(waiting),
             CachedLoadState::Loaded(_) => return,
         };
         if !views.is_empty() {
@@ -73,8 +108,8 @@ impl<T: Clone + Send + 'static> CachedLoad<T> {
 
     pub(crate) fn use_by(&self, view: EntityId) -> Option<T> {
         match &mut *self.state.borrow_mut() {
-            CachedLoadState::Loading(views) => {
-                views.insert(view);
+            CachedLoadState::Loading { waiting, .. } => {
+                waiting.insert(view);
                 None
             }
             CachedLoadState::Loaded(result) => Some(result.clone()),
@@ -159,7 +194,10 @@ pub fn hash<T: Hash>(data: &T) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppContext, TestAppContext};
+    use crate::{
+        AppContext, Context, IntoElement, ParentElement, Render, StyleRefinement, Styled,
+        TestAppContext, VisualTestContext, Window, canvas, div, px,
+    };
     use futures::channel::oneshot;
     use std::{
         cell::Cell,
@@ -331,6 +369,96 @@ mod tests {
 
         cx.update(|cx| cx.remove_asset::<TestAsset>(&source));
         assert_eq!(notification_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn pending_load_is_not_reported_as_an_entity_leak(cx: &mut TestAppContext) {
+        let (_sender, receiver) = oneshot::channel();
+        let source = TestAssetSource::new(9, [receiver]);
+        cx.update(|cx| {
+            let snapshot = cx.leak_detector_snapshot();
+            assert_eq!(cx.fetch_asset::<TestAsset>(&source), None);
+            cx.assert_no_new_leaks(&snapshot);
+        });
+    }
+
+    #[gpui::test]
+    fn completed_load_redraws_only_views_whose_frame_uses_it(cx: &mut TestAppContext) {
+        struct Photo {
+            source: Option<TestAssetSource>,
+            in_paint: bool,
+            renders: usize,
+        }
+
+        impl Render for Photo {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let source = self.source.clone();
+                let in_paint = self.in_paint;
+                let load = move |during_paint, window: &mut Window, cx: &mut App| {
+                    if let Some(source) = source.as_ref()
+                        && in_paint == during_paint
+                    {
+                        window.use_asset::<TestAsset>(source, cx);
+                    }
+                };
+                let paint = load.clone();
+                canvas(
+                    move |_, window, cx| load(false, window, cx),
+                    move |_, _, window, cx| paint(true, window, cx),
+                )
+            }
+        }
+
+        struct Album([Entity<Photo>; 2]);
+
+        impl Render for Album {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(self.0.iter().map(|photo| {
+                    let style = StyleRefinement::default().size(px(10.));
+                    photo.clone().cached(style)
+                }))
+            }
+        }
+
+        for (in_paint, id) in [(false, 5), (true, 7)] {
+            let (first_sender, first) = oneshot::channel();
+            let (second_sender, second) = oneshot::channel();
+            let first = TestAssetSource::new(id, [first]);
+            let second = TestAssetSource::new(id + 1, [second]);
+            let photos = [&first, &second].map(|source| {
+                cx.new(|_| Photo {
+                    source: Some(source.clone()),
+                    in_paint,
+                    renders: 0,
+                })
+            });
+            let (album, cx) = cx.add_window_view(|_, _| Album(photos.clone()));
+            let renders = |cx: &mut VisualTestContext| {
+                photos
+                    .each_ref()
+                    .map(|photo| photo.read_with(cx, |photo, _| photo.renders))
+            };
+            assert_eq!(renders(cx), [1, 1]);
+
+            photos[0].update(cx, |photo, cx| {
+                photo.source = None;
+                cx.notify();
+            });
+            assert_eq!(renders(cx), [2, 1]);
+            assert!(first_sender.send(Ok(1)).is_ok());
+            cx.run_until_parked();
+            assert_eq!(renders(cx), [2, 1], "nothing draws this load anymore");
+            let result = cx.update(|_, cx| cx.fetch_asset::<TestAsset>(&first));
+            assert_eq!(result, Some(Ok(1)));
+
+            photos[1].update(cx, |_, cx| cx.notify());
+            album.update(cx, |_, cx| cx.notify());
+            assert_eq!(renders(cx), [2, 2], "the last frame reuses both views");
+            assert!(second_sender.send(Ok(2)).is_ok());
+            cx.run_until_parked();
+            assert_eq!(renders(cx), [2, 3], "a reused view waits for its load");
+        }
     }
 
     struct TestAsset;

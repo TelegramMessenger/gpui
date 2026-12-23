@@ -6186,7 +6186,8 @@ impl Window {
     }
 
     /// Asynchronously load an asset, if the asset hasn't finished loading this will return None.
-    /// Your view will be re-drawn once the asset has finished loading.
+    /// Your view will be re-drawn once the asset has finished loading, unless no window's last
+    /// frame uses the asset anymore.
     ///
     /// Note that the multiple calls to this method will only result in one `Asset::load` call at a
     /// time.

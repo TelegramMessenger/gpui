@@ -225,6 +225,18 @@ impl EntityMap {
         handle
     }
 
+    /// Insert an entity for GPUI's own bookkeeping. Its creation isn't announced, and leak
+    /// checks ignore the returned handle, because an application can't release it.
+    pub(super) fn insert_internal<T: 'static>(&mut self, entity: T) -> Entity<T> {
+        let slot = self.reserve();
+        #[cfg(any(test, gpui_leak_detection))]
+        self.ref_counts
+            .write()
+            .leak_detector
+            .handle_released(slot.entity_id, slot.handle_id);
+        self.insert(slot, entity)
+    }
+
     /// Move an entity to the stack.
     #[track_caller]
     pub(super) fn lease<T>(&mut self, pointer: &Entity<T>) -> Lease<T> {

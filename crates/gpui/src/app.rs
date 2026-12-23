@@ -1714,6 +1714,12 @@ impl App {
             })
     }
 
+    pub(crate) fn was_read_by_last_frame(&self, entity_id: EntityId) -> bool {
+        self.tracked_entities
+            .values()
+            .any(|entities| entities.contains(entity_id))
+    }
+
     #[inline(always)]
     pub(crate) fn update<R>(&mut self, update: impl FnOnce(&mut Self) -> R) -> R {
         self.start_update();
@@ -3552,13 +3558,17 @@ impl App {
         let asset_id = (TypeId::of::<A>(), hash(source));
         if !self.loading_assets.contains_key(&asset_id) {
             let future = A::load(source.clone(), self);
-            let entry = CachedLoad::new(future, self);
+            let frame_use = self.entities.insert_internal(());
+            let entry = CachedLoad::for_frames(future, frame_use, self);
             self.loading_assets.insert(asset_id, Box::new(entry));
         }
-        self.loading_assets
+        let load: &CachedLoad<A::Output> = self
+            .loading_assets
             .get(&asset_id)
             .and_then(|entry| entry.downcast_ref())
-            .expect("asset cache entries are keyed by their asset type")
+            .expect("asset cache entries are keyed by their asset type");
+        self.entities.extend_accessed(load.frame_use());
+        load
     }
 
     /// Obtain a new [`FocusHandle`], which allows you to track and manipulate the keyboard focus
