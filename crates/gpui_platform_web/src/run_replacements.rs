@@ -125,7 +125,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
         return;
     }
 
-    let mut replacements = replacements.into_iter().peekable();
+    let mut replacements = replacements.as_slice();
     let mut original_index = 0;
     let mut consumed_end = 0;
     let mut shift = Pixels::ZERO;
@@ -142,7 +142,7 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
         let run_end = original_index + run.glyphs.len();
         if original_index >= consumed_end
             && replacements
-                .peek()
+                .first()
                 .is_none_or(|replacement| replacement.glyph_range.start >= run_end)
         {
             original_index = run_end;
@@ -157,33 +157,46 @@ pub(crate) fn apply_replacements(layout: &mut LineLayout, replacements: Vec<Repl
         let ShapedRun { font_id, glyphs } = run;
         let mut glyphs = glyphs.into_vec();
         let mut segments: SmallVec<[Segment; 4]> = SmallVec::new();
-        glyphs.retain_mut(|glyph| {
-            let index = original_index;
-            original_index += 1;
-            if index < consumed_end {
-                return false;
-            }
-
-            let font_id = if let Some(replacement) =
-                replacements.next_if(|replacement| replacement.glyph_range.start == index)
+        let mut written = 0;
+        let mut index = original_index.max(consumed_end);
+        while index < run_end {
+            let (font_id, length) = if let Some((replacement, rest)) = replacements
+                .split_first()
+                .filter(|(replacement, _)| replacement.glyph_range.start == index)
             {
+                replacements = rest;
                 consumed_end = replacement.glyph_range.end;
-                *glyph = replacement.glyph;
-                glyph.position.x += shift;
+                index = consumed_end;
+                glyphs[written] = replacement.glyph.clone();
+                glyphs[written].position.x += shift;
                 shift += replacement.width_delta;
-                replacement.font_id
+                (replacement.font_id, 1)
             } else {
-                glyph.position.x += shift;
-                font_id
+                let end = replacements
+                    .first()
+                    .map_or(run_end, |next| run_end.min(next.glyph_range.start));
+                let length = end - index;
+                let start = index - original_index;
+                if written != start {
+                    for offset in 0..length {
+                        glyphs[written + offset] = glyphs[start + offset].clone();
+                    }
+                }
+                for glyph in &mut glyphs[written..written + length] {
+                    glyph.position.x += shift;
+                }
+                index = end;
+                (font_id, length)
             };
-
+            written += length;
             if let Some(segment) = segments.last_mut().filter(|last| last.font_id == font_id) {
-                segment.length += 1;
+                segment.length += length;
             } else {
-                segments.push(Segment { font_id, length: 1 });
+                segments.push(Segment { font_id, length });
             }
-            true
-        });
+        }
+        glyphs.truncate(written);
+        original_index = run_end;
 
         if segments.is_empty() {
             spare_buffers.push(glyphs);
