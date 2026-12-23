@@ -2589,10 +2589,19 @@ impl Interactivity {
                     if let Some(hitbox) = hitbox {
                         self.paint_hover_listener(hitbox, element_state.as_deref(), window);
                     }
-                    if (self.active_style.is_some() || self.group_active_style.is_some())
-                        && let Some(element_state) = element_state
-                    {
-                        self.paint_active_state_listeners(None, element_state, window, cx);
+                    if let Some(element_state) = element_state {
+                        if let Some(hitbox) = hitbox {
+                            self.paint_on_hover_listeners(
+                                hitbox,
+                                element_state,
+                                style.visibility,
+                                window,
+                                cx,
+                            );
+                        }
+                        if self.active_style.is_some() || self.group_active_style.is_some() {
+                            self.paint_active_state_listeners(None, element_state, window, cx);
+                        }
                     }
                     return;
                 }
@@ -3192,72 +3201,7 @@ impl Interactivity {
                 });
             }
 
-            if let Some(hover_listener) = self.hover_listener.take() {
-                let was_hovered = element_state
-                    .hover_listener_state
-                    .get_or_insert_with(Default::default)
-                    .clone();
-                let has_mouse_down = element_state
-                    .pending_mouse_down
-                    .get_or_insert_with(Default::default)
-                    .clone();
-                let hover_listener = Rc::new(hover_listener);
-                let hover_listener_state = was_hovered.clone();
-                let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
-                    let mut was_hovered = hover_listener_state.borrow_mut();
-                    if is_hovered != *was_hovered {
-                        *was_hovered = is_hovered;
-                        drop(was_hovered);
-                        hover_listener(&is_hovered, window, cx);
-                    }
-                };
-                let hover_listener_mode = self.hover_listener_mode;
-
-                if has_mouse_down.borrow().is_none() {
-                    let is_hovered =
-                        !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
-                    if is_hovered != *was_hovered.borrow() {
-                        let update_hover = update_hover.clone();
-                        window.defer(cx, move |window, cx| {
-                            update_hover(is_hovered, window, cx);
-                        });
-                    }
-                }
-
-                window.on_mouse_event({
-                    let update_hover = update_hover.clone();
-                    let hitbox = hitbox.clone();
-                    let is_hovered = move |window: &Window, cx: &App| {
-                        has_mouse_down.borrow().is_none()
-                            && !cx.has_active_drag()
-                            && hover_listener_mode.is_hovered(&hitbox, window)
-                    };
-                    move |_: &MouseMoveEvent, phase, window, cx| {
-                        let is_hovered_now = is_hovered(window, cx);
-                        // Hover ends in the capture phase, because the element that is hovered now
-                        // can stop the propagation of the event.
-                        if phase == DispatchPhase::Bubble || !is_hovered_now {
-                            update_hover(is_hovered_now, window, cx);
-                        } else if !*was_hovered.borrow() {
-                            // A child can stop the event too, so start hover after the dispatch
-                            // unless the bubble phase gets here first.
-                            let update_hover = update_hover.clone();
-                            let is_hovered = is_hovered.clone();
-                            window.defer(cx, move |window, cx| {
-                                if is_hovered(window, cx) {
-                                    update_hover(true, window, cx);
-                                }
-                            });
-                        }
-                    }
-                });
-
-                // The pointer can leave the window without a final MouseMove, so also
-                // clear hover on MouseExited.
-                window.on_mouse_event(move |_: &MouseExitEvent, _phase, window, cx| {
-                    update_hover(false, window, cx);
-                });
-            }
+            self.paint_on_hover_listeners(hitbox, element_state, Visibility::Visible, window, cx);
 
             if let Some(tooltip_builder) = self.tooltip_builder.take() {
                 let active_tooltip = element_state
@@ -3314,6 +3258,89 @@ impl Interactivity {
 
             self.paint_active_state_listeners(Some(hitbox), element_state, window, cx);
         }
+    }
+
+    /// Paints the listeners behind `on_hover`. A hidden element stays hovered until the pointer
+    /// leaves it, but doesn't start to be hovered.
+    fn paint_on_hover_listeners(
+        &mut self,
+        hitbox: &Hitbox,
+        element_state: &mut InteractiveElementState,
+        visibility: Visibility,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(hover_listener) = self.hover_listener.take() else {
+            return;
+        };
+        let was_hovered = element_state
+            .hover_listener_state
+            .get_or_insert_with(Default::default)
+            .clone();
+        let has_mouse_down = element_state
+            .pending_mouse_down
+            .get_or_insert_with(Default::default)
+            .clone();
+        let hover_can_start = match visibility {
+            Visibility::Visible => true,
+            Visibility::Hidden => false,
+        };
+        let hover_listener = Rc::new(hover_listener);
+        let hover_listener_state = was_hovered.clone();
+        let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
+            let mut was_hovered = hover_listener_state.borrow_mut();
+            if is_hovered != *was_hovered && (hover_can_start || !is_hovered) {
+                *was_hovered = is_hovered;
+                drop(was_hovered);
+                hover_listener(&is_hovered, window, cx);
+            }
+        };
+        let hover_listener_mode = self.hover_listener_mode;
+
+        if has_mouse_down.borrow().is_none() {
+            let is_hovered =
+                !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
+            if is_hovered != *was_hovered.borrow() {
+                let update_hover = update_hover.clone();
+                window.defer(cx, move |window, cx| {
+                    update_hover(is_hovered, window, cx);
+                });
+            }
+        }
+
+        window.on_mouse_event({
+            let update_hover = update_hover.clone();
+            let hitbox = hitbox.clone();
+            let is_hovered = move |window: &Window, cx: &App| {
+                has_mouse_down.borrow().is_none()
+                    && !cx.has_active_drag()
+                    && hover_listener_mode.is_hovered(&hitbox, window)
+            };
+            move |_: &MouseMoveEvent, phase, window, cx| {
+                let is_hovered_now = is_hovered(window, cx);
+                // Hover ends in the capture phase, because the element that is hovered now
+                // can stop the propagation of the event.
+                if phase == DispatchPhase::Bubble || !is_hovered_now {
+                    update_hover(is_hovered_now, window, cx);
+                } else if !*was_hovered.borrow() {
+                    // A child can stop the event too, so start hover after the dispatch
+                    // unless the bubble phase gets here first.
+                    let update_hover = update_hover.clone();
+                    let is_hovered = is_hovered.clone();
+                    window.defer(cx, move |window, cx| {
+                        if is_hovered(window, cx) {
+                            update_hover(true, window, cx);
+                        }
+                    });
+                }
+            }
+        });
+
+        // The pointer can leave the window without a final MouseMove, so also
+        // clear hover on MouseExited.
+        window.on_mouse_event(move |_: &MouseExitEvent, _phase, window, cx| {
+            update_hover(false, window, cx);
+        });
     }
 
     fn paint_hover_listener(
@@ -6285,6 +6312,54 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_ends_when_the_pointer_leaves_an_invisible_element(cx: &mut TestAppContext) {
+        struct View {
+            invisible: bool,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .when(self.invisible, |target| target.invisible())
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+            }
+        }
+
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            invisible: false,
+            hover_transitions: hover_transitions.clone(),
+        });
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(50.), px(50.));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true]);
+
+        view.update(cx, |view, cx| {
+            view.invisible = true;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(outside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+        // An invisible element doesn't start to be hovered.
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+
+        view.update(cx, |view, cx| {
+            view.invisible = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(*hover_transitions.borrow(), [true, false, true]);
     }
 
     #[gpui::test]
