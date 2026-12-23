@@ -10,8 +10,8 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, Keystroke, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, WindowBounds,
-    WindowOptions, actions, black, div, fill, hsla, opaque_grey, point, prelude::*, px, relative,
-    rgb, rgba, size, white, yellow,
+    WindowOptions, actions, black, div, fill, hsla, opaque_grey, prelude::*, px, relative, rgb,
+    rgba, size, white, yellow,
 };
 use gpui_platform::application;
 use unicode_segmentation::*;
@@ -434,16 +434,10 @@ impl EntityInputHandler for TextInput {
         if range.is_empty() {
             return caret_bounds(last_layout, range.start, bounds);
         }
-        Some(Bounds::from_corners(
-            point(
-                bounds.left() + last_layout.x_for_index(range.start),
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + last_layout.x_for_index(range.end),
-                bounds.bottom(),
-            ),
-        ))
+        // The IME uses the first visual fragment in document order.
+        selection_bounds(last_layout, range, bounds)
+            .into_iter()
+            .next()
     }
 
     fn selection_bounds_for_range(
@@ -458,11 +452,7 @@ impl EntityInputHandler for TextInput {
             _ => return Vec::new(),
         };
         let range = self.range_from_utf16(&range_utf16);
-        last_layout
-            .selection_bounds_for_range(range, bounds.size.height)
-            .into_iter()
-            .map(|fragment| fragment + bounds.origin)
-            .collect()
+        selection_bounds(last_layout, range, bounds)
     }
 
     fn character_index_for_point(
@@ -515,6 +505,17 @@ impl EntityInputHandler for TextInput {
     }
 }
 
+fn selection_bounds(
+    line: &ShapedLine,
+    range: Range<usize>,
+    bounds: Bounds<Pixels>,
+) -> Vec<Bounds<Pixels>> {
+    line.selection_bounds_for_range(range, bounds.size.height)
+        .into_iter()
+        .map(|fragment| fragment + bounds.origin)
+        .collect()
+}
+
 fn caret_bounds(line: &ShapedLine, index: usize, bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
     let mut caret = line.caret_bounds_for_index(index, bounds.size.height)?;
     // At a bidi boundary, prefer the trailing edge if a click there selects the end.
@@ -534,7 +535,7 @@ struct TextElement {
 struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    selection: Vec<Bounds<Pixels>>,
 }
 
 impl Element for TextElement {
@@ -628,24 +629,9 @@ impl Element for TextElement {
                 caret.size.width = px(2.);
                 fill(caret, gpui::blue())
             });
-            (None, cursor)
+            (Vec::new(), cursor)
         } else {
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.start),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left() + line.x_for_index(selected_range.end),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    rgba(0x3311ff30),
-                )),
-                None,
-            )
+            (selection_bounds(&line, selected_range, bounds), None)
         };
         PrepaintState {
             line: Some(line),
@@ -670,8 +656,8 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
+        for &fragment in &prepaint.selection {
+            window.paint_quad(fill(fragment, rgba(0x3311ff30)));
         }
         let line = prepaint.line.take().unwrap();
         line.paint(
@@ -907,7 +893,7 @@ pub fn start() {
 #[cfg(feature = "test-support")]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, point};
 
     fn input(content: &'static str, cx: &mut Context<TextInput>) -> TextInput {
         TextInput {
@@ -965,14 +951,20 @@ mod tests {
     }
 
     #[gpui::test]
-    fn ime_caret_round_trips_through_hit_testing(cx: &mut TestAppContext) {
+    fn ime_caret_and_selection_follow_visual_order(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| input("", cx));
         window
             .update(cx, |input, window, cx| {
                 let bounds = Bounds::new(point(px(12.), px(8.)), size(px(200.), px(24.)));
-                for (text, indices, end_x) in [
-                    ("אבג", &[4, 2, 0][..], px(0.)),
-                    ("abcאב", &[0, 1, 2, 5, 3][..], px(50.)),
+                for (text, indices, end_x, selection, starts) in [
+                    ("אבג", &[4, 2, 0][..], px(0.), 0..1, &[20.][..]),
+                    (
+                        "abcאב",
+                        &[0, 1, 2, 5, 3][..],
+                        px(50.),
+                        2..4,
+                        &[20., 40.][..],
+                    ),
                 ] {
                     input.content = text.into();
                     let mut line = ShapedLine::default();
@@ -1004,6 +996,28 @@ mod tests {
                     assert_eq!(
                         input.character_index_for_point(caret.origin, window, cx),
                         Some(range.start)
+                    );
+
+                    input.set_selected_text_range(selection, window, cx);
+                    let selection = input.selected_text_range(false, window, cx).unwrap().range;
+                    let expected: Vec<_> = starts
+                        .iter()
+                        .map(|&x| {
+                            Bounds::new(
+                                bounds.origin + point(px(x), px(0.)),
+                                size(px(10.), bounds.size.height),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        input.selection_bounds_for_range(selection.clone(), bounds, window, cx),
+                        expected,
+                        "{text}"
+                    );
+                    assert_eq!(
+                        input.bounds_for_range(selection, bounds, window, cx),
+                        expected.first().copied(),
+                        "{text}"
                     );
                 }
             })

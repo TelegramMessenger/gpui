@@ -16,7 +16,7 @@ builds the tree for the field, its input handlers, and the custom element
 that draws the text.
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:648:684}}
+{{#include ../../../crates/gpui/examples/input.rs:686:724}}
 ```
 
 A view is an `Entity<T>` whose type implements `Render`. Its `render` method
