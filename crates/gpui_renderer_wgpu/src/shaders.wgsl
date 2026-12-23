@@ -683,16 +683,15 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Radius of the nearest corner
     let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
 
-    // Width of the nearest borders
-    let border = vec2<f32>(
-        select(
-            quad.border_widths.right,
-            quad.border_widths.left,
-            center_to_point.x < 0.0),
-        select(
-            quad.border_widths.bottom,
-            quad.border_widths.top,
-            center_to_point.y < 0.0));
+    // A wide border can reach past the center. Where a straight edge covers
+    // the pixel, choose the side it lies deeper in. Elsewhere keep the nearest corner.
+    let start_widths = vec2<f32>(quad.border_widths.left, quad.border_widths.top);
+    let end_widths = vec2<f32>(quad.border_widths.right, quad.border_widths.bottom);
+    let start_distance = point - start_widths;
+    let end_distance = size - point - end_widths;
+    let on_edge = min(start_distance, end_distance) < vec2<f32>(antialias_threshold);
+    let from_start = select(center_to_point, start_distance - end_distance, on_edge) < vec2<f32>(0.0);
+    let border = select(end_widths, start_widths, from_start);
 
     // 0-width borders are reduced so that `inner_sdf >= antialias_threshold`.
     // The purpose of this is to not draw antialiasing pixels in this case.
@@ -714,7 +713,8 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
             corner_center_to_point.y >= 0;
 
     // Vector from straight border inner corner to point.
-    let straight_border_inner_corner_to_point = corner_to_point + reduced_border;
+    let straight_border_inner_corner_to_point =
+        select(point - size, -point, from_start) + reduced_border;
 
     // Whether the point is beyond the inner edge of the straight border.
     let is_beyond_inner_straight_border =
@@ -761,21 +761,16 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     //   nearest-point-on-ellipse.
     // * When it is quickly known to be outside the edge, -1.0 is used.
     // * Continuous corners scale it, as `continuous_corner_sdf` describes.
+    let inner_radii = corner_radius - reduced_border;
     var inner_sdf = 0.0;
-    if (continuous) {
-        // The inner edge is a box with continuous corners of its own.
-        let inner_radii = corner_radius - reduced_border;
-        if (all(inner_radii > vec2<f32>(0.0))) {
-            inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
-                half_size - reduced_border, inner_radii);
-        } else {
-            inner_sdf = -max(straight_border_inner_corner_to_point.x,
-                             straight_border_inner_corner_to_point.y);
-        }
-    } else if (corner_center_to_point.x <= 0 || corner_center_to_point.y <= 0) {
-        // Fast paths for straight borders.
+    // A border that reaches the corner center leaves a straight inner edge.
+    if (any(inner_radii <= vec2<f32>(0.0)) ||
+            (!continuous && any(corner_center_to_point <= vec2<f32>(0.0)))) {
         inner_sdf = -max(straight_border_inner_corner_to_point.x,
                          straight_border_inner_corner_to_point.y);
+    } else if (continuous) {
+        inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
+            half_size - reduced_border, inner_radii);
     } else if (is_beyond_inner_straight_border) {
         // Fast path for points that must be outside the inner edge.
         inner_sdf = -1.0;
@@ -783,8 +778,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         // Fast path for circular inner edge.
         inner_sdf = -(outer_sdf + reduced_border.x);
     } else {
-        let ellipse_radii = max(vec2<f32>(0.0), corner_radius - reduced_border);
-        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
+        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, inner_radii);
     }
 
     // Negative when inside the border
@@ -938,7 +932,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                             straight_border_inner_corner_to_point.x <
                             straight_border_inner_corner_to_point.y;
                     if (is_horizontal) {
-                        if (center_to_point.y < 0.0) {
+                        if (from_start.y) {
                             dash_velocity = dv_t;
                             t = (point.x - r_tl) * dash_velocity;
                         } else {
@@ -946,7 +940,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                             t = upto_bl - (point.x - r_bl) * dash_velocity;
                         }
                     } else {
-                        if (center_to_point.x < 0.0) {
+                        if (from_start.x) {
                             dash_velocity = dv_l;
                             t = upto_tl - (point.y - r_tl) * dash_velocity;
                         } else {

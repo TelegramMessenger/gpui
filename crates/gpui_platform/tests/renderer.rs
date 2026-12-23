@@ -298,6 +298,54 @@ fn continuous_corners_match_core_animation() -> Result<()> {
 }
 
 #[test]
+fn wide_borders_extend_past_the_middle_of_a_quad() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for (curve, radius) in [
+        (CornerCurve::Circular, 4.),
+        (CornerCurve::Circular, 16.),
+        (CornerCurve::Continuous, 16.),
+    ] {
+        for reverse in [false, true] {
+            let mut quad = solid_quad(0., 0., 32., 32., gpui::blue());
+            quad.corner_curve = curve;
+            quad.corner_radii = Corners::all(ScaledPixels(radius));
+            quad.border_color = gpui::white();
+            if reverse {
+                quad.border_widths.right = ScaledPixels(24.);
+                quad.border_widths.bottom = ScaledPixels(20.5);
+            } else {
+                quad.border_widths.left = ScaledPixels(24.);
+                quad.border_widths.top = ScaledPixels(20.5);
+            }
+            let image = render_on_black_with(renderer.as_mut(), quad, 32)?;
+            let at = |p| if reverse { 31 - p } else { p };
+            assert_pixel(&image, at(23), at(25), WHITE);
+            assert_pixel(&image, at(24), at(25), BLUE);
+            assert_pixel(&image, at(26), at(19), WHITE);
+            assert_pixel(&image, at(26), at(20), [128, 128, 255, 255]);
+            assert_pixel(&image, at(26), at(21), BLUE);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_borders_keep_the_same_dashes_across_the_middle() -> Result<()> {
+    let mut quad = solid_quad(0., 0., 8., 72., gpui::black());
+    quad.border_color = gpui::white();
+    quad.border_style = BorderStyle::Dashed;
+    quad.corner_radii.top_right = ScaledPixels(1.);
+    quad.border_widths.left = ScaledPixels(6.);
+    let image = render_on_black(quad, 72)?;
+    // The 6 px gap and 12 px dash must span the entire left border.
+    for x in 0..6 {
+        assert_pixel(&image, x, 21, BLACK);
+        assert_pixel(&image, x, 29, WHITE);
+    }
+    Ok(())
+}
+
+#[test]
 fn continuous_borders_match_core_animation() -> Result<()> {
     let border = Quad {
         background: gpui::transparent_black().into(),

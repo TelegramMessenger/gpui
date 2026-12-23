@@ -136,11 +136,15 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   // Radius of the nearest corner
   float corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
 
-  // Width of the nearest borders
-  float2 border = float2(
-    center_to_point.x < 0.0 ? quad.border_widths.left : quad.border_widths.right,
-    center_to_point.y < 0.0 ? quad.border_widths.top : quad.border_widths.bottom
-  );
+  // A wide border can reach past the center. Where a straight edge covers
+  // the pixel, choose the side it lies deeper in. Elsewhere keep the nearest corner.
+  float2 start_widths = float2(quad.border_widths.left, quad.border_widths.top);
+  float2 end_widths = float2(quad.border_widths.right, quad.border_widths.bottom);
+  float2 start_distance = point - start_widths;
+  float2 end_distance = size - point - end_widths;
+  bool2 on_edge = min(start_distance, end_distance) < antialias_threshold;
+  bool2 from_start = select(center_to_point, start_distance - end_distance, on_edge) < 0.0;
+  float2 border = select(end_widths, start_widths, from_start);
 
   // 0-width borders are reduced so that `inner_sdf >= antialias_threshold`.
   // The purpose of this is to not draw antialiasing pixels in this case.
@@ -162,10 +166,8 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     corner_center_to_point.y >= 0.0;
 
   // Vector from straight border inner corner to point.
-  //
-  // 0-width borders are turned into width -1 so that inner_sdf is > 1.0 near
-  // the border. Without this, antialiasing pixels would be drawn.
-  float2 straight_border_inner_corner_to_point = corner_to_point + reduced_border;
+  float2 straight_border_inner_corner_to_point =
+      select(point - size, -point, from_start) + reduced_border;
 
   // Whether the point is beyond the inner edge of the straight border
   bool is_beyond_inner_straight_border =
@@ -203,19 +205,16 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   //   nearest-point-on-ellipse.
   // * When it is quickly known to be outside the edge, -1.0 is used.
   // * Continuous corners scale it, as `continuous_corner_sdf` describes.
+  float2 inner_radii = corner_radius - reduced_border;
   float inner_sdf = 0.0;
-  if (continuous) {
-    // The inner edge is a box with continuous corners of its own.
-    float2 inner_radii = corner_radius - reduced_border;
-    inner_sdf = all(inner_radii > 0.0)
-        ? -continuous_corner_sdf(straight_border_inner_corner_to_point,
-                                 half_size - reduced_border, inner_radii)
-        : -max(straight_border_inner_corner_to_point.x,
-               straight_border_inner_corner_to_point.y);
-  } else if (corner_center_to_point.x <= 0.0 || corner_center_to_point.y <= 0.0) {
-    // Fast paths for straight borders
+  // A border that reaches the corner center leaves a straight inner edge.
+  bool straight_inner = any(inner_radii <= 0.0) || (!continuous && any(corner_center_to_point <= 0.0));
+  if (straight_inner) {
     inner_sdf = -max(straight_border_inner_corner_to_point.x,
                      straight_border_inner_corner_to_point.y);
+  } else if (continuous) {
+    inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
+                                       half_size - reduced_border, inner_radii);
   } else if (is_beyond_inner_straight_border) {
     // Fast path for points that must be outside the inner edge
     inner_sdf = -1.0;
@@ -223,8 +222,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
     // Fast path for circular inner edge.
     inner_sdf = -(outer_sdf + reduced_border.x);
   } else {
-    float2 ellipse_radii = max(float2(0.0), float2(corner_radius) - reduced_border);
-    inner_sdf = quarter_ellipse_sdf(corner_center_to_point, ellipse_radii);
+    inner_sdf = quarter_ellipse_sdf(corner_center_to_point, inner_radii);
   }
 
   // Negative when inside the border
@@ -365,7 +363,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
           // Straight borders
           bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
           if (is_horizontal) {
-            if (center_to_point.y < 0.0) {
+            if (from_start.y) {
               dash_velocity = dv_t;
               t = (point.x - r_tl) * dash_velocity;
             } else {
@@ -373,7 +371,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
               t = upto_bl - (point.x - r_bl) * dash_velocity;
             }
           } else {
-            if (center_to_point.x < 0.0) {
+            if (from_start.x) {
               dash_velocity = dv_l;
               t = upto_tl - (point.y - r_tl) * dash_velocity;
             } else {
@@ -409,7 +407,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
       }
     }
 
-    border_color.a *= saturate(antialias_threshold - inner_sdf / edge);
+    border_color.a *= saturate(antialias_threshold - inner_sdf / (straight_inner ? 1.0 : edge));
     color = over(background, border_color);
   }
 
