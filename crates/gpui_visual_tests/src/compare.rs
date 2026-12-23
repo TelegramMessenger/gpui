@@ -496,8 +496,10 @@ impl Report {
             .collect();
         if self.baseline.is_empty() {
             markdown.push_str("No baseline was available for comparison.\n\n");
-        } else if failures.is_empty() {
+        } else if self.findings.is_empty() {
             markdown.push_str("Nothing differs from the baseline.\n\n");
+        } else if failures.is_empty() {
+            markdown.push_str("No difference from the baseline fails the comparison.\n\n");
         } else {
             writeln!(
                 markdown,

@@ -152,6 +152,8 @@ fn added_and_removed_images_only_inform() -> Result<()> {
     let report = compare(&directory)?;
     assert!(!report.failed(), "{:?}", report.findings);
     assert_eq!(report.findings.len(), 2);
+    let markdown = report.to_markdown("");
+    assert!(!markdown.contains("Nothing differs"), "{markdown}");
     Ok(())
 }
 
