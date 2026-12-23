@@ -176,6 +176,24 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+/// Every shader the pipelines use, created once per device.
+pub(crate) struct Shaders {
+    shadow: Shader,
+    quad: Shader,
+    opaque_quad: Shader,
+    opaque_gradient: Shader,
+    path_tile: Shader,
+    underline: Shader,
+    monochrome_sprite: Shader,
+    subpixel_sprite: Shader,
+    polychrome_sprite: Shader,
+}
+
+struct Shader {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+}
+
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
@@ -227,6 +245,7 @@ impl DirectXRendererDevices {
             dxgi_factory,
             device,
             device_context,
+            shaders: _,
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -423,7 +442,7 @@ impl D3D11Renderer {
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, &directx_devices.shaders)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
 
@@ -713,7 +732,7 @@ impl D3D11Renderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
+        let pipelines = DirectXRenderPipelines::new(&devices.device, &directx_devices.shaders)
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
@@ -1568,26 +1587,51 @@ impl DirectXResources {
     }
 }
 
+impl Shaders {
+    pub(crate) fn new(device: &ID3D11Device) -> Result<Self> {
+        let shader = |module| -> Result<Shader> {
+            Ok(Shader {
+                vertex: create_vertex_shader(device, shader_bytes(module, ShaderStage::Vertex)?)?,
+                fragment: create_fragment_shader(
+                    device,
+                    shader_bytes(module, ShaderStage::Fragment)?,
+                )?,
+            })
+        };
+        Ok(Self {
+            shadow: shader(ShaderModule::Shadow)?,
+            quad: shader(ShaderModule::Quad)?,
+            opaque_quad: shader(ShaderModule::OpaqueQuad)?,
+            opaque_gradient: shader(ShaderModule::OpaqueGradient)?,
+            path_tile: shader(ShaderModule::PathTile)?,
+            underline: shader(ShaderModule::Underline)?,
+            monochrome_sprite: shader(ShaderModule::MonochromeSprite)?,
+            subpixel_sprite: shader(ShaderModule::SubpixelSprite)?,
+            polychrome_sprite: shader(ShaderModule::PolychromeSprite)?,
+        })
+    }
+}
+
 impl DirectXRenderPipelines {
-    fn new(device: &ID3D11Device) -> Result<Self> {
+    fn new(device: &ID3D11Device, shaders: &Shaders) -> Result<Self> {
         let shadow_pipeline = PipelineState::new(
             device,
             "shadow_pipeline",
-            ShaderModule::Shadow,
+            &shaders.shadow,
             4,
             create_blend_state(device)?,
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
-            ShaderModule::Quad,
+            &shaders.quad,
             64,
             create_blend_state(device)?,
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
-            ShaderModule::PathTile,
+            &shaders.path_tile,
             64,
             create_blend_state(device)?,
         )?;
@@ -1596,32 +1640,32 @@ impl DirectXRenderPipelines {
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
-            ShaderModule::Underline,
+            &shaders.underline,
             4,
             create_blend_state(device)?,
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
-            ShaderModule::MonochromeSprite,
+            &shaders.monochrome_sprite,
             512,
             create_blend_state(device)?,
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
             "subpixel_sprite_pipeline",
-            ShaderModule::SubpixelSprite,
+            &shaders.subpixel_sprite,
             512,
             create_blend_state_for_subpixel_rendering(device)?,
         )?;
         let poly_sprites = PipelineState::new(
             device,
             "polychrome_sprite_pipeline",
-            ShaderModule::PolychromeSprite,
+            &shaders.polychrome_sprite,
             16,
             create_blend_state(device)?,
         )?;
-        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let opaque_quad_pipeline = OpaqueQuadPipeline::new(device, shaders)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1843,18 +1887,13 @@ impl<T> PipelineState<T> {
     fn new(
         device: &ID3D11Device,
         label: &'static str,
-        shader_module: ShaderModule,
+        shader: &Shader,
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
-        let vertex =
-            create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
-        let fragment =
-            create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
-
         Ok(PipelineState {
-            vertex,
-            fragment,
+            vertex: shader.vertex.clone(),
+            fragment: shader.fragment.clone(),
             instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
@@ -1948,28 +1987,12 @@ struct OpaqueQuadPipeline {
 }
 
 impl OpaqueQuadPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
-        )?;
-        let fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
-        )?;
-        let gradient_vertex = create_vertex_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Vertex)?,
-        )?;
-        let gradient_fragment = create_fragment_shader(
-            device,
-            shader_bytes(ShaderModule::OpaqueGradient, ShaderStage::Fragment)?,
-        )?;
+    fn new(device: &ID3D11Device, shaders: &Shaders) -> Result<Self> {
         Ok(OpaqueQuadPipeline {
-            vertex,
-            fragment,
-            gradient_vertex,
-            gradient_fragment,
+            vertex: shaders.opaque_quad.vertex.clone(),
+            fragment: shaders.opaque_quad.fragment.clone(),
+            gradient_vertex: shaders.opaque_gradient.vertex.clone(),
+            gradient_fragment: shaders.opaque_gradient.fragment.clone(),
             blend_state: create_opaque_blend_state(device)?,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
         })
@@ -2559,14 +2582,21 @@ mod tests {
     const TEST_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn test_renderer(width: i32, height: i32) -> Result<D3D11Renderer> {
-        let devices = DirectXDevices::new()?;
+        test_renderer_on(&DirectXDevices::new()?, width, height)
+    }
+
+    fn test_renderer_on(
+        devices: &DirectXDevices,
+        width: i32,
+        height: i32,
+    ) -> Result<D3D11Renderer> {
         let font_params = FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
             grayscale_enhanced_contrast: 1.0,
             subpixel_enhanced_contrast: 0.5,
             is_bgr: false,
         };
-        let mut renderer = D3D11Renderer::new_offscreen(&devices, font_params)?;
+        let mut renderer = D3D11Renderer::new_offscreen(devices, font_params)?;
         renderer.try_resize(Size {
             width: DevicePixels(width),
             height: DevicePixels(height),
@@ -2631,6 +2661,47 @@ mod tests {
             mask,
             gpui::blue().into(),
         ))
+    }
+
+    #[test]
+    fn windows_share_the_shaders_of_their_device() -> Result<()> {
+        fn shaders(renderer: &D3D11Renderer) -> Vec<(ID3D11VertexShader, ID3D11PixelShader)> {
+            fn of<T>(pipeline: &PipelineState<T>) -> (ID3D11VertexShader, ID3D11PixelShader) {
+                (pipeline.vertex.clone(), pipeline.fragment.clone())
+            }
+            let pipelines = &renderer.pipelines;
+            let opaque = &pipelines.opaque_quad_pipeline;
+            vec![
+                of(&pipelines.shadow_pipeline),
+                of(&pipelines.quad_pipeline),
+                (opaque.vertex.clone(), opaque.fragment.clone()),
+                (
+                    opaque.gradient_vertex.clone(),
+                    opaque.gradient_fragment.clone(),
+                ),
+                of(&pipelines.path_tile_pipeline),
+                of(&pipelines.underline_pipeline),
+                of(&pipelines.mono_sprites),
+                of(&pipelines.subpixel_sprites),
+                of(&pipelines.poly_sprites),
+            ]
+        }
+
+        let devices = DirectXDevices::new()?;
+        let mut first = test_renderer_on(&devices, 64, 64)?;
+        let mut second = test_renderer_on(&devices, 64, 64)?;
+        let lost = shaders(&first);
+        assert_eq!(lost, shaders(&second));
+
+        let devices = DirectXDevices::new()?;
+        first.handle_device_lost(&devices)?;
+        second.handle_device_lost(&devices)?;
+        let recovered = shaders(&first);
+        assert_eq!(recovered, shaders(&second));
+        for (lost, recovered) in lost.iter().zip(&recovered) {
+            assert!(lost.0 != recovered.0 && lost.1 != recovered.1);
+        }
+        Ok(())
     }
 
     #[test]

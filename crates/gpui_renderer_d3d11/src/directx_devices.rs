@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use itertools::Itertools;
@@ -22,6 +24,8 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+use crate::directx_renderer::Shaders;
+
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
         .map(|i| {
@@ -42,6 +46,8 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// Shared by the windows, because the driver compiles every shader object on its own.
+    pub(crate) shaders: Arc<Shaders>,
 }
 
 impl DirectXDevices {
@@ -64,11 +70,14 @@ impl DirectXDevices {
             _ => unreachable!(),
         }
 
+        let shaders = Arc::new(Shaders::new(&device).context("Creating shaders")?);
+
         Ok(Self {
             adapter,
             dxgi_factory,
             device,
             device_context,
+            shaders,
         })
     }
 }
