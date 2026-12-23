@@ -56,6 +56,8 @@ pub(super) struct CompositeState {
     pub(super) open_groups: Vec<OpenCompositeGroup>,
     pub(super) groups: Vec<CompositeGroup>,
     own_content_bounds: Vec<Bounds<ScaledPixels>>,
+    pub(super) staged_quad_groups: Vec<Option<usize>>,
+    pub(super) quad_groups: Vec<Option<usize>>,
     pub(super) counters: CompositeCounters,
 }
 
@@ -86,6 +88,8 @@ impl CompositeState {
             open_groups: Vec::new(),
             groups: Vec::new(),
             own_content_bounds: Vec::new(),
+            staged_quad_groups: Vec::new(),
+            quad_groups: Vec::new(),
             counters: CompositeCounters::default(),
         }
     }

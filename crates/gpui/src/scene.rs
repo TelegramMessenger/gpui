@@ -750,6 +750,7 @@ impl Scene {
             }
             layers.clear();
             self.layers = layers;
+            self.composite.staged_quad_groups.clear();
             self.layer_primitives = layer_primitives;
             self.layer_primitives.clear();
         } else if let Some(&parent) = self.layer_stack.last() {
@@ -792,15 +793,15 @@ impl Scene {
             return;
         }
         if layer.has_barrier {
-            self.insert_layer_around_barriers(runs.flat_map(|range| &layer_primitives[range]));
+            self.insert_layer_around_barriers(layer_primitives, runs.flatten());
             return;
         }
         let order =
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for range in runs {
-            for primitive in &layer_primitives[range] {
-                self.push_primitive(primitive, order);
+            for (i, primitive) in range.clone().zip(&layer_primitives[range]) {
+                self.push_staged_primitive(i, primitive, order);
             }
         }
     }
@@ -812,31 +813,33 @@ impl Scene {
     /// view erases what is drawn before it, and a backdrop effect reads it, so
     /// the layer is inserted in parts: what was painted before each of them,
     /// the view or effect, and what was painted after.
-    fn insert_layer_around_barriers<'a>(
+    fn insert_layer_around_barriers(
         &mut self,
-        primitives: impl Iterator<Item = &'a Primitive>,
+        primitives: &[Primitive],
+        indices: impl Iterator<Item = usize>,
     ) {
         let mut part = Vec::new();
-        for primitive in primitives {
-            if primitive.is_barrier() {
-                self.insert_layer_part(&part);
+        for i in indices {
+            if primitives[i].is_barrier() {
+                self.insert_layer_part(primitives, &part);
                 part.clear();
-                self.insert_layer_part(&[primitive]);
+                self.insert_layer_part(primitives, &[i]);
             } else {
-                part.push(primitive);
+                part.push(i);
             }
         }
-        self.insert_layer_part(&part);
+        self.insert_layer_part(primitives, &part);
     }
 
-    fn insert_layer_part(&mut self, primitives: &[&Primitive]) {
-        if primitives.is_empty() {
+    fn insert_layer_part(&mut self, primitives: &[Primitive], indices: &[usize]) {
+        if indices.is_empty() {
             return;
         }
         let mut bounds = Bounds::default();
         let mut max_kind = PrimitiveKind::Shadow;
         let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in primitives {
+        for &i in indices {
+            let primitive = &primitives[i];
             let kind = primitive.kind();
             let clipped_bounds = if let Primitive::MonochromeSprite(sprite) = primitive
                 && let Some(animation) = self.animations.get(sprite.animation.0 as usize)
@@ -854,9 +857,17 @@ impl Scene {
         let order = self
             .primitive_bounds
             .insert(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
-            self.push_primitive(primitive, order);
+        for &i in indices {
+            self.push_staged_primitive(i, &primitives[i], order);
         }
+    }
+
+    fn push_staged_primitive(&mut self, i: usize, primitive: &Primitive, order: DrawOrder) {
+        if let Some(&Some(group)) = self.composite.staged_quad_groups.get(i) {
+            self.composite.quad_groups.resize(self.quads.len(), None);
+            self.composite.quad_groups.push(Some(group));
+        }
+        self.push_primitive(primitive, order);
     }
 
     #[inline]
@@ -1040,6 +1051,20 @@ impl Scene {
         self.record_composite_content(output_bounds);
 
         let kind = primitive.kind();
+        if kind == PrimitiveKind::Quad
+            && let Some(group) = self.composite.open_groups.last()
+        {
+            let (groups, index) = if self.layer_stack.is_empty() {
+                (&mut self.composite.quad_groups, self.quads.len())
+            } else {
+                (
+                    &mut self.composite.staged_quad_groups,
+                    self.layer_primitives.len(),
+                )
+            };
+            groups.resize(index, None);
+            groups.push(Some(group.index));
+        }
         if let Some(&layer) = self.layer_stack.last() {
             let layer = &mut self.layers[layer];
             layer.bounds = layer.bounds.join(&clipped_bounds);
@@ -1314,7 +1339,19 @@ impl Scene {
         );
         let scratch = &mut self.sort_scratch;
         sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
+        let groups = &mut self.composite.quad_groups;
+        if groups.is_empty() {
+            sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
+        } else if !self.quads.is_sorted_by_key(|q| q.order) {
+            // Draw orders can be shared. Move group identities with the same stable permutation.
+            let mut indices: Vec<_> = (0..self.quads.len() as u32).collect();
+            sort_in_place(&mut indices, scratch, |&i| {
+                (self.quads[i as usize].order, 0)
+            });
+            groups.resize(self.quads.len(), None);
+            apply_permutation(groups, &mut indices.clone());
+            apply_permutation(&mut self.quads, &mut indices);
+        }
         self.paths.sort_by_key(|path| path.order);
         sort_in_place(&mut self.underlines, scratch, |underline| {
             (underline.order, 0)
@@ -1352,10 +1389,10 @@ impl Scene {
         self.frame_peaks.surfaces = self.frame_peaks.surfaces.max(self.surfaces.len());
         self.frame_peaks.native_views = self.frame_peaks.native_views.max(self.native_views.len());
         self.frame_peaks.animations = self.frame_peaks.animations.max(self.animations.len());
-        self.cull_occluded();
-        if self.composite.recording {
+        if self.composite.recording || !self.composite.quad_groups.is_empty() {
             self.finish_composite();
         }
+        self.cull_occluded();
 
         // Sorting and culling moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
@@ -1374,10 +1411,29 @@ impl Scene {
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
-        for (quad_index, quad) in self.quads.iter().enumerate().rev() {
+        'quads: for (quad_index, quad) in self.quads.iter().enumerate().rev() {
             if let Some(occluder) = Occluder::from_quad(quad_index, quad) {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
+                }
+                let mut group = self
+                    .composite
+                    .quad_groups
+                    .get(quad_index)
+                    .copied()
+                    .flatten();
+                while let Some(index) = group {
+                    let layer = &self.composite.groups[index];
+                    if layer.hidden
+                        || layer.opacity < 1.0
+                        || !quad
+                            .bounds
+                            .intersect(&quad.content_mask.bounds)
+                            .is_contained_within(&layer.visible_bounds)
+                    {
+                        continue 'quads;
+                    }
+                    group = layer.parent;
                 }
                 if blocks_read(quad) {
                     continue;
@@ -4042,6 +4098,101 @@ mod tests {
             .into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn composite_occlusion_respects_opacity_across_frames() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        let base = test_quad(10., 10., 20., 20., 1.);
+        let cover = test_quad(0., 0., 100., 100., 1.);
+        for opacity in [Some(0.5), None, Some(1.)] {
+            scene.clear();
+            scene.insert_primitive(base);
+            if let Some(alpha) = opacity {
+                scene.push_layer();
+                scene.set_open_layer_opacity(alpha);
+            }
+            scene.insert_primitive(cover);
+            if opacity.is_some() {
+                scene.pop_layer();
+            }
+            scene.finish();
+            let culled = usize::from(opacity != Some(0.5));
+            assert_eq!(scene.culled_primitives(), culled);
+            assert_eq!(scene.quads.len(), 2 - culled);
+            assert_eq!(scene.quads[0].bounds, [base, cover][culled].bounds);
+        }
+    }
+
+    #[test]
+    fn composite_occlusion_respects_inherited_opacity() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.insert_primitive(test_quad(10., 10., 20., 20., 1.));
+        scene.push_layer();
+        scene.set_open_layer_opacity(0.5);
+        scene.push_layer();
+        scene.set_open_layer_opacity(1.);
+        scene.insert_primitive(test_quad(0., 0., 100., 100., 1.));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.finish();
+        assert_eq!(scene.composite_groups()[1].opacity, 0.5);
+        assert_eq!(scene.culled_primitives(), 0);
+        assert_eq!(scene.quads.len(), 2);
+    }
+
+    #[test]
+    fn composite_occlusion_preserves_the_base_under_hidden_groups() {
+        for (path, outside, culled) in [
+            (CompositePath::Optimized, false, 1),
+            (CompositePath::Reference, false, 0),
+            (CompositePath::Optimized, true, 0),
+        ] {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_composite_path(path);
+            scene.insert_primitive(test_quad(10., 10., 20., 20., 1.));
+            let base = scene.quads[0];
+            scene.push_layer();
+            if !outside {
+                scene.set_open_layer_opacity(0.);
+            }
+            scene.insert_primitive(test_quad(0., 0., 100., 100., 1.));
+            scene.pop_layer();
+            if outside {
+                scene.set_viewport(square(200.));
+            }
+            assert_eq!(scene.culled_primitives(), culled);
+            scene.finish();
+            assert!(scene.composite_groups()[0].hidden);
+            assert_eq!(scene.culled_primitives(), culled);
+            assert_eq!(scene.quads.len(), 2 - culled);
+            assert_eq!(scene.quads[0], base);
+        }
+    }
+
+    #[test]
+    fn composite_occlusion_tracks_quads_through_layer_and_draw_order() {
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.insert_primitive(test_quad(10., 10., 20., 20., 1.));
+        scene.insert_primitive(test_quad(210., 10., 20., 20., 1.));
+        scene.insert_primitive(underline(0.));
+        scene.push_layer();
+        scene.insert_primitive(test_quad(120., 0., 10., 10., 1.));
+        scene.push_layer();
+        scene.set_open_layer_opacity(0.5);
+        scene.insert_primitive(test_quad(200., 0., 100., 100., 1.));
+        scene.pop_layer();
+        scene.insert_primitive(test_quad(0., 0., 100., 100., 1.));
+        scene.pop_layer();
+        assert!(scene.quads[3].order > scene.quads[4].order);
+        scene.finish();
+        let xs: Vec<_> = scene.quads.iter().map(|q| q.bounds.origin.x.0).collect();
+        assert_eq!(xs, [210., 200., 120., 0.]);
+        assert_eq!(scene.culled_primitives(), 1);
     }
 
     #[test]
