@@ -275,7 +275,7 @@ impl Element for UniformList {
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
+        self.interactivity.source_location()
     }
 
     fn a11y_role(&self) -> Option<accesskit::Role> {

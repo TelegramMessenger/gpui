@@ -19734,6 +19734,41 @@ mod inspector_tests {
         assert_eq!(active, highlighted);
     }
 
+    #[gpui::test]
+    fn inspector_picks_a_uniform_list(cx: &mut TestAppContext) {
+        struct Rows;
+
+        impl Render for Rows {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(100.)).child(
+                    crate::uniform_list("rows", 1, |range, _, _| {
+                        range.map(|_| div().h(px(10.))).collect::<Vec<_>>()
+                    })
+                    .size(px(50.)),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Rows);
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+
+        // Below the only row.
+        cx.simulate_mouse_move(point(px(20.), px(30.)), None, Modifiers::default());
+        cx.update(|window, cx| {
+            let inspector = window.inspector.as_ref().expect("open inspector").read(cx);
+            let (hitbox_id, _) = window
+                .hovered_inspector_hitbox(inspector, &window.rendered_frame)
+                .expect("an element is highlighted");
+            let hitbox = window
+                .rendered_frame
+                .records
+                .find_hitbox(hitbox_id)
+                .expect("the highlighted hitbox");
+            assert_eq!(hitbox.bounds.size, size(px(50.), px(50.)));
+        });
+    }
+
     struct InspectorTestRoot {
         child: Entity<InspectorTestView>,
     }
