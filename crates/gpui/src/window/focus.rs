@@ -329,11 +329,17 @@ impl Window {
                     .clone()
                     .retain(|listener| listener(self, cx));
                 self.focus_lost_path = SmallVec::new();
-                // The focus-lost fallback (e.g. a workspace refocusing itself) may target
-                // an element that isn't part of the element tree, in which case scheduling
-                // a redraw below would dispatch focus-lost again, looping forever. Only
-                // track focus movement caused by the focus listeners.
-                focus_before_listeners = self.focus;
+                // The focus-lost fallback (e.g. a workspace refocusing itself) may pass focus
+                // on to an element that isn't part of the element tree, in which case
+                // scheduling a redraw below would dispatch focus-lost again, looping forever.
+                // An element that passes focus on is still part of the tree itself, so if the
+                // blurred one is, only track focus movement caused by the focus listeners.
+                let blurred_node = previous_focus_path
+                    .last()
+                    .and_then(|id| self.rendered_frame.dispatch_tree.focusable_node_id(*id));
+                if blurred_node.is_some() {
+                    focus_before_listeners = self.focus;
+                }
             }
 
             let event = WindowFocusEvent {

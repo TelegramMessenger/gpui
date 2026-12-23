@@ -12590,6 +12590,90 @@ mod tests {
         assert_eq!(b_focus_count.get(), 1);
     }
 
+    struct InlineEditor {
+        row: FocusHandle,
+        editor: FocusHandle,
+        editing: bool,
+    }
+
+    impl Render for InlineEditor {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.row)
+                .focus(|style| style.bg(crate::red()))
+                .when(self.editing, |row| {
+                    row.child(div().track_focus(&self.editor).on_key_down(cx.listener(
+                        |this, _: &KeyDownEvent, _, cx| {
+                            this.editing = false;
+                            cx.notify();
+                        },
+                    )))
+                })
+        }
+    }
+
+    /// Closes a focused inline editor with a key press, so that the focus-lost listener
+    /// focuses its row, then delivers the frames that the window asks for.
+    fn close_inline_editor(
+        cx: &mut TestAppContext,
+        on_row_focus: impl FnMut(&mut InlineEditor, &mut Window, &mut Context<InlineEditor>) + 'static,
+    ) -> &mut crate::VisualTestContext {
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let row = cx.focus_handle();
+            let editor = cx.focus_handle();
+            window.focus(&editor, cx);
+            cx.on_focus(&row, window, on_row_focus).detach();
+            cx.on_focus_lost(window, |this: &mut InlineEditor, window, cx| {
+                window.focus(&this.row, cx);
+            })
+            .detach();
+            InlineEditor {
+                row,
+                editor,
+                editing: true,
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+
+        let platform_window = cx.platform_window();
+        for _ in 0..20 {
+            platform_window.simulate_scheduled_frame();
+        }
+        assert!(
+            !platform_window.frame_scheduled(),
+            "the window keeps redrawing"
+        );
+        cx.update(|window, cx| assert!(view.read(cx).row.is_focused(window)));
+        cx
+    }
+
+    #[gpui::test]
+    fn test_focus_restored_from_a_removed_element_is_rendered(cx: &mut TestAppContext) {
+        let row_focus_count = Rc::new(Cell::new(0));
+        let cx = close_inline_editor(cx, {
+            let row_focus_count = row_focus_count.clone();
+            move |_, _, _| row_focus_count.set(row_focus_count.get() + 1)
+        });
+
+        assert_eq!(row_focus_count.get(), 1);
+        cx.update(|window, _| {
+            let quads = &window.rendered_frame.scene.quads;
+            let focus_style = crate::red().into();
+            assert!(quads.iter().any(|quad| quad.background == focus_style));
+        });
+    }
+
+    #[gpui::test]
+    fn test_restored_focus_that_is_lost_again_does_not_redraw_forever(cx: &mut TestAppContext) {
+        close_inline_editor(cx, |this, window, cx| window.focus(&this.editor, cx));
+        close_inline_editor(cx, |_, window, cx| {
+            cx.defer_in(window, |this, window, cx| window.focus(&this.editor, cx));
+        });
+    }
+
     #[gpui::test]
     fn claimed_touch_drag_receives_movement_and_release(cx: &mut TestAppContext) {
         let events = Rc::new(RefCell::new(Vec::new()));
