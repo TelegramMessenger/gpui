@@ -1376,6 +1376,10 @@ impl FrameRecords {
             .collect()
     }
 
+    pub(super) fn painted_image_keys(&self) -> impl Iterator<Item = &ImageTileKey> {
+        self.painted_images.values().flatten()
+    }
+
     pub(super) fn contains_painted_image(&self, key: ImageTileKey) -> bool {
         self.painted_images
             .values()

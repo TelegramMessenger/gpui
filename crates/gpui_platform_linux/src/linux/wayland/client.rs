@@ -537,6 +537,17 @@ impl WaylandClientState {
             .and(self.mouse_location)
     }
 
+    /// What the held key `keycode` types when it repeats.
+    fn repeated_keystroke(&self, keycode: Keycode) -> Option<Keystroke> {
+        if let Some((composed, keystroke)) = &self.repeat.composed
+            && *composed == keycode
+        {
+            return Some(keystroke.clone());
+        }
+        let keymap_state = self.keymap_state.as_ref()?;
+        Some(keystroke_from_xkb(keymap_state, self.modifiers, keycode))
+    }
+
     /// Takes the distance scrolled in a pointer frame, once its events are in.
     fn take_scroll_delta(&mut self, axis_source: Option<AxisSource>) -> Option<ScrollDelta> {
         let discrete = self.discrete_scroll_delta.take();
@@ -807,6 +818,9 @@ pub(crate) struct KeyRepeat {
     delay: Duration,
     current_id: u64,
     current_keycode: Option<xkb::Keycode>,
+    /// The held key that started, continued or finished a compose sequence. Its code alone doesn't
+    /// tell what it typed.
+    composed: Option<(Keycode, Keystroke)>,
 }
 
 impl KeyRepeat {
@@ -1484,6 +1498,7 @@ impl WaylandConnection {
                 delay: Duration::from_millis(500),
                 current_id: 0,
                 current_keycode: None,
+                composed: None,
             },
             modifiers: Modifiers {
                 shift: false,
@@ -2400,6 +2415,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     wl_keyboard.release();
                     // No key release will follow.
                     state.repeat.current_id += 1;
+                    state.repeat.composed = None;
                     state.modifiers = Modifiers::default();
                 }
             } else if state.wl_keyboard.is_none() {
@@ -2550,6 +2566,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
+                state.repeat.composed = None;
                 // Leaving lifts every key, and the client is not told about later releases.
                 state.modifiers = Modifiers::default();
                 state.restore_cursor_after_hide();
@@ -2688,6 +2705,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             }
                             state.compose_state = Some(compose);
                         }
+                        // Из одного кода клавиши нельзя восстановить составной символ
+                        // или незавершённую последовательность Compose.
+                        state.repeat.composed = matches!(
+                            compose_status,
+                            xkb::Status::Composing | xkb::Status::Composed
+                        )
+                        .then(|| (keycode, keystroke.clone()));
                         let WaylandClientState {
                             keymap_state,
                             repeat,
@@ -2696,13 +2720,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         if let Some(keymap) = keymap_state.as_ref()
                             && let Some(id) = repeat.start(keycode, keymap)
                         {
-                            // Из одного кода клавиши нельзя восстановить составной символ
-                            // или незавершённую последовательность Compose.
-                            let compose_key = matches!(
-                                compose_status,
-                                xkb::Status::Composing | xkb::Status::Composed
-                            )
-                            .then(|| keystroke.clone());
                             let this = this.clone();
                             state
                                 .loop_handle
@@ -2722,12 +2739,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         else {
                                             return TimeoutAction::Drop;
                                         };
-                                        let Some(keymap) = state.keymap_state.as_ref() else {
+                                        let Some(keystroke) = state.repeated_keystroke(keycode)
+                                        else {
                                             return TimeoutAction::Drop;
                                         };
-                                        let keystroke = compose_key.clone().unwrap_or_else(|| {
-                                            keystroke_from_xkb(keymap, state.modifiers, keycode)
-                                        });
                                         drop(state);
                                         focused_window.handle_input(PlatformInput::KeyDown(
                                             KeyDownEvent {
@@ -2752,8 +2767,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         }));
                     }
                     wl_keyboard::KeyState::Repeated if !keysym.is_modifier_key() => {
+                        let Some(keystroke) = state.repeated_keystroke(keycode) else {
+                            return;
+                        };
                         let input = PlatformInput::KeyDown(KeyDownEvent {
-                            keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
+                            keystroke,
                             is_held: true,
                             prefer_character_input: false,
                         });
@@ -2768,6 +2786,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         if state.repeat.current_keycode == Some(keycode) {
                             state.repeat.current_keycode = None;
                         }
+                        state
+                            .repeat
+                            .composed
+                            .take_if(|(composed, _)| *composed == keycode);
 
                         drop(state);
                         focused_window.handle_input(input);
@@ -4680,6 +4702,116 @@ mod tests {
                 ("é".to_owned(), Some("é".to_owned()), true, false),
             ],
         );
+    }
+
+    #[test]
+    fn composed_keys_the_compositor_repeats_keep_their_text() {
+        const APOSTROPHE: u32 = 48;
+        const E: u32 = 26;
+        const KEYMAP: &str = r#"xkb_keymap {
+            xkb_keycodes "gpui" { <AD03> = 26; <AC11> = 48; <COMP> = 135; };
+            xkb_types "gpui" { type "ONE_LEVEL" { modifiers = None; }; };
+            xkb_compat "gpui" { };
+            xkb_symbols "gpui" {
+                key <AD03> { [ e ] };
+                key <AC11> { [ apostrophe ] };
+                key <COMP> { [ Multi_key ] };
+            };
+        };"#;
+        const COMPOSE_KEY: u32 = 135;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let texts = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let texts = texts.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    texts
+                        .borrow_mut()
+                        .push((event.keystroke.key_char, event.is_held));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(KEYMAP.as_bytes()),
+                size: KEYMAP.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 0, delay: 0 },
+        );
+        let enter = || {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Enter {
+                    serial: 1,
+                    surface: window.0.surface(),
+                    keys: Vec::new(),
+                },
+            )
+        };
+        enter();
+        let context = new_xkb_context().expect("xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table");
+        client.wayland.0.borrow_mut().compose_state = Some(xkb::compose::State::new(
+            &table,
+            xkb::compose::STATE_NO_FLAGS,
+        ));
+        let send_key = |keycode: u32, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: keycode - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+            texts.take()
+        };
+        let text = |text: &str, is_held| [(Some(text.to_owned()), is_held)];
+
+        use wl_keyboard::KeyState::{Pressed, Released, Repeated};
+        for release in [true, false] {
+            send_key(COMPOSE_KEY, Pressed);
+            send_key(COMPOSE_KEY, Released);
+            // The sequence isn't finished, so holding its second key types nothing either.
+            assert_eq!(send_key(APOSTROPHE, Pressed), [(None, false)]);
+            assert_eq!(send_key(APOSTROPHE, Repeated), [(None, true)]);
+            send_key(APOSTROPHE, Released);
+            assert_eq!(send_key(E, Pressed), text("é", false));
+            assert_eq!(send_key(E, Repeated), text("é", true));
+            assert_eq!(send_key(E, Repeated), text("é", true));
+            if release {
+                send_key(E, Released);
+            } else {
+                client.send(
+                    &keyboard,
+                    wl_keyboard::Event::Leave {
+                        serial: 3,
+                        surface: window.0.surface(),
+                    },
+                );
+                enter();
+            }
+            // The next press went to an input method, which passes on only the repeats.
+            assert_eq!(send_key(E, Repeated), text("e", true));
+        }
     }
 
     #[test]

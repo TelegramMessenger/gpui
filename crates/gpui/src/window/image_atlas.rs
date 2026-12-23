@@ -19,6 +19,9 @@ pub(super) const MAX_INACTIVE_IMAGE_ATLAS_BYTES: usize = 64 * 1024 * 1024;
 /// Unused glyphs and SVGs stay in the atlas until at least this many bytes are added.
 pub(super) const MIN_SPRITE_EVICTION_BYTES: usize = 8 * 1024 * 1024;
 
+/// A few short-circuiting searches cost less than marking every paint in a frame.
+const SMALL_DROP_LIMIT: usize = 8;
+
 /// Identifies an image tile in [`WindowImageAtlasCache`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ImageTileKey {
@@ -57,6 +60,7 @@ struct ResidentImageTile {
     bytes: usize,
     last_used_frame: u64,
     drop_requested: bool,
+    pinned_for_reap: bool,
     animation_over_budget: bool,
 }
 
@@ -136,20 +140,28 @@ impl ImageOwners {
             .any(|entry| entry.image.strong_count() == 0)
     }
 
-    fn any_dropped(&mut self) -> bool {
+    fn count_dropped_tiles_until_batch(&mut self) -> usize {
         if self.entries.is_empty() {
-            return false;
+            return 0;
         }
         let generation = RenderImage::drop_generation();
         if self.checked_generation == generation {
-            return false;
+            return 0;
         }
-        if self.has_expired_owner() {
-            // A paint record may still pin the tile. Retry even without another drop.
-            return true;
+        let mut dropped = 0;
+        for owner in &self.entries {
+            if owner.image.strong_count() == 0 {
+                dropped += owner.tiles;
+                if dropped > SMALL_DROP_LIMIT {
+                    break;
+                }
+            }
         }
-        self.checked_generation = generation;
-        false
+        // A paint record may still pin a dropped tile. Retry even without another drop.
+        if dropped == 0 {
+            self.checked_generation = generation;
+        }
+        dropped
     }
 }
 
@@ -204,6 +216,7 @@ impl WindowImageAtlasCache {
             bytes,
             last_used_frame: self.frame_counter,
             drop_requested,
+            pinned_for_reap: false,
             animation_over_budget: frame_count > 1
                 && bytes.saturating_mul(frame_count) > self.max_inactive_bytes,
         });
@@ -365,13 +378,27 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
-        if !self.owners.any_dropped() {
+        let dropped = self.owners.count_dropped_tiles_until_batch();
+        if dropped == 0 {
             return;
         }
-        self.retain_tiles(sprite_atlas, |key, _, owners| {
-            !owners.is_dropped(*key)
-                || rendered_painted.contains(key)
-                || records.contains_painted_image(*key)
+        if dropped <= SMALL_DROP_LIMIT {
+            self.retain_tiles(sprite_atlas, |key, _, owners| {
+                !owners.is_dropped(*key)
+                    || rendered_painted.contains(key)
+                    || records.contains_painted_image(*key)
+            });
+            return;
+        }
+        // A whole grid can lose its last image references in one update.
+        // Mark the tiles once instead of rescanning both lists for each owner.
+        for key in rendered_painted.iter().chain(records.painted_image_keys()) {
+            if let Some(tile) = self.resident_tiles.get_mut(key) {
+                tile.pinned_for_reap = true;
+            }
+        }
+        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+            std::mem::take(&mut tile.pinned_for_reap) || !owners.is_dropped(*key)
         });
     }
 
@@ -1864,6 +1891,32 @@ mod tests {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.polychrome_sprites.len(), 1);
         });
+    }
+
+    #[test]
+    fn dropped_images_survive_only_while_their_tiles_are_painted() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let mut records = super::FrameRecords::default();
+        let keys: Vec<_> = (0..64)
+            .map(|i| atlas.record(&mut cache, &make_test_render_image(1, 1, 1), i))
+            .collect();
+        for &key in &keys[16..48] {
+            records.push_painted_image(key);
+        }
+        cache.reap_dropped_images(&atlas, &keys[..32], &records);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(cache.resident_tiles.contains_key(key), i < 48);
+        }
+        let records = super::FrameRecords::default();
+        cache.reap_dropped_images(&atlas, &keys[32..40], &records);
+        assert_eq!(cache.resident_tiles.len(), 8);
+        for key in &keys[32..40] {
+            assert!(cache.resident_tiles.contains_key(key));
+        }
+        cache.reap_dropped_images(&atlas, &[], &records);
+        assert!(cache.resident_tiles.is_empty());
+        assert!(atlas.keys.borrow().is_empty());
     }
 
     #[test]

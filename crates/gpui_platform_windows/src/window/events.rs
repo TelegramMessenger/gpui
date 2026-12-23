@@ -143,7 +143,7 @@ impl WindowsWindowInner {
             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
-            WM_CHAR => self.handle_char_msg(wparam),
+            WM_CHAR => self.handle_char_msg(wparam, lparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
             WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
             WM_PASTE => self.handle_paste_msg(),
@@ -329,6 +329,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        let was_hovered = self.state.hovered.get();
         self.start_tracking_mouse(handle, TME_LEAVE);
 
         let x = lparam.signed_loword() as f32;
@@ -352,8 +353,11 @@ impl WindowsWindowInner {
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
-        // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
+        // selections. After a leave, the first move can return to the same position.
+        if was_hovered
+            && pressed_button.is_none()
+            && new_position == self.state.mouse_position.get()
+        {
             return Some(1);
         }
         self.restore_cursor_after_hide();
@@ -474,8 +478,13 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_char_msg(&self, wparam: WPARAM) -> Option<isize> {
-        let input = self.parse_char_message(wparam)?;
+    fn handle_char_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        let mut input = self.parse_char_message(wparam)?;
+        // Repeat the decoded character, keeping UTF-16 surrogate pairs together.
+        let repeats = usize::from(lparam.loword());
+        if repeats > 1 {
+            input = input.repeat(repeats);
+        }
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
@@ -665,7 +674,9 @@ impl WindowsWindowInner {
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        // Unlike the other mouse buttons, WM_XBUTTONDOWN and WM_XBUTTONUP
+        // require TRUE when the window processes the message.
+        handler(self, handle, MouseButton::Navigate(nav_dir), lparam).map(|_| 1)
     }
 
     fn handle_mouse_wheel_msg(
