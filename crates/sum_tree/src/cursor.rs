@@ -51,8 +51,9 @@ where
 }
 
 pub struct Iter<'a, T: Item> {
-    tree: Option<&'a SumTree<T>>,
-    stack: ArrayVec<StackEntry<'a, T, ()>, 16, u8>,
+    root: Option<&'a SumTree<T>>,
+    stack: ArrayVec<&'a [SumTree<T>], 16, u8>,
+    items: &'a [T],
 }
 
 impl<'a, 'b, T, D> Cursor<'a, 'b, T, D>
@@ -584,8 +585,9 @@ where
 impl<'a, T: Item> Iter<'a, T> {
     pub(crate) fn new(tree: &'a SumTree<T>) -> Self {
         Self {
-            tree: Some(tree),
+            root: Some(tree),
             stack: Default::default(),
+            items: &[],
         }
     }
 }
@@ -594,78 +596,46 @@ impl<'a, T: Item> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut descend = false;
-
-        if self.stack.is_empty() {
-            self.stack
-                .push(StackEntry {
-                    tree: self.tree?,
-                    index: 0,
-                    position: (),
-                })
-                .unwrap_oob();
-            descend = true;
-        }
-
-        while let Some(entry) = self.stack.last_mut() {
-            let new_subtree = {
-                match entry.tree.0.as_ref() {
-                    Node::Internal { child_trees, .. } => {
-                        if !descend {
-                            entry.index += 1;
-                        }
-                        child_trees.get(entry.index())
-                    }
-                    Node::Leaf { items, .. } => {
-                        if !descend {
-                            entry.index += 1;
-                        }
-
-                        if let Some(next_item) = items.get(entry.index()) {
-                            return Some(next_item);
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-
-            if let Some(subtree) = new_subtree {
-                descend = true;
-                self.stack
-                    .push(StackEntry {
-                        tree: subtree,
-                        index: 0,
-                        position: (),
-                    })
-                    .unwrap_oob();
+        loop {
+            if let Some((item, rest)) = self.items.split_first() {
+                self.items = rest;
+                return Some(item);
+            }
+            let tree = if let Some(children) = self.stack.last_mut() {
+                let Some((child, rest)) = children.split_first() else {
+                    self.stack.pop();
+                    continue;
+                };
+                *children = rest;
+                child
             } else {
-                descend = false;
-                self.stack.pop();
+                self.root.take()?
+            };
+            match tree.0.as_ref() {
+                Node::Internal { child_trees, .. } => self.stack.push(child_trees).unwrap_oob(),
+                Node::Leaf { items, .. } => self.items = items,
             }
         }
-
-        self.tree = None;
-        None
     }
 
-    fn last(mut self) -> Option<Self::Item> {
-        if !self.stack.is_empty() {
-            self.next()?;
+    fn last(self) -> Option<Self::Item> {
+        if let Some(root) = self.root {
+            return root.last();
         }
-        self.tree?.last()
+        match self.stack.iter().find_map(|children| children.last()) {
+            Some(tree) => tree.last(),
+            None => self.items.last(),
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let lower_bound = match self.stack.last() {
-            Some(top) => top.tree.0.child_summaries().len() - top.index() - 1,
-            None => match self.tree {
-                Some(tree) => tree.0.child_summaries().len(),
-                None => return (0, Some(0)),
-            },
-        };
-
-        (lower_bound, None)
+        if let Some(root) = self.root {
+            return (root.0.child_summaries().len(), None);
+        }
+        match self.stack.last() {
+            Some(children) => (self.items.len() + children.len(), None),
+            None => self.items.iter().size_hint(),
+        }
     }
 }
 
