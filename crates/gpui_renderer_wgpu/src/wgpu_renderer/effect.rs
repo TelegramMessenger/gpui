@@ -445,18 +445,29 @@ impl Effects {
             .iter()
             .map(|pooled| texture_bytes(pooled.description))
             .sum();
+        let idle = |p: &PooledTexture| !p.in_use && Some(p.last_run) != protected_run;
+        let mut end = self.pool.len();
         while bytes > self.pool_bytes_limit {
-            let oldest = self
-                .pool
-                .iter()
-                .enumerate()
-                .filter(|(_, pooled)| !pooled.in_use && Some(pooled.last_run) != protected_run)
-                .min_by_key(|(_, pooled)| pooled.last_run);
-            let Some((index, _)) = oldest else {
+            // A swap can only move a texture earlier, so an ineligible suffix stays ineligible.
+            let Some(last) = self.pool[..end.min(self.pool.len())].iter().rposition(idle) else {
                 break;
             };
+            end = last + 1;
+            let run = self.pool[..last]
+                .iter()
+                .filter(|p| idle(p))
+                .map(|p| p.last_run)
+                .fold(self.pool[last].last_run, u64::min);
             self.clear_views();
-            bytes -= texture_bytes(self.pool.swap_remove(index).description);
+            let mut index = 0;
+            while index < end && index < self.pool.len() && bytes > self.pool_bytes_limit {
+                let p = &self.pool[index];
+                if !p.in_use && p.last_run == run {
+                    bytes -= texture_bytes(self.pool.swap_remove(index).description);
+                } else {
+                    index += 1;
+                }
+            }
         }
     }
 
@@ -1377,12 +1388,14 @@ fn effect_texture_usage(format: EffectFormat) -> wgpu::TextureUsages {
 }
 
 fn texture_bytes(texture: EffectTexture) -> u64 {
-    (0..texture.mip_levels)
-        .map(|mip| {
-            let [width, height] = texture.size.map(|side| u64::from((side >> mip).max(1)));
-            width * height * u64::from(texture.format.bytes_per_texel())
-        })
-        .sum()
+    let [mut width, mut height] = texture.size.map(u64::from);
+    let mut pixels = width * height;
+    for _ in 1..texture.mip_levels {
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+        pixels += width * height;
+    }
+    pixels * u64::from(texture.format.bytes_per_texel())
 }
 
 fn texture_format(format: EffectFormat) -> wgpu::TextureFormat {
