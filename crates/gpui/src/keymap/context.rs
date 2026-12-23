@@ -505,7 +505,11 @@ impl KeyBindingContextPredicate {
                 | KeyBindingContextPredicate::Or(_, _) => false,
             },
             KeyBindingContextPredicate::NotEqual(_, _) => false,
-            KeyBindingContextPredicate::Not(_) => false,
+            KeyBindingContextPredicate::Not(excluded) => matches!(
+                self,
+                Self::NotEqual(key, value)
+                    if excluded.is_superset(&Self::Equal(key.clone(), value.clone()))
+            ),
             KeyBindingContextPredicate::Or(_, _) => false,
         }
     }
@@ -893,6 +897,9 @@ mod tests {
         assert_is_superset("mode", "mode == full", true);
         assert_is_superset("full", "mode == full", false);
         assert_is_superset("mode == full", "mode", false);
+        assert_is_superset("mode != full", "!(mode == full)", true);
+        assert_is_superset("!(mode == full)", "mode != full", false);
+        assert_is_superset("mode != full", "!(mode == full && editor)", false);
         assert_is_superset("mode != full", "mode == partial", true);
         assert_is_superset("mode != full", "mode == full", false);
         assert_is_superset("mode != full", "size == partial", false);
