@@ -316,17 +316,19 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
     }));
 
     platform.on_app_menu_action(Box::new({
+        let platform = std::rc::Rc::downgrade(&cx.platform);
         let cx = cx.to_async();
         move |action| {
             if let Some(app) = cx.app.upgrade() {
                 match app.try_borrow_mut() {
                     Ok(mut app) => app.update(|cx| cx.dispatch_action(action)),
                     Err(_) => {
+                        let target = platform.upgrade().and_then(|p| p.active_window());
                         let action = action.boxed_clone();
                         cx.spawn(async move |cx| {
                             if let Some(app) = cx.app.upgrade() {
                                 app.borrow_mut()
-                                    .update(|cx| cx.dispatch_action(action.as_ref()));
+                                    .update(|cx| cx.dispatch_action_to(target, action.as_ref()));
                             }
                         })
                         .detach();
@@ -544,6 +546,7 @@ mod tests {
         }
 
         let runs = Rc::new(Cell::new(0));
+        let other = cx.add_window(|_, _| crate::Empty);
         let window = cx.add_window(|_, cx| Pane {
             focus: cx.focus_handle(),
             runs: runs.clone(),
@@ -572,6 +575,9 @@ mod tests {
             cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
         }
         assert_eq!(runs.get(), 2);
+        other
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
         cx.run_until_parked();
         assert_eq!(runs.get(), 3);
     }

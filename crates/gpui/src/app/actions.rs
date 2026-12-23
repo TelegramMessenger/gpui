@@ -1,4 +1,4 @@
-use crate::{Action, App, DispatchPhase, Window};
+use crate::{Action, AnyWindowHandle, App, DispatchPhase, Window};
 use gpui_util::ResultExt;
 use itertools::Either;
 use std::any::TypeId;
@@ -57,7 +57,15 @@ impl App {
     /// Dispatch an action to the currently active window or global action handlers.
     /// See [`crate::Action`] for more information on how actions work.
     pub fn dispatch_action(&mut self, action: &dyn Action) {
-        if let Some(active_window) = self.active_window() {
+        self.dispatch_action_to(self.active_window(), action);
+    }
+
+    pub(crate) fn dispatch_action_to(
+        &mut self,
+        target: Option<AnyWindowHandle>,
+        action: &dyn Action,
+    ) {
+        if let Some(active_window) = target {
             let action = action.boxed_clone();
             let dispatch = move |cx: &mut App| {
                 if !cx.windows.contains_key(active_window.window_id()) {
