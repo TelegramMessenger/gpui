@@ -95,7 +95,7 @@ struct WgpuAtlasTextures {
     color_texture_format: wgpu::TextureFormat,
     storage: WgpuAtlasStorage,
     image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
-    strip_bytes: Vec<u8>,
+    strip_pixels: Vec<[u8; 4]>,
     pending_upload_bytes: usize,
     pending_upload_padding_bytes: usize,
     /// Textures released while writes were queued, which may still be allocated.
@@ -134,7 +134,7 @@ impl WgpuAtlas {
             color_texture_format,
             storage: WgpuAtlasStorage::default(),
             image_strip: None,
-            strip_bytes: Vec::new(),
+            strip_pixels: Vec::new(),
             pending_upload_bytes: 0,
             pending_upload_padding_bytes: 0,
             released_texture_bytes: 0,
@@ -492,12 +492,12 @@ impl AtlasBackend for WgpuAtlasTextures {
                 if let Some((target, bounds)) = self.image_strip
                     && target == id
                 {
-                    self.pending_upload_bytes -= self.strip_bytes.len();
+                    self.pending_upload_bytes -= self.strip_bytes().len();
                     self.pending_upload_padding_bytes = self
                         .pending_upload_padding_bytes
                         .saturating_sub(texture.upload_padding_bytes(bounds.size));
                     self.image_strip = None;
-                    self.strip_bytes.clear();
+                    self.strip_pixels.clear();
                 }
                 if texture.dedicated {
                     self.live_dedicated_bytes =
@@ -712,6 +712,7 @@ impl WgpuAtlasTextures {
         let padding_bytes = texture.upload_padding_bytes(bounds.size);
         let format = texture.format;
         let can_batch = texture.is_image
+            && texture.bytes_per_pixel() == 4
             && !texture.dedicated
             && bytes.len() <= MAX_IMAGE_UPLOAD_BYTES / 2
             && bytes.len()
@@ -724,17 +725,18 @@ impl WgpuAtlasTextures {
                 && strip.left() == bounds.left()
                 && strip.size.width == bounds.size.width
                 && strip.bottom() == bounds.top()
-                && self.strip_bytes.len() + bytes.len() <= MAX_IMAGE_UPLOAD_BYTES
+                && self.strip_pixels.as_flattened().len() + bytes.len() <= MAX_IMAGE_UPLOAD_BYTES
             {
                 strip.size.height += bounds.size.height;
             } else {
                 self.flush_image_strip();
                 self.image_strip = Some((id, bounds));
             }
-            let start = self.strip_bytes.len();
-            self.strip_bytes.extend_from_slice(bytes);
             if format == wgpu::TextureFormat::Rgba8Unorm {
-                swap_red_blue(&mut self.strip_bytes[start..]);
+                self.strip_pixels.extend(rgba_pixels(bytes));
+            } else {
+                self.strip_pixels
+                    .extend_from_slice(bytes.as_chunks::<4>().0);
             }
         } else {
             if self.image_strip.is_some_and(|(target, _)| target == id) {
@@ -751,10 +753,14 @@ impl WgpuAtlasTextures {
         self.submit_past_limit();
     }
 
+    fn strip_bytes(&self) -> &[u8] {
+        self.strip_pixels.as_flattened()
+    }
+
     fn flush_image_strip(&mut self) {
         if let Some((id, bounds)) = self.image_strip.take() {
-            self.write_texture(id, bounds, &self.strip_bytes);
-            self.strip_bytes.clear();
+            self.write_texture(id, bounds, self.strip_bytes());
+            self.strip_pixels.clear();
         }
     }
 
@@ -801,7 +807,7 @@ impl WgpuAtlasTextures {
 
     fn reset_queued_bytes(&mut self) {
         self.image_strip = None;
-        self.strip_bytes.clear();
+        self.strip_pixels.clear();
         self.pending_upload_bytes = 0;
         self.pending_upload_padding_bytes = 0;
         self.released_texture_bytes = 0;
@@ -916,10 +922,12 @@ impl WgpuAtlasTexture {
     }
 }
 
-fn swap_red_blue(bytes: &mut [u8]) {
-    for pixel in bytes.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+fn rgba_pixels(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[b, g, r, a]| [r, g, b, a])
 }
 
 fn upload_bands(
@@ -941,12 +949,7 @@ fn upload_bands(
 fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
-            let pixels = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&[b, g, r, a]| [r, g, b, a])
-                .collect::<Vec<_>>();
+            let pixels = rgba_pixels(bytes).collect::<Vec<_>>();
             Cow::Owned(pixels.into_flattened())
         }
         _ => Cow::Borrowed(bytes),
@@ -1070,14 +1073,43 @@ mod tests {
         assert_eq!(first.texture_id, second.texture_id);
         {
             let state = atlas.state.borrow();
-            let bytes = &state.backend.strip_bytes;
+            let bytes = state.backend.strip_bytes();
             assert_eq!(bytes.len(), 2 * 64 * 64 * 4);
             let (top, bottom) = bytes.split_at(64 * 64 * 4);
             assert!(top.chunks_exact(4).all(|pixel| pixel == [3, 2, 1, 4]));
             assert!(bottom.chunks_exact(4).all(|pixel| pixel == [7, 6, 5, 8]));
         }
         atlas.before_frame();
-        assert!(atlas.state.borrow().backend.strip_bytes.is_empty());
+        assert!(atlas.state.borrow().backend.strip_pixels.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_rgba_flushes_at_the_byte_limit_even_with_more_room_in_the_column()
+    -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+        let size = gpui::size(DevicePixels(128), DevicePixels(64));
+        let pixels = [1, 2, 3, 4].repeat(128 * 64);
+        let limit = MAX_IMAGE_UPLOAD_BYTES / pixels.len();
+        for index in 0..=limit {
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(index),
+                frame_index: 0,
+            });
+            let tile = atlas
+                .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                .context("missing image")?;
+            assert_eq!(tile.bounds.origin.y, DevicePixels(index as i32 * 64));
+            let state = atlas.state.borrow();
+            let bytes = state.backend.strip_bytes();
+            assert_eq!(bytes.len(), (index % limit + 1) * pixels.len());
+            assert_eq!(&bytes[..4], &[3, 2, 1, 4]);
+        }
+        assert_eq!(
+            atlas.memory_stats().pending_upload_bytes,
+            (limit + 1) * pixels.len()
+        );
         Ok(())
     }
 
@@ -1130,8 +1162,8 @@ mod tests {
             assert_eq!(strip.size.width, size.width);
             assert_eq!(strip.size.height, DevicePixels(128));
             assert_eq!(strip.bottom(), second.bounds.bottom());
-            assert_eq!(textures.strip_bytes.len(), 2 * 64 * 64 * 4);
-            let (top, bottom) = textures.strip_bytes.split_at(64 * 64 * 4);
+            assert_eq!(textures.strip_bytes().len(), 2 * 64 * 64 * 4);
+            let (top, bottom) = textures.strip_bytes().split_at(64 * 64 * 4);
             assert!(top.iter().all(|&byte| byte == 1));
             assert!(bottom.iter().all(|&byte| byte == 2));
         }
@@ -1142,7 +1174,7 @@ mod tests {
         let replacement = insert(3)?;
         assert_eq!(replacement.texture_id, first.texture_id);
         assert_eq!(
-            atlas.state.borrow().backend.strip_bytes,
+            atlas.state.borrow().backend.strip_bytes(),
             vec![3; 64 * 64 * 4]
         );
         atlas.before_frame();

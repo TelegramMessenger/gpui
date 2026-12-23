@@ -63,10 +63,17 @@ fn main() {
         return;
     }
 
+    let format = if std::env::args().any(|arg| arg == "--packed-rgba") {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        wgpu::TextureFormat::Bgra8Unorm
+    };
+    println!("packed atlas: {format:?}");
+
     // A full window per frame is a fling; eight sprites per frame is a slow scroll.
     for step in [WINDOW, 8] {
         for glyph_interval in [None, Some(8), Some(1)] {
-            run(step, glyph_interval, &device, &queue);
+            run(step, glyph_interval, &device, &queue, format);
         }
     }
 }
@@ -76,12 +83,9 @@ fn run(
     glyph_interval: Option<usize>,
     device: &Arc<wgpu::Device>,
     queue: &Arc<wgpu::Queue>,
+    format: wgpu::TextureFormat,
 ) {
-    let atlas = WgpuAtlas::new(
-        device.clone(),
-        queue.clone(),
-        wgpu::TextureFormat::Bgra8Unorm,
-    );
+    let atlas = WgpuAtlas::new(device.clone(), queue.clone(), format);
     let size = Size {
         width: DevicePixels(SIDE),
         height: DevicePixels(SIDE),
