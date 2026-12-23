@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeSet,
     hash::{Hash, Hasher},
     iter, mem,
     ops::Range,
@@ -17,6 +16,7 @@ use gpui_util::canonical_float_bits;
 use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 /// How to fit the image into the bounds of the element.
 pub enum ObjectFit {
@@ -868,39 +868,67 @@ pub fn combine_highlights(
     a: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     b: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
 ) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+    struct Endpoint {
+        position: usize,
+        // A non-zero-sized HighlightStyle bounds the index below the high bit.
+        // Store the start flag in the low bit.
+        packed_id: usize,
+    }
+
+    let ranges = a.into_iter().chain(b);
+    let count = ranges.size_hint().0;
     let mut endpoints = Vec::new();
     let mut highlights = Vec::new();
-    for (range, highlight) in a.into_iter().chain(b) {
+    let _ = endpoints.try_reserve_exact(count.saturating_mul(2));
+    let _ = highlights.try_reserve_exact(count);
+    for (range, highlight) in ranges {
         if !range.is_empty() {
-            let highlight_id = highlights.len();
-            endpoints.push((range.start, highlight_id, true));
-            endpoints.push((range.end, highlight_id, false));
+            let id = highlights.len() << 1;
+            endpoints.push(Endpoint {
+                position: range.start,
+                packed_id: id | 1,
+            });
+            endpoints.push(Endpoint {
+                position: range.end,
+                packed_id: id,
+            });
             highlights.push(highlight);
         }
     }
-    endpoints.sort_unstable_by_key(|(position, _, _)| *position);
-    let mut endpoints = endpoints.into_iter().peekable();
+    // Retire ends before starts so adjacent ranges never share an active slot.
+    endpoints.sort_unstable_by_key(|e| (e.position, e.packed_id & 1));
 
-    let mut active_styles = BTreeSet::new();
+    let mut active_styles = SmallVec::<[usize; 8]>::new();
+    let mut cursor = 0;
     let mut ix = 0;
     iter::from_fn(move || {
-        while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
-            let prev_index = mem::replace(&mut ix, *endpoint_ix);
-            if ix > prev_index && !active_styles.is_empty() {
-                let current_style = active_styles
+        while let Some(endpoint) = endpoints.get(cursor) {
+            let prev_index = mem::replace(&mut ix, endpoint.position);
+            if ix > prev_index
+                && let Some((&first, rest)) = active_styles.split_first()
+            {
+                let current_style = rest
                     .iter()
-                    .fold(HighlightStyle::default(), |acc, highlight_id| {
-                        acc.highlight(highlights[*highlight_id])
-                    });
+                    .fold(highlights[first], |acc, &id| acc.highlight(highlights[id]));
                 return Some((prev_index..ix, current_style));
             }
 
-            if *is_start {
-                active_styles.insert(*highlight_id);
+            cursor += 1;
+            let id = endpoint.packed_id >> 1;
+            // Keep argument order even when ranges start out of order.
+            if endpoint.packed_id & 1 != 0 {
+                if active_styles.last().is_none_or(|&last| id > last) {
+                    active_styles.push(id);
+                } else {
+                    let index = active_styles.binary_search(&id).unwrap_err();
+                    active_styles.insert(index, id);
+                }
+            } else if active_styles.last() == Some(&id) {
+                active_styles.pop();
             } else {
-                active_styles.remove(highlight_id);
+                let index = active_styles.binary_search(&id).unwrap();
+                active_styles.remove(index);
             }
-            endpoints.next();
         }
         None
     })
@@ -1416,6 +1444,33 @@ mod tests {
                 (10..11, red().into()),
             ]
         );
+    }
+
+    #[test]
+    fn combine_highlights_preserves_order_across_deep_overlaps() {
+        let base = HighlightStyle {
+            color: Some(red()),
+            fade_out: Some(0.5),
+            ..Default::default()
+        };
+        let overlay = HighlightStyle {
+            color: Some(blue()),
+            font_weight: Some(FontWeight::BOLD),
+            fade_out: Some(0.5),
+            ..Default::default()
+        };
+        let nested = (1..=8).map(|i| (i..18 - i, HighlightStyle::default()));
+        let result = combine_highlights(
+            iter::once((0..18, base)).chain(nested),
+            [(8..10, overlay), (9..9, overlay), (10..11, overlay)],
+        )
+        .collect::<Vec<_>>();
+
+        assert_eq!(result.len(), 17);
+        assert_eq!(result[7], (7..8, base));
+        assert_eq!(result[8], (8..10, base.highlight(overlay)));
+        assert_eq!(result[9], (10..11, base.highlight(overlay)));
+        assert_eq!(result[10], (11..12, base));
     }
 
     #[test]
