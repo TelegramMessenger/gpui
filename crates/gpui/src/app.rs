@@ -1705,6 +1705,10 @@ impl App {
         self.entities.clear_accessed();
     }
 
+    pub(crate) fn record_accessed_entity(&mut self, entity_id: EntityId) {
+        self.entities.extend_accessed([entity_id]);
+    }
+
     pub(crate) fn replay_accessed_entities(&mut self, entities: &FxHashSet<EntityId>) {
         self.entities.extend_accessed(entities.iter().copied());
     }

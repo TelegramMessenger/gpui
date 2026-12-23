@@ -11825,6 +11825,68 @@ mod tests {
     }
 
     #[gpui::test]
+    fn view_that_does_not_read_its_entity_redraws_when_notified(cx: &mut TestAppContext) {
+        use crate::{Animation, AnimationExt as _};
+
+        struct Spinner {
+            entity: Entity<()>,
+            renders: Rc<Cell<usize>>,
+            animated: bool,
+        }
+
+        impl crate::View for Spinner {
+            fn entity_id(&self) -> Option<crate::EntityId> {
+                Some(self.entity.entity_id())
+            }
+
+            fn render(self, _: &mut Window, _: &mut crate::App) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                if self.animated {
+                    div()
+                        .with_animation(
+                            "spin",
+                            Animation::new(Duration::from_secs(1)).repeat(),
+                            |this, _| this,
+                        )
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
+        }
+
+        for animated in [false, true] {
+            let renders = Rc::new(Cell::new(0));
+            let entity = cx.new(|_| ());
+            let (_, cx) = cx.add_window_view({
+                let (entity, renders) = (entity.clone(), renders.clone());
+                move |_, cx| {
+                    let panel = fn_view(cx, move |_, _| {
+                        div()
+                            .child(crate::ViewElement::new(Spinner {
+                                entity: entity.clone(),
+                                renders: renders.clone(),
+                                animated,
+                            }))
+                            .into_any_element()
+                    });
+                    FnView(Box::new(move |_, _| cached_box(&panel, 40.)))
+                }
+            });
+
+            for _ in 0..3 {
+                let before = renders.get();
+                if animated {
+                    cx.update(|window, cx| window.simulate_next_frame(cx));
+                } else {
+                    entity.update(cx, |_, cx| cx.notify());
+                }
+                assert_eq!(renders.get(), before + 1, "animated: {animated}");
+            }
+        }
+    }
+
+    #[gpui::test]
     fn test_window_reports_no_raw_handle_instead_of_panicking(cx: &mut TestAppContext) {
         use raw_window_handle::{HandleError, HasDisplayHandle as _, HasWindowHandle as _};
 
