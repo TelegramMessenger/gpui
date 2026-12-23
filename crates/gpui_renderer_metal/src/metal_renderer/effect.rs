@@ -1,4 +1,4 @@
-//! Runs [`gpui::BackdropEffect`]s: copies the frame below each effect, then runs its compute and draw steps.
+//! Runs the compute and draw steps of [`gpui::BackdropEffect`]s over the frame.
 //! [`MetalRenderer`] does it for the effects of a scene, and [`EffectRenderer`] for a caller's own texture.
 
 use super::*;
@@ -9,9 +9,10 @@ use gpui::{
 use naga::back::msl;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLCommandBufferStatus, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLFunction, MTLFunctionType, MTLOrigin, MTLRegion, MTLResource,
-    MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerState, MTLScissorRect, MTLSize, MTLTextureType,
+    MTLComputePipelineState, MTLFunction, MTLFunctionType, MTLHazardTrackingMode, MTLOrigin,
+    MTLRegion, MTLResource, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLSize, MTLTextureSwizzle,
+    MTLTextureType,
 };
 use std::{
     any::Any,
@@ -449,9 +450,18 @@ impl Effects {
         frame: &ProtocolObject<dyn MTLTexture>,
         group: &[Job<'_>],
     ) -> Result<()> {
-        let snapshot = group
+        let mut readers = group
             .iter()
-            .any(|job| job.effect.steps.iter().any(EffectStep::reads_frame))
+            .flat_map(|job| &job.effect.steps)
+            .filter(|step| step.reads_frame())
+            .peekable();
+        // Offscreen passes can read the frame between render encoders. A draw reading
+        // its own attachment still needs a copy, shared by the whole group.
+        let reads_frame = readers.peek().is_some();
+        let direct = reads_frame
+            && readers.all(|step| step.target() != EffectTarget::Frame)
+            && can_sample_frame(frame);
+        let snapshot = (reads_frame && !direct)
             .then(|| {
                 let size = [frame.width(), frame.height()];
                 let format = frame.pixelFormat();
@@ -467,21 +477,23 @@ impl Effects {
                 })
             })
             .transpose()?;
+        let direct_frame = direct.then(|| frame.retain());
+        let input = snapshot.as_ref().or(direct_frame.as_ref());
         let mut runs = Vec::with_capacity(group.len());
         for job in group {
             runs.push(Run {
                 job: *job,
                 textures: self.allocate(device, &job.effect.textures)?,
                 next: 0,
-                stale: Some(job.effect.bounds),
+                stale: snapshot.as_ref().map(|_| job.effect.bounds),
             });
         }
         while runs.iter().any(|run| run.step().is_some()) {
             if let Some(snapshot) = &snapshot {
                 copy_stale_areas(command_buffer, frame, snapshot, &mut runs)?;
             }
-            self.run_computes(device, command_buffer, snapshot.as_ref(), &mut runs)?;
-            self.run_offscreen_draws(device, command_buffer, snapshot.as_ref(), &mut runs)?;
+            self.run_computes(device, command_buffer, input, &mut runs)?;
+            self.run_offscreen_draws(device, command_buffer, input, &mut runs)?;
             self.run_frame_draws(device, command_buffer, frame, snapshot.as_ref(), &mut runs)?;
         }
         Ok(())
@@ -941,7 +953,9 @@ impl Effects {
                     if result.is_err() {
                         break 'runs;
                     }
-                    run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+                    if snapshot.is_some() {
+                        run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+                    }
                 }
                 run.next += 1;
             }
@@ -1259,6 +1273,18 @@ fn translate(source: &str) -> Result<(String, HashMap<String, String>)> {
         })
         .collect::<Result<_>>()?;
     Ok((source, names))
+}
+
+/// Sampling must expose the same channels and single mip as a copy of level zero.
+fn can_sample_frame(frame: &ProtocolObject<dyn MTLTexture>) -> bool {
+    let channels = frame.swizzle();
+    frame.usage().contains(MTLTextureUsage::ShaderRead)
+        && frame.mipmapLevelCount() == 1
+        && frame.hazardTrackingMode() != MTLHazardTrackingMode::Untracked
+        && channels.red == MTLTextureSwizzle::Red
+        && channels.green == MTLTextureSwizzle::Green
+        && channels.blue == MTLTextureSwizzle::Blue
+        && channels.alpha == MTLTextureSwizzle::Alpha
 }
 
 fn copy_stale_areas(
@@ -1791,6 +1817,38 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_reads_see_the_latest_frame_with_and_without_a_snapshot() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let mut effect = test_effects::channel_rotation(AREA, SIZE);
+        effect
+            .steps
+            .extend(test_effects::channel_rotation(AREA, SIZE).steps);
+        let readable = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let direct = draw(&mut renderer, &mut background(), &readable, |commands| {
+            encoder.encode(&effect, &readable, commands)
+        })?;
+        // Two channel rotations turn red into green. Only the intermediate is pooled.
+        assert_eq!(bgra(&direct, 12, 12), [0, 255, 0, 255]);
+        assert_eq!(encoder.pooled().0, 1);
+
+        let target = new_texture(
+            &renderer.device,
+            [64, 64],
+            1,
+            MTLPixelFormat::BGRA8Unorm,
+            MTLTextureUsage::RenderTarget,
+            MTLStorageMode::Private,
+        )?;
+        let copied = draw(&mut renderer, &mut background(), &target, |commands| {
+            encoder.encode(&effect, &target, commands)
+        })?;
+        assert_eq!(encoder.pooled().0, 2);
+        assert_eq!(direct, copied);
+        Ok(())
+    }
+
+    #[test]
     fn temporaries_are_reused_and_bounded() -> Result<()> {
         let renderer = MetalRenderer::new_headless(Default::default())?;
         let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
@@ -1818,8 +1876,8 @@ mod tests {
                 encode(&mut encoder, side)?;
             }
         }
-        // The snapshot, the rotation's texture and one of each of the three sizes.
-        assert_eq!(encoder.pooled().0, 5);
+        // The rotation's texture and one of each of the three sizes.
+        assert_eq!(encoder.pooled().0, 4);
 
         // Each of these textures is 8 to 32 MiB.
         for side in 0..40 {
@@ -1829,7 +1887,7 @@ mod tests {
         for _ in 0..=IDLE_ENCODES {
             encode(&mut encoder, 32)?;
         }
-        assert_eq!(encoder.pooled().0, 3);
+        assert_eq!(encoder.pooled().0, 2);
         Ok(())
     }
 
