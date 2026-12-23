@@ -71,6 +71,7 @@ impl WaylandWindow {
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
+            hidden_until_activated: !params.show,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -312,6 +313,34 @@ fn last_ack(client: &TestClient, xdg_surface: u32) -> Option<u32> {
 
 fn last_geometry(client: &TestClient, xdg_surface: u32) -> Option<Vec<u32>> {
     client.last_request(xdg_surface, xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE)
+}
+
+#[test]
+fn hidden_windows_draw_their_first_frame_when_activated() {
+    let client = TestClient::connect();
+    for configured_first in [true, false] {
+        let window = client.open_window();
+        window.borrow_mut().hidden_until_activated = true;
+        let frames = Rc::new(Cell::new(0));
+        window.on_request_frame(Box::new({
+            let frames = frames.clone();
+            move |_| frames.set(frames.get() + 1)
+        }));
+
+        if configured_first {
+            send_toplevel_configure(&window, 800, 600, &[], 1);
+            send_toplevel_configure(&window, 640, 480, &[], 2);
+            window.0.scheduled_frame_fired();
+            assert_eq!(frames.get(), 0);
+            window.activate();
+            assert_eq!(frames.get(), 0);
+            window.0.scheduled_frame_fired();
+        } else {
+            window.activate();
+            send_toplevel_configure(&window, 800, 600, &[], 1);
+        }
+        assert_eq!(frames.get(), 1);
+    }
 }
 
 #[test]

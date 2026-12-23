@@ -152,6 +152,8 @@ pub(super) struct WaylandWindowState {
     in_progress_configure: Option<InProgressConfigure>,
     deferred_configure: Option<(u32, InProgressConfigure)>,
     resize_throttle: bool,
+    /// The window was opened with `show: false` and draws its first frame when it is activated.
+    hidden_until_activated: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -732,6 +734,7 @@ impl WaylandWindowState {
             in_progress_configure: None,
             deferred_configure: None,
             resize_throttle: false,
+            hidden_until_activated: !options.show,
             client,
             appearance,
             handle,
@@ -848,6 +851,8 @@ impl PresentationState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLoop {
     Unconfigured,
+    /// Configured, but without a buffer until the window is activated.
+    Hidden,
     Ticking,
     RescheduleRequested,
     PresentationFailed,
@@ -1345,8 +1350,11 @@ impl WaylandWindowStatePtr {
             update_window(state);
         } else {
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
+            let hidden = state.hidden_until_activated;
             update_window(state);
-            if initial_configure {
+            if initial_configure && hidden {
+                self.frame_loop.set(FrameLoop::Hidden);
+            } else if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
             } else {
                 self.request_redraw();
@@ -2083,6 +2091,12 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn activate(&self) {
+        self.borrow_mut().hidden_until_activated = false;
+        if self.0.frame_loop.get() == FrameLoop::Hidden {
+            self.0.frame_loop.set(FrameLoop::Parked);
+            self.0.schedule_frame();
+        }
+
         let state = self.borrow();
         if let Some(activation) = &state.globals.activation {
             let token = activation.get_activation_token(
