@@ -73,12 +73,52 @@ struct RunFonts {
     /// Конец каждого участка формирования глифов и индекс его обёртки.
     /// `None` означает основной шрифт.
     runs: SmallVec<[(usize, Option<usize>); 1]>,
+    last_run: usize,
 }
 
 impl RunFonts {
-    fn grapheme_width(&mut self, ix: usize, grapheme: &str) -> Option<Pixels> {
+    fn run_index(&mut self, ix: usize) -> Option<usize> {
+        if let Some(&(end, _)) = self.runs.get(self.last_run) {
+            let start = self
+                .last_run
+                .checked_sub(1)
+                .map_or(0, |previous| self.runs[previous].0);
+            if ix >= start && ix < end {
+                return Some(self.last_run);
+            }
+            if ix >= end
+                && let Some(&(next_end, _)) = self.runs.get(self.last_run + 1)
+                && ix < next_end
+            {
+                self.last_run += 1;
+                return Some(self.last_run);
+            }
+            if ix < start
+                && let Some(previous) = self.last_run.checked_sub(1)
+                && previous
+                    .checked_sub(1)
+                    .map_or(0, |before| self.runs[before].0)
+                    <= ix
+            {
+                self.last_run = previous;
+                return Some(previous);
+            }
+        }
         let run_ix = self.runs.partition_point(|&(end, _)| end <= ix);
-        let wrapper_ix = self.runs.get(run_ix)?.1?;
+        if run_ix < self.runs.len() {
+            self.last_run = run_ix;
+            Some(run_ix)
+        } else {
+            None
+        }
+    }
+
+    fn grapheme_width(&mut self, ix: usize, grapheme: &str) -> Option<Pixels> {
+        if self.wrappers.is_empty() {
+            return None;
+        }
+        let run_ix = self.run_index(ix)?;
+        let wrapper_ix = self.runs[run_ix].1?;
         Some(self.wrappers[wrapper_ix].width_for_grapheme(grapheme))
     }
 
@@ -583,21 +623,22 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> TruncatedText<'a> {
-        let mut fonts = self.run_fonts(runs);
+        let mut fonts = None;
         let mut cuts = SmallVec::<[Range<usize>; 1]>::new();
         for line in lines.iter().rev() {
             let line_start = line_end - line.text.len();
-            if line.width() > truncate_width
-                && let Some(removed) = self.truncation_range_in_fonts(
+            if line.width() > truncate_width {
+                let fonts = fonts.get_or_insert_with(|| self.run_fonts(runs));
+                if let Some(removed) = self.truncation_range_in_fonts(
                     &line.text,
                     line_start,
                     truncate_width,
                     truncation_affix,
-                    &mut fonts,
+                    fonts,
                     truncate_from,
-                )
-            {
-                cuts.push(line_start + removed.start..line_start + removed.end);
+                ) {
+                    cuts.push(line_start + removed.start..line_start + removed.end);
+                }
             }
             line_end = line_start.saturating_sub(1);
         }
@@ -605,7 +646,9 @@ impl LineWrapper {
             return (SharedString::new(text), Cow::Borrowed(runs), cuts);
         }
 
-        let mut result = String::with_capacity(text.len());
+        let removed_len: usize = cuts.iter().map(|removed| removed.len()).sum();
+        let result_len = text.len() - removed_len + cuts.len() * truncation_affix.len();
+        let mut result = String::with_capacity(result_len);
         let mut kept_start = 0;
         for removed in cuts.iter().rev() {
             result.push_str(&text[kept_start..removed.start]);
@@ -1077,6 +1120,11 @@ impl LineWrapper {
 }
 
 fn trim_truncation_end(text: &str) -> &str {
+    if text.is_ascii() {
+        return text.trim_end_matches(|character: char| {
+            character.is_whitespace() || character.is_ascii_punctuation()
+        });
+    }
     let end = text
         .grapheme_indices(true)
         .rev()
@@ -1099,6 +1147,9 @@ fn width_for_grapheme(
     font_id: FontId,
     font_size: Pixels,
 ) -> Pixels {
+    if let [byte] = grapheme.as_bytes() {
+        return width_for_char(char_widths, *byte as char, text_system, font_id, font_size);
+    }
     let mut chars = grapheme.chars();
     let Some(first) = chars.next() else {
         return Pixels::ZERO;
@@ -3325,5 +3376,69 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[Boundary::new(4, 0), Boundary::new(8, 0)]
         );
+    }
+
+    #[test]
+    fn run_fonts_cursor_and_ascii_truncation_helpers_match_expected() {
+        let (mut wrapper, system) = fixed_width_system();
+
+        let mut fonts = RunFonts::default();
+        let mut narrow = wrapper.text_system.line_wrapper(font("Lilex"), px(5.));
+        narrow.char_widths.ascii[b'a' as usize] = Some(px(3.));
+        let mut wide = wrapper.text_system.line_wrapper(font("Lilex"), px(20.));
+        wide.char_widths.ascii[b'a' as usize] = Some(px(12.));
+        fonts.wrappers.push(narrow);
+        fonts.wrappers.push(wide);
+        fonts
+            .runs
+            .extend([(2, Some(0)), (5, None), (8, Some(1)), (10, Some(0))]);
+
+        let expected = [
+            Some(px(3.)),
+            Some(px(3.)),
+            None,
+            None,
+            None,
+            Some(px(12.)),
+            Some(px(12.)),
+            Some(px(12.)),
+            Some(px(3.)),
+            Some(px(3.)),
+            None,
+        ];
+        for ix in (0..expected.len())
+            .chain((0..expected.len()).rev())
+            .chain([7, 1, 9, 4, 0, 10, 8, 2, 6, 3, 5])
+        {
+            assert_eq!(fonts.grapheme_width(ix, "a"), expected[ix], "ix={ix}");
+        }
+
+        let text = "abc\ndef";
+        let runs = generate_test_runs(&[3, 1, 3]);
+        let lines = system
+            .shape_text(text.into(), px(10.), &runs, None, None)
+            .unwrap();
+        let (unchanged, unchanged_runs, cuts) = wrapper.truncate_hard_lines(
+            text,
+            &lines,
+            text.len(),
+            px(100.),
+            "…",
+            &runs,
+            TruncateFrom::End,
+        );
+        assert_eq!(unchanged.as_ref(), text);
+        assert!(matches!(unchanged_runs, Cow::Borrowed(_)));
+        assert!(cuts.is_empty());
+
+        for (input, trimmed) in [
+            ("", ""),
+            ("   \t.,!?\r\n", ""),
+            ("hello, world!  \r\n", "hello, world"),
+            ("abc...", "abc"),
+            ("cafe\u{301} !?", "cafe\u{301}"),
+        ] {
+            assert_eq!(trim_truncation_end(input), trimmed, "{input:?}");
+        }
     }
 }
