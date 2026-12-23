@@ -486,6 +486,11 @@ impl Element for Img {
                                     Some(_) => {}
                                     None => *wake = None,
                                 }
+                            } else if let Some(loading) = self.style.loading.as_ref() {
+                                // Without an id there's no state to time the delay with.
+                                let mut element = loading();
+                                replacement_id = Some(element.request_layout(window, cx));
+                                layout_state.replacement = Some(element);
                             }
                         }
                     }
@@ -1858,6 +1863,25 @@ mod tests {
             cx.executor().advance_clock(LOADING_DELAY);
             assert_eq!(snapshot(cx), (after + 1, 0, 1));
         }
+    }
+
+    #[gpui::test]
+    fn img_without_an_id_draws_its_loading_placeholder(cx: &mut TestAppContext) {
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                img(ImageSource::Custom(Arc::new(|_, _| None)))
+                    .size(px(16.))
+                    .with_loading(|| div().size_full().bg(crate::black()).into_any_element())
+            }
+        }
+
+        let (_, window) = cx.add_window_view(|_, _| View);
+        window.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.quads.len(), 1);
+        });
     }
 
     #[gpui::test]
