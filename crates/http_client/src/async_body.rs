@@ -151,7 +151,8 @@ impl Body for AsyncBody {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         const FRAME_SIZE: usize = 8192;
-        let data = match &mut self.get_mut().0 {
+        let inner = &mut self.get_mut().0;
+        let data = match inner {
             Inner::Empty => return Poll::Ready(None),
             Inner::Bytes(cursor) => {
                 let bytes = cursor.chunk();
@@ -168,6 +169,7 @@ impl Body for AsyncBody {
                 let mut buffer = [0; FRAME_SIZE];
                 let n = std::task::ready!(reader.as_mut().poll_read(cx, &mut buffer))?;
                 if n == 0 {
+                    *inner = Inner::Empty;
                     return Poll::Ready(None);
                 }
                 Bytes::copy_from_slice(&buffer[..n])
@@ -180,6 +182,30 @@ impl Body for AsyncBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_body_stays_finished_when_the_file_grows() {
+        struct GrowingFile(Option<&'static [u8]>);
+
+        impl Read for GrowingFile {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(bytes) = &mut self.0 {
+                    return bytes.read(buf);
+                }
+                self.0 = Some(b"later");
+                Ok(0)
+            }
+        }
+
+        let mut body = AsyncBody::from_reader(futures::io::AllowStdIo::new(GrowingFile(None)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut body = Pin::new(&mut body);
+        let end = body.as_mut().poll_frame(&mut cx);
+        assert!(matches!(end, Poll::Ready(None)));
+        let next = body.as_mut().poll_frame(&mut cx);
+        assert!(matches!(next, Poll::Ready(None)));
+        assert!(body.is_end_stream());
+    }
 
     #[test]
     fn in_memory_bodies_report_their_length() {
