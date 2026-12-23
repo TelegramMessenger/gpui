@@ -1040,12 +1040,12 @@ pub trait InteractiveElement: Sized {
     ///
     /// For an element using [`Self::track_focus`], use [`FocusHandle::tab_stop`].
     fn tab_stop(mut self, tab_stop: bool) -> Self {
-        self.interactivity().tab_stop = tab_stop;
+        self.interactivity().tab_stop = Some(tab_stop);
         self
     }
 
     /// Sets the tab index and makes this stateful element a tab stop unless it
-    /// tracks a focus handle.
+    /// tracks a focus handle or [`Self::tab_stop`] turned that off.
     ///
     /// With [`Self::track_focus`], use [`FocusHandle::tab_index`] to set the
     /// index and [`FocusHandle::tab_stop`] to enable tab navigation. This method
@@ -1053,7 +1053,7 @@ pub trait InteractiveElement: Sized {
     fn tab_index(mut self, index: isize) -> Self {
         self.interactivity().focusable = true;
         self.interactivity().tab_index = Some(index);
-        self.interactivity().tab_stop = true;
+        self.interactivity().tab_stop.get_or_insert(true);
         self
     }
 
@@ -2167,7 +2167,7 @@ pub struct Interactivity {
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
-    pub(crate) tab_stop: bool,
+    pub(crate) tab_stop: Option<bool>,
 
     pub(crate) a11y_action_listeners:
         Vec<(accesskit::Action, crate::window::a11y::A11yActionListener)>,
@@ -2356,7 +2356,7 @@ impl Interactivity {
                     .focus_handle
                     .get_or_insert_with(|| cx.focus_handle())
                     .clone()
-                    .tab_stop(this.tab_stop)
+                    .tab_stop(this.tab_stop.unwrap_or_default())
                     .tab_index(this.tab_index.unwrap_or_default());
 
                 this.tracked_focus_handle = Some(handle);
@@ -10607,6 +10607,37 @@ mod tests {
                 assert_eq!(window.focused(cx).as_ref(), Some(start));
             });
         }
+    }
+
+    #[gpui::test]
+    fn tab_index_keeps_an_earlier_tab_stop_false(cx: &mut TestAppContext) {
+        struct SkippedFirst {
+            focused: Rc<Cell<Option<&'static str>>>,
+        }
+
+        impl Render for SkippedFirst {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let item = |id: &'static str| {
+                    let focused = self.focused.clone();
+                    div()
+                        .id(id)
+                        .size(px(10.))
+                        .on_key_down(move |_, _, _| focused.set(Some(id)))
+                };
+                div()
+                    .child(item("skipped").tab_stop(false).tab_index(1))
+                    .child(item("reached").tab_index(2))
+            }
+        }
+
+        let focused = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let focused = focused.clone();
+            |_, _| SkippedFirst { focused }
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("x");
+        assert_eq!(focused.take(), Some("reached"));
     }
 
     #[gpui::test]
