@@ -775,7 +775,8 @@ fn cursor_restore_listeners(
     let document_target: &web_sys::EventTarget = document.as_ref();
     let window_target: &web_sys::EventTarget = browser_window.as_ref();
 
-    add_listener(document_target, "mousemove");
+    // Canceling `pointerdown` on the canvas suppresses `mousemove` until the release.
+    add_listener(document_target, "pointermove");
     add_listener(document_target, "mouseenter");
     add_listener(window_target, "blur");
     add_listener(document_target, "visibilitychange");
