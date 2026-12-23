@@ -443,23 +443,30 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
     let entry_selector = count.ilog2() as u16;
     let search_range = (1_u16 << entry_selector).checked_mul(16)?;
     let range_shift = u16::try_from(u32::from(count) * 16 - u32::from(search_range)).ok()?;
-    let mut data = Vec::new();
+    let directory_len = 12 + tags.len() * 16;
+    let mut size = directory_len;
+    let mut tables = smallvec::SmallVec::<[_; 32]>::new();
+    for tag in tags {
+        let table = font.get_font_table(tag)?;
+        size += (table.len() as usize).next_multiple_of(4);
+        tables.push((tag, table));
+    }
+    let mut data = Vec::with_capacity(size);
     data.extend(version);
     for field in [count, search_range, entry_selector, range_shift] {
         data.extend(field.to_be_bytes());
     }
-    let directory_len = 12 + tags.len() * 16;
     data.resize(directory_len, 0);
     let mut tables_checksum = 0_u32;
 
     let mut adjustment_offset = 0;
-    for (index, tag) in tags.into_iter().enumerate() {
-        let table = font.get_font_table(tag)?;
+    for (index, (tag, table)) in tables.into_iter().enumerate() {
         let offset = data.len();
-        data.extend_from_slice(table.bytes());
+        let bytes = table.bytes();
+        data.extend_from_slice(bytes);
         data.resize(data.len().next_multiple_of(4), 0);
         if index == head {
-            if table.bytes().len() < 12 {
+            if bytes.len() < 12 {
                 return None;
             }
             adjustment_offset = offset + 8;
@@ -468,7 +475,7 @@ pub(crate) fn serialize_face(font: &CTFont) -> Option<Vec<u8>> {
         let checksum = sfnt_checksum(&data[offset..]);
         tables_checksum = tables_checksum.wrapping_add(checksum);
         let offset = u32::try_from(offset).ok()?;
-        let length = u32::try_from(table.bytes().len()).ok()?;
+        let length = u32::try_from(bytes.len()).ok()?;
         let record = 12 + index * 16;
         for (field, value) in [tag, checksum, offset, length].into_iter().enumerate() {
             let start = record + field * 4;
@@ -487,4 +494,15 @@ fn sfnt_checksum(data: &[u8]) -> u32 {
         .iter()
         .map(|word| u32::from_be_bytes(*word))
         .fold(0, u32::wrapping_add)
+}
+
+#[test]
+fn serialized_face_fits_its_padded_tables_exactly() {
+    let font = core_text::font::new_from_buffer(include_bytes!(
+        "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+    ))
+    .unwrap();
+    let data = serialize_face(&font).unwrap();
+    assert_eq!(data.capacity(), data.len());
+    assert_eq!(sfnt_checksum(&data), 0xb1b0_afba);
 }
