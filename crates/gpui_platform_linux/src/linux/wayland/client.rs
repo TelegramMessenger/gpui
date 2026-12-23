@@ -1200,6 +1200,24 @@ impl WaylandClientStatePtr {
 }
 
 impl WaylandClientState {
+    fn release_selection_devices(&mut self) {
+        // A removed seat may never send a final selection event.
+        self.clipboard.set_offer(None);
+        self.clipboard.set_primary_offer(None);
+        for offer in self.data_offers.drain(..) {
+            offer.inner.destroy();
+        }
+        if let Some(offer) = self.primary_data_offer.take() {
+            offer.inner.destroy();
+        }
+        if let Some(data_device) = self.data_device.take() {
+            data_device.release();
+        }
+        if let Some(primary_selection) = self.primary_selection.take() {
+            primary_selection.destroy();
+        }
+    }
+
     fn replace_seat(
         &mut self,
         registry: &wl_registry::WlRegistry,
@@ -1211,12 +1229,6 @@ impl WaylandClientState {
             log::error!("ignoring wl_seat below the required version");
             return;
         };
-        if let Some(data_device) = self.data_device.take() {
-            data_device.release();
-        }
-        if let Some(primary_selection) = self.primary_selection.take() {
-            primary_selection.destroy();
-        }
         self.wl_seat.release();
         self.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
         self.wl_seat_global = Some(name);
@@ -2072,6 +2084,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
             },
             wl_registry::Event::GlobalRemove { name } if state.wl_seat_global == Some(name) => {
                 state.wl_seat_global = None;
+                state.serial_tracker = SerialTracker::new();
+                state.release_selection_devices();
                 let other_seat = globals.with_list(|globals| {
                     globals
                         .iter()
@@ -4165,6 +4179,86 @@ mod tests {
                 "{name}: {request:?} without the seat {seat}"
             );
         }
+    }
+
+    fn focus_for_copy(client: &mut TestClient, window: &WaylandWindow, serial: u32) -> u32 {
+        let keyboard = client.enable_keyboard().id().protocol_id();
+        client.emit(
+            keyboard,
+            wl_keyboard::EVT_ENTER_OPCODE,
+            &[serial, window.0.surface().id().protocol_id(), 0],
+        );
+        keyboard
+    }
+
+    fn press_key(client: &mut TestClient, keyboard: u32, serial: u32) {
+        client.emit(
+            keyboard,
+            wl_keyboard::EVT_KEY_OPCODE,
+            &[serial, 0, 30, wl_keyboard::KeyState::Pressed as u32],
+        );
+    }
+
+    #[test]
+    fn removing_a_seat_clears_its_selections_before_a_replacement_arrives() {
+        let mut client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(101, "wl_data_device_manager", 3),
+                RegistryEvent::Global(102, "zwp_primary_selection_device_manager_v1", 1),
+            ],
+            &[],
+        );
+        let window = client.open_window();
+        let keyboard = focus_for_copy(&mut client, &window, 1);
+        press_key(&mut client, keyboard, 2);
+        let preferences = gpui::ClipboardImagePreferences::default();
+        let selections = |client: &TestClient| {
+            [
+                client.wayland.read_from_clipboard(&preferences),
+                client.wayland.read_from_primary(&preferences),
+            ]
+        };
+        let copy = gpui::ClipboardItem::new_string("copied".into());
+        let primary = gpui::ClipboardItem::new_string("selected".into());
+        client.wayland.write_to_clipboard(copy.clone());
+        client.wayland.write_to_primary(primary.clone());
+        assert_eq!(selections(&client), [Some(copy), Some(primary)]);
+
+        remove_first_seat(&mut client);
+        assert_eq!(selections(&client), [None, None]);
+    }
+
+    #[test]
+    fn a_replacement_seat_needs_its_own_press_to_copy() {
+        let mut client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(100, "wl_seat", 7),
+                RegistryEvent::Global(101, "wl_data_device_manager", 3),
+            ],
+            &[],
+        );
+        let window = client.open_window();
+        let first = focus_for_copy(&mut client, &window, 1);
+        press_key(&mut client, first, 2);
+        remove_first_seat(&mut client);
+
+        let second = focus_for_copy(&mut client, &window, 3);
+        let device = client
+            .state()
+            .data_device
+            .as_ref()
+            .unwrap()
+            .id()
+            .protocol_id();
+        let copy = |client: &TestClient| {
+            client
+                .wayland
+                .write_to_clipboard(gpui::ClipboardItem::new_string("copy".into()));
+            client.last_request(device, wl_data_device::REQ_SET_SELECTION_OPCODE)
+        };
+        assert_eq!(copy(&client), None);
+        press_key(&mut client, second, 4);
+        assert_eq!(copy(&client).unwrap()[1], 4);
     }
 
     fn remove_first_seat(client: &mut TestClient) {
