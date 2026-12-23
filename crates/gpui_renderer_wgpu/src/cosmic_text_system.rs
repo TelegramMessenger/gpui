@@ -566,10 +566,39 @@ enum EmojiFaceState {
     Unavailable,
 }
 
+#[derive(Clone)]
+struct FaceMatchInfo {
+    primary_family_name: Option<SharedString>,
+    stretch: Stretch,
+    style: Style,
+}
+
+fn face_match_info(
+    db: &cosmic_text::fontdb::Database,
+    id: cosmic_text::fontdb::ID,
+) -> FaceMatchInfo {
+    match db.face(id) {
+        Some(face) => FaceMatchInfo {
+            primary_family_name: face
+                .families
+                .first()
+                .map(|family| SharedString::from(family.0.clone())),
+            stretch: face.stretch,
+            style: face.style,
+        },
+        None => FaceMatchInfo {
+            primary_family_name: None,
+            stretch: Stretch::Normal,
+            style: Style::Normal,
+        },
+    }
+}
+
 struct LoadedFont {
     font: Arc<CosmicTextFont>,
     features: CosmicFontFeatures,
     face_info: FontFaceInfo,
+    match_info: FaceMatchInfo,
     /// Maps characters to the face's glyphs. `None` for a face without a Unicode `cmap`
     /// subtable.
     charmap: Option<Charmap>,
@@ -592,6 +621,40 @@ struct LoadedFont {
     /// The variation coordinates `weight` is drawn with; none for a face
     /// without a weight axis.
     coords: Vec<swash::NormalizedCoord>,
+}
+
+impl LoadedFont {
+    fn primary_attributes(&self, font_id: FontId) -> Option<Attrs<'_>> {
+        let family_name = self.match_info.primary_family_name.as_deref()?;
+        Some(
+            Attrs::new()
+                .metadata(span_metadata(font_id, false))
+                .family(Family::Name(family_name))
+                .stretch(self.match_info.stretch)
+                .style(self.match_info.style)
+                .weight(self.weight)
+                .font_features(self.features.clone()),
+        )
+    }
+
+    fn fallback_attributes<'a>(
+        &self,
+        fallback: &LoadedFont,
+        font_id: FontId,
+        family_name: &'a str,
+    ) -> Attrs<'a> {
+        Attrs::new()
+            .metadata(span_metadata(font_id, false))
+            .family(Family::Name(family_name))
+            .stretch(self.match_info.stretch)
+            .style(fallback.match_info.style)
+            .weight(
+                fallback
+                    .weight_axis
+                    .map_or(fallback.weight, |axis| axis.clamp(self.requested_weight)),
+            )
+            .font_features(self.features.clone())
+    }
 }
 
 /// The normalized variation coordinates that draw `font` at `weight`.
@@ -985,11 +1048,13 @@ impl PlatformTextSystem for CosmicTextSystem {
         let font_id = FontId(state.loaded_fonts.len());
         let coords = coords_of(&font_data, weight, chosen.weight_axis);
         let face_info = font_face_info(state.font_system.db(), database_id);
+        let match_info = face_match_info(state.font_system.db(), database_id);
         let charmap = charmap_of(state.font_system.db(), database_id);
         state.loaded_fonts.push(LoadedFont {
             font: font_data,
             features: cosmic_font_features(&font.features),
             face_info,
+            match_info,
             charmap,
             user_fallback_chain,
             user_fallback_chain_generation: fonts_generation,
@@ -1155,19 +1220,15 @@ impl CosmicTextSystemState {
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
         let loaded_font = self.loaded_fonts.get(font_id.0)?;
-        let Some(face) = self.font_system.db().face(loaded_font.font.id()) else {
-            log::warn!("font face not found in database for font_id {:?}", font_id);
-            return None;
-        };
-        let Some(first_family) = face.families.first() else {
+        let Some(primary_family_name) = loaded_font.match_info.primary_family_name.clone() else {
             log::warn!("font face has no family names for font_id {:?}", font_id);
             return None;
         };
 
         Some(FontMatchProperties {
-            primary_family_name: first_family.0.clone().into(),
-            stretch: face.stretch,
-            style: face.style,
+            primary_family_name,
+            stretch: loaded_font.match_info.stretch,
+            style: loaded_font.match_info.style,
             weight: loaded_font.weight,
             fallback_weight: loaded_font.requested_weight,
             features: loaded_font.features.clone(),
@@ -1210,9 +1271,9 @@ impl CosmicTextSystemState {
             let fallback_id = FontId(raw_id);
             let loaded = self.loaded_font(fallback_id);
             let face_id = loaded.font.id();
-            let weight = self
-                .fallback_attributes(&properties, fallback_id, &candidate.family)
-                .weight;
+            let weight = loaded
+                .weight_axis
+                .map_or(loaded.weight, |axis| axis.clamp(properties.fallback_weight));
             if loaded.weight == weight {
                 return Some(fallback_id);
             }
@@ -1555,11 +1616,13 @@ impl CosmicTextSystemState {
         let font_id = FontId(self.loaded_fonts.len());
         let coords = coords_of(&font, candidate.weight, candidate.weight_axis);
         let face_info = font_face_info(self.font_system.db(), active_id);
+        let match_info = face_match_info(self.font_system.db(), active_id);
         let charmap = charmap_of(self.font_system.db(), active_id);
         self.loaded_fonts.push(LoadedFont {
             font,
             features: cosmic_font_features(&candidate.features),
             face_info,
+            match_info,
             charmap,
             user_fallback_chain: Arc::from(Vec::new()),
             user_fallback_chain_generation: self.fonts_generation,
@@ -1600,11 +1663,6 @@ impl CosmicTextSystemState {
         family_name: &'a str,
     ) -> Attrs<'a> {
         let loaded = self.loaded_font(font_id);
-        let style = self
-            .font_system
-            .db()
-            .face(loaded.font.id())
-            .map_or(properties.style, |face| face.style);
         properties
             .attributes(font_id, family_name)
             .weight(
@@ -1612,7 +1670,7 @@ impl CosmicTextSystemState {
                     .weight_axis
                     .map_or(loaded.weight, |axis| axis.clamp(properties.fallback_weight)),
             )
-            .style(style)
+            .style(loaded.match_info.style)
     }
 
     /// Returns the weights to load a face at, and its weight axis if it has
@@ -1705,11 +1763,15 @@ impl CosmicTextSystemState {
             let font_id = FontId(self.loaded_fonts.len());
             let weight = clamped.unwrap_or(face_weight);
             let coords = coords_of(&font, weight, weight_axis);
+            let face_info = font_face_info(self.font_system.db(), id);
+            let match_info = face_match_info(self.font_system.db(), id);
+            let charmap = charmap_of(self.font_system.db(), id);
             self.loaded_fonts.push(LoadedFont {
                 font,
                 features: CosmicFontFeatures::new(),
-                face_info: font_face_info(self.font_system.db(), id),
-                charmap: charmap_of(self.font_system.db(), id),
+                face_info,
+                match_info,
+                charmap,
                 user_fallback_chain: Arc::from(Vec::new()),
                 user_fallback_chain_generation: self.fonts_generation,
                 weight,
@@ -1853,55 +1915,70 @@ impl CosmicTextSystemState {
                 }
             }
 
-            let Some(properties) = self.font_match_properties(run.font_id) else {
+            let Some(loaded) = self.loaded_fonts.get(run.font_id.0) else {
                 offs = run_end;
                 continue;
             };
+            if loaded.match_info.primary_family_name.is_none() {
+                log::warn!("font face has no family names for font_id {:?}", run.font_id);
+                offs = run_end;
+                continue;
+            }
 
-            let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            let run_text = text.get(offs..run_end).unwrap_or_default();
+            let needs_emoji = !run_text.is_ascii() && run_text.contains(asks_for_emoji);
 
-            if properties.fallback_chain.is_empty() {
-                attrs_list.add_span(offs..run_end, &primary_attrs);
+            if loaded.user_fallback_chain.is_empty() {
+                if let Some(primary_attrs) = loaded.primary_attributes(run.font_id) {
+                    attrs_list.add_span(offs..run_end, &primary_attrs);
+                }
             } else {
-                let primary_loaded = self.loaded_font(run.font_id);
-                let primary_font = Arc::clone(&primary_loaded.font);
-                let primary_charmap = primary_loaded.charmap;
+                let fallback_chain = Arc::clone(&loaded.user_fallback_chain);
+                let primary_font = Arc::clone(&loaded.font);
+                let primary_charmap = loaded.charmap;
                 let mut primary_covers = |ch: char| {
                     primary_charmap.is_some_and(|charmap| charmap.map(&primary_font, ch).is_some())
                 };
                 let mut fallback_covers = |slot: usize, ch: char| {
-                    self.user_fallback_covers_char(&properties.fallback_chain[slot], ch)
+                    self.user_fallback_covers_char(&fallback_chain[slot], ch)
                 };
                 let spans = compute_run_spans_with_slots(
                     text,
                     offs,
                     run.len,
-                    properties.fallback_chain.len(),
+                    fallback_chain.len(),
                     &mut primary_covers,
                     &mut fallback_covers,
                 );
-                for (start, end, slot) in spans {
-                    match slot {
-                        None => attrs_list.add_span(start..end, &primary_attrs),
-                        Some(ix) => {
-                            let candidate = &properties.fallback_chain[ix];
-                            let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
-                            debug_assert!(raw_id < UNAVAILABLE_FALLBACK);
-                            if raw_id < UNAVAILABLE_FALLBACK {
-                                let attrs = self.fallback_attributes(
-                                    &properties,
-                                    FontId(raw_id),
-                                    &candidate.family,
-                                );
-                                attrs_list.add_span(start..end, &attrs);
-                            } else {
-                                attrs_list.add_span(start..end, &primary_attrs);
+                let primary_loaded = self.loaded_font(run.font_id);
+                if let Some(primary_attrs) = primary_loaded.primary_attributes(run.font_id) {
+                    for (start, end, slot) in spans {
+                        match slot {
+                            None => attrs_list.add_span(start..end, &primary_attrs),
+                            Some(ix) => {
+                                let candidate = &fallback_chain[ix];
+                                let raw_id = candidate.loaded_font_id.load(Ordering::Relaxed);
+                                debug_assert!(raw_id < UNAVAILABLE_FALLBACK);
+                                if raw_id < UNAVAILABLE_FALLBACK {
+                                    let attrs = primary_loaded.fallback_attributes(
+                                        self.loaded_font(FontId(raw_id)),
+                                        FontId(raw_id),
+                                        &candidate.family,
+                                    );
+                                    attrs_list.add_span(start..end, &attrs);
+                                } else {
+                                    attrs_list.add_span(start..end, &primary_attrs);
+                                }
                             }
                         }
                     }
                 }
             }
-            self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
+            if needs_emoji
+                && let Some(properties) = self.font_match_properties(run.font_id)
+            {
+                self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
+            }
             offs = run_end;
         }
 
@@ -1985,7 +2062,9 @@ impl CosmicTextSystemState {
         // GPUI takes the edge of a cluster from its first glyph, so the glyphs that take up space
         // stay in visual order. A mark can come before its letter, and is placed away from that edge.
         for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
-            cluster.sort_by_key(|glyph| glyph.w == 0.);
+            if cluster.len() > 1 {
+                cluster.sort_by_key(|glyph| glyph.w == 0.);
+            }
         }
 
         let mut runs: Vec<ShapedRun> = Vec::new();
@@ -6482,6 +6561,48 @@ mod tests {
                 .is_none()
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn cached_match_info_matches_fontdb_and_properties() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let mut primary = gpui::font("IBM Plex Sans");
+        primary.features = gpui::FontFeatures::disable_ligatures();
+        primary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec!["Lilex".to_string()]));
+        let primary_id = text_system.font_id(&primary)?;
+        let fallback_id = text_system.font_id(&gpui::font("Lilex"))?;
+
+        let state = text_system.0.read();
+        let loaded_primary = state.loaded_font(primary_id);
+        let loaded_fallback = state.loaded_font(fallback_id);
+        let db_face = state
+            .font_system
+            .db()
+            .face(loaded_primary.font.id())
+            .unwrap();
+        assert_eq!(
+            loaded_primary.match_info.primary_family_name.as_deref(),
+            Some(db_face.families[0].0.as_str())
+        );
+        assert_eq!(loaded_primary.match_info.stretch, db_face.stretch);
+        assert_eq!(loaded_primary.match_info.style, db_face.style);
+
+        let properties = state.font_match_properties(primary_id).unwrap();
+        let direct_primary = loaded_primary.primary_attributes(primary_id).unwrap();
+        let prop_primary = properties.attributes(primary_id, &properties.primary_family_name);
+        assert_eq!(
+            cosmic_text::AttrsOwned::new(&direct_primary),
+            cosmic_text::AttrsOwned::new(&prop_primary)
+        );
+
+        let direct_fallback = loaded_primary.fallback_attributes(loaded_fallback, fallback_id, "Lilex");
+        let prop_fallback = state.fallback_attributes(&properties, fallback_id, "Lilex");
+        assert_eq!(
+            cosmic_text::AttrsOwned::new(&direct_fallback),
+            cosmic_text::AttrsOwned::new(&prop_fallback)
+        );
         Ok(())
     }
 }
