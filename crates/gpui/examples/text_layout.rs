@@ -53,10 +53,12 @@ impl Render for HelloWorld {
                 div()
                     .flex()
                     .gap_2()
+                    .flex_wrap()
                     .justify_between()
                     .child(
                         div()
                             .w(px(400.))
+                            .max_w_full()
                             .border_1()
                             .border_color(gpui::blue())
                             .p_1()
@@ -68,6 +70,7 @@ impl Render for HelloWorld {
                     .child(
                         div()
                             .w_32()
+                            .max_w_full()
                             .border_1()
                             .border_color(gpui::blue())
                             .p_1()
