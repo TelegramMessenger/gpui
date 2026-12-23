@@ -911,7 +911,7 @@ impl WindowsWindowInner {
             lparam,
             |kind| parse_ime_composition_string(*ctx, kind),
             || {
-                let pos = retrieve_composition_cursor_position(*ctx);
+                let pos = retrieve_composition_cursor_position(*ctx)?;
                 should_use_ime_cursor_position(*ctx, pos).then_some(pos)
             },
         )
@@ -959,6 +959,24 @@ impl WindowsWindowInner {
                             caret_pos,
                         );
                     }
+                })?;
+            } else if lparam & GCS_CURSORPOS.0 > 0 && self.state.ime_composing.get() {
+                return self.with_input_handler(|input_handler| {
+                    let marked = input_handler.marked_text_range()?;
+                    let cursor = read_cursor()?;
+                    let composition = read_string(GCS_COMPSTR)?;
+                    if marked.is_empty()
+                        || marked.len() != composition.len()
+                        || cursor > marked.len()
+                    {
+                        return None;
+                    }
+                    input_handler.replace_and_mark_text_in_range(
+                        Some(marked),
+                        &String::from_utf16_lossy(&composition),
+                        Some(cursor..cursor),
+                    );
+                    Some(0)
                 })?;
             }
             if lparam & (GCS_RESULTSTR.0 | GCS_COMPSTR.0) > 0 {
@@ -2077,17 +2095,17 @@ fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) ->
 }
 
 #[inline]
-fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+fn retrieve_composition_cursor_position(ctx: HIMC) -> Option<usize> {
+    usize::try_from(unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) }).ok()
 }
 
 fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    if attrs_size <= 0 {
         return false;
     }
 
-    let mut attrs = vec![0u8; attrs_size];
+    let mut attrs = vec![0u8; attrs_size as usize];
     let result = unsafe {
         ImmGetCompositionStringW(
             ctx,

@@ -801,6 +801,71 @@ fn ime_cancellation_only_removes_marked_text() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn ime_cursor_only_update_moves_the_candidate_anchor() -> anyhow::Result<()> {
+    use windows::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_CURSORPOS};
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (handled, before, after, marked, edits) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let (send, mut changes) = mpsc::unbounded();
+            inner
+                .state
+                .input_handler
+                .set(Some(PlatformInputHandler::new(
+                    cx.clone(),
+                    Box::new(TextInput {
+                        send,
+                        text: "😀!".encode_utf16().collect(),
+                        selected: 2..2,
+                        marked: None,
+                    }),
+                )));
+            let composition = |kind| {
+                assert_eq!(kind, GCS_COMPSTR);
+                Some("かな".encode_utf16().collect())
+            };
+            assert_eq!(
+                inner.handle_ime_composition_inner(
+                    LPARAM(GCS_COMPSTR.0 as isize),
+                    composition,
+                    || None,
+                ),
+                Some(0)
+            );
+            let anchor = || {
+                let mut handler = inner.state.input_handler.take().unwrap();
+                let bounds = handler.ime_candidate_bounds().unwrap();
+                let marked = handler.marked_text_range();
+                inner.state.input_handler.set(Some(handler));
+                (bounds.origin.x, marked)
+            };
+            let (before, _) = anchor();
+            let handled = inner.handle_ime_composition_inner(
+                LPARAM(GCS_CURSORPOS.0 as isize),
+                composition,
+                || Some(1),
+            );
+            let (after, marked) = anchor();
+            let mut edits = Vec::new();
+            while let Ok(text) = changes.try_recv() {
+                edits.push(text);
+            }
+            (handled, before, after, marked, edits)
+        },
+    )?;
+    assert_eq!(before, px(40.));
+    assert_eq!(after, px(30.));
+    assert_eq!(handled, Some(0));
+    assert_eq!(marked, Some(2..4));
+    assert!(edits.iter().all(|text| text == "😀かな!"));
+    Ok(())
+}
+
 struct TextInput {
     send: mpsc::UnboundedSender<String>,
     text: Vec<u16>,
@@ -853,24 +918,31 @@ impl InputHandler for TextInput {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        selected: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut App,
     ) {
         self.replace_text_in_range(range, text, window, cx);
         let end = self.selected.end;
-        self.marked = (!text.is_empty()).then(|| end - text.encode_utf16().count()..end);
+        let start = end - text.encode_utf16().count();
+        self.marked = (!text.is_empty()).then_some(start..end);
+        if let Some(selected) = selected {
+            self.selected = start + selected.start..start + selected.end;
+        }
     }
     fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
         self.marked = None;
     }
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        Some(Bounds::new(
+            point(px(range.start as f32 * 10.), px(12.)),
+            gpui::size(px(0.), px(16.)),
+        ))
     }
     fn character_index_for_point(
         &mut self,
