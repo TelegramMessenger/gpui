@@ -4634,7 +4634,7 @@ impl ScrollAnchor {
         window.on_next_frame(move |window, _| {
             let state = this.handle.0.borrow();
             let target =
-                (state.bounds.origin - *this.last_origin.borrow()).map(PrecisePixels::from);
+                (state.inner_bounds().origin - *this.last_origin.borrow()).map(PrecisePixels::from);
             let mut offset = state.offset.borrow_mut();
             let previous = *offset;
             // The user has no way to scroll an axis with visible overflow back.
@@ -8174,6 +8174,40 @@ mod tests {
         });
 
         assert_eq!(handle.offset().y, px(-10.));
+    }
+
+    #[gpui::test]
+    fn scroll_anchor_stops_inside_the_border(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let list = div()
+                    .id("list")
+                    .size(px(100.))
+                    .border(px(10.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().h(px(50.)))
+                    .child(
+                        div()
+                            .id("target")
+                            .h(px(10.))
+                            .anchor_scroll(Some(anchor.clone())),
+                    )
+                    .child(div().h(px(200.)));
+                ScrollView::wrap(list, cx)
+            });
+        };
+
+        draw(cx);
+        cx.update(|window, cx| anchor.scroll_to(window, cx));
+        cx.platform_window()
+            .simulate_frame_request(Default::default());
+        cx.run_until_parked();
+
+        assert_eq!(handle.offset().y, px(-50.));
     }
 
     #[gpui::test]
