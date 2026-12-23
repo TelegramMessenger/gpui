@@ -450,6 +450,8 @@ impl<T: Item> SumTree<T> {
         D: Dimension<'tree, T::Summary>,
         Target: SeekTarget<'tree, T::Summary, D>,
     {
+        let contains_target =
+            |comparison: Ordering| comparison.is_lt() || (comparison.is_eq() && bias == Bias::Left);
         'iterate: loop {
             match &*this.0 {
                 Node::Internal {
@@ -461,9 +463,7 @@ impl<T: Item> SumTree<T> {
                         let child_end = position.clone().with_added_summary(child_summary, cx);
 
                         let comparison = target.cmp(&child_end, cx);
-                        let target_in_child = comparison == Ordering::Less
-                            || (comparison == Ordering::Equal && bias == Bias::Left);
-                        if target_in_child {
+                        if contains_target(comparison) {
                             this = child_tree;
                             continue 'iterate;
                         }
@@ -480,9 +480,7 @@ impl<T: Item> SumTree<T> {
                         child_end.add_summary(item_summary, cx);
 
                         let comparison = target.cmp(&child_end, cx);
-                        if comparison == Ordering::Less
-                            || (comparison == Ordering::Equal && bias == Bias::Left)
-                        {
+                        if contains_target(comparison) {
                             let matches = !EXACT
                                 || match bias {
                                     Bias::Left => comparison == Ordering::Equal,
