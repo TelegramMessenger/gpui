@@ -1052,7 +1052,15 @@ impl StateInner {
     fn scroll_extent(&self, items_height: Pixels, viewport_height: Pixels) -> Pixels {
         let padding = self.last_padding.unwrap_or_default();
         let extent = items_height + padding.top + padding.bottom - viewport_height;
-        if extent < px(0.01) { px(0.) } else { extent }
+        if Self::fits_viewport(extent) {
+            px(0.)
+        } else {
+            extent
+        }
+    }
+
+    fn fits_viewport(overflow: Pixels) -> bool {
+        overflow < px(0.01)
     }
 
     fn visible_range(
@@ -1600,7 +1608,10 @@ impl StateInner {
         // Empty items at the end start below the viewport's last pixel, so they are only measured.
         let reached_end = scroll_top.item_ix + measured_items.len() == self.items.summary().count;
         let content_end = rendered_height + reveal_space - scroll_top.offset_in_item;
-        let at_bottom = reached_end && content_end <= available_height + px(1.);
+        let at_bottom = reached_end
+            && (Self::fits_viewport(content_end - available_height)
+                || (content_end <= available_height + px(1.)
+                    && self.scroll_top(&scroll_top) > px(0.)));
 
         // Prepare to start walking upward from the item at the scroll top.
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
@@ -1976,8 +1987,7 @@ impl StateInner {
 
         // If content grew during the drag, the frozen bottom is below the
         // live bottom. Treat dragging to the frozen end as resuming tail follow.
-        let dragged_to_end =
-            scroll_max > px(0.) && new_scroll_top >= (scroll_max - px(1.0)).max(px(0.));
+        let dragged_to_end = new_scroll_top > px(0.) && new_scroll_top >= scroll_max - px(1.);
         if dragged_to_end && matches!(self.follow_state, FollowState::Tail { .. }) {
             self.follow_state = FollowState::Tail { is_following: true };
             let item_count = self.items.summary().count;
@@ -4915,6 +4925,62 @@ mod test {
             !state.is_following_tail(),
             "follow-tail should disengage when the user scrolls toward the start"
         );
+    }
+
+    #[gpui::test]
+    fn scrollbar_start_pauses_tail_following_on_a_short_range(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            let state = ListState::new(1, alignment, px(0.));
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, 200., |_| div().h(px(201.)).into_any(), cx);
+            };
+            state.set_follow_mode(FollowMode::Tail);
+            draw(cx);
+            state.scrollbar_drag_started();
+            assert_eq!(state.max_offset_for_scrollbar().y, px(1.));
+
+            state.set_offset_from_scrollbar(point(px(0.), px(0.)));
+            draw(cx);
+            assert!(!state.is_following_tail());
+            state.splice(1..1, 1);
+            draw(cx);
+            assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+
+            state.set_offset_from_scrollbar(point(px(0.), px(-1.)));
+            state.scrollbar_drag_ended();
+            draw(cx);
+            assert!(state.is_following_tail());
+            assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-202.));
+        }
+    }
+
+    #[gpui::test]
+    fn scrollbar_start_resumes_tail_following_when_rows_fit_exactly(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (scale, last, row, height, end) in
+            [(1., 4, 50., 200., 50.), (1.25, 10, 21., 208., 20.8)]
+        {
+            cx.update(|window, _| window.set_scale_factor(scale));
+            let state = ListState::new(last + 1, crate::ListAlignment::Top, px(0.)).measure_all();
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, height, move |_| div().h(px(row)).into_any(), cx);
+            };
+            state.set_follow_mode(FollowMode::Tail);
+            draw(cx);
+            state.scrollbar_drag_started();
+            state.set_offset_from_scrollbar(point(px(0.), px(0.)));
+            state.scrollbar_drag_ended();
+            state.splice(last..last + 1, 0);
+            draw(cx);
+            assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
+            assert!(state.is_following_tail(), "{scale}x");
+
+            state.splice(last..last, 1);
+            draw(cx);
+            assert!(state.is_following_tail(), "{scale}x");
+            assert!((state.scroll_px_offset_for_scrollbar().y + px(end)).abs() < px(0.001));
+        }
     }
 
     #[gpui::test]
