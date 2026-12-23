@@ -122,6 +122,13 @@ fn min_size_hint(min_size: Size<Pixels>, scale_factor: f32) -> (i32, i32) {
     (min_size.width.0, min_size.height.0)
 }
 
+fn input_region_bounds(rect: Bounds<Pixels>, scale: f32) -> Bounds<DevicePixels> {
+    // Rounding the size separately can leave a gap between adjacent input rectangles.
+    let edge = |value: Pixels| (f32::from(value) * scale).round();
+    Bounds::from_corners(rect.origin.map(edge), rect.bottom_right().map(edge))
+        .map(|value| DevicePixels(value as i32))
+}
+
 fn resize_edge_to_moveresize(edge: ResizeEdge) -> u32 {
     match edge {
         ResizeEdge::TopLeft => 0,
@@ -2131,7 +2138,7 @@ impl PlatformWindow for X11Window {
                 let scale = self.scale_factor();
                 let rectangles = bounds
                     .iter()
-                    .map(|rect| rect.to_device_pixels(scale))
+                    .map(|rect| input_region_bounds(*rect, scale))
                     .filter(|rect| !rect.is_empty())
                     .map(|rect| {
                         Ok(xproto::Rectangle {
@@ -2394,6 +2401,43 @@ mod tests {
         assert_eq!(min_size_hint(min_size, 1.), (400, 300));
         assert_eq!(min_size_hint(min_size, 1.5), (600, 450));
         assert_eq!(min_size_hint(min_size, 2.), (800, 600));
+    }
+
+    #[test]
+    fn adjacent_input_rectangles_share_their_device_edges() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for start in [1., 2., -6.] {
+                let rect = |x, y| {
+                    input_region_bounds(
+                        Bounds::new(point(px(x), px(y)), size(px(5.), px(5.))),
+                        scale,
+                    )
+                };
+                let first = rect(start, start);
+                let next_column = rect(start + 5., start);
+                let next_row = rect(start, start + 5.);
+                assert_eq!(
+                    first.right(),
+                    next_column.left(),
+                    "x at {start}, scale {scale}"
+                );
+                assert_eq!(
+                    first.bottom(),
+                    next_row.top(),
+                    "y at {start}, scale {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_input_rectangles_stay_empty_at_fractional_scales() {
+        for scale in [1.25, 1.5] {
+            for (width, height) in [(0., 8.), (8., 0.), (-1., 8.), (8., -1.)] {
+                let rect = Bounds::new(point(px(-1.), px(5.)), size(px(width), px(height)));
+                assert!(input_region_bounds(rect, scale).is_empty());
+            }
+        }
     }
 
     #[test]
