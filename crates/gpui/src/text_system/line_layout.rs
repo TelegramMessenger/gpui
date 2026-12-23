@@ -484,6 +484,50 @@ impl LineLayout {
         best
     }
 
+    /// The clusters that the ascending `indices` divide.
+    pub(super) fn clusters_divided_at(
+        &self,
+        indices: impl Iterator<Item = usize>,
+    ) -> SmallVec<[Range<usize>; 1]> {
+        // Finding an index in a run with both directions visits all of its glyphs, so do that
+        // once for all indices.
+        let is_unordered = |run: &ShapedRun| run.glyphs.order == GlyphIndexOrder::Unordered;
+        let starts = self.runs.iter().any(is_unordered).then(|| {
+            let mut starts = SeenClusterIndices::new(self.len);
+            for glyph in self.runs.iter().flat_map(|run| &run.glyphs) {
+                starts.insert(glyph.index);
+            }
+            starts
+        });
+        let is_start = |&index: &usize| match &starts {
+            Some(starts) => starts.contains(index),
+            None => self
+                .glyph_for_index(index)
+                .is_some_and(|at| self.glyph(at).index == index),
+        };
+        Self::ranges_divided_at(indices, self.len, is_start)
+    }
+
+    /// The ranges between two starts that the ascending `indices` divide. The ends of a range are
+    /// looked for once, no matter how often it is divided.
+    fn ranges_divided_at(
+        indices: impl Iterator<Item = usize>,
+        len: usize,
+        is_start: impl Fn(&usize) -> bool,
+    ) -> SmallVec<[Range<usize>; 1]> {
+        let mut searched = 0;
+        indices
+            .filter_map(|index| {
+                if index < searched || index >= len || is_start(&index) {
+                    return None;
+                }
+                let start = (0..index).rev().find(&is_start);
+                searched = (index..len).find(&is_start).unwrap_or(len);
+                Some(start?..searched)
+            })
+            .collect()
+    }
+
     fn glyph(&self, at: WrapBoundary) -> &ShapedGlyph {
         &self.runs[at.run_ix].glyphs[at.glyph_ix]
     }
@@ -2472,6 +2516,20 @@ impl<'a> VisualRow<'a> {
         })
     }
 
+    /// The part of `clusters`, which are in source order, that is in this row.
+    pub(super) fn clusters_inside(self, clusters: &[Range<usize>]) -> &[Range<usize>] {
+        if clusters.is_empty() {
+            return clusters;
+        }
+        let glyphs = self.runs().flat_map(|(_, glyphs)| glyphs);
+        let Some((first, last)) = glyphs.map(|glyph| glyph.index).minmax().into_option() else {
+            return &[];
+        };
+        let start = clusters.partition_point(|cluster| cluster.start < first);
+        let end = clusters.partition_point(|cluster| cluster.start <= last);
+        &clusters[start..end]
+    }
+
     /// Returns the row's horizontal offset in the unwrapped line.
     pub fn start_x(self) -> Pixels {
         self.start
@@ -2842,6 +2900,38 @@ impl<'a> PlacedRow<'a> {
                 )
             })
             .chain(std::iter::once((self.row.rtl_right_index(), self.end_x())))
+    }
+
+    /// The index and the left edge of each cluster, from left to right. The letters of the
+    /// clusters in `divided`, which are in source order, follow one by one, each with the same part
+    /// of the width of its cluster.
+    pub(super) fn letters(
+        self,
+        text: &'a str,
+        divided: &'a [Range<usize>],
+    ) -> impl Iterator<Item = (usize, Pixels)> + 'a {
+        self.paint_clusters().flat_map(move |cluster| {
+            let mut letters = SmallVec::<[usize; 4]>::from_slice(&[cluster.index]);
+            if let Ok(ix) = divided.binary_search_by_key(&cluster.index, |range| range.start) {
+                let text = &text[divided[ix].clone()];
+                // An invisible character belongs to the letter before it.
+                let is_letter = |c: char| c.is_alphanumeric() || c.is_ascii_punctuation();
+                letters.extend(
+                    text.grapheme_indices(true)
+                        .skip(1)
+                        .filter(|(_, grapheme)| grapheme.starts_with(is_letter))
+                        .map(|(offset, _)| cluster.index + offset),
+                );
+                if text.starts_with(is_right_to_left_letter) {
+                    letters.reverse();
+                }
+            }
+            let width = (cluster.right - cluster.left) / letters.len() as f32;
+            letters
+                .into_iter()
+                .enumerate()
+                .map(move |(ix, index)| (index, cluster.left + width * ix))
+        })
     }
 
     fn paint_clusters(self) -> impl Iterator<Item = PaintCluster> + 'a {
@@ -3769,6 +3859,15 @@ impl SeenClusterIndices {
         } else {
             Self::Heap(vec![0u64; words])
         }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        let words: &[u64] = match self {
+            Self::Stack(words) => words,
+            Self::Heap(words) => words,
+        };
+        let word = words.get(index >> 6).copied().unwrap_or(0);
+        word & (1 << (index & 63)) != 0
     }
 
     #[inline]
@@ -5039,7 +5138,7 @@ mod tests {
     };
     use anyhow::Result;
     use proptest::prelude::*;
-    use std::borrow::Cow;
+    use std::{borrow::Cow, cell::Cell};
 
     #[test]
     fn repeated_hits_before_the_first_replay_range_keep_bounded_history() {
@@ -5878,6 +5977,41 @@ mod tests {
                 glyphs: ShapedGlyphs::from_vec(glyphs),
             }],
             len: 0,
+        }
+    }
+
+    #[test]
+    fn indices_divide_the_clusters_they_are_inside_of() {
+        for indices in [[0, 3, 5], [5, 3, 0], [3, 0, 5]] {
+            let glyphs = indices.map(|index| glyph_at(0., index)).to_vec();
+            let layout = LineLayout {
+                len: 7,
+                ..make_layout(glyphs)
+            };
+            assert_eq!(
+                layout.clusters_divided_at(0..9).to_vec(),
+                [0..3, 3..5, 5..7],
+                "{indices:?}"
+            );
+        }
+        let layout = LineLayout {
+            len: 7,
+            ..make_layout(vec![glyph_at(0., 2)])
+        };
+        assert_eq!(layout.clusters_divided_at(0..4).to_vec(), [2..7]);
+    }
+
+    #[test]
+    fn a_cluster_that_is_divided_many_times_is_looked_up_once() {
+        let len = 4097;
+        for (start, expected) in [(0, vec![0..len]), (len - 1, vec![])] {
+            let visited = Cell::new(0);
+            let ranges = LineLayout::ranges_divided_at(1..len, len, |&index| {
+                visited.set(visited.get() + 1);
+                index == start
+            });
+            assert_eq!(ranges.to_vec(), expected);
+            assert!(visited.get() < 2 * len, "{} visited", visited.get());
         }
     }
 
