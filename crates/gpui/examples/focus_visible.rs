@@ -4,8 +4,8 @@
 mod example_support;
 
 use gpui::{
-    App, Bounds, Context, Div, ElementId, FocusHandle, KeyBinding, SharedString, Stateful, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    App, Bounds, Context, Div, ElementId, FocusHandle, KeyBinding, Stateful, Window, WindowBounds,
+    WindowOptions, actions, div, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -14,7 +14,6 @@ actions!(example, [Tab, TabPrev, Quit]);
 struct Example {
     focus_handle: FocusHandle,
     items: Vec<(FocusHandle, &'static str)>,
-    message: SharedString,
 }
 
 impl Example {
@@ -40,21 +39,15 @@ impl Example {
         Self {
             focus_handle,
             items,
-            message: SharedString::from(
-                "Try clicking vs tabbing! Click shows no border, Tab shows border.",
-            ),
         }
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_next(cx);
-        self.message = SharedString::from("Pressed Tab - focus-visible border should appear!");
     }
 
     fn on_tab_prev(&mut self, _: &TabPrev, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_prev(cx);
-        self.message =
-            SharedString::from("Pressed Shift-Tab - focus-visible border should appear!");
     }
 
     fn on_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
@@ -105,7 +98,7 @@ impl Render for Example {
                     .rounded_md()
                     .bg(gpui::rgb(0xdbeafe))
                     .text_color(gpui::rgb(0x1e3a8a))
-                    .child(self.message.clone()),
+                    .child("Use Tab or Shift-Tab to move focus, or click a button."),
             )
             .child(
                 div()
@@ -122,19 +115,14 @@ impl Render for Example {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(gpui::rgb(0x374151))
-                                    .child("1. Regular .focus() - always visible:"),
+                                    .child("1. .focus(): yellow after clicking or tabbing"),
                             )
                             .child(
                                 button_base("button1", self.items[0].1)
                                     .track_focus(&self.items[0].0)
                                     .focus(|style| {
                                         style.border_4().border_color(gpui::rgb(0xfbbf24))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.message =
-                                            "Clicked button 1 - focus border is visible!".into();
-                                        cx.notify();
-                                    })),
+                                    }),
                             ),
                     )
                     .child(
@@ -147,19 +135,14 @@ impl Render for Example {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(gpui::rgb(0x374151))
-                                    .child("2. New .focus_visible() - only keyboard:"),
+                                    .child("2. .focus_visible(): green after tabbing, no border after clicking"),
                             )
                             .child(
                                 button_base("button2", self.items[1].1)
                                     .track_focus(&self.items[1].0)
                                     .focus_visible(|style| {
                                         style.border_4().border_color(gpui::rgb(0x10b981))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.message =
-                                            "Clicked button 2 - no border! Try Tab instead.".into();
-                                        cx.notify();
-                                    })),
+                                    }),
                             ),
                     )
                     .child(
@@ -173,7 +156,7 @@ impl Render for Example {
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(gpui::rgb(0x374151))
                                     .child(
-                                        "3. Both .focus() (yellow) and .focus_visible() (green):",
+                                        "3. Both: yellow after clicking, green after tabbing",
                                     ),
                             )
                             .child(
@@ -184,13 +167,7 @@ impl Render for Example {
                                     })
                                     .focus_visible(|style| {
                                         style.border_4().border_color(gpui::rgb(0x10b981))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.message =
-                                            "Clicked button 3 - yellow border. Tab shows green!"
-                                                .into();
-                                        cx.notify();
-                                    })),
+                                    }),
                             ),
                     ),
             )
