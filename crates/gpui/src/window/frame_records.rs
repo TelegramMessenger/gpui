@@ -1,7 +1,7 @@
 //! Per-subtree frame storage for persistent frames and cached view reuse.
 //!
 //! Each cached view, each deferred draw, and the window root owns a [`FrameRecord`]
-//! stored in a [`CompactSlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
+//! stored in [`FrameRecordStorage`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
 //! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
 //! on [`FrameRecord`]; rare lanes (`line_layouts`, `tooltip_requests`, `deferred_draws`,
 //! `input_handlers`, `cursor_styles`, `tab_stops`, `painted_images`,
@@ -33,7 +33,7 @@ use std::{
     any::TypeId,
     cell::Cell,
     mem,
-    ops::{ControlFlow, Range},
+    ops::{ControlFlow, Index, IndexMut, Range},
     rc::Rc,
 };
 
@@ -334,6 +334,86 @@ pub(crate) struct FrameRecord {
     low_usage_frames: [u8; 11],
 }
 
+struct FrameRecordStorage {
+    indices: CompactSlotMap<FrameRecordId, u32>,
+    records: Vec<(FrameRecordId, FrameRecord)>,
+    retention: BufferRetention,
+}
+
+impl FrameRecordStorage {
+    fn new() -> Self {
+        Self {
+            indices: CompactSlotMap::new(),
+            records: Vec::new(),
+            retention: BufferRetention::default(),
+        }
+    }
+
+    fn insert(&mut self, record: FrameRecord) -> FrameRecordId {
+        let index = u32::try_from(self.records.len()).expect("frame record index overflow");
+        let id = self.indices.insert(index);
+        self.records.push((id, record));
+        id
+    }
+
+    #[inline]
+    fn get(&self, id: FrameRecordId) -> Option<&FrameRecord> {
+        let index = *self.indices.get(id)? as usize;
+        Some(&self.records[index].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: FrameRecordId) -> Option<&mut FrameRecord> {
+        let index = *self.indices.get(id)? as usize;
+        Some(&mut self.records[index].1)
+    }
+
+    fn remove(&mut self, id: FrameRecordId) -> Option<FrameRecord> {
+        let index = self.indices.remove(id)?;
+        let (_, record) = self.records.swap_remove(index as usize);
+        if let Some((moved_id, _)) = self.records.get(index as usize) {
+            self.indices[*moved_id] = index;
+        }
+        Some(record)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &FrameRecord> {
+        self.records.iter().map(|(_, record)| record)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (FrameRecordId, &FrameRecord)> {
+        self.records.iter().map(|(id, record)| (*id, record))
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.records.capacity()
+    }
+
+    fn compact_after_frame(&mut self) {
+        let used = self.records.len();
+        shrink_vec(&mut self.records, &mut self.retention, used);
+        self.indices.compact_after_frame();
+    }
+}
+
+impl Index<FrameRecordId> for FrameRecordStorage {
+    type Output = FrameRecord;
+
+    #[inline]
+    fn index(&self, id: FrameRecordId) -> &Self::Output {
+        self.get(id).expect("invalid frame record id")
+    }
+}
+
+impl IndexMut<FrameRecordId> for FrameRecordStorage {
+    #[inline]
+    fn index_mut(&mut self, id: FrameRecordId) -> &mut Self::Output {
+        self.get_mut(id).expect("invalid frame record id")
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RecordUsage {
     hitboxes: usize,
@@ -600,7 +680,7 @@ const RECORD_POOL_SWEEP_INTERVAL: u64 = 64;
 
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
-    records: CompactSlotMap<FrameRecordId, FrameRecord>,
+    records: FrameRecordStorage,
     root_pool: Option<FrameRecord>,
     record_pool: Vec<FrameRecord>,
     root: FrameRecordId,
@@ -645,7 +725,7 @@ pub(crate) struct FrameRecords {
 
 impl Default for FrameRecords {
     fn default() -> Self {
-        let mut records = CompactSlotMap::new();
+        let mut records = FrameRecordStorage::new();
         let root = records.insert(FrameRecord::default());
         Self {
             records,
@@ -974,7 +1054,7 @@ impl FrameRecords {
     }
 
     /// Starts a new frame while keeping the previous frame's records alive in the
-    /// [`CompactSlotMap`] so clean cached views can be reused in O(1). Returns the previous
+    /// storage so clean cached views can be reused in O(1). Returns the previous
     /// root to sweep at end-of-frame via [`Self::finish_frame`].
     pub(crate) fn begin_frame(&mut self) -> FrameRecordId {
         let prev_root = self.root;
@@ -3051,6 +3131,50 @@ mod tests {
         for stale in dropped_ids {
             assert!(records.get(stale).is_none());
         }
+    }
+
+    #[test]
+    fn frame_records_shrink_with_a_high_cached_child_id() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let prev = records.begin_frame();
+        for _ in 0..2_000 {
+            records.begin_prepaint();
+            records.end_record();
+        }
+        let survivor = records.begin_prepaint();
+        records.end_record();
+        records.begin_paint(survivor);
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(12.))).scale(1.);
+        assert!(records.insert_primitive(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: hsla(0., 1., 0.5, 1.).into(),
+            ..Default::default()
+        }));
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+        let peak_capacity = records.records.capacity();
+
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.reuse_prepaint(survivor);
+            records.reuse_paint(survivor);
+            records.finish_frame(prev, &mut freed);
+            assert!(records.is_reusable(survivor));
+            assert_eq!(
+                records.paint_child(records.root(), 0).unwrap().record,
+                survivor
+            );
+        }
+
+        assert!(records.records.capacity() < peak_capacity / 4);
+        let mut scene = Scene::default();
+        records.flatten_record(survivor, &mut scene);
+        scene.finish();
+        assert_eq!(scene.quads.len(), 1);
+        assert_eq!(scene.quads[0].bounds, bounds);
     }
 
     #[test]

@@ -1201,17 +1201,9 @@ impl<K: CompactSlotKey, V> CompactSlotMap<K, V> {
         Some(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.slots.iter().filter_map(|slot| slot.value.as_ref())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (K, &V)> {
-        self.slots.iter().enumerate().filter_map(|(index, slot)| {
-            slot.value
-                .as_ref()
-                .map(|value| (K::new(index as u32, slot.generation), value))
-        })
     }
 
     pub(crate) fn compact_after_frame(&mut self) {
