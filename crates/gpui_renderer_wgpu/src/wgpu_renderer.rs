@@ -2258,7 +2258,7 @@ impl WgpuRendererCore {
     }
 
     /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
-    /// `copy_to`.
+    /// `copy_to`. The caller includes the effect dependencies of the target in `damage`.
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -2378,18 +2378,13 @@ impl WgpuRendererCore {
         let depth_scale = quad_depth_scale(scene.quads.len());
         let depth_format = scene_depth_format(scene, depth_scale);
         self.use_depth_format(depth_format);
-        // Эффект может читать пиксели вне изменённой области. Сначала расширяем
-        // области отрисовки, затем по ним же отбираем загружаемые пути.
         let mut effects = scene
             .customs
             .iter()
             .filter_map(gpui::PaintCustom::effect)
             .peekable();
         let effects_on = effects.peek().is_some() && self.effects.usable(frame_texture);
-        let covered = damage
-            .filter(|_| effects_on)
-            .map(|regions| effect::cover_reads(scene, regions, size));
-        let scissors = redraw_scissors(covered.as_deref().or(damage), size);
+        let scissors = redraw_scissors(damage, size);
         let mut instance_offset = 0;
         let instance_bindings = self
             .write_instances_for_scissors(scene, &mut instance_offset, &scissors)
@@ -3962,6 +3957,7 @@ impl WgpuRenderer {
 
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 struct HeadlessRenderTarget {
+    kept_links: Vec<effect::KeptLink>,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
@@ -4272,7 +4268,11 @@ impl WgpuHeadlessRenderer {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.render_target = Some(HeadlessRenderTarget { texture, view });
+        self.render_target = Some(HeadlessRenderTarget {
+            texture,
+            view,
+            kept_links: Vec::new(),
+        });
         Ok(())
     }
 
@@ -4330,9 +4330,11 @@ impl WgpuHeadlessRenderer {
         let effective_damage = if had_target { damage } else { None };
         let target = self
             .render_target
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
-        let (texture, view) = (target.texture.clone(), target.view.clone());
+        let coverage = self.core.effects.supports(target.texture.usage()).then(|| {
+            effect::cover_reads(scene, effective_damage.as_slice(), size, &target.kept_links)
+        });
         #[cfg(feature = "bench-support")]
         let recorded_frame = self.gpu_frame_profiler.is_some() && time_on_gpu;
         #[cfg(feature = "bench-support")]
@@ -4351,11 +4353,16 @@ impl WgpuHeadlessRenderer {
         };
         let result = self.core.render_frame_damaged(
             scene,
-            &texture,
-            &view,
+            &target.texture,
+            &target.view,
             size,
             wgpu::Color::BLACK,
-            effective_damage.as_ref().map(std::slice::from_ref),
+            effective_damage.as_ref().map(|region| {
+                coverage.as_ref().map_or_else(
+                    || std::slice::from_ref(region),
+                    |(regions, _)| regions.as_slice(),
+                )
+            }),
             None,
             queries,
         );
@@ -4365,7 +4372,9 @@ impl WgpuHeadlessRenderer {
                 profiler.passes_per_frame.pop();
             }
         }
-        if result.is_err() && !had_target {
+        if result.is_ok() {
+            target.kept_links = coverage.map_or_else(Vec::new, |(_, links)| links);
+        } else if !had_target {
             self.render_target = None;
         }
         result
@@ -7213,7 +7222,8 @@ mod tests {
                 true,
             );
             renderer.render_scene_to_image(&backdrop_a, viewport)?;
-            let partial_backdrop = render_damaged(&mut renderer, &backdrop_b, &[left_damage])?;
+            renderer.render_scene_damaged(&backdrop_b, viewport, Some(left_damage))?;
+            let partial_backdrop = renderer.read_image()?;
             let full_backdrop = renderer.render_scene_to_image(&backdrop_b, viewport)?;
             assert_eq!(
                 partial_backdrop.as_bytes(),

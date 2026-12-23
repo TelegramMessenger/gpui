@@ -86,6 +86,21 @@ pub(super) struct Frame<'a> {
     pub scissor: Option<Scissor>,
 }
 
+/// The pixels where a kept image is used and the region that must be replayed together.
+#[derive(Clone, Copy)]
+pub(super) struct KeptLink {
+    site: Bounds<DevicePixels>,
+    together: Bounds<DevicePixels>,
+}
+
+#[derive(Default)]
+struct KeptImageUses {
+    written: bool,
+    sites: SmallVec<[Bounds<DevicePixels>; 2]>,
+}
+
+type DamageRegions = SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>;
+
 /// Joins `regions` until none overlap and each contains the bounds of every effect that it touches and that reads the
 /// frame.
 ///
@@ -96,7 +111,8 @@ pub(super) fn cover_reads(
     scene: &Scene,
     regions: &[Bounds<DevicePixels>],
     size: Size<DevicePixels>,
-) -> SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]> {
+    previous: &[KeptLink],
+) -> (DamageRegions, Vec<KeptLink>) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
     let device_bounds = |[x, y, width, height]: [u32; 4]| {
         let [x, y, width, height] = [x, y, width, height].map(|side| DevicePixels(side as i32));
@@ -104,11 +120,31 @@ pub(super) fn cover_reads(
     };
     let mut reads = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
     let mut fills = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
+    let mut image_uses: FxHashMap<*const EffectImage, KeptImageUses> = FxHashMap::default();
     for placed in scene.customs.iter().filter_map(gpui::PaintCustom::effect) {
         let Some(drawn) = effect_scissor_in(placed, size, None) else {
             continue;
         };
         let steps = &placed.effect.steps;
+        let site = device_bounds(drawn);
+        for step in steps {
+            for binding in step.bindings() {
+                if let EffectBinding::Image(image) = binding
+                    && matches!(image.contents, EffectContents::Kept)
+                {
+                    let uses = image_uses.entry(Rc::as_ptr(image)).or_default();
+                    uses.written |= step
+                        .kept_image()
+                        .is_some_and(|target| Rc::ptr_eq(target, image));
+                    if uses.sites.last() != Some(&site) {
+                        uses.sites.push(site);
+                    }
+                }
+            }
+        }
+        if regions.is_empty() {
+            continue;
+        }
         if steps.iter().any(EffectStep::reads_frame) {
             let area = effect_scissor(placed.effect.bounds, None, width, height);
             reads.extend(area.map(device_bounds));
@@ -116,7 +152,20 @@ pub(super) fn cover_reads(
             .iter()
             .any(|step| step.target() != EffectTarget::Frame)
         {
-            fills.push(device_bounds(drawn));
+            fills.push(site);
+        }
+    }
+    let mut links = Vec::new();
+    for uses in image_uses.into_values() {
+        if uses.written
+            && let [first, second, rest @ ..] = &uses.sites[..]
+        {
+            let together = rest.iter().fold(first.union(second), |a, b| a.union(b));
+            links.extend(
+                uses.sites
+                    .into_iter()
+                    .map(|site| KeptLink { site, together }),
+            );
         }
     }
     let mut covered = SmallVec::<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>::new();
@@ -129,6 +178,12 @@ pub(super) fn cover_reads(
                 .find(|read| region.intersects(read) && region.union(read) != region)
             {
                 region = region.union(read);
+            } else if let Some(link) = links.iter().chain(previous).find(|link| {
+                region.intersects(&link.site) && region.union(&link.together) != region
+            }) {
+                // A reader needs its preceding writes, in draw order. A removed writer
+                // can still affect a surviving reader through the previous frame's links.
+                region = region.union(&link.together);
             } else if let Some(at) = covered.iter().position(|other| {
                 other.intersects(&region)
                     || fills
@@ -142,7 +197,7 @@ pub(super) fn cover_reads(
         }
         covered.push(region);
     }
-    covered
+    (covered, links)
 }
 
 /// The pixels in `scissor` that the effect may draw, or in the whole frame.

@@ -12,6 +12,7 @@ use smallvec::{SmallVec, smallvec};
 pub(super) struct KeptFrame {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    kept_links: Vec<effect::KeptLink>,
 }
 
 impl KeptFrame {
@@ -28,7 +29,11 @@ impl KeptFrame {
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self { texture, view }
+        Self {
+            texture,
+            view,
+            kept_links: Vec::new(),
+        }
     }
 }
 
@@ -70,7 +75,12 @@ impl WgpuRendererCore {
             .into_iter()
             .map(Bounds::from)
             .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
-        let regions = effect::cover_reads(scene, &regions, size);
+        let previous = self
+            .kept_frame
+            .as_ref()
+            .filter(|frame| frame.texture.size() == extent)
+            .map_or(&[][..], |frame| frame.kept_links.as_slice());
+        let (regions, links) = effect::cover_reads(scene, &regions, size, previous);
         let changed = regions
             .iter()
             .map(|region| f64::from(region.size.width.0) * f64::from(region.size.height.0))
@@ -93,7 +103,7 @@ impl WgpuRendererCore {
         if !keep {
             return self.render_frame(scene, target, target_view, size, clear_color, None);
         }
-        let (kept, regions) = match kept {
+        let (mut kept, regions) = match kept {
             Some(kept) => (kept, Some(regions)),
             None => {
                 let device = &self.resources.device;
@@ -110,6 +120,7 @@ impl WgpuRendererCore {
             Some(target),
             None,
         )?;
+        kept.kept_links = links;
         self.kept_frame = Some(kept);
         Ok(())
     }
@@ -251,7 +262,11 @@ mod tests {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.render_target = Some(HeadlessRenderTarget { texture, view });
+        renderer.render_target = Some(HeadlessRenderTarget {
+            texture,
+            view,
+            kept_links: Vec::new(),
+        });
     }
 
     fn insert_image(
@@ -377,6 +392,186 @@ mod tests {
     }
 
     #[test]
+    fn kept_image_redraws_a_distant_reader_after_its_source_changes() -> Result<()> {
+        const FRAME: [u32; 2] = [128, 64];
+        const CYAN_BGRA: [u8; 4] = [255, 255, 0, 255];
+        const YELLOW_BGRA: [u8; 4] = [0, 255, 255, 255];
+        let mut renderer = renderer(128, 64)?;
+        let kept = test_effects::kept_image([16, 16]);
+        let whole = bounds(0.0, 0.0, 128.0, 64.0);
+        let make_scene = |source| {
+            scene([
+                quad(whole, gpui::white()),
+                quad(bounds(0.0, 0.0, 16.0, 16.0), source),
+                effect(test_effects::keep(kept.clone()), whole),
+                effect(
+                    test_effects::image_over(kept.clone(), [64.0, 0.0, 16.0, 16.0], FRAME),
+                    whole,
+                ),
+            ])
+        };
+        let red = make_scene(gpui::red());
+        let blue = make_scene(gpui::blue());
+        let sample = |image: &BgraImage, x: usize| image.pixels()[8 * 128 + x];
+        keep_frame(&mut renderer, &red)?;
+        let first = redraw_changes(&mut renderer, &red)?;
+        assert_eq!(sample(&first, 72), CYAN_BGRA, "initial kept-image control");
+        let partial = redraw_changes(&mut renderer, &blue)?;
+        assert!(
+            renderer.core.kept_frame.is_some(),
+            "partial path must remain enabled"
+        );
+        let full = renderer.render_scene_to_image(&blue, device_size(128, 64))?;
+        assert_eq!(sample(&full, 72), YELLOW_BGRA, "full redraw oracle");
+        assert_eq!(
+            sample(&partial, 8),
+            sample(&full, 8),
+            "source itself redrew"
+        );
+        assert_eq!(
+            sample(&partial, 72),
+            sample(&full, 72),
+            "damaged redraw must update the distant reader of the kept image"
+        );
+        assert!(
+            partial == full,
+            "partial and full images must match at every pixel"
+        );
+        Ok(())
+    }
+
+    fn copy_to(
+        input: Rc<gpui::EffectImage>,
+        output: Rc<gpui::EffectImage>,
+        x: f32,
+    ) -> BackdropEffect {
+        let mut effect = test_effects::image_over(input, [0., 0., 16., 16.], [16, 16]);
+        effect.bounds = bounds(x, 0., 16., 16.);
+        let EffectStep::Draw {
+            target,
+            bindings,
+            area,
+            ..
+        } = &mut effect.steps[0]
+        else {
+            unreachable!()
+        };
+        *target = gpui::EffectTarget::Kept;
+        *area = None;
+        bindings.push(EffectBinding::Image(output));
+        effect
+    }
+
+    #[test]
+    fn removing_a_kept_writer_restores_the_first_writers_image_on_partial_redraw() -> Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(128, 64);
+        let whole = bounds(0., 0., 128., 64.);
+        let kept = test_effects::kept_image([16, 16]);
+        let make_scene = |second: bool| {
+            let mut items = vec![
+                quad(whole, gpui::red()),
+                effect(test_effects::keep(kept.clone()), whole),
+                quad(whole, gpui::white()),
+            ];
+            if second {
+                items.push(effect(
+                    copy_to(test_effects::green_image(), kept.clone(), 96.),
+                    whole,
+                ));
+            }
+            items.push(quad(whole, gpui::white()));
+            items.push(effect(
+                test_effects::image_over(kept.clone(), [64., 0., 16., 16.], [128, 64]),
+                whole,
+            ));
+            scene(items)
+        };
+        let removed = Bounds::new(
+            point(DevicePixels(96), DevicePixels(0)),
+            device_size(16, 16),
+        );
+        let sample = |image: &BgraImage| image.pixels()[8 * 128 + 72];
+        let first = renderer.render_scene_to_image(&make_scene(true), size)?;
+        assert_eq!(
+            sample(&first),
+            [0, 255, 0, 255],
+            "the second writer was visible"
+        );
+        let after = make_scene(false);
+        renderer.render_scene_damaged(&after, size, Some(removed))?;
+        let partial = renderer.read_image()?;
+        let full = renderer.render_scene_to_image(&after, size)?;
+        assert_eq!(
+            sample(&full),
+            [255, 255, 0, 255],
+            "the remaining writer is visible"
+        );
+        assert_eq!(
+            sample(&partial),
+            sample(&full),
+            "the old writer's damage reaches the reader"
+        );
+        assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
+    fn kept_damage_follows_shared_images_not_the_space_between_them() {
+        let first = test_effects::kept_image([16, 16]);
+        let second = test_effects::kept_image([16, 16]);
+        let whole = bounds(0., 0., 256., 64.);
+        let at = |x| Bounds::new(point(DevicePixels(x), DevicePixels(1)), device_size(1, 1));
+        let build = |include_writer: bool| {
+            let mut effects = vec![
+                effect(test_effects::keep(first.clone()), whole),
+                effect(copy_to(first.clone(), second.clone(), 32.), whole),
+            ];
+            if include_writer {
+                effects.push(effect(
+                    copy_to(test_effects::green_image(), second.clone(), 96.),
+                    whole,
+                ));
+            }
+            effects.push(effect(
+                test_effects::image_over(second.clone(), [64., 0., 16., 16.], [256, 64]),
+                whole,
+            ));
+            effects.push(effect(
+                test_effects::image_over(
+                    test_effects::green_image(),
+                    [160., 0., 16., 16.],
+                    [256, 64],
+                ),
+                whole,
+            ));
+            scene(effects)
+        };
+        let with_writer = build(true);
+        let size = device_size(256, 64);
+        let (covered, previous) = effect::cover_reads(&with_writer, &[at(1)], size, &[]);
+        let joined = Bounds::new(
+            point(DevicePixels(0), DevicePixels(0)),
+            device_size(112, 16),
+        );
+        assert_eq!(
+            &covered[..],
+            &[joined],
+            "follow both images and both writes"
+        );
+        for x in [85, 165] {
+            let (covered, _) = effect::cover_reads(&with_writer, &[at(x)], size, &previous);
+            assert_eq!(&covered[..], &[at(x)], "no kept image uses this pixel");
+        }
+        let (covered, _) = effect::cover_reads(&build(false), &[at(97)], size, &previous);
+        assert_eq!(
+            &covered[..],
+            &[joined],
+            "the removed write changed the previous frame's reader"
+        );
+    }
+
+    #[test]
     fn a_change_redraws_only_the_effects_that_read_it() -> Result<()> {
         const FRAME: [u32; 2] = [256, 64];
         let mut renderer = renderer(256, 64)?;
@@ -484,7 +679,8 @@ mod tests {
                 over = test_effects::image_over(test_effects::green_image(), area, [128, 128]);
             }
             let scene = scene([effect(over, bounds(0.0, 0.0, 128.0, 128.0))]);
-            let mut covered = effect::cover_reads(&scene, &changes, device_size(128, 128));
+            let (mut covered, _) =
+                effect::cover_reads(&scene, &changes, device_size(128, 128), &[]);
             covered.sort_by_key(|region| region.left());
             covered.to_vec()
         };
