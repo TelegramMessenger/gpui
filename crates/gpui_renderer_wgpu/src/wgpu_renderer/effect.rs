@@ -217,7 +217,9 @@ enum Resource {
 }
 
 /// Splits effects that follow each other into groups in which no effect reads what another draws.
-pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffect>> {
+pub(super) fn groups<'a>(
+    mut effects: &'a [&'a PlacedEffect],
+) -> impl Iterator<Item = &'a [&'a PlacedEffect]> {
     // Two effects can share a pixel at an edge even if their bounds don't meet.
     let pixels = |placed: &PlacedEffect| {
         let bounds = placed.effect.bounds;
@@ -226,17 +228,22 @@ pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffe
             gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
         )
     };
-    let mut groups: Vec<Vec<&PlacedEffect>> = Vec::new();
-    for &placed in effects {
-        let bounds = pixels(placed);
-        match groups.last_mut() {
-            Some(group) if group.iter().all(|other| !pixels(other).intersects(&bounds)) => {
-                group.push(placed)
-            }
-            _ => groups.push(vec![placed]),
+    std::iter::from_fn(move || {
+        if effects.is_empty() {
+            return None;
         }
-    }
-    groups
+        let len = (1..effects.len())
+            .find(|&index| {
+                let bounds = pixels(effects[index]);
+                effects[..index]
+                    .iter()
+                    .any(|other| pixels(other).intersects(&bounds))
+            })
+            .unwrap_or(effects.len());
+        let (group, rest) = effects.split_at(len);
+        effects = rest;
+        Some(group)
+    })
 }
 
 impl Effects {
@@ -1461,6 +1468,29 @@ mod tests {
         scene.insert_primitive(quad(24., 24., 16., 16., gpui::rgb(0x00ff00).into()));
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn effect_groups_borrow_consecutive_runs_of_disjoint_pixels() {
+        let effects =
+            [(0., 4.25), (12., 4.), (4.25, 3.75), (0., 4.), (1., 2.)].map(|(x, width)| {
+                let effect = test_effects::inversion([x, 0., width, 8.], SIZE);
+                PlacedEffect {
+                    clip: ContentMask {
+                        bounds: effect.bounds,
+                    },
+                    effect: Rc::new(effect),
+                }
+            });
+        let placed = effects.each_ref();
+        let mut runs = groups(&placed);
+        for expected in [&placed[..2], &placed[2..4], &placed[4..]] {
+            let run = runs.next().expect("effect group");
+            assert_eq!(run.len(), expected.len());
+            assert_eq!(run.as_ptr(), expected.as_ptr());
+        }
+        assert!(runs.next().is_none());
+        assert!(groups(&[]).next().is_none());
     }
 
     #[test]

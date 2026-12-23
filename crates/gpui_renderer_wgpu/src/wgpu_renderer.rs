@@ -2862,7 +2862,8 @@ impl WgpuRendererCore {
                             }
                             end_scene_pass(pass, queries);
                             let start = painted;
-                            let mut effects = Vec::with_capacity(run.len());
+                            let mut effects =
+                                SmallVec::<[&gpui::PlacedEffect; 8]>::with_capacity(run.len());
                             for custom in run {
                                 effects.extend(custom.effect());
                                 painted = effect_quads.next().unwrap_or(scene.quads.len());
@@ -2879,7 +2880,7 @@ impl WgpuRendererCore {
                                     &self.resources.queue,
                                     encoder,
                                     &frame,
-                                    &group,
+                                    group,
                                 )?;
                             }
                             pass = begin_scene_pass(
