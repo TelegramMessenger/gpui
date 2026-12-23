@@ -7910,6 +7910,23 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        // The press can move the focus or the caret, so type a waiting character before it.
+        if event.is::<crate::MouseDownEvent>()
+            && self.pending_input.as_ref().is_some_and(|pending| {
+                let timeout = pending.timeout.as_ref();
+                timeout.is_some_and(|timeout| !timeout.is_paused())
+            })
+        {
+            let default_prevented = self.default_prevented;
+            self.flush_pending_input(cx);
+            // Listeners turn the pointer position into a caret with the last layout.
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+            }
+            self.default_prevented = default_prevented;
+            cx.propagate();
+        }
+
         self.rendered_frame
             .hit_test_into(self.mouse_position(), &mut self.mouse_hit_test);
         // Завершение переноса не означает, что указатель вернулся в окно.

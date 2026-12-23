@@ -1013,9 +1013,9 @@ mod tests {
     use crate::{
         Action, App, Bounds, Context, DispatchEventResult, DispatchPhase, Entity, FocusHandle,
         InputHandler, InputPreference, IntoElement, KeyBinding, KeyContext, KeyDownEvent, Keymap,
-        Modifiers, NoAction, OperatingSystem, Pixels, PlatformInfo, PlatformInput, PlatformTarget,
-        PlatformWindow, Point, Render, Subscription, TestAppContext, UTF16Selection, Unbind,
-        VisualTestContext, Window, action::ActionRegistry,
+        Modifiers, MouseButton, MouseDownEvent, NoAction, OperatingSystem, Pixels, PlatformInfo,
+        PlatformInput, PlatformTarget, PlatformWindow, Point, Render, Subscription, TestAppContext,
+        UTF16Selection, Unbind, VisualTestContext, Window, action::ActionRegistry,
     };
 
     actions!(dispatch_test, [TestAction, SecondaryTestAction]);
@@ -1041,6 +1041,8 @@ mod tests {
         text: Rc<RefCell<String>>,
         action_count: Rc<Cell<usize>>,
         accepts_text_input: Rc<Cell<bool>>,
+        /// Called with the text that was painted last.
+        on_mouse_down: Option<Rc<dyn Fn(&str, &mut Window, &mut App)>>,
     }
 
     impl PendingTextInputTestView {
@@ -1050,6 +1052,7 @@ mod tests {
                 text: Rc::default(),
                 action_count: Rc::default(),
                 accepts_text_input: Rc::new(Cell::new(true)),
+                on_mouse_down: None,
             }
         }
     }
@@ -1102,6 +1105,14 @@ mod tests {
             key_context.add("Terminal");
             window.set_key_context(key_context);
             window.handle_input(&self.focus_handle, self.clone(), cx);
+            if let Some(on_mouse_down) = self.on_mouse_down.clone() {
+                let painted_text = self.text.borrow().clone();
+                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        on_mouse_down(&painted_text, window, cx);
+                    }
+                });
+            }
             let action_count = self.action_count.clone();
             window.on_action(
                 std::any::TypeId::of::<TestAction>(),
@@ -1146,13 +1157,14 @@ mod tests {
             &mut self,
             replacement_range: Option<Range<usize>>,
             text: &str,
-            _: &mut Window,
+            window: &mut Window,
             _: &mut App,
         ) {
             if replacement_range.is_some() {
                 unimplemented!()
             }
-            self.text.borrow_mut().push_str(text)
+            self.text.borrow_mut().push_str(text);
+            window.refresh();
         }
 
         fn replace_and_mark_text_in_range(
@@ -2854,6 +2866,48 @@ mod tests {
 
         cx.update(|_, cx| cx.bind_keys([KeyBinding::new("menu", TestAction, Some("Terminal"))]));
         cx.simulate_keystrokes("menu");
+        test.read_with(cx, |test, _| assert_eq!(test.action_count.get(), 1));
+    }
+
+    #[crate::test]
+    fn mouse_press_types_a_waiting_character_first(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let painted_when_pressed = Rc::new(RefCell::new(String::new()));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("j k", TestAction, None),
+                KeyBinding::new("ctrl-x ctrl-s", TestAction, None),
+            ]);
+            test.on_mouse_down = Some(Rc::new({
+                let painted_when_pressed = painted_when_pressed.clone();
+                move |painted_text, window, cx| {
+                    painted_when_pressed.replace(painted_text.to_owned());
+                    window.blur(cx);
+                }
+            }));
+            cx.notify();
+        });
+        let press = |cx: &mut VisualTestContext| {
+            cx.simulate_mouse_down(Point::default(), MouseButton::Left, Modifiers::none())
+        };
+
+        // The press can move the focus or the caret, so its listeners need a frame with the text.
+        cx.simulate_keystrokes("j");
+        press(cx);
+        cx.update(|window, _| assert!(window.pending_input_is_none()));
+        assert_eq!(painted_when_pressed.borrow().as_str(), "j");
+
+        // Without a timeout nothing is due yet.
+        test.update_in(cx, |test, window, cx| {
+            test.on_mouse_down = None;
+            window.focus(&test.focus_handle, cx);
+            cx.notify();
+        });
+        cx.simulate_keystrokes("ctrl-x");
+        press(cx);
+        cx.simulate_keystrokes("ctrl-s");
         test.read_with(cx, |test, _| assert_eq!(test.action_count.get(), 1));
     }
 
