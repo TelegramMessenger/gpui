@@ -207,6 +207,18 @@ fn decode_static_image(
         Orientation::NoTransforms
     });
     let mut image = DynamicImage::from_decoder(decoder).context("decoding image")?;
+    if let DynamicImage::ImageRgb8(rgb) = &image
+        && matches!(
+            orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        )
+    {
+        let frame = rotated_rgb_frame(rgb, orientation)?;
+        return Ok(RenderImage::from_frames([frame]));
+    }
     image.apply_orientation(orientation);
 
     let frame = match image {
@@ -224,6 +236,32 @@ fn decode_static_image(
         image => ImageFrame::from_rgba(image.into_rgba8(), Duration::ZERO)?,
     };
     Ok(RenderImage::from_frames([frame]))
+}
+
+fn rotated_rgb_frame(rgb: &image::RgbImage, orientation: Orientation) -> Result<ImageFrame> {
+    use Orientation::*;
+    let reverse_x = matches!(orientation, Rotate270 | Rotate270FlipH);
+    let reverse_y = matches!(orientation, Rotate90 | Rotate270FlipH);
+    let (width, height) = (rgb.width() as usize, rgb.height() as usize);
+    let mut pixels = vec![[0; 4]; width * height];
+    // Transpose a strip at a time to keep writes to nearby output rows in cache.
+    const STRIP: usize = 32;
+    for start in (0..width).step_by(STRIP) {
+        let end = (start + STRIP).min(width);
+        for (y, row) in rgb.as_chunks::<3>().0.chunks_exact(width).enumerate() {
+            let column = if reverse_y { height - 1 - y } else { y };
+            for (x, &[r, g, b]) in (start..end).zip(&row[start..end]) {
+                let row = if reverse_x { width - 1 - x } else { x };
+                pixels[row * height + column] = [b, g, r, 255];
+            }
+        }
+    }
+    ImageFrame::from_bgra(
+        rgb.height(),
+        rgb.width(),
+        pixels.into_flattened(),
+        Duration::ZERO,
+    )
 }
 
 /// The GIF decoder can get stuck and return the same error forever.
@@ -290,6 +328,24 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_rgb_matches_image_orientation() {
+        let rgb = image::RgbImage::from_fn(35, 7, |x, y| image::Rgb([x as u8, y as u8, 123]));
+        for orientation in [
+            Orientation::Rotate90,
+            Orientation::Rotate270,
+            Orientation::Rotate90FlipH,
+            Orientation::Rotate270FlipH,
+        ] {
+            let mut reference = DynamicImage::ImageRgb8(rgb.clone());
+            reference.apply_orientation(orientation);
+            let expected = ImageFrame::from_rgba(reference.into_rgba8(), Duration::ZERO).unwrap();
+            let frame = rotated_rgb_frame(&rgb, orientation).unwrap();
+            assert_eq!(frame.size(), expected.size());
+            assert_eq!(frame.as_bytes(), expected.as_bytes());
+        }
+    }
 
     #[test]
     fn dds_decodes_with_and_without_a_declared_format() {
