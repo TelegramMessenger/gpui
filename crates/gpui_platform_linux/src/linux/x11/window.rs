@@ -1478,6 +1478,7 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
+        self.state.borrow_mut().hovered = focus;
         let callback = self.callbacks.borrow_mut().hovered_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -2367,6 +2368,62 @@ impl accesskit::DeactivationHandler for TrivialDeactivationHandler {
 mod tests {
     use super::*;
     use gpui::{point, size};
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn hover_state_is_current_during_and_after_notification() {
+        use crate::linux::{LinuxCommon, X11Connection};
+        use gpui::{Empty, GraphicalEnvironment, WindowHandle};
+
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+        let client = X11Connection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::detect(),
+        )
+        .unwrap();
+        let params = WindowParams {
+            window_bounds: WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(100.), px(100.)),
+            )),
+            titlebar: None,
+            kind: WindowKind::Normal,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: false,
+            show: false,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        let handle = WindowHandle::<Empty>::new(1.into());
+        let window: Rc<dyn PlatformWindow> =
+            client.open_window(handle.into(), params).unwrap().into();
+        let rwh::RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+            panic!("expected an XCB window");
+        };
+        let state = client.get_window(raw.window.get()).unwrap();
+        let notifications = Rc::new(RefCell::new(Vec::new()));
+        window.on_hover_status_change(Box::new({
+            let window = Rc::downgrade(&window);
+            let notifications = notifications.clone();
+            move |hovered| {
+                assert_eq!(window.upgrade().unwrap().is_hovered(), hovered);
+                notifications.borrow_mut().push(hovered);
+            }
+        }));
+
+        for hovered in [true, false] {
+            state.set_hovered(hovered);
+            assert_eq!(window.is_hovered(), hovered);
+        }
+        assert_eq!(*notifications.borrow(), [true, false]);
+    }
 
     #[test]
     fn configure_notify_uses_root_coordinates_and_event_size() {
