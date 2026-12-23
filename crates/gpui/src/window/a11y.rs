@@ -723,6 +723,7 @@ pub(crate) struct A11yNodeBuilder {
     /// This is the exact type required by accesskit, so we can't just make it a
     /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
     all_nodes: Vec<(NodeId, accesskit::Node)>,
+    prior_frame_node_count: usize,
     seen_ids: FxHashSet<NodeId>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
@@ -746,6 +747,7 @@ impl A11yNodeBuilder {
             ids_stack: SmallVec::new(),
             nodes_stack: SmallVec::new(),
             all_nodes: Vec::new(),
+            prior_frame_node_count: 0,
             seen_ids: FxHashSet::default(),
             focus: None,
             active_descendant: None,
@@ -874,6 +876,15 @@ impl A11yNodeBuilder {
         #[cfg(debug_assertions)]
         let used_node_info = self.node_info.len();
         self.all_nodes.clear();
+        let previous_node_count = used_seen_ids + 1;
+        let reserve_nodes = previous_node_count.min(std::mem::replace(
+            &mut self.prior_frame_node_count,
+            previous_node_count,
+        ));
+        if reserve_nodes > 4 {
+            self.all_nodes
+                .reserve_exact(reserve_nodes.next_power_of_two());
+        }
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
@@ -1084,6 +1095,25 @@ mod tests {
         let mut a11y = A11y::new(Arc::new(AtomicBool::new(true)), false, None);
         a11y.begin_frame(accesskit::Rect::ZERO);
         a11y
+    }
+
+    #[test]
+    fn reserves_update_nodes_after_two_large_frames() {
+        let mut builder = new_builder();
+        for leaf_count in [128, 130] {
+            builder.begin_frame(accesskit::Rect::ZERO);
+            for id in 1..=leaf_count {
+                assert!(builder.push_leaf(NodeId(id), test_node()));
+            }
+            assert_eq!(builder.finalize().nodes.len(), leaf_count as usize + 1);
+        }
+
+        builder.begin_frame(accesskit::Rect::ZERO);
+        assert!(builder.all_nodes.capacity() >= 131);
+        assert_eq!(builder.finalize().nodes.len(), 1);
+        builder.begin_frame(accesskit::Rect::ZERO);
+        assert_eq!(builder.all_nodes.capacity(), 0);
+        assert_eq!(builder.finalize().nodes.len(), 1);
     }
 
     #[test]
