@@ -1570,7 +1570,7 @@ impl GlyphKey {
         let mut h = self.font_id as u64;
         h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.sizes;
         h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ self.flags;
-        (h ^ (h >> 32)) as usize
+        (h ^ (h >> 32) ^ (h >> 55)) as usize
     }
 
     /// The key of another glyph for a key without a glyph and subpixel variant.
