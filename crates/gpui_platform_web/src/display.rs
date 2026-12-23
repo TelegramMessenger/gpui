@@ -1,10 +1,22 @@
+#[cfg(target_family = "wasm")]
 use anyhow::Result;
-use gpui::{Bounds, DisplayId, Pixels, PlatformDisplay, Point, Size, px};
+use gpui::DisplayId;
+#[cfg(target_family = "wasm")]
+use gpui::{Bounds, Pixels, PlatformDisplay, Point, Size, px};
+use uuid::Uuid;
 
+fn display_uuid(id: DisplayId) -> Uuid {
+    Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        format!("gpui-web-display-{}", u64::from(id)).as_bytes(),
+    )
+}
+
+#[cfg(target_family = "wasm")]
 #[derive(Debug)]
 pub struct WebDisplay {
     id: DisplayId,
-    uuid: uuid::Uuid,
+    uuid: Uuid,
     browser_window: web_sys::Window,
 }
 
@@ -12,14 +24,18 @@ pub struct WebDisplay {
 // are handed out as `Rc<dyn PlatformDisplay>` and read by GPUI on the
 // foreground thread; background worker threads (when the `multithreaded`
 // feature is enabled) never touch them.
+#[cfg(target_family = "wasm")]
 unsafe impl Send for WebDisplay {}
+#[cfg(target_family = "wasm")]
 unsafe impl Sync for WebDisplay {}
 
+#[cfg(target_family = "wasm")]
 impl WebDisplay {
     pub fn new(browser_window: web_sys::Window) -> Self {
+        let id = DisplayId::new(1);
         WebDisplay {
-            id: DisplayId::new(1),
-            uuid: uuid::Uuid::new_v4(),
+            id,
+            uuid: display_uuid(id),
             browser_window,
         }
     }
@@ -62,6 +78,7 @@ impl WebDisplay {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl PlatformDisplay for WebDisplay {
     // Browsers don't expose the refresh rate; it could only be estimated from
     // `requestAnimationFrame` cadence.
@@ -73,7 +90,7 @@ impl PlatformDisplay for WebDisplay {
         self.id
     }
 
-    fn uuid(&self) -> Result<uuid::Uuid> {
+    fn uuid(&self) -> Result<Uuid> {
         Ok(self.uuid)
     }
 
@@ -103,5 +120,29 @@ impl PlatformDisplay for WebDisplay {
             origin: Point::new(origin_x, origin_y),
             size: Size { width, height },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_uuid_is_stable_across_instances() {
+        let id = DisplayId::new(1);
+        let first = display_uuid(id);
+        let second = display_uuid(id);
+        assert_eq!(first, second);
+        assert!(!first.is_nil());
+        assert_eq!(first.get_version(), Some(uuid::Version::Sha1));
+        assert_eq!(first.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn display_uuid_differs_for_distinct_ids() {
+        assert_ne!(
+            display_uuid(DisplayId::new(1)),
+            display_uuid(DisplayId::new(2))
+        );
     }
 }

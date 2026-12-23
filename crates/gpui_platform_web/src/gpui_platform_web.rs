@@ -15,7 +15,7 @@ mod canvas_text;
 mod clipboard_image;
 #[cfg(target_family = "wasm")]
 mod dispatcher;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 mod display;
 #[cfg(any(target_family = "wasm", test))]
 mod event_translation;

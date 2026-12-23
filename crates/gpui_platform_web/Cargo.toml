@@ -40,7 +40,7 @@ anyhow.workspace = true
 async-channel.workspace = true
 futures.workspace = true
 log.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 web-time.workspace = true
@@ -114,6 +114,7 @@ gpui.workspace = true
 gpui_util.workspace = true
 hashbrown.workspace = true
 smallvec.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 
 [package.metadata.cargo-shear]
 ignored = ["gpui_scheduler"]
