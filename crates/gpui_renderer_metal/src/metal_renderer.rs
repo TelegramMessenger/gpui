@@ -1876,13 +1876,27 @@ impl MetalRenderer {
                 // SAFETY: The successful create call transfers ownership of this non-null texture.
                 Ok(unsafe { CFRetained::from_raw(texture) })
             };
+            let plane_textures = || {
+                let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
+                let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
+                let y_metal_texture = CVMetalTextureGetTexture(&y_texture)
+                    .context("retrieving luma Metal texture")?;
+                let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
+                    .context("retrieving chroma Metal texture")?;
+                anyhow::Ok((
+                    [y_texture, cb_cr_texture],
+                    y_metal_texture,
+                    cb_cr_metal_texture,
+                ))
+            };
+            let (textures, y_metal_texture, cb_cr_metal_texture) = match plane_textures() {
+                Ok(textures) => textures,
+                Err(error) => {
+                    log::error!("skipping a surface that Metal cannot read: {error:#}");
+                    continue;
+                }
+            };
             let ycbcr_to_rgb = ycbcr_to_rgb(image_buffer);
-            let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
-            let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
-            let y_metal_texture =
-                CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
-            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
-                .context("retrieving chroma Metal texture")?;
 
             // SAFETY: The size and matrix are copied from live values, and both planes match their shader texture slots.
             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
@@ -1906,7 +1920,7 @@ impl MetalRenderer {
                     SurfaceInputIndex::CbCrTexture as usize,
                 );
             }
-            surface_textures.extend([y_texture, cb_cr_texture]);
+            surface_textures.extend(textures);
 
             // SAFETY: This draws one instance within the uploaded scene's surface range.
             unsafe {
@@ -3301,6 +3315,40 @@ mod tests {
         });
         scene.finish();
 
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == [255; 4]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_surface_metal_cannot_read_leaves_the_rest_of_the_frame() -> Result<()> {
+        let mut image_buffer = ptr::null_mut();
+        // SAFETY: The output pointer is writable and there are no attributes.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                16,
+                16,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                None,
+                ptr::NonNull::from(&mut image_buffer),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let image_buffer = ptr::NonNull::new(image_buffer).context("creating pixel buffer")?;
+        let quad = solid(0., 0., 16., 16., gpui::white());
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad);
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: quad.bounds,
+            content_mask: quad.content_mask,
+            // SAFETY: The successful create call transfers ownership of the buffer.
+            image_buffer: unsafe { CFRetained::from_raw(image_buffer) },
+        });
+        scene.finish();
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
         let image =
             renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
