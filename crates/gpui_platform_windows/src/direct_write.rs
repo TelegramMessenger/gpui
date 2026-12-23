@@ -1341,6 +1341,13 @@ impl DirectWriteState {
         })
     }
 
+    fn monochrome_emoji_params(params: &RenderGlyphParams) -> RenderGlyphParams {
+        RenderGlyphParams {
+            subpixel_rendering: false,
+            ..params.clone()
+        }
+    }
+
     fn raster_bounds(
         &self,
         components: &DirectWriteComponents,
@@ -1355,14 +1362,20 @@ impl DirectWriteState {
             Vec::new()
         };
         let monochrome = if color_layers.is_empty() {
-            Some(self.glyph_analysis(components, params)?)
+            let analysis = if params.is_emoji && params.subpixel_rendering {
+                let monochrome_params = Self::monochrome_emoji_params(params);
+                self.glyph_analysis(components, &monochrome_params)?
+            } else {
+                self.glyph_analysis(components, params)?
+            };
+            Some(analysis)
         } else {
             None
         };
         let analyses = monochrome
             .iter()
             .chain(color_layers.iter().map(|layer| &layer.analysis));
-        let texture_type = if params.subpixel_rendering {
+        let texture_type = if params.subpixel_rendering && !params.is_emoji {
             DWRITE_TEXTURE_CLEARTYPE_3x1
         } else {
             DWRITE_TEXTURE_ALIASED_1x1
@@ -1432,8 +1445,9 @@ impl DirectWriteState {
             {
                 return Ok((glyph_bounds.size, bitmap));
             }
-            let analysis = self.glyph_analysis(components, params)?;
-            let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
+            let monochrome_params = Self::monochrome_emoji_params(params);
+            let analysis = self.glyph_analysis(components, &monochrome_params)?;
+            let mask = self.rasterize_monochrome(analysis, &monochrome_params, glyph_bounds)?;
             let pixels = mask
                 .into_iter()
                 .flat_map(|alpha| [0, 0, 0, alpha])
@@ -3134,6 +3148,78 @@ mod tests {
         glyph.glyph_id = system.glyph_for_char(font_id, ' ').unwrap();
         assert!(system.glyph_raster_bounds(&glyph)?.is_empty());
         assert!(empty());
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_subpixel_rendering_uses_grayscale_monochrome_fallback() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&gpui::font("Segoe UI"))?;
+        let grayscale = RenderGlyphParams {
+            font_id,
+            glyph_id: system
+                .glyph_for_char(font_id, 'W')
+                .context("missing W glyph in Segoe UI")?,
+            font_size: px(17.),
+            scale_factor: 1.5,
+            subpixel_variant: gpui::point(1, 0),
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let subpixel = RenderGlyphParams {
+            subpixel_rendering: true,
+            ..grayscale.clone()
+        };
+        let expected_bounds = system.glyph_raster_bounds(&grayscale)?;
+        let actual_bounds = system.glyph_raster_bounds(&subpixel)?;
+        assert!(!expected_bounds.is_empty());
+        assert_eq!(actual_bounds, expected_bounds);
+
+        let expected = system.rasterize_glyph(&grayscale, expected_bounds)?;
+        let actual = system.rasterize_glyph(&subpixel, actual_bounds)?;
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(
+            actual.1.len(),
+            (actual.0.width.0 * actual.0.height.0 * 4) as usize
+        );
+        assert_eq!(actual.1, expected.1);
+        Ok(())
+    }
+
+    #[test]
+    fn emoji_subpixel_rendering_matches_grayscale_for_color_emoji() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&gpui::font("Segoe UI Emoji"))?;
+        let grayscale = RenderGlyphParams {
+            font_id,
+            glyph_id: system
+                .glyph_for_char(font_id, '\u{1f600}')
+                .context("missing U+1F600 glyph in Segoe UI Emoji")?,
+            font_size: px(17.),
+            scale_factor: 1.5,
+            subpixel_variant: gpui::point(1, 0),
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let subpixel = RenderGlyphParams {
+            subpixel_rendering: true,
+            ..grayscale.clone()
+        };
+        let expected_bounds = system.glyph_raster_bounds(&grayscale)?;
+        let actual_bounds = system.glyph_raster_bounds(&subpixel)?;
+        assert!(!expected_bounds.is_empty());
+        assert_eq!(actual_bounds, expected_bounds);
+
+        let expected = system.rasterize_glyph(&grayscale, expected_bounds)?;
+        let actual = system.rasterize_glyph(&subpixel, actual_bounds)?;
+        assert_eq!(actual.0, expected.0);
+        assert_eq!(
+            actual.1.len(),
+            (actual.0.width.0 * actual.0.height.0 * 4) as usize
+        );
+        assert_eq!(actual.1, expected.1);
         Ok(())
     }
 
