@@ -2427,6 +2427,12 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
+                    // An active style can show the element, or be what hides it.
+                    if (self.active_style.is_some() || self.group_active_style.is_some())
+                        && let Some(element_state) = element_state
+                    {
+                        self.paint_active_state_listeners(None, element_state, window, cx);
+                    }
                     return;
                 }
 
@@ -3104,45 +3110,58 @@ impl Interactivity {
                 );
             }
 
-            // We unconditionally bind both the mouse up and mouse down active state handlers
-            // Because we might not get a chance to render a frame before the mouse up event arrives.
-            let active_state = element_state
-                .clicked_state
-                .get_or_insert_with(Default::default)
-                .clone();
+            self.paint_active_state_listeners(Some(hitbox), element_state, window, cx);
+        }
+    }
 
-            {
-                let active_state = active_state.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                        *active_state.borrow_mut() = ElementClickedState::default();
+    /// `hitbox` is `None` for a hidden element, which can only be pressed through its group.
+    fn paint_active_state_listeners(
+        &self,
+        hitbox: Option<&Hitbox>,
+        element_state: &mut InteractiveElementState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // We unconditionally bind both the mouse up and mouse down active state handlers
+        // Because we might not get a chance to render a frame before the mouse up event arrives.
+        let active_state = element_state
+            .clicked_state
+            .get_or_insert_with(Default::default)
+            .clone();
+
+        {
+            let active_state = active_state.clone();
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
+                    *active_state.borrow_mut() = ElementClickedState::default();
+                    window.refresh();
+                }
+            });
+        }
+
+        {
+            let active_group_hitbox = self
+                .group_active_style
+                .as_ref()
+                .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
+            let hitbox = hitbox.cloned();
+            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+                if phase == DispatchPhase::Bubble && !window.default_prevented() {
+                    let group_hovered = active_group_hitbox
+                        .as_ref()
+                        .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
+                    let element_hovered = hitbox
+                        .as_ref()
+                        .is_some_and(|hitbox| hitbox.is_hovered(window));
+                    if group_hovered || element_hovered {
+                        *active_state.borrow_mut() = ElementClickedState {
+                            group: group_hovered,
+                            element: element_hovered,
+                        };
                         window.refresh();
                     }
-                });
-            }
-
-            {
-                let active_group_hitbox = self
-                    .group_active_style
-                    .as_ref()
-                    .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
-                let hitbox = hitbox.clone();
-                window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
-                    if phase == DispatchPhase::Bubble && !window.default_prevented() {
-                        let group_hovered = active_group_hitbox
-                            .as_ref()
-                            .is_some_and(|group_hitbox_id| group_hitbox_id.is_hovered(window));
-                        let element_hovered = hitbox.is_hovered(window);
-                        if group_hovered || element_hovered {
-                            *active_state.borrow_mut() = ElementClickedState {
-                                group: group_hovered,
-                                element: element_hovered,
-                            };
-                            window.refresh();
-                        }
-                    }
-                });
-            }
+                }
+            });
         }
     }
 
@@ -7953,6 +7972,66 @@ mod tests {
             assert_eq!(handle.offset(), expected.map(px));
             assert_eq!(cx.debug_bounds("content").unwrap().origin, expected.map(px));
         }
+    }
+
+    #[gpui::test]
+    fn active_styles_can_show_and_hide_an_element(cx: &mut TestAppContext) {
+        struct Card([Rc<Cell<bool>>; 3]);
+
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [shown, hidden, hidden_itself] = self.0.each_ref().map(|painted| {
+                    painted.set(false);
+                    let painted = painted.clone();
+                    canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))
+                });
+                div()
+                    .group("card")
+                    .size(px(50.))
+                    .child(
+                        div()
+                            .id("shown")
+                            .size(px(10.))
+                            .invisible()
+                            .group_active("card", |style| style.visible())
+                            .child(shown),
+                    )
+                    .child(
+                        div()
+                            .id("hidden")
+                            .size(px(10.))
+                            .group_active("card", |style| style.invisible())
+                            .child(hidden),
+                    )
+                    .child(
+                        div()
+                            .id("hidden-itself")
+                            .size(px(10.))
+                            .active(|style| style.invisible())
+                            .child(hidden_itself),
+                    )
+            }
+        }
+
+        let painted = [(); 3].map(|_| Rc::new(Cell::new(false)));
+        let (_, cx) = cx.add_window_view(|_, _| Card(painted.clone()));
+        let painted = || painted.each_ref().map(|painted| painted.get());
+        let left = MouseButton::Left;
+        assert_eq!(painted(), [false, true, true]);
+
+        for (position, while_pressed) in [
+            (point(px(40.), px(40.)), [true, false, true]),
+            (point(px(5.), px(25.)), [true, false, false]),
+        ] {
+            cx.simulate_mouse_down(position, left, Modifiers::none());
+            assert_eq!(painted(), while_pressed);
+            cx.simulate_mouse_up(position, left, Modifiers::none());
+            assert_eq!(painted(), [false, true, true]);
+        }
+
+        // A press outside of the group changes nothing.
+        cx.simulate_mouse_down(point(px(200.), px(200.)), left, Modifiers::none());
+        assert_eq!(painted(), [false, true, true]);
     }
 
     #[gpui::test]
