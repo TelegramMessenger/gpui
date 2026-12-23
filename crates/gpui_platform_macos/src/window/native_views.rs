@@ -18,6 +18,7 @@ use gpui::{
     Bounds, KeyDownEvent, ModifiersChangedEvent, NativeViewId, Pixels, PlatformInput, Point, Rgba,
     ScaledPixels, Scene, WindowBackgroundAppearance,
 };
+use gpui_util::collections::FxHashMap;
 use objc2::{
     class, msg_send,
     rc::Retained,
@@ -78,8 +79,8 @@ pub(super) struct NativeViews {
     /// The key equivalent GPUI was already offered once no view performed it.
     /// AppKit delivers it again as a key press, which must not reach GPUI twice.
     passed_up_key_equivalent: Option<Retained<AnyObject>>,
-    /// The views the last scene showed, from back to front.
-    stacking: Vec<NativeViewId>,
+    /// Each view's index in the last scene, from back to front.
+    stacking: FxHashMap<NativeViewId, usize>,
     /// The color the window was last given behind its native views.
     pub(super) background: Option<Rgba>,
     pub(super) hit_test_callback: Option<HitTestCallback>,
@@ -381,13 +382,13 @@ fn background_color(color: Option<Rgba>) -> Retained<NSColor> {
 #[derive(Default)]
 pub(super) struct Layout {
     /// Views to place somewhere new, or to hide for `None`.
-    placements: Vec<(NativeViewId, Option<Placement>)>,
-    /// The views the scene shows, from back to front, if that order changed.
-    stacking: Option<Vec<NativeViewId>>,
+    placements: Vec<(Retained<NSView>, Retained<NSView>, Option<Placement>)>,
+    /// Container ranks if the scene changed the order of the views.
+    stacking: Option<Stacking>,
 }
 
 /// Works out which attached views the scene moves, shows, hides, or restacks.
-pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
+pub(super) fn plan_layout(state: &mut MacWindowState, scene: &Scene) -> Layout {
     if state.native_views.views.is_empty() {
         return Layout::default();
     }
@@ -401,34 +402,46 @@ pub(super) fn plan_layout(state: &MacWindowState, scene: &Scene) -> Layout {
         gpui_frame.size.height,
     ];
 
-    let mut placements = Vec::new();
-    for attached in &state.native_views.views {
-        let placement = scene
+    let views = &mut state.native_views;
+    // Scene records each view once, in draw order. Reuse the indices as long
+    // as that order holds, even when the frames change.
+    let restack = views.stacking.len() != scene.native_views.len()
+        || scene
             .native_views
             .iter()
-            .find(|native_view| native_view.id == attached.id)
-            .and_then(|native_view| {
-                Placement::new(
-                    native_view.bounds,
-                    native_view.content_mask.bounds,
-                    scale_factor,
-                    gpui_frame,
-                )
-            });
-        if attached.placement != placement {
-            placements.push((attached.id, placement));
+            .enumerate()
+            .any(|(index, view)| views.stacking.get(&view.id) != Some(&index));
+    if restack {
+        views.stacking.clear();
+        for (index, view) in scene.native_views.iter().enumerate() {
+            views.stacking.entry(view.id).or_insert(index);
         }
     }
 
-    // The scene's native views are sorted by draw order, so the ones painted
-    // later, which belong in front, come last.
-    let mut stacking = Vec::new();
-    for placement in &scene.native_views {
-        if !stacking.contains(&placement.id) {
-            stacking.push(placement.id);
+    let mut placements = Vec::new();
+    let mut stacking = restack.then(|| Stacking {
+        ranks: FxHashMap::with_capacity_and_hasher(views.views.len() + 1, Default::default()),
+        shown: 0,
+    });
+    for attached in &mut views.views {
+        let index = views.stacking.get(&attached.id).copied();
+        if let Some(stacking) = &mut stacking {
+            stacking.attach(Retained::as_ptr(&attached.container), index);
+        }
+        let placement = index.and_then(|index| {
+            let view = &scene.native_views[index];
+            Placement::new(
+                view.bounds,
+                view.content_mask.bounds,
+                scale_factor,
+                gpui_frame,
+            )
+        });
+        if attached.placement != placement {
+            attached.placement = placement;
+            placements.push((attached.view.clone(), attached.container.clone(), placement));
         }
     }
-    let stacking = (stacking != state.native_views.stacking).then_some(stacking);
     Layout {
         placements,
         stacking,
@@ -441,53 +454,14 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
     if layout.placements.is_empty() && layout.stacking.is_none() {
         return;
     }
-    let (native_window, gpui_view, placements, stacking) = {
-        let mut lock = window_state.lock();
-        let mut placements = Vec::new();
-        for (id, placement) in layout.placements {
-            if let Some(attached) = lock
-                .native_views
-                .views
-                .iter_mut()
-                .find(|attached| attached.id == id)
-            {
-                attached.placement = placement;
-                placements.push((attached.view.clone(), attached.container.clone(), placement));
-            }
-        }
-        let stacking = layout.stacking.map(|stacking| {
-            let current = Vec::new();
-            let front_to_back = stacking
-                .iter()
-                .rev()
-                .filter_map(|id| lock.native_views.views.iter().find(|view| view.id == *id))
-                .map(|attached| Retained::as_ptr(&attached.container))
-                .collect();
-            let attached = lock
-                .native_views
-                .views
-                .iter()
-                .map(|attached| Retained::as_ptr(&attached.container))
-                .collect();
-            lock.native_views.stacking = stacking;
-            Stacking {
-                gpui_view: lock.native_view.as_ptr().cast_const().cast(),
-                front_to_back,
-                attached,
-                current,
-            }
-        });
-        (
-            lock.native_window,
-            lock.native_view.as_ptr(),
-            placements,
-            stacking,
-        )
+    let (native_window, gpui_view) = {
+        let lock = window_state.lock();
+        (lock.native_window, lock.native_view.as_ptr())
     };
     let to_rect = |[x, y, width, height]: [f64; 4]| {
         NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
     };
-    for (view, container, placement) in placements {
+    for (view, container, placement) in layout.placements {
         match placement {
             Some(placement) => {
                 container.setFrame(to_rect(placement.container));
@@ -501,8 +475,8 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
             }
         }
     }
-    if let Some(mut stacking) = stacking
-        && stacking.front_to_back.len() > 1
+    if let Some(mut stacking) = layout.stacking
+        && stacking.shown > 1
     {
         // SAFETY: The GPUI view is live and in the content view, the comparison
         // function only reads `stacking`, which outlives the call, and sorting
@@ -510,11 +484,13 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
         unsafe {
             let content_view: *mut NSView = msg_send![gpui_view, superview];
             if let Some(content_view) = content_view.as_ref() {
-                stacking.current = content_view
-                    .subviews()
-                    .iter()
-                    .map(|subview| Retained::as_ptr(&subview))
-                    .collect();
+                stacking.order_subviews(
+                    gpui_view.cast(),
+                    content_view
+                        .subviews()
+                        .iter()
+                        .map(|subview| Retained::as_ptr(&subview)),
+                );
                 content_view.sortSubviewsUsingFunction_context(
                     compare_stacking,
                     (&raw mut stacking).cast(),
@@ -527,35 +503,38 @@ pub(super) fn apply_layout(window_state: &Rc<Mutex<MacWindowState>>, layout: Lay
 }
 
 /// The order to give the content view's subviews.
+#[derive(Default)]
 struct Stacking {
-    gpui_view: *const NSView,
-    /// The containers of the views the scene shows, starting with the one painted last.
-    front_to_back: Vec<*const NSView>,
-    attached: Vec<*const NSView>,
-    /// The subviews as they are ordered now, from the back. Those that aren't
-    /// native views keep their places among themselves and their side of the
-    /// GPUI view.
-    current: Vec<*const NSView>,
+    /// Greater ranks are in front.
+    ranks: FxHashMap<*const NSView, (u8, usize)>,
+    shown: usize,
 }
 
 impl Stacking {
-    /// How far forward a subview belongs, with greater values in front.
-    fn rank(&self, view: *const NSView) -> (u8, usize) {
-        let place = |view| self.current.iter().position(|current| *current == view);
-        if view == self.gpui_view {
-            (3, 0)
-        } else if let Some(index) = self.front_to_back.iter().position(|shown| *shown == view) {
-            // Shown views sit above hidden ones, in the scene's order.
-            (2, self.front_to_back.len() - index)
-        } else if self.attached.contains(&view) {
-            (1, 0)
-        } else if place(view) > place(self.gpui_view) {
-            // A view the app put in front of GPUI's content stays there.
-            (4, place(view).unwrap_or_default())
+    fn attach(&mut self, container: *const NSView, index: Option<usize>) {
+        let rank = if let Some(index) = index {
+            self.shown += 1;
+            (2, index)
         } else {
-            // Other views, such as the blur behind a translucent window, stay
-            // at the back.
-            (0, place(view).unwrap_or_default())
+            (1, 0)
+        };
+        self.ranks.insert(container, rank);
+    }
+
+    fn order_subviews(
+        &mut self,
+        gpui_view: *const NSView,
+        current: impl Iterator<Item = *const NSView>,
+    ) {
+        // Other subviews keep their relative order and their side of GPUI.
+        let mut side = 0;
+        for (index, view) in current.enumerate() {
+            if view == gpui_view {
+                self.ranks.insert(view, (3, 0));
+                side = 4;
+            } else {
+                self.ranks.entry(view).or_insert((side, index));
+            }
         }
     }
 }
@@ -567,9 +546,8 @@ unsafe extern "C-unwind" fn compare_stacking(
 ) -> NSComparisonResult {
     // SAFETY: `apply_layout` passes a `Stacking` that outlives the sort.
     let stacking = unsafe { &*stacking.cast::<Stacking>() };
-    match stacking
-        .rank(first.as_ptr())
-        .cmp(&stacking.rank(second.as_ptr()))
+    match stacking.ranks[&first.as_ptr().cast_const()]
+        .cmp(&stacking.ranks[&second.as_ptr().cast_const()])
     {
         std::cmp::Ordering::Less => NSComparisonResult::Ascending,
         std::cmp::Ordering::Equal => NSComparisonResult::Same,
@@ -1630,15 +1608,14 @@ mod tests {
             [0, 1, 2, 3, 4, 5].map(|index| NonNull::from(&views[index]).cast::<NSView>());
         // AppKit draws later subviews in front, and sorts ascending.
         let mut back_to_front = [front, behind, gpui_view, hidden, above, back];
-        let mut stacking = Stacking {
-            gpui_view: gpui_view.as_ptr(),
-            front_to_back: vec![front.as_ptr(), back.as_ptr()],
-            attached: vec![hidden.as_ptr(), back.as_ptr(), front.as_ptr()],
-            current: back_to_front
-                .iter()
-                .map(|view| view.as_ptr().cast_const())
-                .collect(),
-        };
+        let mut stacking = Stacking::default();
+        stacking.attach(hidden.as_ptr(), None);
+        stacking.attach(back.as_ptr(), Some(0));
+        stacking.attach(front.as_ptr(), Some(1));
+        stacking.order_subviews(
+            gpui_view.as_ptr(),
+            back_to_front.iter().map(|view| view.as_ptr().cast_const()),
+        );
 
         back_to_front.sort_by(|first, second| {
             // SAFETY: `stacking` outlives the call, which never reads the views.

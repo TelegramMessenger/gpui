@@ -2388,7 +2388,7 @@ impl PlatformWindow for MacWindow {
         } else {
             Acquired::Synchronous
         };
-        let native_view_layout = native_views::plan_layout(&this, scene);
+        let native_view_layout = native_views::plan_layout(&mut this, scene);
         native_views::update_background(&mut this, scene);
         native_views::scene_drawn(&mut this, scene);
         match acquired {
