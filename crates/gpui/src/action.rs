@@ -278,6 +278,10 @@ inventory::collect!(MacroActionBuilder);
 impl ActionRegistry {
     /// Load all registered actions into the registry.
     pub(crate) fn load_actions(&mut self) {
+        let count = inventory::iter::<MacroActionBuilder>.into_iter().count();
+        self.by_name.reserve(count);
+        self.names_by_type_id.reserve(count);
+        self.all_names.reserve(count);
         for builder in inventory::iter::<MacroActionBuilder> {
             let action = builder.0();
             self.insert_action(action);
@@ -454,5 +458,36 @@ mod no_action {
     /// Returns whether or not this action represents an unbind marker.
     pub fn is_unbind(action: &dyn gpui::Action) -> bool {
         action.as_any().is::<Unbind>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_preserves_inventory_registration_order() {
+        let registry = ActionRegistry::default();
+        let names: Vec<_> = generate_list_of_all_registered_actions()
+            .flat_map(|action| {
+                action
+                    .deprecated_aliases
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(action.name))
+            })
+            .collect();
+        assert_eq!(registry.all_action_names(), names.as_slice());
+        let expected_by_type: TypeIdHashMap<_> = generate_list_of_all_registered_actions()
+            .map(|action| (action.type_id, action.name))
+            .collect();
+        assert_eq!(registry.names_by_type_id, expected_by_type);
+        for action in generate_list_of_all_registered_actions() {
+            assert!(registry.by_name.contains_key(action.name));
+            for alias in action.deprecated_aliases {
+                assert_eq!(registry.deprecated_aliases[alias], action.name);
+                assert!(registry.by_name.contains_key(alias));
+            }
+        }
     }
 }
