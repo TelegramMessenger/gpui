@@ -1154,6 +1154,17 @@ struct OpaqueGradientVarying {
     @location(3) @interpolate(flat) gradient_flags: u32,
 }
 
+// 1 - 1 / sqrt(2): inset ratio along both axes of the largest square
+// inscribed in a circular or continuous corner of radius r.
+const CORNER_DIAGONAL_INSET: f32 = 0.29289322;
+// Minimum side length (one 8x8 rasterizer/Early-Z tile) for emitting a
+// diagonal corner-inscribed interior in the opaque pass.
+const MIN_DIAGONAL_INTERIOR_SIDE: f32 = 8.0;
+
+fn opaque_edge_inset(inset: f32, pad: f32, aligned: bool) -> f32 {
+    return inset + select(pad, 0.0, inset == 0.0 && aligned);
+}
+
 fn opaque_quad_position(vertex_id: u32, quad_id: u32, quad: Quad) -> vec4<f32> {
     let only_interior = !is_opaque_rectangle(quad);
     if (!has_opaque_fill(quad)) {
@@ -1164,27 +1175,94 @@ fn opaque_quad_position(vertex_id: u32, quad_id: u32, quad: Quad) -> vec4<f32> {
     var clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
 
     if (only_interior) {
-        // `fs_quad` returns the fill away from borders and curves. A curve
-        // needs both coordinates near a corner, so inset only the longer axis
-        // by its reach. Leave one extra pixel for antialiasing and snapping.
         let r = quad.corner_radii;
-        var reach = max(max(r.top_left, r.top_right), max(r.bottom_left, r.bottom_right));
-        if (corner_curve(quad) == CORNER_CURVE_CONTINUOUS) {
-            reach *= CONTINUOUS_CORNER_REACH;
-        }
         let b = quad.border_widths;
-        let border = vec2<f32>(max(b.left, b.right), max(b.top, b.bottom));
-        let curve = select(
-            vec2<f32>(0.0, reach),
-            vec2<f32>(reach, 0.0),
-            quad.bounds.size.x >= quad.bounds.size.y,
-        );
-        let inset = max(border, curve) + vec2<f32>(1.0);
-        // Clamp the already clipped vertices so the mask edges keep the same
-        // rounding. An empty interior collapses to a degenerate strip.
-        let start = quad.bounds.origin + inset;
-        let end = max(start, quad.bounds.origin + quad.bounds.size - inset);
-        clipped.position = min(max(clipped.position, start), end);
+        let reach_scale = select(1.0, CONTINUOUS_CORNER_REACH, corner_curve(quad) == CORNER_CURVE_CONTINUOUS);
+        let origin = quad.bounds.origin;
+        let far = origin + quad.bounds.size;
+
+        if (quad.background.tag == 0u) {
+            // `fs_quad` returns the solid fill away from borders and curves.
+            // Pick the largest interior box among a horizontal strip, vertical
+            // strip, and diagonal corner-inscribed rectangle using per-side
+            // borders and corner radii.
+            let aligned_start = fract(origin) == vec2<f32>(0.0);
+            let aligned_end = fract(far) == vec2<f32>(0.0);
+
+            let r_left = max(r.top_left, r.bottom_left);
+            let r_right = max(r.top_right, r.bottom_right);
+            let r_top = max(r.top_left, r.top_right);
+            let r_bottom = max(r.bottom_left, r.bottom_right);
+
+            let h_min = origin + vec2<f32>(
+                opaque_edge_inset(max(b.left, r_left * reach_scale), 1.0, aligned_start.x),
+                opaque_edge_inset(b.top, 1.0, aligned_start.y),
+            );
+            let h_max = far - vec2<f32>(
+                opaque_edge_inset(max(b.right, r_right * reach_scale), 1.0, aligned_end.x),
+                opaque_edge_inset(b.bottom, 1.0, aligned_end.y),
+            );
+            let h_size = max(h_max - h_min, vec2<f32>(0.0));
+            let h_area = h_size.x * h_size.y;
+
+            let v_min = origin + vec2<f32>(
+                opaque_edge_inset(b.left, 1.0, aligned_start.x),
+                opaque_edge_inset(max(b.top, r_top * reach_scale), 1.0, aligned_start.y),
+            );
+            let v_max = far - vec2<f32>(
+                opaque_edge_inset(b.right, 1.0, aligned_end.x),
+                opaque_edge_inset(max(b.bottom, r_bottom * reach_scale), 1.0, aligned_end.y),
+            );
+            let v_size = max(v_max - v_min, vec2<f32>(0.0));
+            let v_area = v_size.x * v_size.y;
+
+            var start = select(h_min, v_min, v_area > h_area);
+            var end = select(h_max, v_max, v_area > h_area);
+            var best_area = max(h_area, v_area);
+
+            let diag_pad = select(1.0, 1.5, has_border(b));
+            let d_min = origin + vec2<f32>(
+                opaque_edge_inset(b.left + max(r_left - b.left, 0.0) * CORNER_DIAGONAL_INSET, diag_pad, aligned_start.x),
+                opaque_edge_inset(b.top + max(r_top - b.top, 0.0) * CORNER_DIAGONAL_INSET, diag_pad, aligned_start.y),
+            );
+            let d_max = far - vec2<f32>(
+                opaque_edge_inset(b.right + max(r_right - b.right, 0.0) * CORNER_DIAGONAL_INSET, diag_pad, aligned_end.x),
+                opaque_edge_inset(b.bottom + max(r_bottom - b.bottom, 0.0) * CORNER_DIAGONAL_INSET, diag_pad, aligned_end.y),
+            );
+            let d_size = max(d_max - d_min, vec2<f32>(0.0));
+            let d_area = d_size.x * d_size.y;
+            if (d_area > best_area
+                && d_size.x >= MIN_DIAGONAL_INTERIOR_SIDE
+                && d_size.y >= MIN_DIAGONAL_INTERIOR_SIDE)
+            {
+                start = d_min;
+                end = d_max;
+                best_area = d_area;
+            }
+
+            if (best_area <= 0.0) {
+                return CULLED_POSITION;
+            }
+            clipped.position = min(max(clipped.position, start), end);
+        } else {
+            // `fs_quad` returns the fill away from borders and curves. A curve
+            // needs both coordinates near a corner, so inset only the longer axis
+            // by its reach. Leave one extra pixel for antialiasing and snapping.
+            let reach = max(max(r.top_left, r.top_right), max(r.bottom_left, r.bottom_right)) * reach_scale;
+            let border = vec2<f32>(max(b.left, b.right), max(b.top, b.bottom));
+            let curve = select(
+                vec2<f32>(0.0, reach),
+                vec2<f32>(reach, 0.0),
+                quad.bounds.size.x >= quad.bounds.size.y,
+            );
+            let inset = max(border, curve) + vec2<f32>(1.0);
+            let start = origin + inset;
+            let end = far - inset;
+            if (any(start >= end)) {
+                return CULLED_POSITION;
+            }
+            clipped.position = min(max(clipped.position, start), end);
+        }
     }
 
     var position = to_device_position_impl(clipped.position);
