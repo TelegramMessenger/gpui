@@ -4660,6 +4660,9 @@ impl Window {
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
         let scale_factor = self.scale_factor();
+        // The surface is a whole number of device pixels, with a half rounded
+        // up, so the roots must not round it down.
+        let root_size = root_size.map(|d| px((d.0 * scale_factor).round() / scale_factor));
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
@@ -12038,6 +12041,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(child_bounds.get().size, viewport_size);
+    }
+
+    #[gpui::test]
+    fn window_root_reaches_the_surface_edge_at_half_a_device_pixel(cx: &mut TestAppContext) {
+        struct Filled;
+        impl Render for Filled {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(crate::red())
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Filled);
+        // 301.5 by 151.5 device pixels, and the surface has 302 by 152.
+        cx.simulate_resize(size(px(201.), px(101.)));
+        cx.simulate_scale_factor_change(1.5);
+        let quads = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.painted_quads()
+        });
+        assert_eq!(quads[0].bounds.size, size(px(302.), px(152.)).scale(1.));
     }
 
     #[test]
