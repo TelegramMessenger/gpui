@@ -272,6 +272,18 @@ impl Element for Img {
 
                             let image_size = data.render_size(frame_index);
 
+                            // Layout limits each side on its own and then grows the height
+                            // to fit the ratio, so shrink an automatically sized image into
+                            // its pixel limits here.
+                            let image_size = if style.aspect_ratio.is_none()
+                                && style.size.width == Length::Auto
+                                && style.size.height == Length::Auto
+                            {
+                                fit_within(image_size, &style.max_size, window.rem_size())
+                            } else {
+                                image_size
+                            };
+
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
                             let use_intrinsic_size = style.aspect_ratio.is_none()
@@ -460,6 +472,23 @@ impl InteractiveElement for Img {
 }
 
 impl StatefulInteractiveElement for Img {}
+
+/// Shrinks `size`, keeping its ratio, until it fits the sides of `max_size` set as lengths.
+fn fit_within(
+    size: crate::Size<Pixels>,
+    max_size: &crate::Size<Length>,
+    rem_size: Pixels,
+) -> crate::Size<Pixels> {
+    let scale = [(max_size.width, size.width), (max_size.height, size.height)]
+        .into_iter()
+        .fold(1.0_f32, |scale, (max, side)| match max {
+            Length::Definite(DefiniteLength::Absolute(max)) => {
+                scale.min(max.to_pixels(rem_size) / side)
+            }
+            Length::Definite(DefiniteLength::Fraction(_)) | Length::Auto => scale,
+        });
+    size.map(|side| side * scale)
+}
 
 #[cfg(test)]
 mod tests {
@@ -814,6 +843,50 @@ mod tests {
             ),
             (50, 0, 100, 100),
         );
+    }
+
+    #[gpui::test]
+    fn image_of_automatic_size_fits_within_its_pixel_max_size(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let wide = test_image_with_size(400, 200);
+        let tall = test_image_with_size(200, 400);
+        let small = test_image_with_size(40, 20);
+        let limited = |image: &Arc<RenderImage>| {
+            img(ImageSource::Render(image.clone()))
+                .max_w(px(100.))
+                .max_h(px(100.))
+        };
+        for (case, element, expected) in [
+            ("wide", limited(&wide), size(px(100.), px(50.))),
+            ("tall", limited(&tall), size(px(50.), px(100.))),
+            ("already fits", limited(&small), size(px(40.), px(20.))),
+            (
+                "percentage width",
+                limited(&tall).max_w_full(),
+                size(px(50.), px(100.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(400.), px(400.)), |_, _| {
+                div()
+                    .w(px(400.))
+                    .h(px(400.))
+                    .child(element.object_fit(ObjectFit::Fill))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .unwrap();
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
