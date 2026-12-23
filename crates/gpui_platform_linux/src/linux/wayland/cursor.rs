@@ -121,6 +121,20 @@ impl Cursor {
         self.scale = scale.max(1) as u32;
         self.update_theme_size();
 
+        // The desktop can name a theme that isn't installed, or that a sandbox hides.
+        if let Some(LoadedTheme {
+            theme,
+            name: Some(_),
+            ..
+        }) = &mut self.loaded_theme
+            && !cursor_icon_names
+                .iter()
+                .chain([&DEFAULT_CURSOR_ICON_NAME])
+                .any(|name| theme.get_cursor(name).is_some())
+        {
+            self.set_theme_internal(None);
+        }
+
         let Some(loaded_theme) = &mut self.loaded_theme else {
             log::warn!("Wayland: Unable to load cursor themes");
             return;
@@ -370,5 +384,28 @@ mod tests {
             })
             .count();
         assert_eq!(pools, 2);
+    }
+
+    #[test]
+    fn a_theme_that_is_not_installed_leaves_the_default_one_in_use() {
+        let (mut cursor, pointer, mut server) = test_cursor();
+        cursor.set_theme_internal(None);
+        let default_theme = &mut cursor.loaded_theme.as_mut().unwrap().theme;
+        default_theme.set_fallback(|_, _| Some(cursor_file(24).into()));
+
+        cursor.set_theme("gpui-missing-theme".into());
+        cursor.set_icon(&pointer, 1, &["gpui-test"], 1);
+        cursor.connection.flush().unwrap();
+
+        let set_cursor = (
+            pointer.id().protocol_id(),
+            wl_pointer::REQ_SET_CURSOR_OPCODE,
+            vec![1, cursor.surface.id().protocol_id(), 12, 12],
+        );
+        let requests = sent_requests(&mut server);
+        assert!(
+            requests.contains(&set_cursor),
+            "{set_cursor:?} not in {requests:?}"
+        );
     }
 }
