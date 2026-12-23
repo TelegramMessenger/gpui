@@ -7739,22 +7739,34 @@ impl Window {
             .push_window_control_hitbox(area, hitbox_id);
     }
 
+    /// Prepaints an element and returns its dispatch node. An element that doesn't need one of
+    /// its own shares the node of its closest ancestor that has one.
     #[inline]
     pub(crate) fn prepaint_dispatch_node<R>(
         &mut self,
         layout_id: LayoutId,
+        needs_node: bool,
         prepaint: impl FnOnce(&mut Self) -> R,
     ) -> (DispatchNodeId, R) {
-        let node_id = self.rendered_frame.dispatch_tree.push_node();
-        self.rendered_frame
-            .records
-            .current()
-            .dispatch_nodes
-            .push(node_id);
+        let tree = &mut self.rendered_frame.dispatch_tree;
+        let nodes = &mut self.rendered_frame.records.current().dispatch_nodes;
+        // Reusing a record moves its first node to another parent, so that one can't be shared.
+        let shared_node = if needs_node || nodes.is_empty() {
+            None
+        } else {
+            tree.active_node_id()
+        };
+        let node_id = shared_node.unwrap_or_else(|| {
+            let node_id = tree.push_node();
+            nodes.push(node_id);
+            node_id
+        });
         let parent = self.prepaint_layout_id.replace(layout_id);
         let result = prepaint(self);
         self.prepaint_layout_id = parent;
-        self.rendered_frame.dispatch_tree.pop_node();
+        if shared_node.is_none() {
+            self.rendered_frame.dispatch_tree.pop_node();
+        }
         (node_id, result)
     }
 

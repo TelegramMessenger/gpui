@@ -124,6 +124,16 @@ impl ParentElement for Div {
     }
 }
 
+impl Div {
+    pub(crate) fn needs_dispatch_node(&self) -> bool {
+        self.interactivity.needs_dispatch_node()
+            // These get the window while the element is prepainted.
+            || self.prepaint_listener.is_some()
+            || self.prepaint_order_fn.is_some()
+            || self.image_cache.is_some()
+    }
+}
+
 impl Element for Div {
     type RequestLayoutState = DivFrameState;
     type PrepaintState = Option<Hitbox>;

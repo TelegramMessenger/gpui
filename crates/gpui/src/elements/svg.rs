@@ -70,6 +70,10 @@ impl Svg {
         self.transformation = Some(transformation);
         self
     }
+
+    pub(crate) fn needs_dispatch_node(&self) -> bool {
+        self.interactivity.needs_dispatch_node()
+    }
 }
 
 impl Element for Svg {

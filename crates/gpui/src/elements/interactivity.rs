@@ -3776,6 +3776,12 @@ impl Interactivity {
         }
     }
 
+    /// Whether the element tracks focus or handles keys or actions. Known once its layout is
+    /// requested, which creates the focus handles.
+    pub(crate) fn needs_dispatch_node(&self) -> bool {
+        self.tracked_focus_handle.is_some() || self.keyboard.is_some()
+    }
+
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
         let Some(keyboard) = self.keyboard.as_mut() else {
             return;
