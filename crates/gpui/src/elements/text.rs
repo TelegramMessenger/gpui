@@ -1913,11 +1913,11 @@ impl Element for InteractiveText {
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
+                            !window.is_mouse_button_pressed(MouseButton::Left)
                                 && hitbox.is_hovered(window)
-                                && !is_pressed(window)
+                                && text_layout
+                                    .index_for_position(window.mouse_position())
+                                    .is_ok()
                         }
                     });
 
@@ -3917,6 +3917,50 @@ mod tests {
             up(window, cx, second, MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [1]);
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_keeps_tooltips_out_of_selection_drags(cx: &mut TestAppContext) {
+        use std::time::Duration;
+
+        #[derive(Clone, Default)]
+        struct View {
+            selection_end: Rc<Cell<Option<usize>>>,
+            tooltip: Rc<Cell<Option<usize>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let selection_end = self.selection_end.clone();
+                let tooltip = self.tooltip.clone();
+                InteractiveText::new("text", StyledText::new("some text"))
+                    .on_hover(move |index, event, _, _| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            selection_end.set(index);
+                        }
+                    })
+                    .tooltip(move |index, _, cx| {
+                        tooltip.set(Some(index));
+                        Some(cx.new(|_| crate::Empty).into())
+                    })
+            }
+        }
+
+        let view = View::default();
+        let (_, cx) = cx.add_window_view(|_, _| view.clone());
+        let end = point(px(32.), px(2.));
+        cx.simulate_mouse_down(point(px(2.), px(2.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(view.selection_end.get().is_some());
+        assert_eq!(view.tooltip.get(), None);
+
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, None, Default::default());
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(view.tooltip.get(), view.selection_end.get());
     }
 
     #[crate::test]
