@@ -1037,7 +1037,8 @@ impl WaylandClientStatePtr {
             DataSourceKind::Drag(uri_list.into_bytes().into()),
         );
         source.offer(FILE_LIST_MIME_TYPE.to_string());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        // File managers can choose a move within a disk, which takes the file away from the app.
+        source.set_actions(DndAction::Copy);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag { source, window });
@@ -6412,6 +6413,26 @@ mod tests {
         client.send_with_data(&second, wl_data_source::Event::DndFinished, &second_kind);
         assert_eq!(ended.get(), 1);
         assert!(client.state().external_drag.is_none());
+    }
+
+    #[test]
+    fn dragged_files_are_offered_for_copying_only() {
+        let client = TestClient::connect_with(
+            &[RegistryEvent::Global(6, "wl_data_device_manager", 3)],
+            &[],
+        );
+        let window = client.open_window();
+        let paths = FileDragPaths::new([(PathBuf::from("/tmp/photo"), false)]);
+        let started = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+            .start_external_drag(&window.0.surface(), &ExternalDragPayload::Files(paths));
+        assert!(started);
+
+        let source = {
+            let state = client.state();
+            state.external_drag.as_ref().expect("a drag").source.id()
+        };
+        let actions = client.requests(source.protocol_id(), wl_data_source::REQ_SET_ACTIONS_OPCODE);
+        assert_eq!(actions, [[DndAction::Copy.bits()]]);
     }
 
     #[test]
