@@ -454,6 +454,22 @@ fn emit_gaps(
 
 /// Pairs equal primitives by their indices, ordered by the index in `after`.
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
+    if before.len() <= 16 && after.len() <= 16 {
+        let mut used = 0u16;
+        let mut pairs = Vec::new();
+        for (new_index, item) in after.iter().enumerate() {
+            if let Some(old_index) = before
+                .iter()
+                .enumerate()
+                .position(|(index, old)| old.key == item.key && used & (1 << index) == 0)
+            {
+                used |= 1 << old_index;
+                pairs.push((old_index, new_index));
+            }
+        }
+        return pairs;
+    }
+
     // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
     // оставляет в таблице первое вхождение, остальные образуют цепочку.
     let mut first = FxHashMap::with_capacity_and_hasher(before.len(), Default::default());
@@ -920,6 +936,20 @@ mod tests {
         assert_eq!(
             advance(&mut damage, &[items[0], items[2]], TARGET, 1),
             region(37, 9, 41, 21)
+        );
+    }
+
+    #[test]
+    fn repeated_keys_exhaust_the_short_window_in_order() {
+        let item = Painted {
+            key: 7,
+            region: DamageRegion::default(),
+        };
+        let mut before = [item; 16];
+        before[0].key = 9;
+        assert_eq!(
+            matches(&before, &[item; 16]),
+            (0..15).map(|i| (i + 1, i)).collect::<Vec<_>>()
         );
     }
 
