@@ -1059,12 +1059,14 @@ impl StateInner {
         items: &SumTree<ListItem>,
         viewport: Range<Pixels>,
         scroll_top: &ListOffset,
+        window: &Window,
     ) -> Range<usize> {
         let mut cursor = items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
-        let start_y = cursor.start().height + scroll_top.offset_in_item;
+        let offset = window.pixel_snap(scroll_top.offset_in_item);
+        let start_y = cursor.start().height + offset;
         let mut first = scroll_top.item_ix;
-        if first > 0 && viewport.start + scroll_top.offset_in_item < px(0.) {
+        if first > 0 && viewport.start + offset < px(0.) {
             // Строки в верхнем отступе видны до самой рамки. Не перескакиваем
             // через неизмеренные строки, которые пока не добавляют высоты.
             let limit = if cursor.start().has_unknown_height {
@@ -1075,6 +1077,12 @@ impl StateInner {
             };
             cursor.seek(&Height((start_y + viewport.start).max(px(0.))), Bias::Right);
             first = cursor.start().count.clamp(limit, first);
+        } else if cursor
+            .item()
+            .and_then(ListItem::size_hint)
+            .is_some_and(|size| viewport.start + offset >= size.height)
+        {
+            first += 1;
         }
         cursor.seek_forward(&Height(start_y + viewport.end), Bias::Left);
         let mut last = cursor.start().count;
@@ -1093,6 +1101,7 @@ impl StateInner {
         height: Pixels,
         clip: Range<Pixels>,
         delta: Pixels,
+        window: &Window,
     ) -> Option<(ListScrollEvent, bool)> {
         // Drop scroll events after a reset, since we can't calculate
         // the new logical scroll top without the item heights
@@ -1231,7 +1240,7 @@ impl StateInner {
         }
 
         let mut visible_range = if height > padding.top + padding.bottom {
-            Self::visible_range(&self.items, viewport, &scroll_top)
+            Self::visible_range(&self.items, viewport, &scroll_top, window)
         } else {
             0..0
         };
@@ -2246,7 +2255,7 @@ impl Element for List {
                     list_state
                         .0
                         .borrow_mut()
-                        .scroll(height, visible.clone(), delta)
+                        .scroll(height, visible.clone(), delta, window)
                 else {
                     return;
                 };
@@ -3209,6 +3218,31 @@ mod test {
                     visible.take().collect::<Vec<_>>(),
                     painted,
                     "{alignment:?}, delta={delta}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_range_matches_snapped_row_edges(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for top in [0., 20.] {
+            let state = ListState::new(30, crate::ListAlignment::Top, px(0.)).measure_all();
+            let visible = track_visible_range(&state);
+            let draw =
+                |cx: &mut VisualTestContext| draw_painted_list(&state, [top, 0.], |_| 20., cx);
+            draw(cx);
+            for delta in [-19.875, -0.25, -0.25, -19.5, -0.25] {
+                simulate_wheel(delta, cx);
+                let rows: Vec<_> = draw(cx)
+                    .into_iter()
+                    .filter(|(_, y, bottom)| *bottom > px(0.) && *y < px(100.))
+                    .map(|row| row.0)
+                    .collect();
+                assert_eq!(
+                    visible.take().collect::<Vec<_>>(),
+                    rows,
+                    "top={top}, delta={delta}"
                 );
             }
         }
