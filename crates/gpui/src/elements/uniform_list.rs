@@ -252,6 +252,7 @@ impl UniformListScrollHandle {
 
 impl Styled for UniformList {
     fn style(&mut self) -> &mut StyleRefinement {
+        self.interactivity.discard_resolved_style();
         &mut self.interactivity.base_style
     }
 }
@@ -294,31 +295,20 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = match self.sizing_behavior {
-            ListSizingBehavior::Auto => None,
-            ListSizingBehavior::Infer => {
-                let text_style = self
-                    .interactivity
-                    .compute_style(global_id, None, window, cx)
-                    .text_style()
-                    .cloned();
-                Some(
-                    window
-                        .with_text_style(text_style, |window| self.measure_item(None, window, cx)),
-                )
-            }
-        };
-        let layout_id = self.interactivity.request_layout(
+        let item_size = (self.sizing_behavior == ListSizingBehavior::Infer)
+            .then(|| self.measure_item(global_id, window, cx));
+        let layout_id = self.interactivity.request_layout_keeping_style(
             global_id,
             inspector_id,
             window,
             cx,
             |style, window, cx| match item_size {
                 Some(item_size) => window.with_text_style(style.text_style().cloned(), |window| {
-                    window.request_keyed_measured_layout(
+                    window.request_keyed_measure(
                         style,
                         (item_size, max_items),
-                        move |known_dimensions, available_space, _window, _cx| {
+                        |key, previous| key == previous,
+                        |&(item_size, max_items), known_dimensions, available_space, _, _, _| {
                             let desired_height =
                                 Pixels::from(PrecisePixels::from(item_size.height) * max_items);
                             let width =
@@ -336,12 +326,15 @@ impl Element for UniformList {
                                     desired_height
                                 }
                             };
-                            size(width, height)
+                            crate::taffy::LeafMeasurement {
+                                size: size(width, height),
+                                first_baseline: None,
+                            }
                         },
                     )
                 }),
                 None => window.with_text_style(style.text_style().cloned(), |window| {
-                    window.request_layout(style, None, cx)
+                    window.request_layout_with_style(style, None, cx)
                 }),
             },
         );
@@ -378,13 +371,7 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let text_style = self
-            .interactivity
-            .compute_style(global_id, None, window, cx)
-            .text_style()
-            .cloned();
-        let longest_item_size =
-            window.with_text_style(text_style, |window| self.measure_item(None, window, cx));
+        let longest_item_size = self.measure_item(global_id, window, cx);
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -695,10 +682,10 @@ impl UniformList {
         self.horizontal_sizing_behavior = behavior;
         match behavior {
             ListHorizontalSizingBehavior::FitList => {
-                self.interactivity.base_style.overflow.x = None;
+                self.style().overflow.x = None;
             }
             ListHorizontalSizingBehavior::Unconstrained => {
-                self.interactivity.base_style.overflow.x = Some(Overflow::Scroll);
+                self.style().overflow.x = Some(Overflow::Scroll);
             }
         }
         self
@@ -712,7 +699,7 @@ impl UniformList {
 
     fn measure_item(
         &self,
-        list_width: Option<Pixels>,
+        global_id: Option<&GlobalElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
@@ -720,18 +707,35 @@ impl UniformList {
             return Size::default();
         }
 
-        let item_ix = cmp::min(self.item_to_measure_index, self.item_count - 1);
-        let mut items = (self.render_items)(item_ix..item_ix + 1, window, cx);
-        let Some(mut item_to_measure) = items.pop() else {
-            return Size::default();
+        let interaction = &self.interactivity;
+        let text_style = if interaction.focus_style.is_none()
+            && interaction.in_focus_style.is_none()
+            && interaction.focus_visible_style.is_none()
+            && interaction.hover_style.is_none()
+            && interaction.group_hover_style.is_none()
+            && interaction.active_style.is_none()
+            && interaction.group_active_style.is_none()
+        {
+            let text = &interaction.base_style.text;
+            text.is_some().then(|| text.clone())
+        } else {
+            interaction
+                .compute_style(global_id, None, window, cx)
+                .text_style()
+                .cloned()
         };
-        let available_space = size(
-            list_width.map_or(AvailableSpace::MaxContent, |width| {
-                AvailableSpace::Definite(width)
-            }),
-            AvailableSpace::MinContent,
-        );
-        item_to_measure.layout_as_root(available_space, window, cx)
+        window.with_text_style(text_style, |window| {
+            let item_ix = cmp::min(self.item_to_measure_index, self.item_count - 1);
+            let mut items = (self.render_items)(item_ix..item_ix + 1, window, cx);
+            let Some(mut item_to_measure) = items.pop() else {
+                return Size::default();
+            };
+            item_to_measure.layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+                window,
+                cx,
+            )
+        })
     }
 
     /// Track and render scroll state of this list with reference to the given scroll handle.
@@ -768,6 +772,7 @@ impl UniformList {
 
 impl InteractiveElement for UniformList {
     fn interactivity(&mut self) -> &mut crate::Interactivity {
+        self.interactivity.discard_resolved_style();
         &mut self.interactivity
     }
 }
@@ -930,6 +935,45 @@ mod test {
             });
             let rows: Vec<_> = rows.take().into_iter().map(|(index, _)| index).collect();
             assert_eq!(rows, visible.collect::<Vec<_>>());
+        }
+    }
+
+    #[gpui::test]
+    fn list_style_changes_after_layout_reach_prepaint(cx: &mut TestAppContext) {
+        use crate::Element;
+
+        let cx = cx.add_empty_window();
+        for via_interactivity in [false, true] {
+            cx.draw(
+                point(px(0.), px(0.)),
+                size(px(100.), px(100.)),
+                |window, cx| {
+                    let mut list = uniform_list("entries", 1, |_, _, _| vec![div()])
+                        .text_color(crate::black());
+                    list.request_layout(None, None, window, cx);
+                    if via_interactivity {
+                        list.interactivity().base_style.text.color = Some(crate::red());
+                    } else {
+                        list.style().text.color = Some(crate::red());
+                    }
+                    canvas(
+                        move |bounds, window, cx| {
+                            list.interactivity.prepaint(
+                                None,
+                                None,
+                                bounds,
+                                bounds.size,
+                                window,
+                                cx,
+                                |_, _, _, window, _| {
+                                    assert_eq!(window.text_style().color, crate::red());
+                                },
+                            );
+                        },
+                        |_, _, _, _| {},
+                    )
+                },
+            );
         }
     }
 
