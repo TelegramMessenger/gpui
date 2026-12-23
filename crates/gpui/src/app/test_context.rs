@@ -1731,6 +1731,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn written_credentials_can_be_read_back_until_deleted(cx: &mut TestAppContext) {
+        let key = "com.example.tasks:server";
+        cx.update(|cx| cx.write_credentials(key, "alice", b"first"))
+            .await
+            .unwrap();
+        cx.update(|cx| cx.write_credentials("com.example.tasks:other", "carol", b"third"))
+            .await
+            .unwrap();
+        let credentials = cx.update(|cx| cx.read_credentials(key)).await.unwrap();
+        assert_eq!(credentials, Some(("alice".into(), b"first".to_vec())));
+
+        cx.update(|cx| cx.write_credentials(key, "bob", b"second"))
+            .await
+            .unwrap();
+        let credentials = cx.update(|cx| cx.read_credentials(key)).await.unwrap();
+        assert_eq!(credentials, Some(("bob".into(), b"second".to_vec())));
+
+        cx.update(|cx| cx.delete_credentials(key)).await.unwrap();
+        let credentials = cx.update(|cx| cx.read_credentials(key)).await.unwrap();
+        assert_eq!(credentials, None);
+        let other = cx
+            .update(|cx| cx.read_credentials("com.example.tasks:other"))
+            .await
+            .unwrap();
+        assert_eq!(other, Some(("carol".into(), b"third".to_vec())));
+    }
+
+    #[gpui::test]
     async fn test_simulate_path_prompt_response(cx: &mut TestAppContext) {
         assert!(!cx.did_prompt_for_paths());
 

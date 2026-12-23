@@ -43,6 +43,7 @@ pub struct TestPlatform {
     active_cursor: Mutex<CursorStyle>,
     cursor_visible: Cell<bool>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
+    credentials: RefCell<BTreeMap<String, (String, Vec<u8>)>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     current_primary_item: Mutex<Option<ClipboardItem>>,
     #[cfg(target_os = "macos")]
@@ -232,6 +233,7 @@ impl TestPlatform {
             expect_restart: Default::default(),
             quit_requests: Cell::new(0),
             current_clipboard_item: Mutex::new(None),
+            credentials: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             current_primary_item: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -834,15 +836,19 @@ impl Platform for TestPlatform {
         *self.current_find_pasteboard_item.lock() = Some(item);
     }
 
-    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+    fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
+        self.credentials
+            .borrow_mut()
+            .insert(url.to_string(), (username.to_string(), password.to_vec()));
         Task::ready(Ok(()))
     }
 
-    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
-        Task::ready(Ok(None))
+    fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(Ok(self.credentials.borrow().get(url).cloned()))
     }
 
-    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
+    fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
+        self.credentials.borrow_mut().remove(url);
         Task::ready(Ok(()))
     }
 
