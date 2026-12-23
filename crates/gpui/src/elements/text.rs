@@ -21,6 +21,8 @@ use std::{
     sync::Arc,
 };
 
+mod accessibility;
+
 /// An [`Element`] that renders text.
 ///
 /// In general, [`Text`] objects should be created via the [`text`] macro:
@@ -35,6 +37,10 @@ use std::{
 /// [`Text`] elements have an ID. This ID is primarily used to produce nodes in
 /// the accessibility tree, which allows the text to be visible to screen
 /// readers and other assistive technologies.
+///
+/// A `Text` label also exposes text ranges from its layout. Assistive
+/// technologies can read the displayed text and find its character bounds.
+/// A label inside another text control does not expose a separate range.
 ///
 /// This ID is stable across frames. If the same text, with the same ID, is
 /// present in two consecutive frames, no updates are reported to the screen
@@ -220,7 +226,15 @@ impl Element for Text {
             request_layout,
             window,
             cx,
-        )
+        );
+        if window.a11y.is_active()
+            && let Some(id) = id
+        {
+            let scale = window.scale_factor();
+            if let Some(mut subtree) = window.a11y.text_subtree(id.accesskit_node_id()) {
+                request_layout.add_accessible_text(scale, &mut subtree);
+            }
+        }
     }
 
     fn paint(

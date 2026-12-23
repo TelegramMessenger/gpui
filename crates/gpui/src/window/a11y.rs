@@ -375,6 +375,43 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(crate) fn text_subtree(&mut self, id: NodeId) -> Option<A11ySubtreeBuilder<'_>> {
+        use accesskit::Role;
+
+        let (label, ancestors) = self.nodes.nodes_stack.split_last()?;
+        if self.nodes.ids_stack.last() != Some(&id)
+            || label.is_hidden()
+            || ancestors.iter().any(|node| {
+                // AccessKit also looks through descendants for these roles' own text ranges.
+                node.is_hidden()
+                    || matches!(
+                        node.role(),
+                        Role::Label
+                            | Role::Document
+                            | Role::Terminal
+                            | Role::TextInput
+                            | Role::MultilineTextInput
+                            | Role::SearchInput
+                            | Role::DateInput
+                            | Role::DateTimeInput
+                            | Role::WeekInput
+                            | Role::MonthInput
+                            | Role::TimeInput
+                            | Role::EmailInput
+                            | Role::NumberInput
+                            | Role::PasswordInput
+                            | Role::PhoneNumberInput
+                            | Role::UrlInput
+                            | Role::EditableComboBox
+                            | Role::SpinButton
+                    )
+            })
+        {
+            return None;
+        }
+        Some(A11ySubtreeBuilder::new(id, &mut self.nodes))
+    }
+
     pub(crate) fn push_node(
         &mut self,
         id: NodeId,
