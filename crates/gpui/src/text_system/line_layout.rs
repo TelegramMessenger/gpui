@@ -2540,12 +2540,6 @@ impl<'a> VisualRow<'a> {
     /// any other.
     fn word_extent(self) -> Range<Pixels> {
         let mut extent = Pixels::ZERO..self.width();
-        let mut glyphs = self.run_fragments().flat_map(|(run, glyphs)| {
-            glyphs.iter().map(move |glyph| {
-                let x = glyph.position.x - self.start_x();
-                (x, run.glyphs.is_space(glyph))
-            })
-        });
         let is_last = if self.wrapped_rtl {
             self.start.is_none()
         } else {
@@ -2554,14 +2548,26 @@ impl<'a> VisualRow<'a> {
         if is_last {
             return extent;
         }
+        // If byte zero is painted first, even a mixed line hangs its spaces on the right.
+        let first = self.layout.runs.iter().find_map(|run| run.glyphs.first());
         if self.wrapped_rtl
-            || (self.layout.has_mixed_order() && self.layout.starts_from_the_right())
+            || (first.is_some_and(|glyph| glyph.index != 0)
+                && self.layout.has_mixed_order()
+                && self.layout.starts_from_the_right())
         {
-            let word = glyphs.find(|&(_, is_space)| !is_space);
-            extent.start = word.map_or(extent.end, |(x, _)| x);
+            let word = self
+                .run_fragments()
+                .find_map(|(run, glyphs)| glyphs.iter().find(|glyph| !run.glyphs.is_space(glyph)));
+            extent.start = word.map_or(extent.end, |glyph| glyph.position.x - self.start_x());
         } else {
-            let spaces = glyphs.rev().take_while(|&(_, is_space)| is_space);
-            extent.end = spaces.last().map_or(extent.end, |(x, _)| x);
+            for (run, glyphs) in self.run_fragments().rev() {
+                for glyph in glyphs.iter().rev() {
+                    if !run.glyphs.is_space(glyph) {
+                        return extent;
+                    }
+                    extent.end = glyph.position.x - self.start_x();
+                }
+            }
         }
         extent
     }
