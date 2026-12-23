@@ -604,25 +604,31 @@ impl<'a, T: Item> Iter<'a, T> {
 impl<'a, T: Item> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some((item, rest)) = self.items.split_first() {
-                self.items = rest;
-                return Some(item);
-            }
-            let tree = if let Some(children) = self.stack.last_mut() {
-                let Some((child, rest)) = children.split_first() else {
+        if let Some(item) = self.items.split_off_first() {
+            return Some(item);
+        }
+        'next: loop {
+            let mut tree = if let Some(root) = self.root.take() {
+                root
+            } else {
+                let Some(child) = self.stack.last_mut()?.split_off_first() else {
                     self.stack.pop();
                     continue;
                 };
-                *children = rest;
                 child
-            } else {
-                self.root.take()?
             };
-            match tree.0.as_ref() {
-                Node::Internal { child_trees, .. } => self.stack.push(child_trees).unwrap_oob(),
-                Node::Leaf { items, .. } => self.items = items,
+            while let Node::Internal { child_trees, .. } = tree.0.as_ref() {
+                let Some((first, rest)) = child_trees.split_first() else {
+                    continue 'next;
+                };
+                self.stack.push(rest).unwrap_oob();
+                tree = first;
+            }
+            if let Some((item, rest)) = tree.0.items().split_first() {
+                self.items = rest;
+                return Some(item);
             }
         }
     }
