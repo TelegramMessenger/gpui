@@ -1581,10 +1581,13 @@ impl Element for InteractiveText {
                     let hitbox = hitbox.clone();
                     let text_layout = text_layout.clone();
                     move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Bubble {
+                        let is_hovered = hitbox.is_hovered(window);
+                        // Hover ends in the capture phase, because the element that is hovered now
+                        // can stop the propagation of the event.
+                        if phase != DispatchPhase::Bubble && is_hovered {
                             return;
                         }
-                        let updated = if hitbox.is_hovered(window) {
+                        let updated = if is_hovered {
                             text_layout.source_index_for_position(event.position)
                         } else {
                             None
@@ -2822,6 +2825,40 @@ mod tests {
             window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(1), Some(3), None, Some(3)]);
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_hover_ends_when_the_next_element_stops_propagation(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{AppContext as _, InteractiveElement as _};
+
+        struct Page(crate::Entity<LinkView>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().child(self.0.clone()).child(
+                    div()
+                        .debug_selector(|| "next".into())
+                        .size(px(20.))
+                        .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                )
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let links = links.read_with(cx, |links, _| links.clone());
+        let inside = links.at(3);
+        let next = cx.debug_bounds("next").unwrap().center();
+        cx.simulate_mouse_move(inside, None, Default::default());
+        assert_eq!(*links.hovers.borrow(), [Some(3)]);
+        cx.simulate_mouse_move(next, None, Default::default());
+        assert_eq!(*links.hovers.borrow(), [Some(3), None]);
     }
 
     #[crate::test]
