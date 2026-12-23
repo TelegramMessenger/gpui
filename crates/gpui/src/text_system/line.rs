@@ -107,16 +107,14 @@ impl ShapedLine {
         align: TextAlign,
         align_width: Option<Pixels>,
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> Result<()> {
-        self.paint_with_underline_handler(
-            origin,
-            line_height,
-            align,
-            align_width,
+        paint_line(
+            self.layout
+                .placement(origin, line_height, align, align_width),
+            &self.decoration_runs,
             window,
-            cx,
-            |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            None,
         )
     }
 
@@ -142,7 +140,7 @@ impl ShapedLine {
                 .placement(origin, line_height, align, align_width),
             &self.decoration_runs,
             window,
-            &mut paint_underline,
+            Some(&mut paint_underline),
         )
     }
 
@@ -402,7 +400,7 @@ impl LineLayout {
             self.placement(origin, line_height, align, align_width),
             decoration_runs,
             window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            None,
         )
     }
 
@@ -477,7 +475,7 @@ impl WrappedLine {
             self.placement(origin, line_height, align, bounds),
             &self.decoration_runs,
             window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+            None,
         )
     }
 
@@ -530,18 +528,25 @@ impl DecorationCursor {
     }
 }
 
+type UnderlineHandler<'a> =
+    dyn FnMut(Range<usize>, Point<Pixels>, Pixels, &UnderlineStyle, &mut Window) + 'a;
+
 fn paint_line(
     line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
     window: &mut Window,
-    paint_underline: &mut dyn FnMut(
-        Range<usize>,
-        Point<Pixels>,
-        Pixels,
-        &UnderlineStyle,
-        &mut Window,
-    ),
+    mut underline_handler: Option<&mut UnderlineHandler<'_>>,
 ) -> Result<()> {
+    let track_underline_ranges = underline_handler.is_some();
+    let mut paint_underline =
+        |range, origin, width, style: &UnderlineStyle, window: &mut Window| {
+            if let Some(handler) = underline_handler.as_mut() {
+                handler(range, origin, width, style, window);
+            } else {
+                window.paint_underline(origin, width, style);
+            }
+        };
+
     window.invalidator.debug_assert_paint();
     window.paint_layer(|window| {
         let layout = line.layout;
@@ -621,11 +626,12 @@ fn paint_line(
                                 &mut current_underline
                             {
                                 if run_underline.as_ref() != Some(underline_style)
-                                    || active.start > underline_range.end
-                                    || active.end < underline_range.start
+                                    || (track_underline_ranges
+                                        && (active.start > underline_range.end
+                                            || active.end < underline_range.start))
                                 {
                                     finished_underline = current_underline.take();
-                                } else {
+                                } else if track_underline_ranges {
                                     underline_range.start = underline_range.start.min(active.start);
                                     underline_range.end = underline_range.end.max(active.end);
                                 }
@@ -1215,10 +1221,10 @@ mod tests {
                         .at(origin),
                     &wrapped.decoration_runs,
                     window,
-                    &mut |range, origin, width, style, window| {
+                    Some(&mut |range, origin, width, style, window| {
                         strokes.push((range, origin, width, *style));
                         window.paint_underline(origin, width, style);
-                    },
+                    }),
                 )
                 .unwrap();
                 let (start, width) = if zero_advance {
@@ -1272,7 +1278,7 @@ mod tests {
                     .at(origin),
                 &line.decoration_runs,
                 window,
-                &mut |_, pos, _, _, _| observed.push(pos.y),
+                Some(&mut |_, pos, _, _, _| observed.push(pos.y)),
             )
             .unwrap();
             let expected: Vec<_> = (0usize..12)
@@ -1547,9 +1553,9 @@ mod tests {
                     .placement(origin, px(20.), TextAlign::Left, None),
                 &line.decoration_runs,
                 window,
-                &mut |range, pos, width, _, _| {
+                Some(&mut |range, pos, width, _, _| {
                     segments.push((range, pos.x, width));
-                },
+                }),
             )
             .unwrap();
             assert_eq!(segments, [(0..2, px(14.), px(10.))]);
@@ -2597,7 +2603,7 @@ mod tests {
                         placed.at(point(px(4.), y)),
                         std::slice::from_ref(&plain),
                         window,
-                        &mut |_, _, _, _, _| {},
+                        None,
                     )
                     .unwrap();
                     let actual = sprites(window);
