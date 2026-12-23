@@ -2504,6 +2504,30 @@ fn fallback_glyphs_do_not_change_line_ascent_or_descent() -> Result<()> {
 }
 
 #[test]
+fn baseline_offset_is_where_the_glyphs_are_painted() -> Result<()> {
+    let platform = gpui_platform::current_text_system();
+    let text_system = TextSystem::new(platform.clone());
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.resolve_font(&font("GpuiTestColor"));
+    let font_size = px(20.);
+    let line_height = px(30.);
+
+    let layout = platform.layout_line("Am", font_size, &[FontRun { font_id, len: 2 }]);
+    assert_ascent_and_descent(
+        &layout,
+        (px(16.), px(4.)),
+        "a line in the font's own metrics",
+    );
+    // The line is centered in its height, with 5px above the ascent and below the descent.
+    let baseline = text_system.baseline_offset(font_id, font_size, line_height);
+    assert!(
+        (baseline - px(21.)).abs() < px(0.01),
+        "expected the baseline at 21px, got {baseline:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn shaped_runs_keep_font_ids_across_feature_changes() -> Result<()> {
     let system = gpui_platform::current_text_system();
     system.add_fonts(vec![Cow::Borrowed(LILEX)])?;

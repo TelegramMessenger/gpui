@@ -1548,6 +1548,7 @@ pub struct FontMetrics {
     pub ascent: f32,
 
     /// The vertical distance from the baseline of the font to the bottom of the glyph covers.
+    /// Negative when the glyphs reach below the baseline.
     pub descent: f32,
 
     /// The recommended additional space to add between lines of type.
@@ -1614,7 +1615,8 @@ impl FontMetrics {
     /// Returns the recommended baseline offset for the given font size and line height.
     pub fn baseline_offset(&self, font_size: Pixels, line_height: Pixels) -> Pixels {
         let ascent = self.ascent(font_size);
-        let descent = self.descent(font_size);
+        // Negative, unlike the descent of a line layout.
+        let descent = -self.descent(font_size);
         let padding_top = (line_height - ascent - descent) / 2.;
         padding_top + ascent
     }
