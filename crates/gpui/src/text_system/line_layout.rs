@@ -515,9 +515,22 @@ impl LineLayout {
             let glyphs = self.runs.iter().flat_map(|run| &run.glyphs);
             glyphs.map(|glyph| glyph.index)
         };
-        let Some(start) = indices().min() else {
-            return;
-        };
+        let mut start = usize::MAX;
+        for run in &self.runs {
+            let glyphs = &run.glyphs;
+            let Some(first) = glyphs.first() else {
+                continue;
+            };
+            let index = match glyphs.order {
+                GlyphIndexOrder::Ascending | GlyphIndexOrder::Constant => first.index,
+                GlyphIndexOrder::Descending => glyphs.last().unwrap().index,
+                GlyphIndexOrder::Unordered => glyphs.iter().map(|glyph| glyph.index).min().unwrap(),
+            };
+            start = start.min(index);
+            if start == 0 {
+                break;
+            }
+        }
         let Some(text) = text.get(start..) else {
             return;
         };
