@@ -1,4 +1,4 @@
-use crate::{App, AppContext as _, Global, Task};
+use crate::{App, AppContext as _, AsyncApp, Global, Task};
 use anyhow::{Context as _, Result};
 use async_tungstenite::tungstenite::Message;
 use dioxus_devtools_types::DevserverMsg;
@@ -41,21 +41,43 @@ pub(crate) fn init(cx: &mut App) {
     });
     let task = cx.spawn(async move |cx| {
         let _connection = connection;
-        while let Ok(table) = receiver.recv().await {
-            cx.update(|cx| {
-                // Patches are executable code from the developer's trusted dx server. Applying
-                // them between foreground updates avoids replacing code during a render.
-                match unsafe { subsecond::apply_patch(table) } {
-                    Ok(()) => {
-                        cx.refresh_windows();
-                        log::info!("GPUI hot reload applied");
-                    }
-                    Err(error) => log::error!("GPUI hot reload failed: {error}"),
+        apply_patches(cx, receiver, |table| {
+            // Patches are executable code from the developer's trusted dx server. Applying
+            // them between foreground updates avoids replacing code during a render.
+            match unsafe { subsecond::apply_patch(table) } {
+                Ok(()) => {
+                    log::info!("GPUI hot reload applied");
+                    true
                 }
-            });
-        }
+                Err(error) => {
+                    log::error!("GPUI hot reload failed: {error}");
+                    false
+                }
+            }
+        })
+        .await;
     });
     cx.set_global(HotReload { _task: task });
+}
+
+async fn apply_patches(
+    cx: &AsyncApp,
+    receiver: async_channel::Receiver<JumpTable>,
+    mut apply_patch: impl FnMut(JumpTable) -> bool,
+) {
+    while let Ok(table) = receiver.recv().await {
+        let queued_count = receiver.len();
+        cx.update(|cx| {
+            let mut applied = apply_patch(table);
+            let queued = std::iter::from_fn(|| receiver.try_recv().ok()).take(queued_count);
+            for table in queued {
+                applied |= apply_patch(table);
+            }
+            if applied {
+                cx.refresh_windows();
+            }
+        });
+    }
 }
 
 async fn receive_patches(
@@ -115,7 +137,11 @@ mod tests {
         ViewElement, Window, div, prelude::*,
     };
     use dioxus_devtools_types::HotReloadMsg;
-    use std::{cell::Cell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        path::Path,
+        rc::Rc,
+    };
 
     fn message(build_id: Option<u64>, process_id: Option<u32>) -> DevserverMsg {
         DevserverMsg::HotReload(HotReloadMsg {
@@ -168,6 +194,50 @@ mod tests {
             assert!(receiver.recv().await.is_err());
             Ok(())
         })
+    }
+
+    #[gpui::test]
+    fn refreshes_once_for_ready_patches(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| crate::EmptyView);
+        for (patches, expected_refreshes) in [
+            (&["failed", "failed"][..], 0),
+            (&["first", "failed", "last"][..], 1),
+        ] {
+            let updates_before = cx
+                .update_window(window.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.invalidator.update_count()
+                })
+                .unwrap();
+
+            let (sender, receiver) = async_channel::bounded(16);
+            for patch in patches {
+                let mut table = patch_for_process(message(Some(1), Some(2)), 1, 2).unwrap();
+                table.lib = (*patch).into();
+                sender.try_send(table).unwrap();
+            }
+            drop(sender);
+
+            let applied = Rc::new(RefCell::new(Vec::new()));
+            let applied_by_task = applied.clone();
+            let task = cx.spawn(move |cx| async move {
+                apply_patches(&cx, receiver, |table| {
+                    let succeeded = table.lib != Path::new("failed");
+                    applied_by_task.borrow_mut().push(table.lib);
+                    succeeded
+                })
+                .await;
+            });
+            cx.run_until_parked();
+            drop(task);
+
+            let expected_patches: Vec<_> = patches.iter().map(|path| Path::new(*path)).collect();
+            assert_eq!(*applied.borrow(), expected_patches);
+            let updates_after = window
+                .update(cx, |_, window, _| window.invalidator.update_count())
+                .unwrap();
+            assert_eq!(updates_after - updates_before, expected_refreshes);
+        }
     }
 
     struct Child {
