@@ -432,7 +432,12 @@ impl Element for Img {
                                 }
                             }
 
-                            if resolve_now && height == Length::Auto {
+                            // With two auto sides and an explicit ratio, layout only needs
+                            // the intrinsic width. A fixed height would prevent shrinking.
+                            if resolve_now
+                                && height == Length::Auto
+                                && !style.aspect_ratio.is_some_and(|r| r.is_finite() && r > 0.)
+                            {
                                 match style.size.width {
                                     Length::Definite(DefiniteLength::Absolute(abs_length))
                                         if image_size.width > Pixels::ZERO =>
@@ -476,7 +481,7 @@ impl Element for Img {
                                     layout_state.next_frame = NextFrame::At(due);
                                 }
                             }
-                            if use_intrinsic_size
+                            if style.aspect_ratio.is_none()
                                 && (width == Length::Auto || height == Length::Auto)
                             {
                                 return request_intrinsic_image_layout(image_size, style, window);
@@ -1674,6 +1679,7 @@ mod tests {
             with_ratio().h(relative(0.5)),
             with_ratio().w(px(120.)),
             with_ratio().h(px(90.)),
+            img(test_image_with_size(120, 240)).aspect_ratio(4. / 3.),
             img(ImageSource::Render(intrinsic.clone())).w(relative(0.5)),
             img(ImageSource::Render(intrinsic)).h(relative(0.5)),
         ] {
