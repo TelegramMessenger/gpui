@@ -1166,40 +1166,36 @@ fn truncate_runs_at(
     affix: &str,
     truncate_from: TruncateFrom,
 ) -> Vec<TextRun> {
-    let mut cuts = cuts.peekable();
+    let mut cuts = cuts;
+    let mut cut = cuts.next();
     let mut result_runs = Vec::new();
     let mut push = |run: &TextRun, len: usize| {
         if len > 0 {
             result_runs.push(TextRun { len, ..run.clone() });
         }
     };
-    let mut run_start = 0;
+    let (before, after) = match truncate_from {
+        TruncateFrom::Start => (0, affix.len()),
+        TruncateFrom::End | TruncateFrom::Middle => (affix.len(), 0),
+    };
+    let mut run_end = 0;
+    let mut kept_start = 0;
+    let mut prefix_len = 0;
     for run in runs {
-        let run_end = run_start + run.len;
-        let mut kept_start = run_start;
-        let mut len = 0;
-        while let Some(removed) = cuts.peek()
+        run_end += run.len;
+        while let Some(ref removed) = cut
             && removed.start < run_end
         {
-            // Preserve the style on the removed side of the cut, including when the
-            // cut falls exactly between differently styled runs.
-            let (before, after) = match truncate_from {
-                TruncateFrom::Start if removed.end <= run_end => (0, affix.len()),
-                TruncateFrom::End | TruncateFrom::Middle if removed.start >= run_start => {
-                    (affix.len(), 0)
-                }
-                TruncateFrom::Start | TruncateFrom::End | TruncateFrom::Middle => (0, 0),
-            };
-            push(run, len + removed.start.saturating_sub(kept_start) + before);
-            len = after;
-            kept_start = removed.end.min(run_end);
-            if removed.end > run_end {
-                break;
-            }
-            cuts.next();
+            push(run, prefix_len + (removed.start - kept_start) + before);
+            kept_start = removed.end;
+            prefix_len = after;
+            cut = cuts.next();
         }
-        push(run, len + run_end - kept_start);
-        run_start = run_end;
+        if kept_start <= run_end {
+            push(run, prefix_len + (run_end - kept_start));
+            kept_start = run_end;
+            prefix_len = 0;
+        }
     }
 
     result_runs
