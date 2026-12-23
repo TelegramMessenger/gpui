@@ -34,6 +34,9 @@ pub enum ColrSupport {
 pub enum ColorBitmapSupport {
     /// Color images are drawn, so glyphs with one are color glyphs.
     Drawn,
+    /// Color images are drawn, also mirrored for the glyphs whose `flip` record in `sbix` names
+    /// the glyph with the image.
+    DrawnAndMirrored,
     /// Color images are not drawn, so glyphs with one are drawn from their outlines, as text.
     NotDrawn,
 }
@@ -107,7 +110,7 @@ impl FontFaceInfo {
         // complete font Skrifa's `BitmapStrikes` requires. `BitmapStrikes` also skips
         // `sbix` glyphs that reference another glyph's image through a `dupe` record.
         let (cbdt, cblc, sbix) = match bitmaps {
-            ColorBitmapSupport::Drawn => {
+            ColorBitmapSupport::Drawn | ColorBitmapSupport::DrawnAndMirrored => {
                 let cbdt = table(*b"CBDT");
                 let cblc = cbdt.as_ref().and_then(|_| table(*b"CBLC"));
                 (cbdt, cblc, table(*b"sbix"))
@@ -135,7 +138,7 @@ impl FontFaceInfo {
             });
             in_colr
                 || if let Some(strike) = &strike {
-                    has_sbix_image(strike, glyph)
+                    has_sbix_image(strike, glyph, bitmaps)
                 } else {
                     cbdt.as_ref()
                         .is_some_and(|(data, locations)| has_cbdt_image(data, locations, glyph))
@@ -190,8 +193,13 @@ fn has_palettes(cpal: Cpal<'_>) -> bool {
             .all(|index| usize::from(index.get()) + entries <= records.len())
 }
 
-fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
-    // A duplicate bitmap can itself point to another duplicate. Bound cycles in bad fonts.
+fn has_sbix_image(
+    strike: &Strike,
+    mut glyph: skrifa::GlyphId,
+    bitmaps: ColorBitmapSupport,
+) -> bool {
+    // `dupe` and `flip` records name another glyph whose image they repeat, `flip` mirrored. That
+    // glyph can have such a record too. Bound cycles in bad fonts.
     for _ in 0..10 {
         let Ok(Some(image)) = strike.glyph_data(glyph) else {
             return false;
@@ -201,7 +209,12 @@ fn has_sbix_image(strike: &Strike, mut glyph: skrifa::GlyphId) -> bool {
             return image.data().len() >= 24 && image.data().starts_with(b"\x89PNG\r\n\x1a\n");
         }
         let [hi, lo] = image.data() else { return false };
-        if image.graphic_type() != Tag::new(b"dupe") {
+        let is_drawn = match &image.graphic_type().to_be_bytes() {
+            b"dupe" => true,
+            b"flip" => bitmaps == ColorBitmapSupport::DrawnAndMirrored,
+            _ => false,
+        };
+        if !is_drawn {
             return false;
         }
         glyph = u16::from_be_bytes([*hi, *lo]).into();
@@ -389,20 +402,42 @@ mod tests {
     }
 
     #[test]
-    fn sbix_follows_duplicate_images_but_stops_on_cycles() {
-        // Three glyphs: a PNG header, a duplicate of it and a self-reference.
+    fn sbix_follows_references_to_other_images_but_stops_on_cycles() {
+        // Whether each glyph has an image where images are drawn, and where they are also mirrored.
+        let records: [(&[u8; 4], &[u8], bool, bool); 7] = [
+            (b"png ", PNG_HEADER, true, true),
+            (b"dupe", &[0, 0], true, true),
+            (b"flip", &[0, 0], false, true),
+            (b"flip", &[0, 1], false, true),
+            (b"dupe", &[0, 4], false, false),
+            (b"flip", &[0, 5], false, false),
+            (b"mask", &[0, 0], false, false),
+        ];
         let mut bytes = vec![0, 16, 0, 72];
-        for offset in [20u32, 52, 62, 72] {
+        let mut offset = 4 + 4 * (records.len() as u32 + 1);
+        for (_, data, ..) in records {
             bytes.extend(offset.to_be_bytes());
+            offset += 8 + data.len() as u32;
         }
-        bytes.extend(b"\0\0\0\0png ");
-        bytes.extend(PNG_HEADER);
-        bytes.extend(b"\0\0\0\0dupe\0\0");
-        bytes.extend(b"\0\0\0\0dupe\0\x02");
-        let strike = Strike::read(bytes.as_slice().into(), 3).unwrap();
-        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(0)));
-        assert!(has_sbix_image(&strike, skrifa::GlyphId::new(1)));
-        assert!(!has_sbix_image(&strike, skrifa::GlyphId::new(2)));
+        bytes.extend(offset.to_be_bytes());
+        for (graphic_type, data, ..) in records {
+            bytes.extend([0; 4]);
+            bytes.extend(graphic_type);
+            bytes.extend(data);
+        }
+        let strike = Strike::read(bytes.as_slice().into(), records.len() as u32).unwrap();
+        for (id, (_, _, drawn, mirrored)) in (0u32..).zip(records) {
+            for (support, has_image) in [
+                (ColorBitmapSupport::Drawn, drawn),
+                (ColorBitmapSupport::DrawnAndMirrored, mirrored),
+            ] {
+                assert_eq!(
+                    has_sbix_image(&strike, skrifa::GlyphId::new(id), support),
+                    has_image,
+                    "glyph {id}, {support:?}"
+                );
+            }
+        }
     }
 
     #[test]
