@@ -1862,10 +1862,15 @@ impl FrameRecords {
 
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) fn find_hitbox(&self, id: HitboxId) -> Option<Hitbox> {
+        self.find_recorded_hitbox(id)
+            .map(RecordedHitbox::public_hitbox)
+    }
+
+    pub(super) fn find_recorded_hitbox(&self, id: HitboxId) -> Option<RecordedHitbox> {
         let mut found = None;
         self.hitboxes_rev(|hitbox| {
             if hitbox.id == id {
-                found = Some(hitbox.public_hitbox());
+                found = Some(*hitbox);
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())

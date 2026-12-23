@@ -293,7 +293,7 @@ impl Interactivity {
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == button
-                        && hitbox.is_hovered(window)
+                        && hitbox.id.is_hovered(window)
                     {
                         (listener)(event, window, cx)
                     }
@@ -312,7 +312,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Capture && hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx)
                     }
                 },
@@ -330,7 +330,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx)
                     }
                 },
@@ -391,7 +391,7 @@ impl Interactivity {
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Bubble
                         && event.button == button
-                        && hitbox.is_hovered(window)
+                        && hitbox.id.is_hovered(window)
                     {
                         (listener)(event, window, cx)
                     }
@@ -410,7 +410,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Capture && hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx)
                     }
                 },
@@ -428,7 +428,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseUpEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx)
                     }
                 },
@@ -450,8 +450,7 @@ impl Interactivity {
                     let position = window.mouse_position();
                     if phase == DispatchPhase::Capture
                         && !window.has_active_prompt()
-                        && !(hitbox.contains(&position)
-                            && hitbox.content_mask.bounds.contains(&position))
+                        && !hitbox.contains(position)
                     {
                         (listener)(event, window, cx)
                     }
@@ -474,7 +473,7 @@ impl Interactivity {
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
                         && event.button == button
-                        && !hitbox.is_hovered(window)
+                        && !hitbox.id.is_hovered(window)
                     {
                         (listener)(event, window, cx);
                     }
@@ -493,7 +492,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseMoveEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Bubble && hitbox.id.is_hovered(window) {
                         (listener)(event, window, cx);
                     }
                 },
@@ -587,7 +586,7 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<ScrollEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    if phase == DispatchPhase::Bubble && hitbox.id.should_handle_scroll(window) {
                         (listener)(event, window, cx);
                     }
                 },
@@ -2467,7 +2466,13 @@ impl Interactivity {
                         window.overflow_clip(bounds, style),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(style, window, cx) {
-                                let hitbox = window.insert_hitbox(bounds, self.hitbox_behavior);
+                                let recorded =
+                                    window.insert_recorded_hitbox(bounds, self.hitbox_behavior);
+                                // The listeners share this hitbox. Keep it until they register at paint.
+                                if let Some(first) = self.mouse_listeners.first_mut() {
+                                    first.hitbox = Some(recorded);
+                                }
+                                let hitbox = recorded.public_hitbox();
                                 if window.a11y.is_active()
                                     && let Some(global_id) = global_id
                                 {
@@ -3038,9 +3043,7 @@ impl Interactivity {
             None
         };
 
-        for listener in self.mouse_listeners.drain(..) {
-            window.on_element_mouse_event(hitbox, listener);
-        }
+        window.on_element_mouse_events(hitbox, self.mouse_listeners.drain(..));
 
         let (mut drag_listener, drop_listeners, can_drop_predicate) = self
             .drag_drop
@@ -8914,6 +8917,72 @@ mod tests {
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(cx.debug_bounds("tooltip").is_some());
+    }
+
+    #[gpui::test]
+    fn mouse_down_out_uses_the_same_fractional_clip_edge_as_mouse_down(cx: &mut TestAppContext) {
+        struct Field {
+            inside: Rc<Cell<bool>>,
+            outside: Rc<Cell<bool>>,
+        }
+
+        impl Render for Field {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let inside = self.inside.clone();
+                let outside = self.outside.clone();
+                div()
+                    .w(px(16.))
+                    .h(px(32.))
+                    .border_l(px(5.6))
+                    .border_r(px(0.8))
+                    .border_color(crate::white())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(32.))
+                            .h(px(32.))
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| inside.set(true))
+                            .on_mouse_down_out(move |_, _, _| outside.set(true)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(20.))
+                            .left_0()
+                            .size(px(32.))
+                            .occlude(),
+                    )
+            }
+        }
+
+        let inside = Rc::new(Cell::new(false));
+        let outside = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| Field {
+            inside: inside.clone(),
+            outside: outside.clone(),
+        });
+        cx.update(|window, app| {
+            window.set_scale_factor(1.25);
+            window.draw(app).clear(app);
+        });
+        let result = [18., 19., 20.].map(|device_x| {
+            let position = point(px(device_x / 1.25), px(12.));
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            (inside.replace(false), outside.replace(false))
+        });
+        assert_eq!(result, [(true, false), (false, true), (false, true)]);
+
+        // An overlapping sibling blocks the inside listener, but is not outside the element.
+        cx.simulate_mouse_down(
+            point(px(18. / 1.25), px(24.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!((inside.get(), outside.get()), (false, false));
     }
 
     #[gpui::test]

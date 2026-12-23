@@ -533,24 +533,23 @@ pub(crate) enum AnyMouseListener {
     Element(Box<ElementMouseListener>),
 }
 
-/// Keep the hitbox in the callback's allocation. It becomes available at paint,
-/// when the listener moves from the element into the rendered frame.
+/// Keep the prepainted hitbox with its exact clip edges in the callback's allocation.
 pub(crate) struct ElementMouseListener<
-    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &Hitbox, &mut Window, &mut App),
+    F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &RecordedHitbox, &mut Window, &mut App),
 > {
-    hitbox: Option<Hitbox>,
+    pub(crate) hitbox: Option<RecordedHitbox>,
     callback: F,
 }
 
 impl ElementMouseListener {
     pub(crate) fn new<E: MouseEvent>(
-        listener: impl Fn(&E, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static,
+        listener: impl Fn(&E, DispatchPhase, &RecordedHitbox, &mut Window, &mut App) + 'static,
     ) -> Box<Self> {
         Box::new(ElementMouseListener {
             hitbox: None,
             callback: move |event: &dyn Any,
                             phase,
-                            hitbox: &Hitbox,
+                            hitbox: &RecordedHitbox,
                             window: &mut Window,
                             cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
@@ -768,17 +767,17 @@ impl From<Bounds<Pixels>> for ClipBounds {
 #[derive(Clone, Copy)]
 pub(crate) struct RecordedHitbox {
     pub(crate) id: HitboxId,
-    bounds: Bounds<Pixels>,
+    pub(crate) bounds: Bounds<Pixels>,
     clip: ClipBounds,
     pub(crate) behavior: HitboxBehavior,
 }
 
 impl RecordedHitbox {
-    fn contains(&self, position: Point<Pixels>) -> bool {
+    pub(crate) fn contains(&self, position: Point<Pixels>) -> bool {
         self.clip.contains(position) && self.bounds.contains(&position)
     }
 
-    fn public_hitbox(self) -> Hitbox {
+    pub(crate) fn public_hitbox(self) -> Hitbox {
         Hitbox {
             id: self.id,
             bounds: self.bounds,
@@ -7141,6 +7140,15 @@ impl Window {
     ///
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, behavior: HitboxBehavior) -> Hitbox {
+        self.insert_recorded_hitbox(bounds, behavior)
+            .public_hitbox()
+    }
+
+    pub(crate) fn insert_recorded_hitbox(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        behavior: HitboxBehavior,
+    ) -> RecordedHitbox {
         self.invalidator.debug_assert_prepaint();
 
         let clip = self.content_clip();
@@ -7153,7 +7161,7 @@ impl Window {
             behavior,
         };
         self.rendered_frame.records.current().hitboxes.push(hitbox);
-        hitbox.public_hitbox()
+        hitbox
     }
 
     /// Registers an existing hitbox as a control area of the platform window.
@@ -7414,18 +7422,35 @@ impl Window {
         });
     }
 
-    pub(crate) fn on_element_mouse_event(
+    pub(crate) fn on_element_mouse_events(
         &mut self,
         hitbox: &Hitbox,
-        mut listener: Box<ElementMouseListener>,
+        mut listeners: impl Iterator<Item = Box<ElementMouseListener>>,
     ) {
         self.invalidator.debug_assert_paint();
-        listener.hitbox = Some(hitbox.clone());
-        self.rendered_frame
-            .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Element(listener));
+        let Some(first) = listeners.next() else {
+            return;
+        };
+        // A custom element can supply or adjust its own hitbox for paint.
+        let clip = first
+            .hitbox
+            .filter(|record| record.id == hitbox.id)
+            .or_else(|| self.rendered_frame.records.find_recorded_hitbox(hitbox.id))
+            .filter(|record| record.clip.content_mask() == hitbox.content_mask)
+            .map_or_else(|| hitbox.content_mask.bounds.into(), |record| record.clip);
+        let hitbox = RecordedHitbox {
+            id: hitbox.id,
+            bounds: hitbox.bounds,
+            clip,
+            behavior: hitbox.behavior,
+        };
+        let frame = self.rendered_frame.records.current();
+        for mut listener in std::iter::once(first).chain(listeners) {
+            listener.hitbox = Some(hitbox);
+            frame
+                .mouse_listeners
+                .push(AnyMouseListener::Element(listener));
+        }
     }
 
     /// Register a key event listener on this node for the next frame. The type of event
