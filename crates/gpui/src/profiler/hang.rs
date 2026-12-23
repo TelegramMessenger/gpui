@@ -232,16 +232,26 @@ impl HangDetector {
     /// Drains newly recorded events and returns the incidents sealed since
     /// the previous poll.
     pub fn poll(&mut self) -> Vec<HangIncident> {
+        let entries = self.collector.collect_unseen().entries;
+        let mut latest_prune_at = None;
         let mut incidents = Vec::new();
-        for entry in self.collector.collect_unseen().entries {
-            let prune_at = self.activity.observe(&entry);
-            if self.first_present_at.is_none()
-                && let ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(presented)) =
-                    &entry
-            {
-                self.first_present_at = Some(presented.presentation.present_end);
+        // Input is recorded on return, after any frame presented during dispatch.
+        // Don't look past idle: the next turn can start at the same timestamp.
+        for batch in entries.split_inclusive(|entry| {
+            matches!(
+                entry,
+                ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { .. })
+            )
+        }) {
+            for entry in batch {
+                latest_prune_at = latest_prune_at.max(self.activity.observe(entry));
             }
-            for snapshot in self.sealer.push_entries(std::iter::once(entry)) {
+            for snapshot in self.sealer.push_entries(batch.iter().copied()) {
+                if self.first_present_at.is_none()
+                    && let IntervalBoundary::Presented(presented) = &snapshot.boundary
+                {
+                    self.first_present_at = Some(presented.presentation.present_end);
+                }
                 if let Some(mut incident) =
                     HangIncident::detect(snapshot, self.threshold, self.frame_budget)
                 {
@@ -250,9 +260,9 @@ impl HangDetector {
                     incidents.push(incident);
                 }
             }
-            if let Some(at) = prune_at {
-                self.activity.prune(at);
-            }
+        }
+        if let Some(at) = latest_prune_at {
+            self.activity.prune(at);
         }
         incidents
     }
@@ -1327,6 +1337,32 @@ mod tests {
         assert!(activity.was_active_during(at(100), at(101)));
         assert!(!activity.was_active_during(at(141), at(142)));
         assert!(!activity.was_active_during(at(66), at(70)));
+    }
+
+    #[test]
+    fn active_use_includes_frames_presented_during_input() {
+        for (kind, active) in [("mouse_move", false), ("mouse_down", true)] {
+            let (executor, clock) = crate::profiler::journal::test_executor();
+            let (journal, _guard) = install_test_foreground_journal(64, 4, executor);
+            let mut detector = HangDetector::new(journal, HANG_THRESHOLD, FRAME_BUDGET);
+            let mut profiler =
+                crate::profiler::WindowProfiler::with_clock(WindowId::from(1), clock.clone())
+                    .unwrap();
+
+            profiler.begin_input(kind);
+            profiler.begin_draw();
+            clock.advance(Duration::from_millis(20));
+            profiler.end_draw(None, 0);
+            profiler.record_present(clock.now(), clock.now(), true, false, false);
+            profiler.end_input(false);
+
+            let incidents = detector.poll();
+            assert!(matches!(
+                incidents[0].snapshot.boundary,
+                IntervalBoundary::Presented(_)
+            ));
+            assert_eq!(incidents[0].during_active_use, active, "{kind}");
+        }
     }
 
     #[test]
