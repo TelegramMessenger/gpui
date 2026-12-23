@@ -1648,13 +1648,13 @@ impl Element for InteractiveText {
             global_id,
             |mut interactive_state, window| {
                 if let Some(interactive_state) = interactive_state.as_deref_mut() {
-                    if self.tooltip_builder.is_some() {
+                    if self.tooltip_builder.is_some() && !window.in_invisible_element {
                         if let Some(tooltip) = &interactive_state.tooltip {
                             self.tooltip_id =
                                 set_tooltip_on_window(&tooltip.active_tooltip, window);
                         }
                     } else if let Some(tooltip) = interactive_state.tooltip.take() {
-                        // If there is no longer a tooltip builder, remove the active tooltip.
+                        // If there is nothing to describe, remove the active tooltip.
                         tooltip.long_press_tooltip_active.set(false);
                         tooltip.active_tooltip.take();
                     }

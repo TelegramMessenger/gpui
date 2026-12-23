@@ -2039,7 +2039,7 @@ pub struct Window {
     pending_drag_over_updates: FxHashSet<EntityId>,
     element_opacity: f32,
     /// Whether an element around the one being prepainted won't be painted.
-    in_invisible_element: bool,
+    pub(crate) in_invisible_element: bool,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
