@@ -688,20 +688,17 @@ impl TouchGestureRecognizer {
                     }
                     touch.velocity_tracker.push(sampled_at, event.position);
                     touch.last_position = event.position;
-                    let mut target = event.predicted_position.unwrap_or(event.position);
+                    // A prediction can still lead in the old direction after a
+                    // reversal, even if it lands exactly where the last pan left off.
+                    let mut target = event
+                        .predicted_position
+                        .filter(|p| !movements_oppose(*p - event.position, touch.last_movement))
+                        .unwrap_or(event.position);
                     let mut delta = target - touch.emitted_position;
                     lock_delta_to_axis(&mut delta, axis);
-                    // Prediction error must not reverse content while the raw
-                    // touch still advances. Fall back to the raw position so a
-                    // real finger reversal remains responsive.
                     if movements_oppose(delta, touch.last_movement) {
-                        target = event.position;
-                        delta = target - touch.emitted_position;
-                        lock_delta_to_axis(&mut delta, axis);
-                        if movements_oppose(delta, touch.last_movement) {
-                            target = touch.emitted_position;
-                            delta = Point::default();
-                        }
+                        target = touch.emitted_position;
+                        delta = Point::default();
                     }
                     touch.emitted_position = target;
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
@@ -1782,6 +1779,14 @@ mod tests {
             panic!("expected scroll, got {recognized:?}");
         };
         assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-12.)));
+
+        let mut moved = touch_event(touch, TouchPhase::Moved, 100., 132.);
+        moved.predicted_position = Some(point(px(100.), px(124.)));
+        let recognized = recognizer.handle_event_at(&moved, now + Duration::from_millis(80));
+        let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
+            panic!("expected scroll, got {recognized:?}");
+        };
+        assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(8.)));
     }
 
     #[test]
