@@ -56,7 +56,7 @@ Use these forms on `#[gpui::test(arguments)]`:
 - `on_failure = "path::to::function"`: calls the function after final failure, before resuming the panic.
 - `iterations` can be combined with explicit `seed` / `seeds`; explicit seeds are appended to the `0..iterations` range.
 - If the `SEED` environment variable is set, it takes precedence over explicit seeds.
-- With `SEED=N` and `ITERATIONS=M` or `iterations = M`, the harness runs seeds `N..N+M`.
+- With `SEED=N` and `ITERATIONS=M` or `iterations = M`, the harness runs `M` consecutive seeds from `N`, wrapping from `u64::MAX` to `0`.
 
 ## Environment variables
 

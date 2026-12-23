@@ -3,7 +3,8 @@ use std::env;
 /// Returns the seeds a randomized `#[gpui::test]` or `#[gpui::bench]` runs with, in
 /// order, and whether there is more than one.
 ///
-/// With `$SEED` set, runs `$SEED..$SEED + iterations` and ignores `explicit_seeds`.
+/// With `$SEED` set, runs `iterations` consecutive seeds starting there, wrapping
+/// after `u64::MAX`, and ignores `explicit_seeds`.
 /// Otherwise runs `0..iterations` followed by `explicit_seeds`, except that the
 /// default single iteration is dropped when explicit seeds are given.
 /// `$ITERATIONS` overrides `iterations`.
@@ -35,12 +36,14 @@ fn seeds(
     explicit_seeds: &[u64],
     env_seed: Option<u64>,
 ) -> impl Iterator<Item = u64> + Clone + '_ {
-    let (iterations_range, explicit_seeds) = match env_seed {
-        Some(env_seed) => (env_seed..env_seed + iterations, &[][..]),
-        None if iterations == 1 && !explicit_seeds.is_empty() => (0..0, explicit_seeds),
-        None => (0..iterations, explicit_seeds),
+    let (start, count, explicit_seeds) = match env_seed {
+        Some(seed) => (seed, iterations, &[][..]),
+        None if iterations == 1 && !explicit_seeds.is_empty() => (0, 0, explicit_seeds),
+        None => (0, iterations, explicit_seeds),
     };
-    iterations_range.chain(explicit_seeds.iter().copied())
+    (0..count)
+        .map(move |offset| start.wrapping_add(offset))
+        .chain(explicit_seeds.iter().copied())
 }
 
 #[cfg(test)]
@@ -49,6 +52,16 @@ mod tests {
 
     fn collect(iterations: u64, explicit_seeds: &[u64], env_seed: Option<u64>) -> Vec<u64> {
         seeds(iterations, explicit_seeds, env_seed).collect()
+    }
+
+    #[test]
+    fn replay_wraps_at_the_end_of_the_seed_range() {
+        assert_eq!(collect(1, &[], Some(u64::MAX)), [u64::MAX]);
+        assert_eq!(
+            collect(3, &[17], Some(u64::MAX - 1)),
+            [u64::MAX - 1, u64::MAX, 0]
+        );
+        assert!(collect(0, &[17], Some(u64::MAX)).is_empty());
     }
 
     #[test]
