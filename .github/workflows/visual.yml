@@ -121,6 +121,7 @@ jobs:
           pattern: visual-scenes-*
           path: visual/current
       - name: Download the baseline
+        id: download_baseline
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/visual-baseline.sh latest visual/baseline
@@ -131,7 +132,7 @@ jobs:
             --baseline visual/baseline --current visual/current --out visual/report
       # Only seed a baseline when every platform passed its tests and rendered.
       - name: Start the baseline
-        if: ${{ !cancelled() && needs.render.result == 'success' }}
+        if: ${{ !cancelled() && steps.download_baseline.outcome == 'success' && needs.render.result == 'success' }}
         shell: bash
         run: |
           if [[ -z "$(ls -A visual/baseline)" ]]; then
@@ -139,7 +140,7 @@ jobs:
           fi
       - name: Carry the baseline forward
         id: baseline
-        if: ${{ !cancelled() && hashFiles('visual/baseline/**') != '' }}
+        if: ${{ !cancelled() && steps.download_baseline.outcome == 'success' && hashFiles('visual/baseline/**') != '' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: visual-baseline
