@@ -479,7 +479,7 @@ pub(crate) struct WaylandClientState {
     pub(super) capslock: Capslock,
     /// What is scrolling in the current pointer frame, when the compositor says so.
     axis_source: Option<AxisSource>,
-    pub(super) mouse_location: Option<Point<Pixels>>,
+    mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
@@ -507,6 +507,17 @@ pub(crate) struct WaylandClientState {
 }
 
 impl WaylandClientState {
+    /// Where the pointer is in `window`, if it is over that window.
+    pub(super) fn mouse_position_in(
+        &self,
+        window: &WaylandWindowStatePtr,
+    ) -> Option<Point<Pixels>> {
+        self.mouse_focused_window
+            .as_ref()
+            .filter(|focused| focused.ptr_eq(window))
+            .and(self.mouse_location)
+    }
+
     /// Takes the distance scrolled in a pointer frame, once its events are in.
     fn take_scroll_delta(&mut self, axis_source: Option<AxisSource>) -> Option<ScrollDelta> {
         let discrete = self.discrete_scroll_delta.take();
@@ -4172,6 +4183,37 @@ mod tests {
         assert_eq!(held.pressed_button(), Some(MouseButton::Left));
         held.release(MouseButton::Left);
         assert_eq!(held.pressed_button(), None);
+    }
+
+    #[test]
+    fn only_the_window_under_the_pointer_has_the_mouse_position() {
+        let client = TestClient::connect();
+        let [window, other] = [client.open_window(), client.open_window()];
+        let is_over = |window: &WaylandWindow| window.bounds().contains(&window.mouse_position());
+        // No window hovers what is in its top left corner before the pointer comes.
+        assert_eq!([is_over(&window), is_over(&other)], [false, false]);
+
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        assert_eq!(window.mouse_position(), point(px(30.), px(40.)));
+        assert!(!is_over(&other));
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Leave {
+                serial: 2,
+                surface: window.0.surface(),
+            },
+        );
+        assert_eq!([is_over(&window), is_over(&other)], [false, false]);
     }
 
     #[test]

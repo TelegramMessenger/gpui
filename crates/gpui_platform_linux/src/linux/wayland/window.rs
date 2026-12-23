@@ -44,6 +44,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
     WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
+    point,
     popup::PopupOptions,
     px, size,
 };
@@ -1946,12 +1947,11 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
-            .mouse_location
-            .unwrap_or_default()
+        let client = self.borrow().client.get_client();
+        let position = client.borrow().mouse_position_in(&self.0);
+        // The compositor only says where the pointer is while it is over a window. Anything
+        // inside of this one would be hovered, so answer with a point outside of it.
+        position.unwrap_or(point(px(-1.0), px(-1.0)))
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2748,6 +2748,9 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
 
     bounds
 }
+
+#[cfg(test)]
+mod test_window;
 
 #[cfg(test)]
 mod toplevel_size_tests {
