@@ -3665,16 +3665,27 @@ fn selection_bounds_ltr_row(
         ));
     }
 
+    #[inline(never)]
+    fn lower_bound(glyphs: &[ShapedGlyph], index: usize) -> usize {
+        let offset = index.saturating_sub(glyphs[0].index);
+        if offset < glyphs.len()
+            && glyphs[offset].index >= index
+            && (offset == 0 || glyphs[offset - 1].index < index)
+        {
+            offset
+        } else if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
+            partition_point_branchless(glyphs, |g| g.index < index)
+        } else {
+            glyphs.partition_point(|g| g.index < index)
+        }
+    }
+
     let mut left_glyph = None;
     let mut right_x = None;
     for (_, glyphs) in placed.row.runs() {
         let run_last = glyphs.last().unwrap().index;
         if left_glyph.is_none() && run_last >= range_start {
-            let pos = if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
-                partition_point_branchless(glyphs, |g| g.index < range_start)
-            } else {
-                glyphs.partition_point(|g| g.index < range_start)
-            };
+            let pos = lower_bound(glyphs, range_start);
             let candidate = &glyphs[pos];
             if candidate.index >= range_end {
                 return None;
@@ -3682,11 +3693,7 @@ fn selection_bounds_ltr_row(
             left_glyph = Some(candidate);
         }
         if left_glyph.is_some() && run_last >= range_end {
-            let pos = if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
-                partition_point_branchless(glyphs, |g| g.index < range_end)
-            } else {
-                glyphs.partition_point(|g| g.index < range_end)
-            };
+            let pos = lower_bound(glyphs, range_end);
             right_x = Some(placed.glyph_x(&glyphs[pos]));
             break;
         }
