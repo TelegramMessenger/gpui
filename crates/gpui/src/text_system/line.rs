@@ -712,10 +712,7 @@ fn paint_line(
                     );
                     let baseline_y = row_y + baseline_offset;
                     let glyphs = span.iter().map(|glyph| {
-                        let origin = point(
-                            row_x_offset + glyph.position.x,
-                            baseline_y + glyph.position.y,
-                        );
+                        let origin = point(placed.glyph_x(glyph), baseline_y + glyph.position.y);
                         (origin, glyph.id)
                     });
                     if is_emoji {
@@ -2090,6 +2087,31 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn wrapped_emoji_align_at_fractional_origins(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, cx| {
+            let text = "👋👋👋";
+            let run = TextRun {
+                len: text.len(),
+                color: black(),
+                ..TextRun::default()
+            };
+            let lines = window
+                .text_system()
+                .shape_text(text.into(), px(20.), &[run], Some(px(25.)), None)
+                .unwrap();
+            let origin = point(px(8.4), px(8.));
+            lines[0]
+                .paint(origin, px(26.), TextAlign::Left, None, window, cx)
+                .unwrap();
+            let sprites = &window.flatten_painted_scene().polychrome_sprites;
+            assert_eq!(sprites.len(), 3);
+            for sprite in &sprites[1..] {
+                assert_eq!(sprite.bounds.left(), sprites[0].bounds.left());
+            }
+        });
+    }
+
     struct ClippedText {
         cached: Option<crate::Entity<ClippedText>>,
         scroll: Rc<std::cell::Cell<Pixels>>,
@@ -2282,11 +2304,10 @@ mod tests {
                         let placed = line.placement(origin, line_height, TextAlign::Left, None);
                         let baseline = line.layout.unwrapped_layout.baseline_offset(line_height);
                         for row in placed.rows() {
-                            let row_x = row.origin.x - row.row.start_x();
                             for (font_id, glyphs) in row.row.runs() {
                                 for glyph in glyphs {
                                     let y = row.origin.y + baseline + glyph.position.y;
-                                    let origin = point(row_x + glyph.position.x, y);
+                                    let origin = point(row.glyph_x(glyph), y);
                                     if glyph.is_emoji {
                                         window.paint_emoji(origin, font_id, glyph.id, px(15.))
                                     } else {
