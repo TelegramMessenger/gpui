@@ -11,6 +11,7 @@
 //! small explicit allowlist; tags are limited to the three subdivision flags.
 //! Other sequences stay on Cosmic.
 
+use std::str::Chars;
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
@@ -54,13 +55,15 @@ impl CanvasFontFallback {
         if self == Self::Disabled {
             return None;
         }
-        if is_cjk(grapheme) {
+        let mut characters = grapheme.chars();
+        let base = characters.next()?;
+        if is_cjk(base, characters.clone()) {
             (self == Self::EmojiAndCjk).then_some(CanvasFallback {
                 is_emoji: false,
                 emoji_presentation: false,
             })
         } else {
-            classify_emoji(grapheme).map(|emoji_presentation| CanvasFallback {
+            classify_emoji(grapheme, base, characters).map(|emoji_presentation| CanvasFallback {
                 is_emoji: true,
                 emoji_presentation,
             })
@@ -68,11 +71,7 @@ impl CanvasFontFallback {
     }
 }
 
-fn is_cjk(grapheme: &str) -> bool {
-    let mut characters = grapheme.chars();
-    let Some(base) = characters.next() else {
-        return false;
-    };
+fn is_cjk(base: char, mut characters: Chars<'_>) -> bool {
     let suffix = characters.as_str();
 
     // The script/category checks exclude unassigned holes; the ranges exclude
@@ -110,8 +109,11 @@ fn is_cjk(grapheme: &str) -> bool {
     }
 
     suffix.is_empty()
-        && (matches!(base, '\u{3131}'..='\u{3163}')
-            || "、。〈〉《》「」『』【】〔〕（）［］｛｝，．！？：；・ー々〆".contains(base))
+        && matches!(
+            base,
+            '\u{3131}'..='\u{3163}' | '、' | '。' | '〈'..='】' | '〔' | '〕' | '（' | '）' | '［' | '］'
+                | '｛' | '｝' | '，' | '．' | '！' | '？' | '：' | '；' | '・' | 'ー' | '々' | '〆'
+        )
 }
 
 fn is_single_modern_trailing_jamo(text: &str) -> bool {
@@ -119,9 +121,7 @@ fn is_single_modern_trailing_jamo(text: &str) -> bool {
     matches!(characters.next(), Some('\u{11a8}'..='\u{11c2}')) && characters.next().is_none()
 }
 
-fn classify_emoji(grapheme: &str) -> Option<bool> {
-    let mut characters = grapheme.chars();
-    let base = characters.next()?;
+fn classify_emoji(grapheme: &str, base: char, mut characters: Chars<'_>) -> Option<bool> {
     let suffix = characters.as_str();
 
     if matches!(base, '0'..='9' | '#' | '*') {
@@ -148,20 +148,16 @@ fn classify_emoji(grapheme: &str) -> Option<bool> {
     if grapheme.contains('\u{200d}') {
         return is_supported_zwj_sequence(grapheme).then_some(true);
     }
-    classify_emoji_unit(grapheme)
+    classify_emoji_unit(base, characters)
 }
 
-fn classify_emoji_unit(text: &str) -> Option<bool> {
-    let mut characters = text.chars();
-    let base = characters.next()?;
-    if !base.is_emoji_char() || base.is_emoji_component() {
-        return None;
-    }
+fn classify_emoji_unit(base: char, mut characters: Chars<'_>) -> Option<bool> {
     let status = base.emoji_status();
-    let mut emoji_presentation = matches!(
-        status,
-        EmojiStatus::EmojiPresentation | EmojiStatus::EmojiPresentationAndModifierBase
-    );
+    let mut emoji_presentation = match status {
+        EmojiStatus::EmojiPresentation | EmojiStatus::EmojiPresentationAndModifierBase => true,
+        EmojiStatus::EmojiOther | EmojiStatus::EmojiModifierBase => false,
+        _ => return None,
+    };
     let mut next = characters.next();
     let explicit_text = next == Some('\u{fe0e}');
     if matches!(next, Some('\u{fe0e}' | '\u{fe0f}')) {
@@ -202,12 +198,15 @@ fn is_supported_zwj_sequence(grapheme: &str) -> bool {
     let Some((person, joined)) = grapheme.split_once('\u{200d}') else {
         return false;
     };
+    let mut characters = person.chars();
+    let Some(base) = characters.next() else {
+        return false;
+    };
     if matches!(joined, "♀\u{fe0f}" | "♂\u{fe0f}" | "♀" | "♂") {
-        return classify_emoji_unit(person) == Some(true)
-            && person.chars().next().is_some_and(is_gendered_person);
+        return classify_emoji_unit(base, characters) == Some(true) && is_gendered_person(base);
     }
-    matches!(person.chars().next(), Some('👨' | '👩' | '🧑'))
-        && classify_emoji_unit(person) == Some(true)
+    matches!(base, '👨' | '👩' | '🧑')
+        && classify_emoji_unit(base, characters) == Some(true)
         && matches!(
             joined,
             "⚕️" | "⚖️"
