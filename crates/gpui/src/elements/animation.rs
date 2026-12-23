@@ -533,7 +533,11 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     state.wake = None;
                     NextFrame::Immediate
                 }
-                NextFrame::Done | NextFrame::Immediate | NextFrame::At(_) => next,
+                NextFrame::Done | NextFrame::Immediate => {
+                    state.wake = None;
+                    next
+                }
+                NextFrame::At(_) => next,
             };
 
             (element.request_layout(window, cx), element)
@@ -1431,6 +1435,44 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.375, 0.5]);
+    }
+
+    #[gpui::test]
+    fn test_reduce_motion_cancels_a_pending_wake(cx: &mut TestAppContext) {
+        let capped = one_second().with_max_fps(10.0);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+        window
+            .update(cx, |_, _, cx| {
+                cx.set_reduce_motion(true);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(deltas.borrow().len(), 2);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(deltas.borrow().len(), 2);
+    }
+
+    #[gpui::test]
+    fn test_immediate_frame_cancels_a_pending_wake(cx: &mut TestAppContext) {
+        let capped = one_second().with_max_fps(10.0);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        let render_count = deltas.borrow().len();
+        assert!(render_count >= 2);
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(deltas.borrow().len(), render_count);
     }
 
     #[gpui::test]
