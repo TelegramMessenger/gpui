@@ -177,8 +177,8 @@ pub(crate) struct DispatchNode {
 #[derive(Debug)]
 pub(crate) struct Replay {
     pub(crate) keystroke: Keystroke,
-    /// A shorter binding can consume several pending keys in one replay.
-    pub(crate) keystroke_count: usize,
+    /// The keys before `keystroke`, if the bindings consume several pending keys.
+    pub(crate) prefix: SmallVec<[Keystroke; 1]>,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
 }
 
@@ -187,6 +187,8 @@ pub(crate) struct DispatchResult {
     pub(crate) pending: SmallVec<[Keystroke; 1]>,
     pub(crate) pending_has_binding: bool,
     pub(crate) bindings: SmallVec<[KeyBinding; 1]>,
+    /// The pending keys that `bindings` consume together with the new one.
+    pub(crate) prefix: SmallVec<[Keystroke; 1]>,
     pub(crate) to_replay: Option<Replay>,
     pub(crate) context_stack: Vec<KeyContext>,
 }
@@ -840,8 +842,10 @@ impl DispatchTree {
                 ..Default::default()
             };
         } else if !bindings.is_empty() {
+            input.pop();
             return DispatchResult {
                 bindings,
+                prefix: input,
                 context_stack,
                 ..Default::default()
             };
@@ -871,9 +875,10 @@ impl DispatchTree {
         for last in (0..input.len()).rev() {
             let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
             if !bindings.is_empty() {
+                let mut prefix: SmallVec<_> = input.drain(0..=last).collect();
                 let replay = Replay {
-                    keystroke: input.drain(0..=last).next_back().unwrap(),
-                    keystroke_count: last + 1,
+                    keystroke: prefix.pop().unwrap(),
+                    prefix,
                     bindings,
                 };
                 return (input, replay);
@@ -881,7 +886,7 @@ impl DispatchTree {
         }
         let replay = Replay {
             keystroke: input.remove(0),
-            keystroke_count: 1,
+            prefix: SmallVec::new(),
             bindings: SmallVec::new(),
         };
         (input, replay)
@@ -2175,6 +2180,11 @@ mod tests {
         cx.run_until_parked();
         assert!(presses.borrow().is_empty(), "{presses:?}");
 
+        // The chord completes, but nothing handles its action.
+        simulate_modifier_tap(cx, Modifiers::shift());
+        simulate_modifier_tap(cx, Modifiers::shift());
+        assert!(presses.borrow().is_empty(), "{presses:?}");
+
         // Another key breaks the chord.
         simulate_modifier_tap(cx, Modifiers::shift());
         cx.simulate_keystrokes("x");
@@ -2808,6 +2818,43 @@ mod tests {
             assert_eq!(test.action_count.get(), 0);
             assert_eq!(test.text.borrow().as_str(), "j");
         });
+    }
+
+    #[crate::test]
+    fn keys_of_a_binding_that_nothing_handles_are_not_lost(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            // The view handles only `TestAction`.
+            cx.bind_keys([
+                KeyBinding::new("j k", SecondaryTestAction, None),
+                KeyBinding::new("space f s", SecondaryTestAction, None),
+                KeyBinding::new("a", TestAction, None),
+                KeyBinding::new("a b", SecondaryTestAction, None),
+                KeyBinding::new("c d", SecondaryTestAction, None),
+                KeyBinding::new("c d e", SecondaryTestAction, None),
+                KeyBinding::new("g h", SecondaryTestAction, None),
+                KeyBinding::new("h i", TestAction, None),
+            ]);
+        });
+
+        for (keys, typed, actions) in [
+            ("j k", "jk", 0),
+            ("space f s", " fs", 0),
+            ("a b", "b", 1),
+            ("c d x", "cdx", 0),
+            ("c d", "cd", 0),
+            ("g h i", "g", 1),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+            cx.run_until_parked();
+            test.read_with(cx, |test, _| {
+                assert_eq!(test.text.take(), typed, "text of {keys}");
+                assert_eq!(test.action_count.take(), actions, "actions of {keys}");
+            });
+        }
     }
 
     #[crate::test]

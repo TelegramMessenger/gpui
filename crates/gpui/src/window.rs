@@ -30,7 +30,7 @@ use crate::{
     arena::Arena,
     element::PathHash,
     elements::{EnclosingGroup, GroupHitboxes},
-    key_dispatch::{DispatchNodeId, DispatchTree, Replay},
+    key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
     prelude::*,
     px, rems,
@@ -1943,7 +1943,7 @@ impl PendingInputTimeout {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct PendingKeyFlags {
     // A tapped modifier is pending without a key press.
     is_key_down: bool,
@@ -8193,94 +8193,120 @@ impl Window {
             &dispatch_path,
         );
 
-        while let Some(replay) = match_result.to_replay.take() {
-            self.replay_pending_input(replay, &mut currently_pending.key_flags, cx);
-            cx.propagate();
+        let input_preference = loop {
+            while let Some(replay) = match_result.to_replay.take() {
+                self.replay_pending_input(
+                    replay,
+                    &mut match_result.pending,
+                    &mut currently_pending.key_flags,
+                    cx,
+                );
+                cx.propagate();
 
-            // Replayed keys can move focus or change key contexts, so match the rest again.
+                // Replayed keys can move focus or change key contexts, so match the rest again.
+                if self.invalidator.is_dirty() {
+                    self.draw(cx).clear(cx);
+                }
+                node_id = self.focus_node_id_in_rendered_frame(self.focus);
+                dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+                match_result = self.rendered_frame.dispatch_tree.dispatch_key(
+                    match_result.pending,
+                    keystroke.clone(),
+                    &dispatch_path,
+                );
+            }
+
+            if !match_result.pending.is_empty() {
+                let previous_timeout = currently_pending.timeout.take();
+                currently_pending.keystrokes = match_result.pending;
+                currently_pending.key_flags.push(PendingKeyFlags {
+                    is_key_down: key_down.is_some(),
+                    is_held: key_down.is_some_and(|event| event.is_held),
+                    prefer_character_input,
+                });
+                currently_pending.focus = self.focus;
+
+                let text_input_requires_timeout = event
+                    .downcast_ref::<KeyDownEvent>()
+                    .filter(|key_down| key_down.keystroke.key_char.is_some())
+                    .and_then(|_| self.platform_window.take_input_handler())
+                    .map_or(false, |mut input_handler| {
+                        let accepts = input_handler.accepts_text_input(self, cx);
+                        self.platform_window.set_input_handler(input_handler);
+                        accepts
+                    });
+
+                let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
+                // A single pending keystroke starts a new chord, even if it broke off an earlier one.
+                let continues_timed_chord =
+                    previous_timeout.is_some() && currently_pending.keystrokes.len() > 1;
+                let needs_timeout = continues_timed_chord
+                    || match_result.pending_has_binding
+                    || text_input_requires_timeout
+                    || standalone_modifier;
+                currently_pending.timeout = if needs_timeout {
+                    match previous_timeout {
+                        Some(mut timeout) if timeout.is_paused() => {
+                            timeout.reset_duration(PENDING_INPUT_TIMEOUT);
+                            Some(timeout)
+                        }
+                        previous_timeout => {
+                            drop(previous_timeout);
+                            Some(self.new_pending_input_timeout(PENDING_INPUT_TIMEOUT, cx))
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.pending_input = Some(currently_pending);
+                self.pending_input_changed(cx);
+                self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+                cx.stop_propagation();
+                return;
+            }
+
+            // Interceptors or replayed actions may have changed whether the input handler accepts text.
+            let input_preference = self.input_preference(prefer_character_input, cx);
+            if input_preference == InputPreference::KeyBindings {
+                for binding in match_result.bindings {
+                    self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
+                    if !cx.is_propagating() {
+                        // The action handled the tap, but listeners still track which modifiers are held.
+                        cx.propagate();
+                        self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+                        cx.stop_propagation();
+                        cx.dispatch_keystroke_observers(
+                            &keystroke,
+                            input_preference,
+                            Some(binding.action.as_ref()),
+                            match_result.context_stack,
+                            self,
+                        );
+                        self.pending_input_changed(cx);
+                        return;
+                    }
+                }
+            }
+
+            // Nothing handled the binding, so its earlier keys act as if it did not exist.
+            if match_result.prefix.is_empty() {
+                break input_preference;
+            }
             if self.invalidator.is_dirty() {
                 self.draw(cx).clear(cx);
             }
             node_id = self.focus_node_id_in_rendered_frame(self.focus);
             dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-            match_result = self.rendered_frame.dispatch_tree.dispatch_key(
-                match_result.pending,
-                keystroke.clone(),
-                &dispatch_path,
-            );
-        }
-
-        if !match_result.pending.is_empty() {
-            let previous_timeout = currently_pending.timeout.take();
-            currently_pending.keystrokes = match_result.pending;
-            currently_pending.key_flags.push(PendingKeyFlags {
-                is_key_down: key_down.is_some(),
-                is_held: key_down.is_some_and(|event| event.is_held),
-                prefer_character_input,
-            });
-            currently_pending.focus = self.focus;
-
-            let text_input_requires_timeout = event
-                .downcast_ref::<KeyDownEvent>()
-                .filter(|key_down| key_down.keystroke.key_char.is_some())
-                .and_then(|_| self.platform_window.take_input_handler())
-                .map_or(false, |mut input_handler| {
-                    let accepts = input_handler.accepts_text_input(self, cx);
-                    self.platform_window.set_input_handler(input_handler);
-                    accepts
-                });
-
-            let standalone_modifier = matches!(currently_pending.keystrokes.as_slice(), [keystroke] if keystroke.is_modifier_key());
-            // A single pending keystroke starts a new chord, even if it broke off an earlier one.
-            let continues_timed_chord =
-                previous_timeout.is_some() && currently_pending.keystrokes.len() > 1;
-            let needs_timeout = continues_timed_chord
-                || match_result.pending_has_binding
-                || text_input_requires_timeout
-                || standalone_modifier;
-            currently_pending.timeout = if needs_timeout {
-                match previous_timeout {
-                    Some(mut timeout) if timeout.is_paused() => {
-                        timeout.reset_duration(PENDING_INPUT_TIMEOUT);
-                        Some(timeout)
-                    }
-                    previous_timeout => {
-                        drop(previous_timeout);
-                        Some(self.new_pending_input_timeout(PENDING_INPUT_TIMEOUT, cx))
-                    }
-                }
-            } else {
-                None
+            let (pending, replay) = self
+                .rendered_frame
+                .dispatch_tree
+                .replay_prefix(match_result.prefix, &dispatch_path);
+            match_result = DispatchResult {
+                pending,
+                to_replay: Some(replay),
+                ..Default::default()
             };
-            self.pending_input = Some(currently_pending);
-            self.pending_input_changed(cx);
-            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        // Interceptors or replayed actions may have changed whether the input handler accepts text.
-        let input_preference = self.input_preference(prefer_character_input, cx);
-        if input_preference == InputPreference::KeyBindings {
-            for binding in match_result.bindings {
-                self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
-                if !cx.is_propagating() {
-                    // The action handled the tap, but listeners still track which modifiers are held.
-                    cx.propagate();
-                    self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
-                    cx.stop_propagation();
-                    cx.dispatch_keystroke_observers(
-                        &keystroke,
-                        input_preference,
-                        Some(binding.action.as_ref()),
-                        match_result.context_stack,
-                        self,
-                    );
-                    self.pending_input_changed(cx);
-                    return;
-                }
-            }
-        }
+        };
 
         self.finish_dispatch_key_event(
             event,
@@ -8343,7 +8369,12 @@ impl Window {
                 &dispatch_tree.dispatch_path(node_id),
             );
             currently_pending.keystrokes = keystrokes;
-            self.replay_pending_input(replay, &mut currently_pending.key_flags, cx);
+            self.replay_pending_input(
+                replay,
+                &mut currently_pending.keystrokes,
+                &mut currently_pending.key_flags,
+                cx,
+            );
         }
     }
 
@@ -8564,16 +8595,18 @@ impl Window {
     }
 
     /// Dispatches keys that were pending. The rendered frame must be up to date.
+    ///
+    /// Keys of a binding that nothing handles go back to the front of `pending`, except for the
+    /// ones that a shorter binding or the first key consumes.
     fn replay_pending_input(
         &mut self,
         replay: Replay,
+        pending: &mut SmallVec<[Keystroke; 1]>,
         key_flags: &mut SmallVec<[PendingKeyFlags; 4]>,
         cx: &mut App,
     ) {
-        let flags = key_flags
-            .drain(..replay.keystroke_count)
-            .next_back()
-            .expect("every pending key has flags");
+        let keystroke_count = replay.prefix.len() + 1;
+        let flags = key_flags[keystroke_count - 1];
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
         let context_stack = self.context_stack();
@@ -8590,6 +8623,7 @@ impl Window {
             for binding in replay.bindings {
                 self.dispatch_action_on_node(node_id, binding.action.as_ref(), cx);
                 if !cx.is_propagating() {
+                    key_flags.drain(..keystroke_count);
                     cx.dispatch_keystroke_observers(
                         &replay.keystroke,
                         input_preference,
@@ -8602,6 +8636,21 @@ impl Window {
             }
         }
 
+        if !replay.prefix.is_empty() {
+            if self.invalidator.is_dirty() {
+                self.draw(cx).clear(cx);
+            }
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_tree = &self.rendered_frame.dispatch_tree;
+            let (mut rest, shorter_replay) =
+                dispatch_tree.replay_prefix(replay.prefix, &dispatch_tree.dispatch_path(node_id));
+            rest.push(replay.keystroke);
+            pending.insert_many(0, rest);
+            self.replay_pending_input(shorter_replay, pending, key_flags, cx);
+            return;
+        }
+
+        key_flags.remove(0);
         if flags.is_key_down {
             self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
             if !cx.is_propagating() {
