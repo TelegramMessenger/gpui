@@ -372,17 +372,12 @@ fn painted_in_order(scene: &Scene, previous: &[Painted]) -> Vec<Painted> {
     painted
 }
 
-/// A transformed sprite can land anywhere in its mask.
 fn sprite_region(
     bounds: &Bounds<ScaledPixels>,
     mask: &ContentMask<ScaledPixels>,
     transformation: &TransformationMatrix,
 ) -> DamageRegion {
-    if transformation.is_unit() {
-        DamageRegion::painted(bounds, mask)
-    } else {
-        DamageRegion::painted(&mask.bounds, mask)
-    }
+    DamageRegion::painted(&transformation.transform_bounds(*bounds), mask)
 }
 
 fn key(seed: u64, primitive: &impl Hash) -> u64 {
@@ -694,6 +689,38 @@ mod tests {
     }
 
     #[test]
+    fn sprite_damage_clips_the_transformed_edges_and_keeps_antialiasing() {
+        let bounds = quad(5., 10.).bounds;
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(16.), ScaledPixels(18.)),
+                crate::size(ScaledPixels(24.), ScaledPixels(32.)),
+            ),
+        };
+        let turned = TransformationMatrix {
+            rotation_scale: [[0., -2.], [2., 0.]],
+            translation: [52.25, 1.5],
+        };
+        assert_eq!(
+            sprite_region(&bounds, &mask, &turned),
+            region(15, 17, 34, 33)
+        );
+        let reflected = TransformationMatrix {
+            rotation_scale: [[-1., 0.], [0., 1.]],
+            translation: [47.5, 28.75],
+        };
+        assert_eq!(
+            sprite_region(&bounds, &mask, &reflected),
+            region(31, 37, 41, 50)
+        );
+        let outside = TransformationMatrix {
+            translation: [120., 0.],
+            ..turned
+        };
+        assert!(sprite_region(&bounds, &mask, &outside).is_empty());
+    }
+
+    #[test]
     fn changing_a_glyph_replaces_the_previous_region_even_at_the_same_index() {
         use crate::{AtlasTextureId, AtlasTextureKind, TileId, size};
 
@@ -748,7 +775,7 @@ mod tests {
         );
         assert_eq!(
             history.advance(&shifted, &writes, TARGET, 1).bounds,
-            region(19, 3, 61, 37)
+            region(19, 9, 53, 21)
         );
         assert!(
             history
@@ -759,13 +786,13 @@ mod tests {
         writes.add(changed.tile.texture_id, changed.tile.bounds);
         assert_eq!(
             history.advance(&shifted, &writes, TARGET, 1).bounds,
-            region(35, 3, 61, 37)
+            region(41, 9, 53, 21)
         );
         assert_eq!(
             history
                 .advance(&original, &AtlasChanges::default(), TARGET, 1)
                 .bounds,
-            region(19, 3, 61, 37)
+            region(19, 9, 53, 21)
         );
     }
 
