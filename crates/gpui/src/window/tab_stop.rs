@@ -1,3 +1,4 @@
+use std::collections::hash_map::Entry;
 use std::fmt::Debug;
 
 use gpui_util::collections::FxHashMap;
@@ -17,7 +18,7 @@ struct TabStopRetention {
 ///
 /// Every focusable element is inserted on every frame, while the tab order is only needed
 /// when the user moves focus with tab. Record just the operations during paint and
-/// build the sorted paths on the first navigation after an insertion.
+/// build the sorted order on the first navigation after an insertion.
 #[derive(Debug, Default)]
 pub(super) struct TabStopMap {
     insertion_history: Vec<TabStopOperation>,
@@ -25,6 +26,7 @@ pub(super) struct TabStopMap {
     /// maps to the index of its most recent insertion in `nodes`.
     by_id: FxHashMap<FocusId, usize>,
     nodes: Vec<TabStopNode>,
+    tab_stop_count: usize,
     sorted: bool,
     retention: TabStopRetention,
 }
@@ -54,55 +56,60 @@ impl TabStopOperation {
 
 type TabIndex = isize;
 
-#[derive(Debug, Default, PartialEq, Eq, Clone, Ord, PartialOrd)]
-struct TabStopPath {
-    // A leaf and a group cannot share an insertion position. Distinct paths therefore
-    // differ before either reaches the unused slots in this prefix.
-    prefix: [TabStopPathSegment; 3],
-    rest: Box<[TabStopPathSegment]>,
-}
-
-/// A tab index, then the position in `insertion_history` that keeps siblings with
-/// equal tab indices apart and in insertion order.
-type TabStopPathSegment = (TabIndex, usize);
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct TabStopNode {
-    /// Path to access the node in the tree
-    /// The final node in the list is a leaf node corresponding to an actual focus handle,
-    /// all other nodes are group nodes
-    path: TabStopPath,
-    /// index into the backing array of nodes. Corresponds to insertion order
+    /// Index into `insertion_history`. Corresponds to insertion order.
     node_insertion_index: usize,
-
-    /// Whether this node is a tab stop
+    /// Whether this node is an active tab stop.
     tab_stop: bool,
 }
 
-impl Ord for TabStopNode {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        let Self {
-            path,
-            node_insertion_index,
-            tab_stop: _,
-        } = self;
-        path.cmp(&other.path)
-            .then(node_insertion_index.cmp(&other.node_insertion_index))
+struct TreeGroup {
+    first_child: Option<usize>,
+    last_child: Option<usize>,
+    last_tab_index: TabIndex,
+    needs_sort: bool,
+}
+
+impl TreeGroup {
+    const fn empty() -> Self {
+        Self {
+            first_child: None,
+            last_child: None,
+            last_tab_index: TabIndex::MIN,
+            needs_sort: false,
+        }
     }
 }
 
-impl PartialEq for TabStopNode {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
+#[derive(Clone, Copy)]
+enum TreeChildKind {
+    Leaf { tab_stop: bool },
+    Group(usize),
 }
 
-impl Eq for TabStopNode {}
+#[derive(Clone, Copy)]
+struct TreeChild {
+    tab_index: TabIndex,
+    op_index: usize,
+    next_sibling: Option<usize>,
+    kind: TreeChildKind,
+}
 
-impl PartialOrd for TabStopNode {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(&other))
-    }
+#[derive(Clone, Copy)]
+struct SortedChild {
+    tab_index: TabIndex,
+    op_index: usize,
+    kind: TreeChildKind,
+}
+
+enum DfsFrame {
+    Linked(usize),
+    Sorted {
+        start: usize,
+        next: usize,
+        end: usize,
+    },
 }
 
 impl TabStopMap {
@@ -140,6 +147,7 @@ impl TabStopMap {
         self.insertion_history.clear();
         self.by_id.clear();
         self.nodes.clear();
+        self.tab_stop_count = 0;
         self.sorted = false;
         shrink_vec(
             &mut self.insertion_history,
@@ -159,6 +167,9 @@ impl TabStopMap {
 
     pub(super) fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
+        if self.tab_stop_count == 0 {
+            return None;
+        }
         let start = focused_id
             .and_then(|id| self.by_id.get(id))
             .map_or(0, |position| position + 1);
@@ -171,6 +182,9 @@ impl TabStopMap {
 
     pub(super) fn prev(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
         self.ensure_sorted();
+        if self.tab_stop_count == 0 {
+            return None;
+        }
         let end = focused_id
             .and_then(|id| self.by_id.get(id).copied())
             .unwrap_or(self.nodes.len());
@@ -187,65 +201,287 @@ impl TabStopMap {
             return;
         }
         self.nodes.clear();
-        let mut group = SmallVec::<[TabStopPathSegment; 3]>::new();
-        for (index, op) in self.insertion_history.iter().enumerate() {
+        self.by_id.clear();
+        self.tab_stop_count = 0;
+
+        let start = self
+            .insertion_history
+            .iter()
+            .rposition(|op| matches!(op, TabStopOperation::Cover))
+            .map_or(0, |index| index + 1);
+
+        if start < self.insertion_history.len() {
+            if !self.collect_ordered_nodes(start) {
+                self.nodes.clear();
+                if self.insertion_history[start..]
+                    .iter()
+                    .any(|op| matches!(op, TabStopOperation::Group(_)))
+                {
+                    self.sort_tree_into_nodes(start);
+                } else {
+                    self.sort_flat_into_nodes(start);
+                }
+            }
+
+            self.by_id.reserve(self.nodes.len());
+            let mut tab_stop_count = 0;
+            for position in 0..self.nodes.len() {
+                let node = self.nodes[position];
+                let Some(focus_handle) = self
+                    .insertion_history
+                    .get(node.node_insertion_index)
+                    .and_then(TabStopOperation::focus_handle)
+                else {
+                    continue;
+                };
+                match self.by_id.entry(focus_handle.id) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(position);
+                        tab_stop_count += usize::from(node.tab_stop);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let latest = entry.get_mut();
+                        if self.nodes[*latest].node_insertion_index < node.node_insertion_index {
+                            let older = std::mem::replace(latest, position);
+                            if self.nodes[older].tab_stop {
+                                self.nodes[older].tab_stop = false;
+                                tab_stop_count -= 1;
+                            }
+                            tab_stop_count += usize::from(node.tab_stop);
+                        } else {
+                            self.nodes[position].tab_stop = false;
+                        }
+                    }
+                }
+            }
+            self.tab_stop_count = tab_stop_count;
+        }
+        self.sorted = true;
+    }
+
+    fn collect_ordered_nodes(&mut self, start: usize) -> bool {
+        let mut parent_last = SmallVec::<[TabIndex; 8]>::new();
+        let mut current_last = TabIndex::MIN;
+
+        for (offset, op) in self.insertion_history[start..].iter().enumerate() {
             match op {
-                TabStopOperation::Group(tab_index) => group.push((*tab_index, index)),
+                TabStopOperation::Group(tab_index) => {
+                    if current_last > *tab_index {
+                        return false;
+                    }
+                    parent_last.push(*tab_index);
+                    current_last = TabIndex::MIN;
+                }
                 TabStopOperation::GroupEnd => {
-                    group.pop();
+                    if let Some(last) = parent_last.pop() {
+                        current_last = last;
+                    }
                 }
-                TabStopOperation::Cover => {
-                    self.nodes.clear();
-                    group.clear();
-                }
+                TabStopOperation::Cover => {}
                 TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
                     let tab_index = match op {
                         TabStopOperation::InsertContainer(_) => TabIndex::MIN,
                         _ => handle.tab_index,
                     };
-                    let leaf = (tab_index, index);
-                    let prefix = std::array::from_fn(|i| group.get(i).copied().unwrap_or(leaf));
-                    let rest = if group.len() >= prefix.len() {
-                        group.push(leaf);
-                        let rest = group[prefix.len()..].into();
-                        group.pop();
-                        rest
-                    } else {
-                        Box::default()
-                    };
+                    if current_last > tab_index {
+                        return false;
+                    }
+                    current_last = tab_index;
                     self.nodes.push(TabStopNode {
-                        path: TabStopPath { prefix, rest },
-                        node_insertion_index: index,
+                        node_insertion_index: start + offset,
                         tab_stop: handle.tab_stop,
                     });
                 }
             }
         }
-        // Nodes never compare equal, since their insertion indices differ, so an unstable
-        // sort gives the same order as a stable one without allocating a scratch buffer.
-        self.nodes.sort_unstable();
-        self.by_id.clear();
-        for position in 0..self.nodes.len() {
-            let node = &self.nodes[position];
-            let Some(focus_handle) = self
-                .insertion_history
-                .get(node.node_insertion_index)
-                .and_then(TabStopOperation::focus_handle)
-            else {
-                continue;
-            };
-            let latest = self.by_id.entry(focus_handle.id).or_insert(position);
-            if *latest != position {
-                let older = if self.nodes[*latest].node_insertion_index < node.node_insertion_index
-                {
-                    std::mem::replace(latest, position)
-                } else {
-                    position
-                };
-                self.nodes[older].tab_stop = false;
+        true
+    }
+
+    fn sort_flat_into_nodes(&mut self, start: usize) {
+        let ops = &self.insertion_history[start..];
+        let mut entries = Vec::with_capacity(ops.len());
+        for (offset, op) in ops.iter().enumerate() {
+            match op {
+                TabStopOperation::Insert(handle) => {
+                    entries.push((handle.tab_index, start + offset, handle.tab_stop));
+                }
+                TabStopOperation::InsertContainer(handle) => {
+                    entries.push((TabIndex::MIN, start + offset, handle.tab_stop));
+                }
+                TabStopOperation::Group(_)
+                | TabStopOperation::GroupEnd
+                | TabStopOperation::Cover => {}
             }
         }
-        self.sorted = true;
+        entries.sort_unstable_by_key(|&(tab_index, op_index, _)| (tab_index, op_index));
+        self.nodes.reserve(entries.len());
+        for (_, node_insertion_index, tab_stop) in entries {
+            self.nodes.push(TabStopNode {
+                node_insertion_index,
+                tab_stop,
+            });
+        }
+    }
+
+    fn sort_tree_into_nodes(&mut self, start: usize) {
+        let ops = &self.insertion_history[start..];
+        let mut groups = SmallVec::<[TreeGroup; 8]>::new();
+        groups.push(TreeGroup::empty());
+        let mut children = Vec::with_capacity(ops.len());
+        let mut parent_stack = SmallVec::<[usize; 8]>::new();
+        let mut current_group = 0usize;
+        let mut leaf_count = 0usize;
+
+        let push_child = |groups: &mut SmallVec<[TreeGroup; 8]>,
+                          children: &mut Vec<TreeChild>,
+                          parent_idx: usize,
+                          tab_index: TabIndex,
+                          op_index: usize,
+                          kind: TreeChildKind| {
+            let child_idx = children.len();
+            children.push(TreeChild {
+                tab_index,
+                op_index,
+                next_sibling: None,
+                kind,
+            });
+            let parent = &mut groups[parent_idx];
+            if parent.last_tab_index > tab_index {
+                parent.needs_sort = true;
+            }
+            parent.last_tab_index = tab_index;
+            if let Some(last_child) = parent.last_child {
+                children[last_child].next_sibling = Some(child_idx);
+            } else {
+                parent.first_child = Some(child_idx);
+            }
+            parent.last_child = Some(child_idx);
+        };
+
+        for (offset, op) in ops.iter().enumerate() {
+            let op_index = start + offset;
+            match op {
+                TabStopOperation::Group(tab_index) => {
+                    let child_group = groups.len();
+                    groups.push(TreeGroup::empty());
+                    push_child(
+                        &mut groups,
+                        &mut children,
+                        current_group,
+                        *tab_index,
+                        op_index,
+                        TreeChildKind::Group(child_group),
+                    );
+                    parent_stack.push(current_group);
+                    current_group = child_group;
+                }
+                TabStopOperation::GroupEnd => {
+                    if let Some(parent) = parent_stack.pop() {
+                        current_group = parent;
+                    }
+                }
+                TabStopOperation::Cover => {}
+                TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
+                    let tab_index = match op {
+                        TabStopOperation::InsertContainer(_) => TabIndex::MIN,
+                        _ => handle.tab_index,
+                    };
+                    push_child(
+                        &mut groups,
+                        &mut children,
+                        current_group,
+                        tab_index,
+                        op_index,
+                        TreeChildKind::Leaf {
+                            tab_stop: handle.tab_stop,
+                        },
+                    );
+                    leaf_count += 1;
+                }
+            }
+        }
+
+        self.nodes.reserve(leaf_count);
+        let mut sorted_children = Vec::new();
+        let mut dfs_stack = SmallVec::<[DfsFrame; 8]>::new();
+        Self::push_group_frame(0, &groups, &children, &mut sorted_children, &mut dfs_stack);
+
+        while let Some(frame) = dfs_stack.last_mut() {
+            let (op_index, kind) = match frame {
+                DfsFrame::Linked(next) => {
+                    let child = children[*next];
+                    match child.next_sibling {
+                        Some(sibling) => *next = sibling,
+                        None => {
+                            dfs_stack.pop();
+                        }
+                    }
+                    (child.op_index, child.kind)
+                }
+                DfsFrame::Sorted { start, next, end } => {
+                    if *next == *end {
+                        let start = *start;
+                        dfs_stack.pop();
+                        sorted_children.truncate(start);
+                        continue;
+                    }
+                    let child = sorted_children[*next];
+                    *next += 1;
+                    (child.op_index, child.kind)
+                }
+            };
+            match kind {
+                TreeChildKind::Leaf { tab_stop } => {
+                    self.nodes.push(TabStopNode {
+                        node_insertion_index: op_index,
+                        tab_stop,
+                    });
+                }
+                TreeChildKind::Group(child_group) => {
+                    Self::push_group_frame(
+                        child_group,
+                        &groups,
+                        &children,
+                        &mut sorted_children,
+                        &mut dfs_stack,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_group_frame(
+        group_idx: usize,
+        groups: &[TreeGroup],
+        children: &[TreeChild],
+        sorted_children: &mut Vec<SortedChild>,
+        dfs_stack: &mut SmallVec<[DfsFrame; 8]>,
+    ) {
+        let group = &groups[group_idx];
+        let Some(first_child) = group.first_child else {
+            return;
+        };
+        if !group.needs_sort {
+            dfs_stack.push(DfsFrame::Linked(first_child));
+            return;
+        }
+        let start = sorted_children.len();
+        let mut cursor = Some(first_child);
+        while let Some(idx) = cursor {
+            let child = children[idx];
+            sorted_children.push(SortedChild {
+                tab_index: child.tab_index,
+                op_index: child.op_index,
+                kind: child.kind,
+            });
+            cursor = child.next_sibling;
+        }
+        sorted_children[start..].sort_unstable_by_key(|child| (child.tab_index, child.op_index));
+        dfs_stack.push(DfsFrame::Sorted {
+            start,
+            next: start,
+            end: sorted_children.len(),
+        });
     }
 
     pub(super) fn apply(&mut self, op: &TabStopOperation) {
@@ -277,10 +513,7 @@ impl TabStopMap {
             }
             return count;
         }
-        self.by_id
-            .values()
-            .filter(|index| self.nodes.get(**index).is_some_and(|node| node.tab_stop))
-            .count()
+        self.tab_stop_count
     }
 
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
@@ -528,19 +761,164 @@ mod tests {
     }
 
     #[test]
-    fn test_node_equality_agrees_with_ordering() {
-        let tab_stop = super::TabStopNode {
-            path: super::TabStopPath::default(),
-            node_insertion_index: 0,
-            tab_stop: true,
-        };
-        let non_tab_stop = super::TabStopNode {
-            tab_stop: false,
-            ..tab_stop.clone()
+    fn test_deep_groups_duplicates_and_cover_match_path_order() {
+        use gpui_util::collections::FxHashMap;
+
+        fn reference_order(ops: &[TabStopOperation]) -> (Vec<FocusId>, usize) {
+            let mut group_path: Vec<(isize, usize)> = Vec::new();
+            let mut entries: Vec<(Vec<(isize, usize)>, usize, FocusId, bool)> = Vec::new();
+            for (index, op) in ops.iter().enumerate() {
+                match op {
+                    TabStopOperation::Group(tab_index) => group_path.push((*tab_index, index)),
+                    TabStopOperation::GroupEnd => {
+                        group_path.pop();
+                    }
+                    TabStopOperation::Cover => {
+                        entries.clear();
+                        group_path.clear();
+                    }
+                    TabStopOperation::Insert(handle)
+                    | TabStopOperation::InsertContainer(handle) => {
+                        let tab_index = match op {
+                            TabStopOperation::InsertContainer(_) => isize::MIN,
+                            _ => handle.tab_index,
+                        };
+                        let mut path = group_path.clone();
+                        path.push((tab_index, index));
+                        entries.push((path, index, handle.id, handle.tab_stop));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut latest_by_id: FxHashMap<FocusId, usize> = FxHashMap::default();
+            for (pos, entry) in entries.iter().enumerate() {
+                latest_by_id
+                    .entry(entry.2)
+                    .and_modify(|latest| {
+                        if entries[*latest].1 < entry.1 {
+                            *latest = pos;
+                        }
+                    })
+                    .or_insert(pos);
+            }
+            let active: Vec<FocusId> = entries
+                .iter()
+                .enumerate()
+                .filter(|(pos, entry)| latest_by_id.get(&entry.2) == Some(pos) && entry.3)
+                .map(|(_, entry)| entry.2)
+                .collect();
+            let count = active.len();
+            (active, count)
+        }
+
+        assert!(size_of::<super::TabStopNode>() <= 16);
+
+        let registry = FocusRegistry::default();
+        let handles: Vec<FocusHandle> = (0..12).map(|_| registry.allocate()).collect();
+
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
         };
 
-        assert_eq!(tab_stop.cmp(&non_tab_stop), std::cmp::Ordering::Equal);
-        assert_eq!(tab_stop, non_tab_stop);
+        for case in 0..128 {
+            let ordered_only = case % 4 == 0;
+            let op_count = 1 + (next_u64() as usize % 64);
+            let mut ops = Vec::with_capacity(op_count);
+            for _ in 0..op_count {
+                let roll = next_u64() % 100;
+                if roll < 22 {
+                    let ti = if ordered_only {
+                        0
+                    } else {
+                        match next_u64() % 8 {
+                            0 => isize::MIN,
+                            1 => isize::MAX,
+                            2 => -5,
+                            _ => (next_u64() % 7) as isize - 2,
+                        }
+                    };
+                    ops.push(TabStopOperation::Group(ti));
+                } else if roll < 38 {
+                    ops.push(TabStopOperation::GroupEnd);
+                } else if roll < 44 {
+                    ops.push(TabStopOperation::Cover);
+                } else {
+                    let handle_idx = next_u64() as usize % handles.len();
+                    let tab_stop = next_u64() % 3 != 0;
+                    let ti = if ordered_only {
+                        0
+                    } else {
+                        match next_u64() % 8 {
+                            0 => isize::MIN,
+                            1 => isize::MAX,
+                            2 => -3,
+                            _ => (next_u64() % 7) as isize - 2,
+                        }
+                    };
+                    let handle = handles[handle_idx].clone().tab_stop(tab_stop).tab_index(ti);
+                    if roll < 54 {
+                        ops.push(TabStopOperation::InsertContainer(handle));
+                    } else {
+                        ops.push(TabStopOperation::Insert(handle));
+                    }
+                }
+            }
+
+            let (expected_forward, expected_count) = reference_order(&ops);
+            let mut map = TabStopMap::default();
+            for op in &ops {
+                map.apply(op);
+            }
+            assert_eq!(
+                map.tab_stop_count(),
+                expected_count,
+                "unsorted count case {case}"
+            );
+
+            if expected_forward.is_empty() {
+                assert_eq!(map.next(None), None, "case {case}");
+                assert_eq!(map.prev(None), None, "case {case}");
+            } else {
+                let mut forward = Vec::with_capacity(expected_forward.len());
+                let mut current = None;
+                for _ in 0..expected_forward.len() {
+                    let next = map.next(current.as_ref()).expect("expected next handle");
+                    forward.push(next.id);
+                    current = Some(next.id);
+                }
+                assert_eq!(forward, expected_forward, "forward order case {case}");
+                assert_eq!(
+                    map.next(forward.last()).map(|h| h.id),
+                    expected_forward.first().copied(),
+                    "forward wrap case {case}"
+                );
+
+                let mut backward = Vec::with_capacity(expected_forward.len());
+                let mut current = None;
+                for _ in 0..expected_forward.len() {
+                    let prev = map.prev(current.as_ref()).expect("expected prev handle");
+                    backward.push(prev.id);
+                    current = Some(prev.id);
+                }
+                let mut expected_backward = expected_forward;
+                expected_backward.reverse();
+                assert_eq!(backward, expected_backward, "backward order case {case}");
+                assert_eq!(
+                    map.prev(backward.last()).map(|h| h.id),
+                    expected_backward.first().copied(),
+                    "backward wrap case {case}"
+                );
+            }
+            assert_eq!(
+                map.tab_stop_count(),
+                expected_count,
+                "sorted count case {case}"
+            );
+        }
     }
 
     #[test]
@@ -724,7 +1102,7 @@ mod tests {
         }
         assert!(map.next(None).is_some());
         let peak_bytes = map.allocated_bytes();
-        assert!(peak_bytes > 200 * 1024, "expected large peak: {peak_bytes}");
+        assert!(peak_bytes > 100 * 1024, "expected large peak: {peak_bytes}");
 
         map.clear();
         for _ in 0..63 {
