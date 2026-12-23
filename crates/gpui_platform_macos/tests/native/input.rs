@@ -96,6 +96,20 @@ async fn native_key_press_reaches_the_focused_view(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn menu_and_clear_keys_reach_the_focused_view(cx: &mut AsyncApp) {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let (handle, mut events) = probe(cx).await;
+    for (code, characters, flags, key) in [
+        (110, "\u{10}", Flags::empty(), "menu"),
+        (71, "\u{f739}", Flags::Function, "clear"),
+    ] {
+        driver::press_key(handle, code, characters, flags, cx).await;
+        assert_eq!(events.next().await, Some(Event::KeyDown(key.into(), false)));
+        assert_eq!(events.next().await, Some(Event::KeyUp(key.into())));
+    }
+}
+
+#[test]
 async fn native_click_preserves_window_coordinates(cx: &mut AsyncApp) {
     let (handle, mut events) = probe(cx).await;
     let position = point(px(64.), px(80.));

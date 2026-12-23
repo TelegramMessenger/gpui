@@ -480,6 +480,7 @@ fn is_printable_key(key: &str) -> bool {
             | "back"
             | "forward"
             | "menu"
+            | "clear"
             | "cut"
             | "copy"
             | "paste"
@@ -847,6 +848,7 @@ mod tests {
         for key in [
             "menu",
             "shift-menu",
+            "clear",
             "cut",
             "copy",
             "paste",

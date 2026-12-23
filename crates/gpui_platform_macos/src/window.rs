@@ -3141,8 +3141,9 @@ fn should_send_key_to_ime_first(
     }
 
     match keystroke.key_char.as_deref() {
-        // A candidate menu can use arrows or Esc even without marked text.
-        None => true,
+        // A candidate menu can use arrows or Esc even without marked text. The Menu key would
+        // come back as text to insert, a control character, and its press would be lost.
+        None => keystroke.key != "menu",
         Some(text) => {
             // Only Option shortcuts can override the IME. Plain letters must
             // still reach it even if the application binds them.
@@ -4827,6 +4828,7 @@ mod tests {
             ("l", Some("l"), false, Some(true), true),
             ("l", Some("l"), false, Some(false), false),
             ("left", None, false, None, true),
+            ("menu", None, false, None, false),
             ("cmd-l", None, false, None, false),
         ] {
             let mut keystroke = Keystroke::parse(key).expect("valid key");
