@@ -801,16 +801,20 @@ impl DispatchTree {
             .cloned()
     }
 
+    #[inline]
+    fn contexts_for_path(&self, dispatch_path: &SmallVec<[DispatchNodeId; 32]>) -> Vec<KeyContext> {
+        dispatch_path
+            .iter()
+            .filter_map(|node_id| self.node(*node_id).context.clone())
+            .collect()
+    }
+
     pub(crate) fn bindings_for_input(
         &self,
         input: &[Keystroke],
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
     ) -> (SmallVec<[KeyBinding; 1]>, bool, Vec<KeyContext>) {
-        let context_stack: Vec<KeyContext> = dispatch_path
-            .iter()
-            .filter_map(|node_id| self.node(*node_id).context.clone())
-            .collect();
-
+        let context_stack = self.contexts_for_path(dispatch_path);
         let (bindings, partial) = self
             .keymap
             .borrow()
@@ -869,7 +873,7 @@ impl DispatchTree {
         }
         input.pop();
 
-        let (pending, replay) = self.replay_prefix(input, dispatch_path);
+        let (pending, replay) = self.replay_prefix_in_context(input, &context_stack);
         DispatchResult {
             pending,
             to_replay: Some(replay),
@@ -881,16 +885,25 @@ impl DispatchTree {
     /// Converts the longest prefix of input to a replay event and returns the rest.
     pub(crate) fn replay_prefix(
         &self,
-        mut input: SmallVec<[Keystroke; 1]>,
+        input: SmallVec<[Keystroke; 1]>,
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
     ) -> (SmallVec<[Keystroke; 1]>, Replay) {
+        self.replay_prefix_in_context(input, &self.contexts_for_path(dispatch_path))
+    }
+
+    fn replay_prefix_in_context(
+        &self,
+        mut input: SmallVec<[Keystroke; 1]>,
+        context_stack: &[KeyContext],
+    ) -> (SmallVec<[Keystroke; 1]>, Replay) {
+        let keymap = self.keymap.borrow();
         for last in (0..input.len()).rev() {
-            let (bindings, _, _) = self.bindings_for_input(&input[0..=last], dispatch_path);
+            let (bindings, _) = keymap.bindings_for_input(&input[..=last], context_stack);
             if !bindings.is_empty() {
-                let mut prefix: SmallVec<_> = input.drain(0..=last).collect();
+                let mut prefix = input.drain(..=last);
                 let replay = Replay {
-                    keystroke: prefix.pop().unwrap(),
-                    prefix,
+                    keystroke: prefix.next_back().unwrap(),
+                    prefix: prefix.collect(),
                     bindings,
                 };
                 return (input, replay);
