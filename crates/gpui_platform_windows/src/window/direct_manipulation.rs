@@ -23,7 +23,7 @@ pub(super) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
     update_manager: IDirectManipulationUpdateManager,
     viewport: IDirectManipulationViewport,
-    _handler_cookie: u32,
+    handler_cookie: u32,
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     /// Whether a touchpad interaction is between its begin and end.
@@ -36,10 +36,15 @@ impl DirectManipulationHandler {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
+            let mut guard = InitGuard::new(window, manager);
 
-            let update_manager: IDirectManipulationUpdateManager = manager.GetUpdateManager()?;
+            let update_manager: IDirectManipulationUpdateManager =
+                guard.manager.GetUpdateManager()?;
 
-            let viewport: IDirectManipulationViewport = manager.CreateViewport(None, window)?;
+            let viewport: IDirectManipulationViewport =
+                guard.manager.CreateViewport(None, window)?;
+            guard.viewport = Some(viewport);
+            let viewport = guard.viewport.as_ref().expect("viewport was just set");
 
             let configuration = DIRECTMANIPULATION_CONFIGURATION_INTERACTION
                 | DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X
@@ -63,8 +68,10 @@ impl DirectManipulationHandler {
             };
             viewport.SetViewportRect(&mut rect)?;
 
-            manager.Activate(window)?;
+            guard.manager.Activate(window)?;
+            guard.activated = true;
             viewport.Enable()?;
+            guard.enabled = true;
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let interacting = Rc::new(Cell::new(false));
@@ -80,14 +87,17 @@ impl DirectManipulationHandler {
                 .into();
 
             let handler_cookie = viewport.AddEventHandler(Some(window), &event_handler)?;
+            guard.handler_cookie = Some(handler_cookie);
 
             update_manager.Update(None)?;
+
+            let (manager, viewport, handler_cookie) = guard.finish();
 
             Ok(Self {
                 manager,
                 update_manager,
                 viewport,
-                _handler_cookie: handler_cookie,
+                handler_cookie,
                 window,
                 scale_factor,
                 interacting,
@@ -145,13 +155,124 @@ impl DirectManipulationHandler {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownStep {
+    RemoveEventHandler(u32),
+    Stop,
+    Abandon,
+    Deactivate,
+}
+
+fn run_teardown(
+    handler_cookie: Option<u32>,
+    has_viewport: bool,
+    enabled: bool,
+    activated: bool,
+    mut apply: impl FnMut(TeardownStep),
+) {
+    if has_viewport {
+        if let Some(cookie) = handler_cookie {
+            apply(TeardownStep::RemoveEventHandler(cookie));
+        }
+        if enabled {
+            apply(TeardownStep::Stop);
+        }
+        apply(TeardownStep::Abandon);
+    }
+    if activated {
+        apply(TeardownStep::Deactivate);
+    }
+}
+
+struct InitGuard {
+    window: HWND,
+    manager: IDirectManipulationManager,
+    activated: bool,
+    viewport: Option<IDirectManipulationViewport>,
+    enabled: bool,
+    handler_cookie: Option<u32>,
+}
+
+impl InitGuard {
+    fn new(window: HWND, manager: IDirectManipulationManager) -> Self {
+        Self {
+            window,
+            manager,
+            activated: false,
+            viewport: None,
+            enabled: false,
+            handler_cookie: None,
+        }
+    }
+
+    fn finish(mut self) -> (IDirectManipulationManager, IDirectManipulationViewport, u32) {
+        let manager = self.manager.clone();
+        let viewport = self
+            .viewport
+            .take()
+            .expect("viewport initialized before finish");
+        let handler_cookie = self
+            .handler_cookie
+            .take()
+            .expect("handler cookie initialized before finish");
+        self.enabled = false;
+        self.activated = false;
+        (manager, viewport, handler_cookie)
+    }
+}
+
+impl Drop for InitGuard {
+    fn drop(&mut self) {
+        let has_viewport = self.viewport.is_some();
+        run_teardown(
+            self.handler_cookie.take(),
+            has_viewport,
+            self.enabled,
+            self.activated,
+            |step| unsafe {
+                match step {
+                    TeardownStep::RemoveEventHandler(cookie) => {
+                        if let Some(viewport) = self.viewport.as_ref() {
+                            viewport.RemoveEventHandler(cookie).log_err();
+                        }
+                    }
+                    TeardownStep::Stop => {
+                        if let Some(viewport) = self.viewport.as_ref() {
+                            viewport.Stop().log_err();
+                        }
+                    }
+                    TeardownStep::Abandon => {
+                        if let Some(viewport) = self.viewport.as_ref() {
+                            viewport.Abandon().log_err();
+                        }
+                    }
+                    TeardownStep::Deactivate => {
+                        self.manager.Deactivate(self.window).log_err();
+                    }
+                }
+            },
+        );
+    }
+}
+
 impl Drop for DirectManipulationHandler {
     fn drop(&mut self) {
-        unsafe {
-            self.viewport.Stop().log_err();
-            self.viewport.Abandon().log_err();
-            self.manager.Deactivate(self.window).log_err();
-        }
+        run_teardown(Some(self.handler_cookie), true, true, true, |step| unsafe {
+            match step {
+                TeardownStep::RemoveEventHandler(cookie) => {
+                    self.viewport.RemoveEventHandler(cookie).log_err();
+                }
+                TeardownStep::Stop => {
+                    self.viewport.Stop().log_err();
+                }
+                TeardownStep::Abandon => {
+                    self.viewport.Abandon().log_err();
+                }
+                TeardownStep::Deactivate => {
+                    self.manager.Deactivate(self.window).log_err();
+                }
+            }
+        });
     }
 }
 
@@ -238,6 +359,16 @@ impl DirectManipulationEventHandler {
         self.gesture_kind.set(GestureKind::None);
     }
 
+    fn take_transform_reset(&self) -> bool {
+        let needs_reset = self.last_scale.get() != 1.0
+            || self.last_x_offset.get() != 0.0
+            || self.last_y_offset.get() != 0.0;
+        self.last_scale.set(1.0);
+        self.last_x_offset.set(0.0);
+        self.last_y_offset.set(0.0);
+        needs_reset
+    }
+
     fn mouse_position(&self) -> Point<Pixels> {
         let scale_factor = self.scale_factor.get();
         unsafe {
@@ -271,28 +402,21 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
 
             // Reset the content transform so the viewport is ready for the next gesture.
             // ZoomToRect triggers a second RUNNING -> READY cycle, so prevent an infinite loop here.
-            if self.last_scale.get() != 1.0
-                || self.last_x_offset.get() != 0.0
-                || self.last_y_offset.get() != 0.0
+            if self.take_transform_reset()
+                && let Some(viewport) = viewport.as_ref()
             {
-                if let Some(viewport) = viewport.as_ref() {
-                    unsafe {
-                        viewport
-                            .ZoomToRect(
-                                0.0,
-                                0.0,
-                                DEFAULT_VIEWPORT_SIZE as f32,
-                                DEFAULT_VIEWPORT_SIZE as f32,
-                                false,
-                            )
-                            .log_err();
-                    }
+                unsafe {
+                    viewport
+                        .ZoomToRect(
+                            0.0,
+                            0.0,
+                            DEFAULT_VIEWPORT_SIZE as f32,
+                            DEFAULT_VIEWPORT_SIZE as f32,
+                            false,
+                        )
+                        .log_err();
                 }
             }
-
-            self.last_scale.set(1.0);
-            self.last_x_offset.set(0.0);
-            self.last_y_offset.set(0.0);
         }
 
         Ok(())
@@ -424,4 +548,82 @@ impl IDirectManipulationInteractionEventHandler_Impl for DirectManipulationEvent
 fn float_equals(f1: f32, f2: f32) -> bool {
     const EPSILON_SCALE: f32 = 0.00001;
     (f1 - f2).abs() < EPSILON_SCALE * f1.abs().max(f2.abs()).max(EPSILON_SCALE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectManipulationEventHandler, TeardownStep, run_teardown};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use windows::Win32::Foundation::HWND;
+
+    fn collect_teardown(
+        handler_cookie: Option<u32>,
+        has_viewport: bool,
+        enabled: bool,
+        activated: bool,
+    ) -> Vec<TeardownStep> {
+        let mut steps = Vec::new();
+        run_teardown(handler_cookie, has_viewport, enabled, activated, |step| {
+            steps.push(step);
+        });
+        steps
+    }
+
+    #[test]
+    fn teardown_unwinds_in_com_order_for_every_init_stage() {
+        assert_eq!(collect_teardown(None, false, false, false), vec![]);
+        assert_eq!(
+            collect_teardown(None, false, false, true),
+            vec![TeardownStep::Deactivate]
+        );
+        assert_eq!(
+            collect_teardown(None, true, false, false),
+            vec![TeardownStep::Abandon]
+        );
+        assert_eq!(
+            collect_teardown(None, true, false, true),
+            vec![TeardownStep::Abandon, TeardownStep::Deactivate]
+        );
+        assert_eq!(
+            collect_teardown(None, true, true, true),
+            vec![
+                TeardownStep::Stop,
+                TeardownStep::Abandon,
+                TeardownStep::Deactivate,
+            ]
+        );
+        assert_eq!(
+            collect_teardown(Some(42), true, true, true),
+            vec![
+                TeardownStep::RemoveEventHandler(42),
+                TeardownStep::Stop,
+                TeardownStep::Abandon,
+                TeardownStep::Deactivate,
+            ]
+        );
+    }
+
+    #[test]
+    fn transform_reset_clears_state_before_reentrant_ready() {
+        let handler = DirectManipulationEventHandler::new(
+            HWND::default(),
+            Rc::new(Cell::new(1.0)),
+            Rc::new(Cell::new(false)),
+            Rc::new(RefCell::new(Vec::new())),
+        );
+        assert!(!handler.take_transform_reset());
+
+        for (scale, x_offset, y_offset) in [(1.5, 0.0, 0.0), (1.0, 12.0, 0.0), (1.0, 0.0, -8.0)] {
+            handler.last_scale.set(scale);
+            handler.last_x_offset.set(x_offset);
+            handler.last_y_offset.set(y_offset);
+
+            assert!(handler.take_transform_reset());
+            assert_eq!(handler.last_scale.get(), 1.0);
+            assert_eq!(handler.last_x_offset.get(), 0.0);
+            assert_eq!(handler.last_y_offset.get(), 0.0);
+            assert!(!handler.take_transform_reset());
+        }
+    }
 }

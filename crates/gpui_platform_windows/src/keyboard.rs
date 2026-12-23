@@ -106,7 +106,7 @@ impl WindowsKeyboardLayout {
     pub(crate) fn new() -> Result<Self> {
         let mut buffer = [0u16; KL_NAMELENGTH as usize]; // KL_NAMELENGTH includes the null terminator
         unsafe { GetKeyboardLayoutNameW(&mut buffer)? };
-        let id = String::from_utf16_lossy(&buffer[..buffer.len() - 1]); // Remove the null terminator
+        let id = decode_layout_name(&buffer);
         let entry = windows_registry::LOCAL_MACHINE.open(format!(
             "System\\CurrentControlSet\\Control\\Keyboard Layouts\\{id}"
         ))?;
@@ -224,17 +224,25 @@ fn parse_immutable(vkey: VIRTUAL_KEY) -> Option<String> {
     )
 }
 
+fn decode_layout_name(buffer: &[u16]) -> String {
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+fn scan_code_from_lparam(lparam: LPARAM) -> u16 {
+    lparam.hiword() & 0x80FF
+}
+
 pub(crate) fn parse_normal_key(
     vkey: VIRTUAL_KEY,
     lparam: LPARAM,
     mut modifiers: Modifiers,
 ) -> Option<(Keystroke, bool)> {
-    let (key_char, prefer_character_input) = process_key(vkey, lparam.hiword());
+    let scan_code = scan_code_from_lparam(lparam);
+    let (key_char, prefer_character_input) = process_key(vkey, scan_code);
 
-    let key = parse_immutable(vkey).or_else(|| {
-        let scan_code = lparam.hiword() & 0xFF;
-        get_keystroke_key(vkey, scan_code as u32, &mut modifiers)
-    })?;
+    let key = parse_immutable(vkey)
+        .or_else(|| get_keystroke_key(vkey, (scan_code & 0xFF) as u32, &mut modifiers))?;
 
     Some((
         Keystroke {
@@ -538,8 +546,8 @@ const CANDIDATE_VKEYS: &[VIRTUAL_KEY] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        WindowsKeyboardMapper, get_us_layout_key, get_vkey_from_key_with_us_layout,
-        parse_normal_key,
+        WindowsKeyboardMapper, decode_layout_name, get_us_layout_key,
+        get_vkey_from_key_with_us_layout, parse_normal_key, scan_code_from_lparam,
     };
     use gpui::{Keystroke, Modifiers, PlatformKeyboardMapper};
     use windows::{
@@ -765,5 +773,38 @@ mod tests {
         assert_eq!(mapped.inner().key, "$");
         assert_eq!(mapped.key(), "4");
         assert_eq!(*mapped.modifiers(), Modifiers::control_shift());
+    }
+
+    #[test]
+    fn test_decode_layout_name() {
+        let full_nul: Vec<u16> = "00000409\0".encode_utf16().collect();
+        assert_eq!(decode_layout_name(&full_nul), "00000409");
+
+        let short_nul: Vec<u16> = "0409\0XXXX".encode_utf16().collect();
+        assert_eq!(decode_layout_name(&short_nul), "0409");
+
+        let no_nul: Vec<u16> = "00000419".encode_utf16().collect();
+        assert_eq!(decode_layout_name(&no_nul), "00000419");
+
+        assert_eq!(decode_layout_name(&[]), "");
+    }
+
+    #[test]
+    fn test_scan_code_from_lparam() {
+        assert_eq!(scan_code_from_lparam(LPARAM(0x001E_0001)), 0x001E);
+        assert_eq!(scan_code_from_lparam(LPARAM(0x611E_0001)), 0x001E);
+        assert_eq!(scan_code_from_lparam(LPARAM(0x801E_0001)), 0x801E);
+        assert_eq!(scan_code_from_lparam(LPARAM(0xE11E_0001)), 0x801E);
+    }
+
+    #[test]
+    fn test_parse_normal_key_ignores_repeat_and_altdown_flags() {
+        activate_layout(w!("00000409"));
+        for (vkey, scan_code) in [(VK_S, 0x1F_isize), (VK_3, 0x04), (VK_OEM_COMMA, 0x33)] {
+            let unflagged = parse_normal_key(vkey, LPARAM(scan_code << 16), Modifiers::none());
+            let flagged =
+                parse_normal_key(vkey, LPARAM((0x6000 | scan_code) << 16), Modifiers::none());
+            assert_eq!(flagged, unflagged);
+        }
     }
 }
