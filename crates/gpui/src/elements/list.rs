@@ -1500,6 +1500,8 @@ impl StateInner {
                         scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
                         scroll_anchor = Some(ScrollAnchor {
                             position: scroll_top,
+                            past_unmeasured: scroll_anchor
+                                .is_some_and(|anchor| anchor.past_unmeasured),
                             ..Default::default()
                         });
                     }
@@ -6321,6 +6323,25 @@ mod test {
         state.scroll_by(px(-20.));
         draw(cx);
         assert_eq!(state.logical_scroll_top(), list_offset(14, 20.));
+    }
+
+    #[gpui::test]
+    fn test_scroll_by_past_the_end_reports_the_visible_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 30., cx);
+        draw(cx);
+
+        // The viewport shows 100px, so it ends 20px into row 16.
+        state.scroll_by(px(5000.));
+        draw(cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(16, 20.));
+
+        // Removing rows above the viewport leaves the rows in it where they are.
+        let before = draw(cx);
+        state.splice(4..8, 0);
+        let after = draw(cx);
+        assert_eq!(after[0], (before[0].0 - 4, before[0].1, before[0].2));
     }
 
     #[gpui::test]
