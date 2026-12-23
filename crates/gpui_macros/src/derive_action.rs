@@ -1,8 +1,7 @@
 use crate::register_action::generate_register_action;
 use proc_macro::TokenStream;
-use proc_macro2::Ident;
 use quote::quote;
-use syn::{Data, DeriveInput, LitStr, Token, parse::ParseStream};
+use syn::{Data, DeriveInput, LitStr, Path, Token, parse::ParseStream};
 
 pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
@@ -38,8 +37,19 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                         return Err(meta.error("'namespace' argument specified multiple times"));
                     }
                     meta.input.parse::<Token![=]>()?;
-                    let ident: Ident = meta.input.parse()?;
-                    namespace = Some(ident.to_string());
+                    let path: Path = meta.input.parse()?;
+                    if path.leading_colon.is_some() {
+                        return Err(meta.error("'namespace' must not have a leading `::`"));
+                    }
+                    if path.segments.iter().any(|segment| !segment.arguments.is_none()) {
+                        return Err(meta.error("'namespace' must not have path arguments"));
+                    }
+                    let segments = path
+                        .segments
+                        .iter()
+                        .map(|segment| segment.ident.to_string())
+                        .collect::<Vec<_>>();
+                    namespace = Some(segments.join("::"));
                 } else if meta.path.is_ident("no_json") {
                     if no_json {
                         return Err(meta.error("'no_json' argument specified multiple times"));

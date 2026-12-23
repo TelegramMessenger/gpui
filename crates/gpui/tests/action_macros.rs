@@ -57,7 +57,7 @@ fn test_action_macros() {
         where
             Self: Sized,
         {
-            unimplemented!()
+            "RegisterableAction"
         }
 
         fn build(_value: serde_json::Value) -> anyhow::Result<Box<dyn gpui::Action>>
@@ -67,6 +67,40 @@ fn test_action_macros() {
             unimplemented!()
         }
     }
+
+    actions!(outer::inner, [NestedUnitAction]);
+
+    #[derive(PartialEq, Clone, Deserialize, JsonSchema, Action)]
+    #[action(namespace = outer::inner, name = "NestedDataAction")]
+    struct DataAction {
+        value: String,
+    }
+
+    assert_eq!(
+        NestedUnitAction::name_for_type(),
+        "outer::inner::NestedUnitAction"
+    );
+    assert_eq!(
+        DataAction::name_for_type(),
+        "outer::inner::NestedDataAction"
+    );
+    let unit = NestedUnitAction::build(serde_json::json!({})).unwrap();
+    let data = DataAction::build(serde_json::json!({"value": "value"})).unwrap();
+    assert_eq!(unit.name(), NestedUnitAction::name_for_type());
+    assert_eq!(data.name(), DataAction::name_for_type());
+    assert_eq!(BracedAction::name_for_type(), "test_only::BracedAction");
+
+    let registered_actions = gpui::generate_list_of_all_registered_actions().collect::<Vec<_>>();
+    assert!(
+        registered_actions
+            .iter()
+            .any(|action| action.name == "outer::inner::NestedUnitAction")
+    );
+    assert!(
+        registered_actions
+            .iter()
+            .any(|action| action.name == "outer::inner::NestedDataAction")
+    );
 }
 
 #[test]
