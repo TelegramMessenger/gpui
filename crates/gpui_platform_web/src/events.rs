@@ -443,6 +443,7 @@ impl WebWindowInner {
             } else {
                 this.pressed_button.set(None);
                 this.held_buttons.set(0);
+                this.click_state.borrow_mut().cancel();
             }
         })
     }

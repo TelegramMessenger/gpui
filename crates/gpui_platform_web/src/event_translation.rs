@@ -365,6 +365,11 @@ impl ClickState {
         self.current_count
     }
 
+    pub(crate) fn cancel(&mut self) {
+        self.current_count = 0;
+        self.press_counts.clear();
+    }
+
     pub(crate) fn release_count(&self, button: MouseButton) -> usize {
         self.press_counts
             .get(&button)
@@ -727,6 +732,18 @@ mod tests {
             clicks.register_click(MouseButton::Left, point(px(f32::NAN), px(0.)), 200.),
             1
         );
+    }
+
+    #[test]
+    fn a_cancelled_press_does_not_start_a_double_click() {
+        let mut clicks = ClickState::default();
+        let origin = Point::default();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 100.), 1);
+        clicks.cancel();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 200.), 1);
+        assert_eq!(clicks.release_count(MouseButton::Left), 1);
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 300.), 2);
+        assert_eq!(clicks.release_count(MouseButton::Left), 2);
     }
 
     #[test]
