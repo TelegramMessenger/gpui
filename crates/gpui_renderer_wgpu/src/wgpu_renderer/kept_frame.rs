@@ -123,10 +123,8 @@ const MAX_UNCOVERED: usize = 8;
 /// a window usually covers everything.
 pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; MAX_UNCOVERED]> {
     let (x, y, width, height) = scissor;
-    // Left, top, right and bottom edges.
-    let region = [x as f32, y as f32, (x + width) as f32, (y + height) as f32];
-    let mut open: SmallVec<[[f32; 4]; MAX_UNCOVERED]> = smallvec![region];
-    for quad in quads {
+    let mut open: SmallVec<[Scissor; MAX_UNCOVERED]> = smallvec![scissor];
+    'quads: for quad in quads {
         if open.is_empty() {
             break;
         }
@@ -149,58 +147,43 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
             continue;
         }
         let area = quad.bounds.intersect(&quad.content_mask.bounds);
-        let area = [
-            area.left().0.ceil(),
-            area.top().0.ceil(),
-            area.right().0.floor(),
-            area.bottom().0.floor(),
-        ];
-        if area[2] <= region[0]
-            || area[3] <= region[1]
-            || area[0] >= region[2]
-            || area[1] >= region[3]
-        {
+        let left = area.left().0.ceil() as u32;
+        let top = area.top().0.ceil() as u32;
+        let right = area.right().0.floor() as u32;
+        let bottom = area.bottom().0.floor() as u32;
+        if right <= x || bottom <= y || left >= x + width || top >= y + height {
             continue;
         }
-        let mut rest = SmallVec::<[[f32; 4]; MAX_UNCOVERED]>::new();
-        for part in &open {
-            let [left, top, right, bottom] = *part;
-            let covered = [
-                left.max(area[0]),
-                top.max(area[1]),
-                right.min(area[2]),
-                bottom.min(area[3]),
-            ];
-            if covered[0] >= covered[2] || covered[1] >= covered[3] {
-                rest.push(*part);
-                continue;
+
+        let mut rest = SmallVec::new();
+        for part @ &(x, y, w, h) in &open {
+            let x0 = x.max(left);
+            let y0 = y.max(top);
+            let x1 = (x + w).min(right);
+            let y1 = (y + h).min(bottom);
+            let pieces: &[Scissor] = if x0 >= x1 || y0 >= y1 {
+                std::slice::from_ref(part)
+            } else {
+                &[
+                    (x, y, w, y0 - y),
+                    (x, y1, w, y + h - y1),
+                    (x, y0, x0 - x, y1 - y0),
+                    (x1, y0, x + w - x1, y1 - y0),
+                ]
+            };
+            for &piece in pieces {
+                if piece.2 == 0 || piece.3 == 0 {
+                    continue;
+                }
+                if rest.len() == MAX_UNCOVERED {
+                    continue 'quads;
+                }
+                rest.push(piece);
             }
-            let around = [
-                [left, top, right, covered[1]],
-                [left, covered[3], right, bottom],
-                [left, covered[1], covered[0], covered[3]],
-                [covered[2], covered[1], right, covered[3]],
-            ];
-            rest.extend(
-                around
-                    .into_iter()
-                    .filter(|[left, top, right, bottom]| left < right && top < bottom),
-            );
         }
-        if rest.len() <= MAX_UNCOVERED {
-            open = rest;
-        }
+        open = rest;
     }
-    open.into_iter()
-        .map(|[left, top, right, bottom]| {
-            (
-                left as u32,
-                top as u32,
-                (right - left) as u32,
-                (bottom - top) as u32,
-            )
-        })
-        .collect()
+    open
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
