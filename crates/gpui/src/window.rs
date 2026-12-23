@@ -161,7 +161,9 @@ struct WindowInvalidatorInner {
     dirty: bool,
     draw_phase: DrawPhase,
     notified_views: Vec<EntityId>,
+    notified_views_retention: BufferRetention,
     notified_view_ids: FxHashSet<EntityId>,
+    notified_view_ids_retention: BufferRetention,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -194,7 +196,9 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 notified_views: Vec::new(),
+                notified_views_retention: BufferRetention::default(),
                 notified_view_ids: FxHashSet::default(),
+                notified_view_ids_retention: BufferRetention::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -4473,9 +4477,22 @@ impl Window {
 
     fn invalidate_entities(&mut self) {
         self.apply_view_notifications();
-        let mut invalidator = self.invalidator.inner.borrow_mut();
+        let invalidator = &mut *self.invalidator.inner.borrow_mut();
+        let used = invalidator.notified_views.len();
         invalidator.notified_views.clear();
         invalidator.notified_view_ids.clear();
+        shrink_vec(
+            &mut invalidator.notified_views,
+            &mut invalidator.notified_views_retention,
+            used,
+        );
+        if let Some(target) = invalidator.notified_view_ids_retention.shrink_target(
+            used,
+            invalidator.notified_view_ids.capacity(),
+            size_of::<EntityId>(),
+        ) {
+            invalidator.notified_view_ids.shrink_to(target);
+        }
         self.processed_view_notifications = 0;
     }
 
@@ -16971,6 +16988,46 @@ mod tests {
                 size(px(500.), px(400.))
             ))
         );
+    }
+
+    #[gpui::test]
+    fn notified_view_buffers_shrink_after_sustained_low_usage(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let invalidator = window.invalidator.clone();
+            let capacities = || {
+                let inner = invalidator.inner.borrow();
+                (
+                    inner.notified_views.capacity(),
+                    inner.notified_view_ids.capacity(),
+                )
+            };
+            for id in 1..=4_096 {
+                invalidator.invalidate_view_locally(id.into(), cx);
+            }
+            window.draw(cx).clear(cx);
+            let peak = capacities();
+
+            for frame in 0..63 {
+                let count = if frame == 0 { 28 } else { 1 };
+                for id in 1..=count {
+                    invalidator.invalidate_view_locally(id.into(), cx);
+                }
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(capacities(), peak);
+
+            invalidator.invalidate_view_locally(1.into(), cx);
+            window.draw(cx).clear(cx);
+            let (views, ids) = capacities();
+            assert!(views == 56 && (56..112).contains(&ids), "{views}, {ids}");
+
+            for id in [2, 1, 2] {
+                invalidator.invalidate_view_locally(id.into(), cx);
+            }
+            let inner = invalidator.inner.borrow();
+            assert_eq!(inner.notified_views, [2.into(), 1.into()]);
+            assert_eq!(inner.notified_view_ids.len(), 2);
+        });
     }
 
     #[gpui::test]
