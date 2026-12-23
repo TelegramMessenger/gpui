@@ -202,16 +202,20 @@ fn check_decoded_size(decoder: &impl image::ImageDecoder, max_decoded_bytes: u64
     Ok(())
 }
 
+fn image_orientation(decoder: &mut impl image::ImageDecoder) -> Orientation {
+    // Damaged metadata doesn't prevent the pixels from decoding.
+    decoder.orientation().unwrap_or_else(|error| {
+        log::warn!("Ignoring unreadable image orientation: {error}");
+        Orientation::NoTransforms
+    })
+}
+
 fn decode_static_image(
     mut decoder: impl image::ImageDecoder,
     max_decoded_bytes: u64,
 ) -> Result<RenderImage> {
     check_decoded_size(&decoder, max_decoded_bytes)?;
-    // Damaged metadata doesn't prevent the pixels from decoding.
-    let orientation = decoder.orientation().unwrap_or_else(|error| {
-        log::warn!("Ignoring unreadable image orientation: {error}");
-        Orientation::NoTransforms
-    });
+    let orientation = image_orientation(&mut decoder);
     if let Some(plan) = in_place_decode_plan(&decoder, orientation)? {
         let mut pixels = vec![[0u8; 4]; plan.count];
         decoder
@@ -441,7 +445,7 @@ fn rotated_rgb_frame(rgb: &image::RgbImage, orientation: Orientation) -> Result<
 const MAX_CONSECUTIVE_FRAME_ERRORS: usize = 64;
 
 fn decode_animated_frames<'a>(
-    decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
+    mut decoder: impl image::AnimationDecoder<'a> + image::ImageDecoder,
     format_name: &str,
     max_frame_bytes: u64,
     repeat_count: Option<u32>,
@@ -449,11 +453,18 @@ fn decode_animated_frames<'a>(
     check_decoded_size(&decoder, max_frame_bytes)?;
     let mut frames = SmallVec::new();
     let mut consecutive_errors = 0;
+    let orientation = image_orientation(&mut decoder);
 
     for frame in decoder.into_frames() {
         match frame {
-            Ok(frame) => {
+            Ok(mut frame) => {
                 consecutive_errors = 0;
+                if orientation != Orientation::NoTransforms {
+                    let buffer = frame.buffer_mut();
+                    let mut image = DynamicImage::ImageRgba8(std::mem::take(buffer));
+                    image.apply_orientation(orientation);
+                    *buffer = image.into_rgba8();
+                }
                 let mut delay = Duration::from(frame.delay());
                 // Encoders write 0 or 10 ms for "unspecified"; browsers show those for 100 ms.
                 if delay <= Duration::from_millis(10) {
@@ -506,6 +517,35 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animated_webp_applies_exif_orientation_to_each_frame() {
+        // Two lossless 2x1 frames (red/green, blue/white), EXIF orientation 6.
+        let bytes = &[
+            82, 73, 70, 70, 172, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 88, 10, 0, 0, 0, 10, 0, 0, 0,
+            1, 0, 0, 0, 0, 0, 65, 78, 73, 77, 6, 0, 0, 0, 0, 0, 0, 0, 2, 0, 65, 78, 77, 70, 42, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 130, 0, 0, 2, 86, 80, 56, 76, 17, 0, 0, 0,
+            47, 1, 0, 0, 0, 15, 176, 255, 243, 31, 243, 31, 21, 50, 162, 255, 1, 0, 65, 78, 77, 70,
+            44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 210, 0, 0, 0, 86, 80, 56, 76, 19, 0,
+            0, 0, 47, 1, 0, 0, 0, 15, 48, 255, 243, 63, 255, 243, 31, 60, 168, 64, 68, 255, 3, 0,
+            69, 88, 73, 70, 26, 0, 0, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1,
+            0, 6, 0, 0, 0, 0, 0, 0,
+        ];
+        let image = DefaultImageDecoder
+            .decode(bytes, None, ImageDecodeLimits::default())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(image.frame_count(), 2);
+        for index in 0..2 {
+            assert_eq!(image.size(index), size(1.into(), 2.into()));
+        }
+        assert_eq!(image.as_bytes(0).unwrap(), [0, 0, 255, 255, 0, 255, 0, 255]);
+        assert_eq!(
+            image.as_bytes(1).unwrap(),
+            [255, 0, 0, 255, 255, 255, 255, 255]
+        );
+    }
 
     #[test]
     fn rgb8_png_expands_in_the_decoders_output_buffer() -> Result<()> {
