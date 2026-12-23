@@ -105,6 +105,8 @@ struct ScrollAnchor {
     /// keeps showing the end as items are added. Unset for a step away from the end, however
     /// small, and for an anchor that holds the list where it already was.
     release_at_end: bool,
+    /// The item that the anchor reveals, until the next layout.
+    revealed_item: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -598,6 +600,12 @@ impl ListState {
             } else if old_range.end <= anchor.position.item_ix {
                 anchor.position.item_ix = anchor.position.item_ix - old_range.len() + spliced_count;
             }
+            if let Some(ix) = anchor.revealed_item
+                && old_range.start <= ix
+            {
+                anchor.revealed_item =
+                    (old_range.end <= ix).then(|| ix - old_range.len() + spliced_count);
+            }
         }
     }
 
@@ -859,9 +867,28 @@ impl ListState {
         state.set_scroll_anchor(Some(position));
         if let Some(anchor) = &mut state.scroll_anchor {
             anchor.release_at_end = release_at_end;
+            anchor.revealed_item = Some(ix);
             if let Some(space_above) = space_above {
                 anchor.pending = Some(PendingScroll::Reveal { space_above });
             }
+        }
+    }
+
+    /// Repeats the last reveal, because the viewport or the rows may have changed after it.
+    fn repeat_reveal(&self, viewport_height: Pixels, padding: Edges<Pixels>) {
+        let revealed_item = {
+            let state = &mut *self.0.borrow_mut();
+            if let Some(last_bounds) = &mut state.last_layout_bounds {
+                last_bounds.size.height = viewport_height;
+            }
+            if let Some(last_padding) = &mut state.last_padding {
+                last_padding.top = padding.top;
+                last_padding.bottom = padding.bottom;
+            }
+            state.scroll_anchor.and_then(|anchor| anchor.revealed_item)
+        };
+        if let Some(ix) = revealed_item {
+            self.scroll_to_reveal_item(ix);
         }
     }
 
@@ -2109,11 +2136,15 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> ListPrepaintState {
-        let state = &mut *self.state.0.borrow_mut();
-        state.reset = false;
-
         let mut style = Style::default();
         style.refine(&self.style);
+        let padding = window.element_padding() + window.element_border();
+        if style.display != Display::None {
+            self.state.repeat_reveal(bounds.size.height, padding);
+        }
+
+        let state = &mut *self.state.0.borrow_mut();
+        state.reset = false;
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
@@ -2136,7 +2167,6 @@ impl Element for List {
         let content_clip = window
             .overflow_clip(bounds, &style)
             .map(|clip| clip.intersect(bounds.into()));
-        let padding = window.element_padding() + window.element_border();
         let viewport = ListViewport {
             bounds,
             padding,
@@ -2200,6 +2230,9 @@ impl Element for List {
             })
         });
 
+        if let Some(anchor) = &mut state.scroll_anchor {
+            anchor.revealed_item = None;
+        }
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
         ListPrepaintState {
@@ -6748,6 +6781,47 @@ mod test {
                 "expected item {ix} fully visible, painted {painted:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_reveal_follows_changes_before_the_next_layout(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(100.))
+            .with_uniform_item_height(px(20.));
+        let draw = |viewport_height, row_height, cx: &mut VisualTestContext| {
+            draw_list(
+                &state,
+                viewport_height,
+                move |_| div().h(px(row_height)).into_any(),
+                cx,
+            )
+        };
+        draw(100., 20., cx);
+        state.scroll_to_reveal_item(5);
+        // Showing the row also opened a panel that takes space from the list.
+        draw(60., 20., cx);
+        assert_eq!(state.bounds_for_item(5).unwrap().bottom(), px(60.));
+
+        state.scroll_to_reveal_item(7);
+        state.splice(6..7, 3);
+        draw(40., 20., cx);
+        assert_eq!(state.bounds_for_item(9).unwrap().bottom(), px(40.));
+
+        // The reveal is over, so another resize keeps the top row.
+        draw(20., 20., cx);
+        assert_eq!(state.bounds_for_item(8).unwrap().bottom(), px(20.));
+
+        draw(100., 20., cx);
+        state.scroll_to_reveal_item(1);
+        draw(100., 20., cx);
+        state.scroll_to_reveal_item(6);
+        state.remeasure();
+        draw(100., 30., cx);
+        assert_eq!(state.bounds_for_item(6).unwrap().bottom(), px(100.));
+
+        state.scroll_to_reveal_item(8);
+        draw_painted_list(&state, [10., 15.], |_| 30., cx);
+        assert_eq!(state.bounds_for_item(8).unwrap().bottom(), px(85.));
     }
 
     #[gpui::test]
