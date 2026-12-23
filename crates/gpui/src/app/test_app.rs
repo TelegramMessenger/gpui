@@ -79,16 +79,14 @@ impl TestApp {
         let dispatcher = TestDispatcher::new(seed);
         let foreground_executor = dispatcher.new_session_executor();
         let background_executor = foreground_executor.background_executor();
-        let platform = match platform_text_system.clone() {
+        let platform = match platform_text_system {
             Some(ts) => TestPlatform::with_text_system(foreground_executor.clone(), ts),
             None => TestPlatform::new(foreground_executor.clone()),
         };
         let http_client = http_client::FakeHttpClient::with_404_response();
-        let text_system = Arc::new(TextSystem::new(
-            platform_text_system.unwrap_or_else(|| platform.text_system.clone()),
-        ));
 
         let app = App::new_app(platform.clone(), asset_source, http_client);
+        let text_system = app.borrow().text_system().clone();
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -505,6 +503,12 @@ impl<V> Clone for TestAppWindow<V> {
 mod tests {
     use super::*;
     use crate::{FocusHandle, Focusable, div, prelude::*};
+
+    #[test]
+    fn shares_app_text_system() {
+        let cx = TestApp::with_text_system(Arc::new(crate::NoopTextSystem::new()));
+        cx.read(|app| assert!(Arc::ptr_eq(cx.text_system(), app.text_system())));
+    }
 
     struct Counter {
         count: usize,

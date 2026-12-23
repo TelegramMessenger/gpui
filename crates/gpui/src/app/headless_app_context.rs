@@ -79,13 +79,13 @@ impl HeadlessAppContext {
 
         let platform = TestPlatform::with_platform(
             foreground_executor.clone(),
-            platform_text_system.clone(),
+            platform_text_system,
             Some(Rc::new(renderer_factory)),
         );
 
-        let text_system = Arc::new(TextSystem::new(platform_text_system));
         let http_client = http_client::FakeHttpClient::with_404_response();
         let app = App::new_app(platform.clone(), asset_source, http_client);
+        let text_system = app.borrow().text_system().clone();
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -297,6 +297,15 @@ mod tests {
     use super::*;
     use crate::NoopTextSystem;
     use std::cell::Cell;
+
+    #[test]
+    fn shares_app_text_system() {
+        let mut cx = HeadlessAppContext::new(Arc::new(NoopTextSystem::new()));
+        let window = cx.update(|app| crate::WindowTextSystem::new(app.text_system().clone()));
+        let before = window.font_generation();
+        cx.text_system().add_fonts(vec![]).unwrap();
+        assert_eq!(window.font_generation(), before + 1);
+    }
 
     struct Setting;
 

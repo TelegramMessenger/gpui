@@ -69,11 +69,10 @@ impl VisualTestAppContext {
         let foreground_executor = platform.foreground_executor();
         let background_executor = foreground_executor.background_executor();
 
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
         let http_client = http_client::FakeHttpClient::with_404_response();
 
         let app = App::new_app(platform.clone(), asset_source, http_client);
+        let text_system = app.borrow().text_system().clone();
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -484,6 +483,13 @@ mod tests {
     use super::*;
     use crate::platform::TestPlatform;
     use std::cell::Cell;
+
+    #[test]
+    fn shares_app_text_system() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let cx = VisualTestAppContext::new(platform);
+        cx.read(|app| assert!(Arc::ptr_eq(cx.text_system(), app.text_system())));
+    }
 
     struct Setting;
 

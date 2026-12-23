@@ -167,9 +167,8 @@ impl TestAppContext {
         let background_executor = foreground_executor.background_executor();
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
-        let text_system = Arc::new(TextSystem::new(platform.text_system()));
-
         let app = App::new_app(platform.clone(), asset_source, http_client);
+        let text_system = app.borrow().text_system().clone();
         app.borrow_mut().mode = GpuiMode::test();
 
         Self {
@@ -1254,6 +1253,12 @@ mod tests {
     use std::mem::DropGuard;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::Arc;
+
+    #[gpui::test]
+    fn shares_app_text_system(cx: &mut TestAppContext) {
+        cx.read(|app| assert!(Arc::ptr_eq(cx.text_system(), app.text_system())));
+    }
 
     struct StreamEmitter;
     impl EventEmitter<u32> for StreamEmitter {}
