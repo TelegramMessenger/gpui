@@ -1338,6 +1338,19 @@ fn compose_state_from_env(
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn is_utf8_plain_text(mime_type: &str) -> bool {
+    let Some((media_type, parameter)) = mime_type.split_once(';') else {
+        return false;
+    };
+    let parameter = parameter.trim_matches([' ', '\t']);
+    media_type
+        .trim_matches([' ', '\t'])
+        .eq_ignore_ascii_case("text/plain")
+        && (parameter.eq_ignore_ascii_case("charset=utf-8")
+            || parameter.eq_ignore_ascii_case("charset=\"utf-8\""))
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     item.entries().iter().find_map(|entry| match entry {
         gpui::ClipboardEntry::Image(image) => Some(image),
@@ -1670,7 +1683,7 @@ pub(super) fn keystroke_from_xkb(
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.
-        if key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
+        if crate::linux::shift_is_part_of_key(&key) {
             modifiers.shift = false;
         }
     }
@@ -2627,6 +2640,47 @@ mod display_mode_tests {
                     })
                 })
                 .expect("read the headless window");
+            })
+        });
+    }
+
+    #[test]
+    fn fullscreen_headless_window_preserves_bounds_after_open() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        run_app(platform, |cx| {
+            Box::pin(async move {
+                use gpui::{AppContext as _, WindowBounds, WindowOptions};
+
+                let bounds = gpui::Bounds::default();
+                let window = cx
+                    .update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                                ..WindowOptions::default()
+                            },
+                            |_, cx| cx.new(|_| gpui::Empty),
+                        )
+                    })
+                    .await
+                    .expect("open a fullscreen headless window");
+
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(!window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Windowed(bounds));
+
+                        window.toggle_fullscreen();
+                        assert!(window.is_fullscreen());
+                        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+                    })
+                })
+                .expect("inspect fullscreen headless window");
             })
         });
     }

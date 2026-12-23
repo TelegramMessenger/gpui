@@ -45,6 +45,37 @@ fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
+/// Shapes a text whose hard lines are all cached, as when an element measures it again.
+#[gpui::bench(inputs = [16usize, 256], input_name = "hard_lines", group = "LineLayout")]
+fn hard_lines(count: &usize, cx: &mut BenchAppContext) {
+    let window = WindowTextSystem::new(cx.read(|app| app.text_system().clone()));
+    let text = SharedString::from(
+        (0..*count)
+            .map(|i| format!("{i:03} the quick brown fox jumps over the lazy dog"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let runs = [TextRun {
+        len: text.len(),
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let shape = || {
+        window
+            .shape_text(text.clone(), px(12.), &runs, Some(px(600.)), None)
+            .unwrap()
+    };
+    let first = shape();
+    assert_eq!(first.len(), *count);
+    cx.bench_iter(|_| {
+        let lines = black_box(shape());
+        assert!(Arc::ptr_eq(
+            &first[count - 1].unwrapped_layout,
+            &lines[count - 1].unwrapped_layout
+        ));
+    });
+}
+
 #[gpui::bench(inputs = ["ascii", "accented", "combining", "cjk", "cold-ascii", "cold-accented", "cold-combining", "cold-cjk", "cold-label", "cold-arabic", "cold-hebrew"], input_name = "reflow", group = "LineLayout")]
 fn reflow(case: &&str, cx: &mut BenchAppContext) {
     let system = cx.read(|app| app.text_system().clone());
@@ -775,6 +806,7 @@ fn rtl_caret(case: &&str, cx: &mut BenchAppContext) {
 gpui::bench_group!(
     benches,
     cache_hits,
+    hard_lines,
     reflow,
     mixed_scripts,
     paint,

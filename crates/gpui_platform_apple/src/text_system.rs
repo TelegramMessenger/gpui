@@ -220,12 +220,7 @@ impl ShapedRunCache {
     /// Marks the run as used. Returns whether it is cached.
     fn touch(&mut self, run: &AsciiRun) -> bool {
         let font = run.sized_font();
-        if self
-            .current
-            .runs
-            .get(&font)
-            .is_some_and(|runs| runs.contains_key(run.text))
-        {
+        if self.get(run).is_some() {
             return true;
         }
         let Some((text, shaped)) = self
@@ -253,12 +248,8 @@ impl ShapedRunCache {
         }
     }
 
-    fn get(&self, run: &AsciiRun) -> Option<&ShapedFontRun> {
-        self.current
-            .runs
-            .get(&run.sized_font())?
-            .get(run.text)?
-            .as_ref()
+    fn get(&self, run: &AsciiRun) -> Option<&Option<ShapedFontRun>> {
+        self.current.runs.get(&run.sized_font())?.get(run.text)
     }
 
     /// Makes room for another line. The runs of a line are never dropped while it is laid out.
@@ -989,41 +980,59 @@ impl AppleTextSystemState {
         }
 
         self.shaped_runs.start_line();
-        let missing: SmallVec<[usize; 16]> = (0..line_runs.len())
-            .filter(|&ix| !self.shaped_runs.touch(&line_runs[ix]))
-            .collect();
-        // One Core Text line costs less than many short ones.
-        if missing.len() * 2 > line_runs.len() {
-            self.shape_ascii_runs(&line_runs, sized_fonts);
-        } else {
-            for ix in missing {
-                self.shape_ascii_runs(&line_runs[ix..=ix], sized_fonts);
+        let mut resolved = SmallVec::<[_; 16]>::new();
+        for (ix, run) in line_runs.iter().enumerate() {
+            if let Some(shaped) = self.shaped_runs.get(run) {
+                resolved.push((run, shaped));
+                continue;
             }
+
+            // Inserting or promoting runs can invalidate references into the current generation.
+            drop(resolved);
+            let missing: SmallVec<[usize; 16]> = (ix..line_runs.len())
+                .filter(|&ix| !self.shaped_runs.touch(&line_runs[ix]))
+                .collect();
+            // One Core Text line costs less than many short ones.
+            if missing.len() * 2 > line_runs.len() {
+                self.shape_ascii_runs(&line_runs, sized_fonts);
+            } else {
+                for ix in missing {
+                    self.shape_ascii_runs(&line_runs[ix..=ix], sized_fonts);
+                }
+            }
+            resolved = SmallVec::with_capacity(line_runs.len());
+            for run in &line_runs {
+                resolved.push((run, self.shaped_runs.get(run)?));
+            }
+            break;
         }
 
-        let mut runs = Vec::<ShapedRun>::new();
+        let mut runs = Vec::new();
         let mut width: CGFloat = 0.0;
         let mut start = 0;
-        for run in &line_runs {
-            let shaped = self.shaped_runs.get(run)?;
-            if runs.last().is_none_or(|last| last.font_id != run.font_id) {
-                runs.push(ShapedRun {
-                    font_id: run.font_id,
-                    glyphs: ShapedGlyphs::with_capacity(shaped.glyphs.len()),
-                });
+        for group in resolved.chunk_by(|a, b| a.0.font_id == b.0.font_id) {
+            let count = group.iter().try_fold(0, |count, (_, shaped)| {
+                Some(count + shaped.as_ref()?.glyphs.len())
+            })?;
+            let mut glyphs = ShapedGlyphs::with_capacity(count);
+            for (run, shaped) in group {
+                let shaped = shaped.as_ref()?;
+                for glyph in &shaped.glyphs {
+                    let position = glyph.position;
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(glyph.id.into()),
+                        position: point((width + position.x) as f32, -position.y as f32).map(px),
+                        index: start + usize::from(glyph.index),
+                        is_emoji: glyph.is_emoji,
+                    });
+                }
+                width += shaped.width;
+                start += run.text.len();
             }
-            let glyphs = &mut runs.last_mut()?.glyphs;
-            for glyph in &shaped.glyphs {
-                let position = glyph.position;
-                glyphs.push(ShapedGlyph {
-                    id: GlyphId(glyph.id.into()),
-                    position: point((width + position.x) as f32, -position.y as f32).map(px),
-                    index: start + usize::from(glyph.index),
-                    is_emoji: glyph.is_emoji,
-                });
-            }
-            width += shaped.width;
-            start += run.text.len();
+            runs.push(ShapedRun {
+                font_id: group[0].0.font_id,
+                glyphs,
+            });
         }
         Some(LineLayout {
             runs,
@@ -1200,44 +1209,48 @@ impl AppleTextSystemState {
         if text.as_bytes().contains(&b'\t')
             && let Some(first_run) = font_runs.first()
         {
-            let paragraph_style = self
-                .tab_paragraph_styles
-                .entry((first_run.font_id, font_size))
-                .or_insert_with(|| {
-                    let mut space = CFMutableAttributedString::new();
-                    space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
-                    let font = &self.fonts[first_run.font_id.0].font;
-                    unsafe {
-                        space.set_attribute(
-                            CFRange::init(0, 1),
-                            kCTFontAttributeName,
-                            &font.native_font().clone_with_font_size(font_size.into()),
-                        );
-                    }
-                    let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
-                    let interval = 4.0 * space.get_typographic_bounds().width;
-                    let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
-                    let tab_stops = tab_stops.as_concrete_TypeRef();
-                    let settings = [
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::TabStops,
-                            valueSize: std::mem::size_of_val(&tab_stops),
-                            value: NonNull::from(&tab_stops).cast(),
-                        },
-                        CTParagraphStyleSetting {
-                            spec: CTParagraphStyleSpecifier::DefaultTabInterval,
-                            valueSize: std::mem::size_of_val(&interval),
-                            value: NonNull::from(&interval).cast(),
-                        },
-                    ];
-                    let paragraph_style =
-                        unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
-                    TabParagraphStyle(unsafe {
-                        CFType::wrap_under_get_rule(
-                            (&*paragraph_style as *const CTParagraphStyle).cast(),
-                        )
-                    })
-                });
+            let key = (first_run.font_id, font_size);
+            // Font sizes can animate, as for `sized_fonts`.
+            if self.tab_paragraph_styles.len() >= MAX_SIZED_FONTS
+                && !self.tab_paragraph_styles.contains_key(&key)
+            {
+                self.tab_paragraph_styles.clear();
+            }
+            let paragraph_style = self.tab_paragraph_styles.entry(key).or_insert_with(|| {
+                let mut space = CFMutableAttributedString::new();
+                space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
+                let font = &self.fonts[first_run.font_id.0].font;
+                unsafe {
+                    space.set_attribute(
+                        CFRange::init(0, 1),
+                        kCTFontAttributeName,
+                        &font.native_font().clone_with_font_size(font_size.into()),
+                    );
+                }
+                let space = CTLine::new_with_attributed_string(space.as_concrete_TypeRef());
+                let interval = 4.0 * space.get_typographic_bounds().width;
+                let tab_stops = CFArray::<CFType>::from_CFTypes(&[]);
+                let tab_stops = tab_stops.as_concrete_TypeRef();
+                let settings = [
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::TabStops,
+                        valueSize: std::mem::size_of_val(&tab_stops),
+                        value: NonNull::from(&tab_stops).cast(),
+                    },
+                    CTParagraphStyleSetting {
+                        spec: CTParagraphStyleSpecifier::DefaultTabInterval,
+                        valueSize: std::mem::size_of_val(&interval),
+                        value: NonNull::from(&interval).cast(),
+                    },
+                ];
+                let paragraph_style =
+                    unsafe { CTParagraphStyle::new(settings.as_ptr(), settings.len()) };
+                TabParagraphStyle(unsafe {
+                    CFType::wrap_under_get_rule(
+                        (&*paragraph_style as *const CTParagraphStyle).cast(),
+                    )
+                })
+            });
             unsafe {
                 string.set_attribute(
                     CFRange::init(0, string.char_len()),
@@ -1679,6 +1692,20 @@ mod tests {
     }
 
     #[test]
+    fn tab_paragraph_styles_stay_bounded_while_the_font_size_animates() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for step in 0..MAX_SIZED_FONTS + 10 {
+            fonts.layout_line(
+                "a\tc",
+                px(10. + step as f32 * 0.1),
+                &[FontRun { font_id, len: 3 }],
+            );
+        }
+        assert!(fonts.state.read().tab_paragraph_styles.len() <= MAX_SIZED_FONTS);
+    }
+
+    #[test]
     fn test_tab_paragraph_styles_are_cached_by_font_and_size() {
         let fonts = AppleTextSystem::new();
         let font_ids = [
@@ -1832,6 +1859,49 @@ mod tests {
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
         assert!(fonts.sized_fonts.0.read().len() <= MAX_SIZED_FONTS);
+    }
+
+    #[test]
+    fn test_shaped_runs_merge_across_empty_runs_and_promote_fallback() {
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestColor.ttf"
+            ))])
+            .unwrap();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let color = fonts.font_id(&font("GpuiTestColor")).unwrap();
+        let mut runs = [
+            FontRun { font_id, len: 2 },
+            FontRun {
+                font_id: color,
+                len: 0,
+            },
+            FontRun { font_id, len: 2 },
+        ];
+        for _ in 0..2 {
+            let line = fonts.layout_line("abcd", px(16.), &runs);
+            assert_eq!(line.runs.len(), 1);
+            assert_eq!(
+                line.runs[0]
+                    .glyphs
+                    .iter()
+                    .map(|g| g.index)
+                    .collect::<Vec<_>>(),
+                [0, 1, 2, 3]
+            );
+        }
+        runs[0].font_id = color;
+        fonts.layout_line("abcd", px(16.), &runs);
+        fonts.state.write().shaped_runs.current.text_len = MAX_SHAPED_RUN_TEXT;
+        for _ in 0..2 {
+            let line = fonts.layout_line("abcd", px(16.), &runs);
+            assert_ne!(line.runs[0].font_id, color);
+            let state = fonts.state.read();
+            let current = &state.shaped_runs.current;
+            assert!(current.runs[&(color, 16f32.to_bits())]["ab"].is_none());
+            assert_eq!(current.text_len, 4);
+        }
     }
 
     #[test]
