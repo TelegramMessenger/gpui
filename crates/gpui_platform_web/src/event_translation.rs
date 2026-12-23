@@ -159,6 +159,29 @@ impl ClickState {
     }
 }
 
+/// Each DOM `button` number with its bit in DOM `buttons`, in the order that picks the button
+/// of a drag: left, right, middle, back, forward.
+const DOM_BUTTONS: [(i16, u16); 5] = [(0, 1), (2, 2), (1, 4), (3, 8), (4, 16)];
+
+/// Whether a `pointermove` reports `button` as newly pressed (`true`) or released (`false`),
+/// given the DOM `buttons` that were held before it and are held now. Browsers send
+/// `pointerdown` only for the first button held and `pointerup` only for the last.
+pub(crate) fn chorded_press(held: u16, button: i16, buttons: u16) -> Option<bool> {
+    // A move that changes no button has a `button` of -1.
+    let (_, bit) = DOM_BUTTONS
+        .into_iter()
+        .find(|&(number, _)| number == button)?;
+    // With nothing held, the press started outside the canvas.
+    (held != 0 && (held ^ buttons) & bit != 0).then_some(buttons & bit != 0)
+}
+
+/// The DOM `button` to report as pressed while the DOM `buttons` are held.
+pub(crate) fn held_button(buttons: u16) -> Option<i16> {
+    DOM_BUTTONS
+        .into_iter()
+        .find_map(|(button, bit)| (buttons & bit != 0).then_some(button))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +283,33 @@ mod tests {
         let counts = [MouseButton::Right, MouseButton::Left, MouseButton::Left]
             .map(|button| clicks.register_click(button, position, 1_000.));
         assert_eq!(counts, [1, 1, 2]);
+    }
+
+    #[test]
+    fn buttons_that_change_during_a_press_are_reported() {
+        // Left press (`pointerdown`), right press, a plain move, then the left release. The
+        // last three arrive as `pointermove`, and the right release as `pointerup`.
+        let mut held = 1;
+        let moves = [(2, 3), (-1, 3), (0, 2)].map(|(button, buttons)| {
+            let press = chorded_press(held, button, buttons);
+            held = buttons;
+            (press, held_button(buttons))
+        });
+        assert_eq!(
+            moves,
+            [
+                (Some(true), Some(0)),
+                (None, Some(0)),
+                (Some(false), Some(2))
+            ]
+        );
+
+        // The middle button is `button` 1 and the third bit of `buttons`.
+        assert_eq!(chorded_press(1, 1, 5), Some(true));
+        assert_eq!(held_button(4), Some(1));
+        // A press that started outside the canvas, and a button that did not change.
+        assert_eq!(chorded_press(0, 0, 1), None);
+        assert_eq!(chorded_press(1, 0, 1), None);
     }
 
     #[test]
