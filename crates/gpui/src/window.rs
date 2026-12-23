@@ -6635,7 +6635,11 @@ impl Window {
         // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
         let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
         for shadow in shadows {
-            if !shadow.inset {
+            if !shadow.inset
+                || (shadow.offset == Point::default()
+                    && shadow.blur_radius == Pixels::ZERO
+                    && shadow.spread_radius == Pixels::ZERO)
+            {
                 continue;
             }
             let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);

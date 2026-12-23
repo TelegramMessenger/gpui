@@ -177,6 +177,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn zero_inset_shadow_does_not_paint_a_corner_outline(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (offset, blur, spread, expected_shadows) in [
+            (0., 0., 0., 0),
+            (1., 0., 0., 1),
+            (0., 1., 0., 1),
+            (0., 0., 1., 1),
+        ] {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let shadow = BoxShadow::new(px(offset), px(0.), red())
+                    .blur_radius(px(blur))
+                    .spread_radius(px(spread))
+                    .inset();
+                div().size(px(40.)).rounded(px(8.)).shadow(vec![shadow])
+            });
+            cx.update(|window, _| {
+                assert_eq!(window.rendered_frame.scene.shadows.len(), expected_shadows);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn hidden_element_paints_no_shadow(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         for (hidden, shadows) in [(false, 1), (true, 0)] {
