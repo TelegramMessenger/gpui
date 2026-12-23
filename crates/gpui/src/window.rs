@@ -8329,9 +8329,6 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
-        if matches!(&event, PlatformInput::MouseUp(_)) {
-            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
-        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -8592,6 +8589,10 @@ impl Window {
             }
             self.default_prevented = default_prevented;
             cx.propagate();
+        }
+
+        if event.is::<MouseUpEvent>() {
+            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
         }
 
         self.rendered_frame
@@ -15449,6 +15450,74 @@ mod tests {
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
         }
         assert_eq!(*clicks.borrow(), [Modifiers::shift(), Modifiers::default()]);
+    }
+
+    #[gpui::test]
+    fn tap_ends_active_style_when_capture_stops_release(cx: &mut TestAppContext) {
+        struct ActiveTarget {
+            downs: Rc<Cell<usize>>,
+            captured_ups: Rc<Cell<usize>>,
+            painted_active: Rc<Cell<(bool, bool)>>,
+        }
+
+        impl Render for ActiveTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let downs = self.downs.clone();
+                let captured_ups = self.captured_ups.clone();
+                let painted_active = self.painted_active.clone();
+                div()
+                    .group("row")
+                    .size_full()
+                    .capture_any_mouse_up(move |_, _, cx| {
+                        captured_ups.set(captured_ups.get() + 1);
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .id("button")
+                            .size_full()
+                            .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                downs.set(downs.get() + 1);
+                            })
+                            .active(|style| style.text_color(crate::red()))
+                            .group_active("row", |style| style.font_weight(crate::FontWeight::BOLD))
+                            .child(canvas(
+                                |_, _, _| {},
+                                move |_, _, window, _| {
+                                    let style = window.text_style();
+                                    painted_active.set((
+                                        style.color == crate::red(),
+                                        style.font_weight == crate::FontWeight::BOLD,
+                                    ));
+                                },
+                            )),
+                    )
+            }
+        }
+
+        let downs = Rc::new(Cell::new(0));
+        let captured_ups = Rc::new(Cell::new(0));
+        let painted_active = Rc::new(Cell::new((false, false)));
+        let window = cx.add_window({
+            let downs = downs.clone();
+            let captured_ups = captured_ups.clone();
+            let painted_active = painted_active.clone();
+            move |_, _| ActiveTarget {
+                downs,
+                captured_ups,
+                painted_active,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(painted_active.get(), (false, false));
+
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+        cx.run_until_parked();
+
+        assert_eq!(downs.get(), 1);
+        assert_eq!(captured_ups.get(), 1);
+        assert_eq!(painted_active.get(), (false, false));
     }
 
     #[gpui::test]
