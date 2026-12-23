@@ -256,8 +256,10 @@ impl Element for Div {
             window,
             cx,
             |style, scroll_offset, hitbox, window, cx| {
-                // skip children
+                // A style that only applies while painting, such as a group hover under a still
+                // pointer, must not paint children that were not prepainted.
                 if style.display == Display::None {
+                    self.children.clear();
                     return hitbox;
                 }
 
@@ -335,8 +337,9 @@ impl Element for Div {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, IntoElement, Pixels, Render, ScrollHandle, TestAppContext, Window, div,
-        prelude::*, px,
+        Context, Div, ExternalPaths, FileDropEvent, FocusHandle, IntoElement, Modifiers, Pixels,
+        Point, Render, ScrollHandle, Stateful, TestAppContext, VisualTestContext, Window, div,
+        point, prelude::*, px,
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -362,6 +365,78 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
+    }
+
+    #[gpui::test]
+    fn a_hidden_element_can_be_shown_by_a_style_that_applies_while_painting(
+        cx: &mut TestAppContext,
+    ) {
+        type Style = fn(Stateful<Div>) -> Stateful<Div>;
+
+        struct Row {
+            row: FocusHandle,
+            actions: FocusHandle,
+            show_actions: bool,
+            style: Style,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let actions = div().id("actions").track_focus(&self.actions).hidden();
+                div()
+                    .track_focus(&self.row)
+                    .group("row")
+                    .size(px(50.))
+                    .when(self.show_actions, |row| {
+                        row.child(
+                            (self.style)(actions)
+                                .child(div().size(px(10.)).debug_selector(|| "action".into())),
+                        )
+                    })
+            }
+        }
+
+        let over_row = point(px(20.), px(20.));
+        // Whether the next layout knows that the style applies.
+        let cases: [(Style, fn(&mut VisualTestContext, Point<Pixels>), bool); 3] = [
+            (
+                |actions| actions.in_focus(|style| style.flex()),
+                |cx, over_row| cx.simulate_click(over_row, Modifiers::none()),
+                true,
+            ),
+            (
+                |actions| actions.group_hover("row", |style| style.flex()),
+                |cx, over_row| cx.simulate_mouse_move(over_row, None, Modifiers::none()),
+                true,
+            ),
+            (
+                |actions| actions.group_drag_over::<ExternalPaths>("row", |style| style.flex()),
+                |cx, over_row| {
+                    cx.simulate_event(FileDropEvent::Entered {
+                        position: over_row,
+                        paths: ExternalPaths(Default::default()),
+                    })
+                },
+                false,
+            ),
+        ];
+        for (style, start, applies_to_layout) in cases {
+            let (view, cx) = cx.add_window_view(|_, cx| Row {
+                row: cx.focus_handle(),
+                actions: cx.focus_handle(),
+                show_actions: false,
+                style,
+            });
+            start(cx, over_row);
+            // Layout and prepaint don't know yet that the style applies to the new element.
+            view.update(cx, |view, cx| {
+                view.show_actions = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.debug_bounds("action").is_some(), applies_to_layout);
+        }
     }
 
     #[gpui::test]
