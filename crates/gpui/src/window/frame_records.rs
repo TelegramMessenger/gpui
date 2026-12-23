@@ -1720,16 +1720,22 @@ impl FrameRecords {
     fn walk_sparse_rev<'a, T: 'a, A: smallvec::Array<Item = (u32, T)> + 'a>(
         &'a self,
         id: FrameRecordId,
-        children: fn(&FrameRecord) -> &[Child],
+        children: impl Fn(&FrameRecord) -> &[Child] + Copy,
         map: &'a SparseMap<SmallVec<A>>,
         visit: &mut impl FnMut(FrameRecordId, usize, &'a T) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
-        let Some(record) = self.records.get(id) else {
-            return ControlFlow::Continue(());
-        };
         let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
+        // If this record owns the entire lane, no child can interleave entries.
+        let nested = if map.len() == 1 && !entries.is_empty() {
+            &[][..]
+        } else {
+            let Some(record) = self.records.get(id) else {
+                return ControlFlow::Continue(());
+            };
+            children(record)
+        };
         let mut entry_end = entries.len();
-        for (child_ix, child) in children(record).iter().enumerate().rev() {
+        for (child_ix, child) in nested.iter().enumerate().rev() {
             while entry_end > 0 && (entries[entry_end - 1].0 as usize) > child_ix {
                 entry_end -= 1;
                 visit(id, entry_end, &entries[entry_end].1)?;
