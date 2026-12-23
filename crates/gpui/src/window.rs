@@ -14186,6 +14186,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_deferred_draw_follows_inherited_opacity(cx: &mut TestAppContext) {
+        let mounted = Rc::new(Cell::new(false));
+        let (root, cx) = cx.add_window_view({
+            let mounted = mounted.clone();
+            move |_, cx| {
+                let child = fn_view(cx, |_, _| {
+                    crate::deferred(div().size_full().bg(crate::red())).into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    if !mounted.get() {
+                        return div().into_any_element();
+                    }
+                    div()
+                        .id("panel")
+                        .size(px(100.))
+                        .opacity(0.25)
+                        .hover(|style| style.opacity(1.))
+                        .child(cached_box(&child, 100.))
+                        .into_any_element()
+                }))
+            }
+        });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, crate::Modifiers::default());
+        mounted.set(true);
+        root.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+
+        cx.simulate_mouse_move(point(px(11.), px(10.)), None, crate::Modifiers::default());
+        assert_eq!(
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background),
+            crate::red().into()
+        );
+    }
+
+    #[gpui::test]
     fn cached_view_follows_inherited_opacity(cx: &mut TestAppContext) {
         struct Child {
             renders: usize,

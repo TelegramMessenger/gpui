@@ -7,7 +7,7 @@ use gpui_util::collections::FxHashSet;
 
 struct ViewRecording {
     record: FrameRecordId,
-    cache_key: ViewCacheKey,
+    cache_key: Option<ViewCacheKey>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
 }
@@ -56,7 +56,7 @@ impl Window {
 
                 if let Some(recording) = slot.as_ref()
                     && window.rendered_frame.records.is_reusable(recording.record)
-                    && recording.cache_key == cache_key
+                    && recording.cache_key.as_ref() == Some(&cache_key)
                     && window.outer_groups_match(recording.record)
                     && !window.refreshing
                     && !window.is_a11y_active()
@@ -82,7 +82,7 @@ impl Window {
 
                 *slot = Some(ViewRecording {
                     record,
-                    cache_key,
+                    cache_key: Some(cache_key),
                     accessed_entities,
                 });
                 Some(element)
@@ -109,11 +109,13 @@ impl Window {
                 global_id.unwrap(),
                 |recording, window| {
                     let recording = recording.as_mut().unwrap();
-                    let opacity_bits = window.element_opacity().to_bits();
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
-                    // known until prepaint finishes. Keep the opacity that actually produced the
-                    // output and schedule a correction if replay used a different opacity.
+                    // known until prepaint finishes.
+                    let opacity_changed = recording
+                        .cache_key
+                        .as_ref()
+                        .is_none_or(|key| key.opacity_bits != window.element_opacity().to_bits());
                     if let Some(element) = element {
                         let accessed_entities = window.record_paint(recording.record, |window| {
                             let ((), accessed_entities) =
@@ -121,11 +123,13 @@ impl Window {
                             accessed_entities
                         });
                         recording.accessed_entities.extend(accessed_entities);
-                        recording.cache_key.opacity_bits = opacity_bits;
+                        if opacity_changed {
+                            recording.cache_key = None;
+                        }
                     } else {
                         window.reuse_paint_record(recording.record);
                         window.rebind_reused_outer_groups(recording.record, cx);
-                        if recording.cache_key.opacity_bits != opacity_bits {
+                        if opacity_changed {
                             window.request_animation_frame();
                         }
                     }
