@@ -115,13 +115,14 @@ async fn hover_follows_tracking_events_without_focus(cx: &mut AsyncApp) {
 #[test]
 async fn window_title_round_trip(cx: &mut AsyncApp) {
     let handle = open_window(false, cx).await;
-    let title = handle
+    handle
         .update(cx, |_, window, _| {
-            window.set_window_title("GPUI – native");
-            window.window_title()
+            for title in ["GPUI – native", "Inbox\0 – 🦀", ""] {
+                window.set_window_title(title);
+                assert_eq!(window.window_title(), title);
+            }
         })
         .unwrap();
-    assert_eq!(title, "GPUI – native");
 }
 
 #[test]
