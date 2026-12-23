@@ -2494,6 +2494,29 @@ fn default_bounds(
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+/// How far a drop shadow stays visible beyond its shape, in blur radii.
+///
+/// The blur never ends, but pixels it changes by less than half of an 8-bit step keep
+/// their color, so they don't need shading. The fainter the shadow, the sooner that is.
+fn visible_blur_reach(alpha: f32) -> f32 {
+    const MAX_REACH: f32 = 3.;
+    const STEP: f32 = 0.125;
+    const INVISIBLE: f32 = 0.4 / 255.;
+
+    // The approximation of the error function that the shaders use.
+    let coverage = |reach: f32| {
+        let x = reach * std::f32::consts::FRAC_2_SQRT_PI / std::f32::consts::SQRT_2;
+        let xx = x * x;
+        let x = x + (0.24295 + (0.03395 + 0.0104 * xx) * xx) * (x * xx);
+        0.5 - 0.5 * x / (1. + x * x).sqrt()
+    };
+    let mut reach = MAX_REACH;
+    while reach > 0. && alpha * coverage(reach - STEP) < INVISIBLE {
+        reach -= STEP;
+    }
+    reach
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -6596,14 +6619,14 @@ impl Window {
                 continue;
             }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
+            let color = shadow.color.opacity(opacity);
             self.rendered_frame.insert_primitive(Shadow {
                 order: 0,
                 blur_radius,
-                // Leave room for the tail of the blur.
-                bounds: shape_bounds.dilate(blur_radius * 3.),
+                bounds: shape_bounds.dilate(blur_radius * visible_blur_reach(color.a)),
                 content_mask,
                 corner_radii: Corners::default(),
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds,
                 shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
                     .scale(scale_factor),
@@ -18149,6 +18172,21 @@ mod tests {
             if let Some(child) = child.as_mut() {
                 child.paint(window, cx);
             }
+        }
+    }
+
+    #[test]
+    fn shadows_end_where_they_no_longer_change_a_pixel() {
+        assert_eq!(super::visible_blur_reach(0.), 0.);
+        let reaches = [0.01, 0.05, 0.15, 0.5, 1.].map(super::visible_blur_reach);
+        assert!(reaches.is_sorted(), "{reaches:?}");
+        for (alpha, reach) in [0.01, 0.05, 0.15, 0.5].into_iter().zip(reaches) {
+            // The tail of a normal distribution, integrated numerically.
+            let tail: f32 = (0..6000)
+                .map(|step| reach + (step as f32 + 0.5) * 0.001)
+                .map(|x| 0.001 * (-0.5 * x * x).exp() / std::f32::consts::TAU.sqrt())
+                .sum();
+            assert!(alpha * tail * 255. < 0.5, "{alpha} {reach} {tail}");
         }
     }
 
