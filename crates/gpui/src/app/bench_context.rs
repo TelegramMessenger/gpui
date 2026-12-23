@@ -617,7 +617,12 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         benchmark_name: Option<&'static str>,
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
     ) -> Self {
-        Self::build(platform, benchmark_name, bencher, BenchReport::default())
+        Self::build(
+            platform,
+            benchmark_name,
+            Some(bencher),
+            BenchReport::default(),
+        )
     }
 
     /// Creates a benchmark app context from a platform returned by [`bench_platform`] and a report.
@@ -628,7 +633,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
         bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
         report: BenchReport,
     ) -> Self {
-        Self::build(platform, benchmark_name, bencher, report)
+        Self::build(platform, benchmark_name, Some(bencher), report)
     }
 
     fn build(
@@ -638,7 +643,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             dispatcher,
         }: BenchPlatform,
         benchmark_name: Option<&'static str>,
-        bencher: &'a mut criterion::Bencher<'measurement, BenchMeasurement>,
+        bencher: Option<&'a mut criterion::Bencher<'measurement, BenchMeasurement>>,
         report: BenchReport,
     ) -> Self {
         let foreground_executor = ForegroundExecutor::new(dispatcher.clone());
@@ -663,7 +668,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
             foreground_executor,
             dispatcher,
             benchmark_name,
-            bencher: Rc::new(RefCell::new(Some(bencher))),
+            bencher: Rc::new(RefCell::new(bencher)),
             report,
         }
     }
@@ -1154,26 +1159,26 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
 
     /// Runs GPUI benchmark teardown.
     ///
-    /// Cancels any timers still armed on the shared dispatcher and drains the
-    /// work that cancellation unblocks so they can't fire during a later
-    /// benchmark; assumes no other `BenchAppContext` is live on this thread.
-    pub fn teardown(mut self) {
+    /// Shuts down the app, cancels any timers still armed on the shared
+    /// dispatcher, and drains work unblocked by teardown or cancellation so
+    /// nothing leaks into a later benchmark; assumes no other
+    /// `BenchAppContext` is live on this thread.
+    pub fn teardown(self) {
         self.run_until_idle();
-        self.update(|cx| {
-            cx.quit();
-        });
+        self.app.borrow_mut().shutdown();
         self.run_until_idle();
 
         let dispatcher = &self.dispatcher;
 
         drop(self.app);
+        drop(self.platform);
         drop(self.foreground_executor);
 
         for _ in 0..100 {
-            if dispatcher.cancel_pending_timers() == 0 {
+            dispatcher.run_until_idle();
+            if dispatcher.cancel_pending_timers() == 0 && dispatcher.is_idle() {
                 return;
             }
-            dispatcher.run_until_idle();
         }
         panic!(
             "benchmark teardown kept scheduling timers: {}",
@@ -2051,6 +2056,123 @@ mod tests {
         assert!(
             Rc::ptr_eq(&output, &expected_output),
             "task runner should preserve non-Send foreground output"
+        );
+    }
+
+    #[test]
+    fn teardown_shuts_down_app_and_drains_work_woken_by_drop() {
+        struct DropSignal(Option<futures::channel::oneshot::Sender<()>>);
+        impl Global for DropSignal {}
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let platform = BenchPlatform {
+            text_system: Arc::new(crate::NoopTextSystem::new()),
+            headless_renderer_factory: None,
+            dispatcher: dispatcher.clone(),
+        };
+
+        let mut window_only =
+            BenchAppContext::build(platform.clone(), None, None, BenchReport::default());
+        let window = window_only.add_empty_window();
+        drop(window);
+        window_only.teardown();
+        assert!(
+            dispatcher.is_idle(),
+            "shared dispatcher should be idle after tearing down a window benchmark: {}",
+            dispatcher.debug_state()
+        );
+
+        let mut cx = BenchAppContext::build(platform, None, None, BenchReport::default());
+        let quit_observer_ran = Arc::new(AtomicBool::new(false));
+        let quit_future_completed = Arc::new(AtomicBool::new(false));
+        let window_view_released = Arc::new(AtomicBool::new(false));
+        let drop_task_ran = Arc::new(AtomicBool::new(false));
+
+        let mut window = cx.add_empty_window();
+        let root = window.update(|window, cx| {
+            let root = window.replace_root(cx, |_, _| Empty);
+            let released = window_view_released.clone();
+            cx.observe_release(&root, move |_, _| {
+                released.store(true, Ordering::SeqCst);
+            })
+            .detach();
+            root
+        });
+        drop(root);
+        drop(window);
+
+        let quit_ran = quit_observer_ran.clone();
+        let quit_done = quit_future_completed.clone();
+        let (drop_tx, drop_rx) = futures::channel::oneshot::channel();
+        cx.update(|cx| {
+            cx.on_app_quit(move |cx| {
+                quit_ran.store(true, Ordering::SeqCst);
+                let background = cx.background_executor().clone();
+                let quit_done = quit_done.clone();
+                async move {
+                    background
+                        .spawn(async move {
+                            quit_done.store(true, Ordering::SeqCst);
+                        })
+                        .await;
+                }
+            })
+            .detach();
+            cx.set_global(DropSignal(Some(drop_tx)));
+        });
+
+        let background = cx.background_executor().clone();
+        let drop_ran = drop_task_ran.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                drop_rx.await.ok();
+                background
+                    .spawn({
+                        let drop_ran = drop_ran.clone();
+                        let background = background.clone();
+                        async move {
+                            drop_ran.store(true, Ordering::SeqCst);
+                            let _timer = background.timer(Duration::from_secs(60));
+                        }
+                    })
+                    .detach();
+            })
+            .detach();
+
+        cx.teardown();
+
+        assert!(
+            quit_observer_ran.load(Ordering::SeqCst),
+            "teardown should run on_app_quit observers"
+        );
+        assert!(
+            quit_future_completed.load(Ordering::SeqCst),
+            "teardown should await on_app_quit futures"
+        );
+        assert!(
+            window_view_released.load(Ordering::SeqCst),
+            "teardown should close windows and flush entity release listeners"
+        );
+        assert!(
+            drop_task_ran.load(Ordering::SeqCst),
+            "teardown should drain tasks woken when App drops"
+        );
+        assert!(
+            dispatcher.is_idle(),
+            "shared dispatcher should be idle after teardown: {}",
+            dispatcher.debug_state()
+        );
+        assert_eq!(
+            dispatcher.cancel_pending_timers(),
+            0,
+            "timers armed by tasks woken during teardown should be canceled"
         );
     }
 }

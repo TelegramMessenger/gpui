@@ -1,0 +1,1 @@
+gpui: `BenchAppContext::teardown` now shuts down the app and drains tasks woken when it drops, so `on_app_quit` handlers, entity release listeners, and follow-up work finish instead of leaking into the next benchmark on the shared dispatcher.
