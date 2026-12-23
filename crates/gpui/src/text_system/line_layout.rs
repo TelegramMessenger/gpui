@@ -12,7 +12,7 @@ use std::{
     hash::{Hash, Hasher},
     ops::Range,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -924,6 +924,95 @@ impl LineLayout {
             }
         }
         (left, right)
+    }
+
+    /// Joins the start of this line with `tail`, which is the text from `tail_start` shaped on
+    /// its own. Returns `None` unless both have the same glyphs from `tail_start` to `join`.
+    fn continued_by(&self, tail: &LineLayout, tail_start: usize, join: usize) -> Option<Self> {
+        if !self.is_byte_ordered() || !tail.is_byte_ordered() {
+            return None;
+        }
+        let tail_join = join - tail_start;
+        let offset = self.glyph_x_at(join)? - tail.glyph_x_at(tail_join)?;
+        let same_glyphs = self
+            .glyphs_between(tail_start, join)
+            .zip_longest(tail.glyphs_between(0, tail_join))
+            .all(|pair| {
+                let Some(((old_font, old), (new_font, new))) = pair.both() else {
+                    return false;
+                };
+                old_font == new_font
+                    && old.id == new.id
+                    && old.index == new.index + tail_start
+                    && old.is_emoji == new.is_emoji
+                    && (old.position.x - new.position.x - offset).abs() <= JOIN_TOLERANCE
+                    && (old.position.y - new.position.y).abs() <= JOIN_TOLERANCE
+            });
+        if !same_glyphs {
+            return None;
+        }
+
+        let mut runs = Vec::<ShapedRun>::with_capacity(self.runs.len() + tail.runs.len());
+        for run in &self.runs {
+            let end = run.glyphs.partition_point(|glyph| glyph.index < join);
+            if end > 0 {
+                runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs: ShapedGlyphs::from_vec(run.glyphs[..end].to_vec()),
+                });
+            }
+        }
+        for run in &tail.runs {
+            let start = run.glyphs.partition_point(|glyph| glyph.index < tail_join);
+            if start == run.glyphs.len() {
+                continue;
+            }
+            let mut glyphs = ShapedGlyphs::from_vec(run.glyphs[start..].to_vec());
+            glyphs.translate(tail_start, offset);
+            match runs.last_mut() {
+                Some(last) if last.font_id == run.font_id => last.glyphs.append(&mut glyphs),
+                _ => runs.push(ShapedRun {
+                    font_id: run.font_id,
+                    glyphs,
+                }),
+            }
+        }
+        // A font that is no longer in the line may be the one that made it this tall.
+        self.runs
+            .iter()
+            .all(|old| runs.iter().any(|run| run.font_id == old.font_id))
+            .then(|| Self {
+                font_size: self.font_size,
+                width: tail.width + offset,
+                ascent: self.ascent.max(tail.ascent),
+                descent: self.descent.max(tail.descent),
+                runs,
+                len: tail_start + tail.len,
+            })
+    }
+
+    /// The glyphs of a line in byte order with indices from `start` to `end`, both included.
+    fn glyphs_between(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> impl Iterator<Item = (FontId, &ShapedGlyph)> {
+        self.runs.iter().flat_map(move |run| {
+            let first = run.glyphs.partition_point(|glyph| glyph.index < start);
+            let last = run.glyphs.partition_point(|glyph| glyph.index <= end);
+            run.glyphs[first..last]
+                .iter()
+                .map(|glyph| (run.font_id, glyph))
+        })
+    }
+
+    /// The position of the first glyph of the cluster that starts at `index`.
+    fn glyph_x_at(&self, index: usize) -> Option<Pixels> {
+        self.runs.iter().find_map(|run| {
+            let glyph_ix = run.glyphs.partition_point(|glyph| glyph.index < index);
+            let glyph = run.glyphs.get(glyph_ix)?;
+            (glyph.index == index).then_some(glyph.position.x)
+        })
     }
 
     #[cfg(test)]
@@ -3253,6 +3342,20 @@ const CACHE_BYTE_BUDGET: usize = 16 * 1024 * 1024;
 /// to rewrap.
 const WRAPPED_LINES_BUDGET_DIVISOR: usize = 4;
 
+/// Lines at least this long keep the shape of their start when their end changes, as in a
+/// paragraph that is being typed or streamed.
+const MIN_KEPT_TEXT: usize = 128;
+
+/// How much unchanged text is shaped again before the kept glyphs end, and how much of it follows
+/// them. Kerning and contextual forms reach across words, but not this far.
+const JOIN_CONTEXT: usize = 48;
+
+/// How far a glyph shaped twice may move, to allow for rounding in long lines.
+const JOIN_TOLERANCE: Pixels = px(1. / 64.);
+
+/// How many changing lines are tracked at a time.
+const MAX_GROWING_LINES: usize = 8;
+
 /// An `Arc` allocation: its two reference counts and the value.
 const fn arc_bytes<T>() -> usize {
     2 * size_of::<usize>() + size_of::<T>()
@@ -3334,10 +3437,11 @@ impl<T> LayoutTable<T> {
         Some((key, layout))
     }
 
-    fn insert(&mut self, key: CacheKey, layout: T) {
+    fn insert(&mut self, key: CacheKey, layout: T) -> Arc<CacheKey> {
         let entry = self.entries.entry(Arc::new(key)).insert(layout);
         entry.key().used.store(true, Ordering::Relaxed);
         self.current.push(entry.key().clone());
+        entry.key().clone()
     }
 
     fn reuse(&mut self, range: Range<usize>) {
@@ -3391,6 +3495,8 @@ pub(super) struct LineLayoutCache {
 struct LineLayoutCacheState {
     lines: LayoutTable<CachedLine>,
     wrapped_lines: LayoutTable<Arc<WrappedLineLayout>>,
+    /// The long lines shaped last, oldest first, whose glyphs their next versions can keep.
+    growing_lines: SmallVec<[Weak<CacheKey>; MAX_GROWING_LINES]>,
     has_layout_index: bool,
     retained_bytes: usize,
 }
@@ -3763,6 +3869,7 @@ impl LineLayoutCache {
         let LineLayoutCacheState {
             lines,
             wrapped_lines,
+            growing_lines: _,
             has_layout_index,
             retained_bytes,
         } = &mut *self.state.borrow_mut();
@@ -3906,9 +4013,14 @@ impl LineLayoutCache {
             return f(line, key, true);
         }
         let text = SharedString::from(text);
-        let mut layout = self
-            .platform_text_system
-            .layout_line(&text, font_size, runs);
+        let can_grow = force_width.is_none() && text.len() >= MIN_KEPT_TEXT && is_simple_ltr(&text);
+        let mut layout = can_grow
+            .then(|| self.continue_line(state, &text, font_size, runs))
+            .flatten()
+            .unwrap_or_else(|| {
+                self.platform_text_system
+                    .layout_line(&text, font_size, runs)
+            });
 
         if let Some(force_width) = force_width {
             apply_force_width_to_layout(&mut layout, force_width);
@@ -3937,8 +4049,75 @@ impl LineLayoutCache {
             return f(&line, &key, false);
         }
         let result = f(&line, &key, true);
-        state.lines.insert(key, line);
+        let key = state.lines.insert(key, line);
+        if can_grow {
+            if state.growing_lines.len() == MAX_GROWING_LINES {
+                state.growing_lines.remove(0);
+            }
+            state.growing_lines.push(Arc::downgrade(&key));
+        }
         result
+    }
+
+    /// Lays out a new version of a line that starts like a recent one, shaping only its end.
+    fn continue_line(
+        &self,
+        state: &mut LineLayoutCacheState,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) -> Option<LineLayout> {
+        let word_start = |end: usize| {
+            let space = text.as_bytes()[..end].iter().rposition(|&b| b == b' ')?;
+            Some(space + 1)
+        };
+        let mut found = None;
+        state.growing_lines.retain(|key| {
+            let Some(key) = key.upgrade() else {
+                return false;
+            };
+            if found.is_some() || key.font_size != font_size {
+                return true;
+            }
+            let join = unchanged_len(&key, text, runs)
+                .checked_sub(JOIN_CONTEXT)
+                .and_then(word_start);
+            let tail_start = join
+                .and_then(|join| join.checked_sub(JOIN_CONTEXT))
+                .and_then(word_start)
+                .filter(|&tail_start| tail_start >= MIN_KEPT_TEXT);
+            let (Some(join), Some(tail_start)) = (join, tail_start) else {
+                return true;
+            };
+            found = Some((key, tail_start, join));
+            false
+        });
+        let (key, tail_start, join) = found?;
+        let line = &state.lines.entries.get(&key)?.layout;
+
+        let mut skipped = tail_start;
+        let mut starts_at_odd_run = false;
+        let mut tail_runs = SmallVec::<[FontRun; 4]>::new();
+        for run in runs {
+            let start = skipped.min(run.len);
+            skipped -= start;
+            if start == run.len {
+                starts_at_odd_run ^= start > 0;
+            } else {
+                tail_runs.push(FontRun {
+                    len: run.len - start,
+                    font_id: run.font_id,
+                });
+            }
+        }
+        // Core Text is given a slightly larger font for every other run.
+        if starts_at_odd_run {
+            return None;
+        }
+        let tail =
+            self.platform_text_system
+                .layout_line(&text[tail_start..], font_size, &tail_runs);
+        line.continued_by(&tail, tail_start, join)
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
@@ -3957,6 +4136,41 @@ impl LineLayoutCache {
             .store(font_generation, Ordering::Release);
         font_generation
     }
+}
+
+/// Whether `text` has only characters of left-to-right scripts that are shaped word by word, and
+/// the punctuation used with them. Reordering and tab stops depend on the whole line.
+fn is_simple_ltr(text: &str) -> bool {
+    text.chars().all(|c| {
+        matches!(c, ' '..='~' | '\u{a0}'..='\u{58f}' | '\u{2010}'..='\u{2015}' | '\u{2018}'..='\u{2026}')
+    })
+}
+
+/// The length of the start that `text` and `runs` have in common with `key`. Zero if a font of
+/// the old line is gone, since the height of the line can depend on it.
+fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
+    if !key
+        .runs
+        .iter()
+        .all(|old| runs.iter().any(|run| run.font_id == old.font_id))
+    {
+        return 0;
+    }
+    let mut runs_len = 0;
+    for (old, new) in key.runs.iter().zip(runs) {
+        if old.font_id != new.font_id {
+            break;
+        }
+        runs_len += old.len.min(new.len);
+        if old.len != new.len {
+            break;
+        }
+    }
+    let same_text = key.text.bytes().zip(text.bytes());
+    same_text
+        .take(runs_len)
+        .take_while(|(old, new)| old == new)
+        .count()
 }
 
 // Combining marks (e.g. Thai vowel signs, Arabic diacritics) are shaped by
@@ -4070,8 +4284,13 @@ impl Hash for CacheKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GlyphId, NoopTextSystem, TextRun, TextSystem, WindowTextSystem, font};
+    use crate::{
+        DevicePixels, Font, FontMetrics, GlyphId, NoopTextSystem, RenderGlyphParams,
+        TextRenderingMode, TextRun, TextSystem, WindowTextSystem, font,
+    };
+    use anyhow::Result;
     use proptest::prelude::*;
+    use std::borrow::Cow;
 
     #[test]
     fn repeated_hits_before_the_first_replay_range_keep_bounded_history() {
@@ -4194,6 +4413,210 @@ mod tests {
         assert!(weak.upgrade().is_none());
         assert!(shared.upgrade().is_none());
         assert_eq!(cache.state.borrow().retained_bytes, 0);
+    }
+
+    /// Shapes with kerning, a ligature and alternates that depend on the characters before them.
+    #[derive(Default)]
+    struct ContextualTextSystem {
+        shaped_bytes: AtomicUsize,
+        /// Whether a letter at the start of a line changes every glyph after it.
+        unbounded_context: AtomicBool,
+    }
+
+    impl PlatformTextSystem for ContextualTextSystem {
+        fn add_fonts(&self, _: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            NoopTextSystem::new().font_id(font)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
+            TextRenderingMode::Grayscale
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.shaped_bytes.fetch_add(text.len(), Ordering::Relaxed);
+            let mut shaped = Vec::<ShapedRun>::new();
+            let mut previous = [' '; 4];
+            let mut parity = 0;
+            let mut x = 0f64;
+            let mut ends = runs.iter().enumerate().scan(0, |end, (ix, run)| {
+                *end += run.len;
+                // Like Core Text, every other run is a bit larger.
+                let advance = 0.51 + run.font_id.0 as f64 * 0.03 + (ix % 2) as f64 * 0.01;
+                Some((*end, run.font_id, advance))
+            });
+            let mut run = ends.next();
+            for (index, c) in text.char_indices() {
+                while let Some((end, ..)) = run
+                    && end <= index
+                {
+                    run = ends.next();
+                }
+                let (_, font_id, advance) = run.unwrap();
+                if self.unbounded_context.load(Ordering::Relaxed) && c == 'e' {
+                    parity ^= 1;
+                }
+                let is_ligature = c == 'i' && previous[3] == 'f';
+                if previous[3] == ' ' && c == 'T' {
+                    x -= 1.25;
+                }
+                if !is_ligature {
+                    if shaped.last().is_none_or(|run| run.font_id != font_id) {
+                        shaped.push(ShapedRun {
+                            font_id,
+                            glyphs: ShapedGlyphs::default(),
+                        });
+                    }
+                    let alternate = u32::from(previous.contains(&c));
+                    shaped.last_mut().unwrap().glyphs.push(ShapedGlyph {
+                        id: GlyphId(u32::from(c) * 4 + alternate * 2 + parity),
+                        position: point(px(x as f32), px(alternate as f32)),
+                        index,
+                        is_emoji: false,
+                    });
+                    x += f64::from(f32::from(font_size)) * advance;
+                }
+                previous.rotate_left(1);
+                previous[3] = c;
+            }
+            let height = runs.iter().map(|run| run.font_id.0).max().unwrap_or(0);
+            LineLayout {
+                font_size,
+                width: px(x as f32),
+                ascent: px(10. + height as f32),
+                descent: px(3. + height as f32),
+                runs: shaped,
+                len: text.len(),
+            }
+        }
+    }
+
+    #[test]
+    fn appending_to_a_long_line_shapes_only_its_end() {
+        let system = Arc::new(ContextualTextSystem::default());
+        let cache = LineLayoutCache::new(system.clone(), Arc::default());
+        let mut text = "The office staff moved it. ".repeat(100);
+        for step in 0..32 {
+            let shaped_before = system.shaped_bytes.load(Ordering::Relaxed);
+            let runs = [FontRun {
+                len: text.len(),
+                font_id: FontId(1),
+            }];
+            cache.layout_wrapped_line(text.clone(), px(14.), &runs, Some(px(300.)), None);
+            cache.finish_frame();
+            let shaped = system.shaped_bytes.load(Ordering::Relaxed) - shaped_before;
+            assert!(step == 0 || shaped < 256, "{shaped} of {}", text.len());
+            text.push_str("and more ");
+        }
+    }
+
+    #[test]
+    fn edited_lines_are_shaped_like_new_ones() {
+        const WORDS: [&str; 12] = [
+            "The",
+            "office",
+            "Table",
+            "a",
+            "file,",
+            "—",
+            "теперь",
+            "“ok”",
+            "eleven",
+            "Tab\tstop",
+            "שלום",
+            "🙂",
+        ];
+        let system = Arc::new(ContextualTextSystem::default());
+        let mut seed = 1u32;
+        let mut random = |end: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % end
+        };
+        for round in 0..60 {
+            system
+                .unbounded_context
+                .store(round % 4 == 3, Ordering::Relaxed);
+            let cache = LineLayoutCache::new(system.clone(), Arc::default());
+            // The last words can't be continued, so most rounds do without them.
+            let word_count = if round % 3 == 2 { WORDS.len() } else { 9 };
+            let mut words = vec![(FontId(0), "The"); 40];
+            for _ in 0..60 {
+                let font_id = FontId(if random(8) == 0 { 1 + random(3) } else { 0 });
+                let word = (font_id, WORDS[random(word_count)]);
+                match random(8) {
+                    0 => {
+                        let ix = random(words.len());
+                        words[ix] = word;
+                    }
+                    1 => words.truncate(words.len() - random(4)),
+                    _ => words.push(word),
+                }
+                let mut text = String::new();
+                let mut runs = Vec::<FontRun>::new();
+                for (font_id, word) in &words {
+                    let len = word.len() + 1;
+                    text.push_str(word);
+                    text.push(' ');
+                    match runs.last_mut() {
+                        Some(run) if run.font_id == *font_id => run.len += len,
+                        _ => runs.push(FontRun {
+                            len,
+                            font_id: *font_id,
+                        }),
+                    }
+                }
+                let glyphs = |line: &LineLayout| {
+                    let runs = line.runs.iter();
+                    runs.flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph.clone())))
+                        .collect::<Vec<_>>()
+                };
+                let line = cache.layout_line(text.clone(), px(13.), &runs, None);
+                let expected = system.layout_line(&text, px(13.), &runs);
+                let is_near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.02);
+                assert_eq!(
+                    (line.len, line.ascent, line.descent),
+                    (expected.len, expected.ascent, expected.descent),
+                    "{text:?} {runs:?}"
+                );
+                assert!(is_near(line.width, expected.width), "{text:?} {runs:?}");
+                for pair in glyphs(&line).into_iter().zip_longest(glyphs(&expected)) {
+                    let ((font_id, glyph), (expected_font_id, expected)) = pair.both().unwrap();
+                    assert_eq!(
+                        (font_id, glyph.id, glyph.index),
+                        (expected_font_id, expected.id, expected.index),
+                        "{text:?} {runs:?}"
+                    );
+                    assert!(is_near(glyph.position.x, expected.position.x));
+                    assert_eq!(glyph.position.y, expected.position.y);
+                }
+                cache.finish_frame();
+            }
+        }
     }
 
     #[test]
