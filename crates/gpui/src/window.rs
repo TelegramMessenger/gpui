@@ -4384,12 +4384,22 @@ impl Window {
         );
         self.requested_autoscroll = None;
 
-        // Restore the previously-used input handler back to its owning record so
-        // reusing that record keeps the handler intact.
-        if let Some(input_handler) = self.platform_window.take_input_handler() {
-            self.rendered_frame
-                .records
-                .restore_input_handler(input_handler);
+        if let Some(mut input_handler) = self.platform_window.take_input_handler() {
+            if input_handler.focus_id() == self.focus {
+                // A reused record still needs its input handler.
+                self.rendered_frame
+                    .records
+                    .restore_input_handler(input_handler);
+            } else {
+                // A keystroke interceptor can move focus and trigger a draw before
+                // the deferred focus cleanup runs. Keep the outgoing handler alive
+                // until it is safe to update its entity, without replacing the new one.
+                self.defer(cx, move |window, cx| {
+                    if input_handler.focus_id() != window.focus {
+                        input_handler.unmark_text_during_update(window, cx);
+                    }
+                });
+            }
         }
 
         let previous_focus_path = self.rendered_frame.focus_path();

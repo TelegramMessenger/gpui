@@ -921,6 +921,138 @@ mod tests {
         }
     }
 
+    struct TwoFields {
+        first: Entity<TextInput>,
+        second: Entity<TextInput>,
+    }
+
+    impl Render for TwoFields {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.first.clone()).child(self.second.clone())
+        }
+    }
+
+    enum FocusChange {
+        BetweenKeys,
+        BeforeDraw,
+        Interceptor,
+    }
+
+    fn check_composition_after_focus_change(cx: &mut TestAppContext, change: FocusChange) {
+        let (fields, cx) = cx.add_window_view(|_, cx| TwoFields {
+            first: cx.new(|cx| input("", cx)),
+            second: cx.new(|cx| input("", cx)),
+        });
+        let (first, second) = fields.read_with(cx, |fields, _| {
+            (fields.first.clone(), fields.second.clone())
+        });
+        let first_focus = first.read_with(cx, |field, _| field.focus_handle.clone());
+        let second_focus = second.read_with(cx, |field, _| field.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&first_focus, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        first.update_in(cx, |field, window, cx| {
+            assert!(field.focus_handle.is_focused(window));
+            field.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            assert_eq!(field.marked_range, Some(0..2));
+            assert_eq!(field.selected_range, 2..2);
+        });
+        cx.run_until_parked();
+
+        match change {
+            FocusChange::BetweenKeys => cx.update(|window, cx| window.focus(&second_focus, cx)),
+            FocusChange::BeforeDraw => cx.update(|window, cx| {
+                window.focus(&second_focus, cx);
+                window.draw(cx).clear(cx);
+            }),
+            FocusChange::Interceptor => {
+                let next = second.clone();
+                let _subscription = cx.update(|_, cx| {
+                    cx.intercept_keystrokes(move |event, window, cx| {
+                        if event.keystroke.key == "f2" {
+                            window.focus(&second_focus, cx);
+                            next.update(cx, |field, cx| {
+                                field.replace_and_mark_text_in_range(
+                                    None,
+                                    "ka",
+                                    Some(2..2),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                });
+                cx.simulate_keystrokes("f2");
+                second.read_with(cx, |field, _| {
+                    assert_eq!(field.marked_range, Some(0..2));
+                    assert_eq!(field.content, "ka");
+                });
+            }
+        }
+        cx.run_until_parked();
+        cx.simulate_input("b");
+        second.read_with(cx, |field, _| assert_eq!(field.content, "b"));
+        let marked_before_return = first.read_with(cx, |field, _| {
+            assert_eq!(field.content, "ni");
+            field.marked_range.clone()
+        });
+
+        cx.update(|window, cx| window.focus(&first_focus, cx));
+        cx.simulate_input("c");
+        first.read_with(cx, |field, _| {
+            assert_eq!(
+                field.content, "nic",
+                "before returning to A: marked={marked_before_return:?}"
+            );
+        });
+        assert_eq!(marked_before_return, None);
+        second.read_with(cx, |field, _| assert_eq!(field.content, "b"));
+    }
+
+    #[gpui::test]
+    fn focus_between_keys_preserves_composed_text(cx: &mut TestAppContext) {
+        check_composition_after_focus_change(cx, FocusChange::BetweenKeys);
+    }
+
+    #[gpui::test]
+    fn focus_before_draw_preserves_composed_text(cx: &mut TestAppContext) {
+        check_composition_after_focus_change(cx, FocusChange::BeforeDraw);
+    }
+
+    #[gpui::test]
+    fn focus_in_interceptor_preserves_composed_text(cx: &mut TestAppContext) {
+        check_composition_after_focus_change(cx, FocusChange::Interceptor);
+    }
+
+    #[gpui::test]
+    fn returning_before_cleanup_preserves_a_new_composition(cx: &mut TestAppContext) {
+        let (field, cx) = cx.add_window_view(|_, cx| input("", cx));
+        let focus = field.read_with(cx, |field, _| field.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        field.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+        });
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.draw(cx).clear(cx);
+            window.focus(&focus, cx);
+            field.update(cx, |field, cx| {
+                field.replace_and_mark_text_in_range(Some(2..2), "ka", Some(2..2), window, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        field.read_with(cx, |field, _| assert_eq!(field.marked_range, Some(2..4)));
+        cx.simulate_input("b");
+        field.read_with(cx, |field, _| assert_eq!(field.content, "nib"));
+    }
+
     #[gpui::test]
     fn native_selection_and_length_use_utf16(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| input("e🙂漢", cx));
