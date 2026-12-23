@@ -281,6 +281,7 @@ impl Keystroke {
     /// the ime system in an incomplete state.
     pub fn is_ime_in_progress(&self) -> bool {
         self.key_char.is_none()
+            && !self.is_modifier_key()
             && (is_printable_key(&self.key) || self.key.is_empty())
             && !(self.modifiers.platform
                 || self.modifiers.control
@@ -873,6 +874,135 @@ mod tests {
             assert!(
                 !Keystroke::parse(key).unwrap().is_ime_in_progress(),
                 "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn modifier_keys_do_not_start_composition() {
+        for source in [
+            "shift",
+            "control",
+            "ctrl",
+            "alt",
+            "platform",
+            "cmd",
+            "super",
+            "win",
+            "function",
+            "fn",
+            "shift-shift",
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert!(keystroke.is_modifier_key(), "{source}");
+            assert!(!keystroke.is_ime_in_progress(), "{source}");
+            assert!(
+                !keystroke.with_simulated_ime().is_ime_in_progress(),
+                "{source} (with_simulated_ime)"
+            );
+        }
+
+        for key in ["shift", "control", "alt", "platform", "function"] {
+            let keystroke = Keystroke {
+                modifiers: Modifiers::shift(),
+                key: key.into(),
+                key_char: None,
+            };
+            assert!(keystroke.is_modifier_key(), "shift+{key}");
+            assert!(!keystroke.is_ime_in_progress(), "shift+{key}");
+        }
+    }
+
+    #[test]
+    fn is_ime_in_progress_distinguishes_composable_and_non_printable_keys() {
+        for source in [
+            "a",
+            "A",
+            "1",
+            "-",
+            "space",
+            "tab",
+            "enter",
+            "shift-space",
+            "shift-tab",
+            "shift-enter",
+            "",
+        ] {
+            assert!(
+                Keystroke::parse(source).unwrap().is_ime_in_progress(),
+                "{source:?}"
+            );
+        }
+
+        let shifted_empty = Keystroke {
+            modifiers: Modifiers::shift(),
+            key: String::new(),
+            key_char: None,
+        };
+        assert!(shifted_empty.is_ime_in_progress());
+
+        for source in [
+            "a->a",
+            "A->A",
+            "space-> ",
+            "tab->\t",
+            "enter->\n",
+            "backspace",
+            "delete",
+            "escape",
+            "f1",
+            "left",
+            "home",
+            "ctrl-a",
+            "alt-a",
+            "cmd-a",
+            "fn-a",
+        ] {
+            assert!(
+                !Keystroke::parse(source).unwrap().is_ime_in_progress(),
+                "{source:?}"
+            );
+        }
+
+        let committed_empty = Keystroke {
+            modifiers: Modifiers::none(),
+            key: String::new(),
+            key_char: Some("あ".into()),
+        };
+        assert!(!committed_empty.is_ime_in_progress());
+    }
+
+    #[crate::test]
+    fn standalone_modifier_tap_is_not_ime_in_progress(cx: &mut TestAppContext) {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _observer = cx.update(|cx| {
+            let observed = observed.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                observed.borrow_mut().push((
+                    event.keystroke.key.clone(),
+                    event.keystroke.is_ime_in_progress(),
+                ));
+            })
+        });
+
+        let window = cx.add_empty_window();
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+
+        for (modifiers, expected_key) in [
+            (Modifiers::shift(), "shift"),
+            (Modifiers::control(), "control"),
+            (Modifiers::alt(), "alt"),
+            (Modifiers::command(), "platform"),
+            (Modifiers::function(), "function"),
+        ] {
+            observed.borrow_mut().clear();
+            window.simulate_modifiers_change(modifiers);
+            window.simulate_modifiers_change(Modifiers::none());
+            assert_eq!(
+                observed.borrow().as_slice(),
+                &[(expected_key.to_string(), false)],
+                "{expected_key}"
             );
         }
     }
