@@ -1512,11 +1512,8 @@ fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
 // within half a pixel of the center counts fractionally.
 fn add_curve_winding(curve: PathCurve, center: vec2<f32>, winding: ptr<function, vec2<f32>>,
     weight: ptr<function, vec2<f32>>) {
-    let min_x = min(curve.p0.x, curve.p1.x);
-    let max_x = max(curve.p0.x, curve.p1.x);
-
-    if (curve.p0.y <= center.y && center.y < curve.p1.y) {
-        if (max_x <= center.x - 0.5) {
+    if ((curve.p0.y <= center.y) != (curve.p1.y <= center.y)) {
+        if (max(curve.p0.x, curve.p1.x) <= center.x - 0.5) {
             (*winding).x += curve.sign;
         } else {
             let t = monotone_quadratic_root(curve.a.y, curve.b.y, curve.p0.y - center.y, 1.0);
@@ -1527,11 +1524,12 @@ fn add_curve_winding(curve: PathCurve, center: vec2<f32>, winding: ptr<function,
         }
     }
 
-    if (min_x <= center.x && center.x < max_x) {
-        let direction = select(-1.0, 1.0, curve.p1.x > curve.p0.x);
+    let starts_left = curve.p0.x <= center.x;
+    if (starts_left != (curve.p1.x <= center.x)) {
+        let direction = select(-1.0, 1.0, starts_left);
         if (curve.p1.y <= center.y - 0.5) {
             (*winding).y -= curve.sign * direction;
-        } else if (curve.p0.y < center.y + 0.5) {
+        } else {
             let t = monotone_quadratic_root(curve.a.x, curve.b.x, curve.p0.x - center.x, direction);
             let y = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
             let distance = center.y - y;
