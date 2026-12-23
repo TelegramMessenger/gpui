@@ -446,12 +446,13 @@ impl ImeMirror {
                     .max(window_range.start);
             }
             let mut adjusted = None;
-            let text = window
+            let document_text = window
                 .with_input_handler(|handler| {
                     handler.text_for_range(window_range.clone(), &mut adjusted)
                 })
                 .flatten()
                 .unwrap_or_default();
+            let text = mirrored_text(document_text);
             let window_start = adjusted.unwrap_or(window_range).start;
 
             if *mirror.text.borrow() != text || mirror.element.value() != text {
@@ -481,6 +482,17 @@ impl ImeMirror {
                 actual_end.unwrap_or(selection_end),
             ));
         }
+    }
+}
+
+/// The document text as the element shows it. A textarea turns `\r\n` into `\n` and a lone `\r`
+/// into `\n`, which would shift the offsets after it and make its value differ from the text
+/// that was written, so a space stands in for each `\r`.
+fn mirrored_text(text: String) -> String {
+    if text.contains('\r') {
+        text.replace('\r', " ")
+    } else {
+        text
     }
 }
 
@@ -689,7 +701,7 @@ fn verify_mirror_window(
     {
         return false;
     }
-    document_text == stored_text
+    mirrored_text(document_text) == stored_text
 }
 
 #[cfg(test)]
@@ -798,6 +810,33 @@ mod tests {
             None,
             64,
             floor_handler,
+        ));
+    }
+
+    #[test]
+    fn carriage_returns_keep_the_offsets_of_the_document() {
+        let document = "one\r\ntwo\rthree";
+        let mirrored = mirrored_text(document.to_string());
+        assert_eq!(mirrored, "one \ntwo three");
+
+        // The caret is after `two` in both.
+        let caret = document.find("\rthree").unwrap();
+        let text_for_range = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| {
+            let range = range.start..range.end.min(document.len());
+            *adjusted = Some(range.clone());
+            Some(document[range].to_string())
+        };
+        assert_eq!(
+            selection_within_window(&mirrored, 0, &(caret..caret), None, 64, text_for_range),
+            Some((caret as u32, caret as u32))
+        );
+        assert!(window_is_consistent(
+            &mirrored,
+            (caret, caret),
+            &(caret..caret),
+            None,
+            64,
+            text_for_range,
         ));
     }
 
