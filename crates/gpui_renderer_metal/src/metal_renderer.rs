@@ -192,6 +192,7 @@ pub struct MetalRenderer {
     /// The last used comes first.
     depth_textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    offscreen_instance_pool: Option<Context>,
     sprite_atlas: Rc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     drawable_damage: Vec<(usize, Option<Bounds<DevicePixels>>)>,
@@ -468,6 +469,7 @@ impl MetalRenderer {
             depth_test_state,
             depth_textures: Vec::new(),
             instance_buffer_pool,
+            offscreen_instance_pool: None,
             sprite_atlas,
             core_video_texture_cache,
             drawable_damage: Vec::new(),
@@ -748,6 +750,9 @@ impl MetalRenderer {
         self.effects.begin_frame();
         let offscreen = self.offscreen.take();
         let has_offscreen = offscreen.is_some();
+        if !has_offscreen {
+            self.offscreen_instance_pool = None;
+        }
         let command_buffer = offscreen
             .or_else(|| self.command_queue.commandBuffer())
             .context("creating command buffer")?;
@@ -812,11 +817,18 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
-        let mut writer = InstanceBufferWriter::new(
-            &self.device,
-            &self.instance_buffer_pool,
-            self.is_unified_memory,
-        )?;
+        // Every offscreen pass holds its own buffer until the frame completes.
+        // Don't multiply the main scene's high-water mark by the number of passes.
+        let pool: &Context = if self
+            .offscreen
+            .as_deref()
+            .is_some_and(|pending| ptr::eq(pending, command_buffer))
+        {
+            self.offscreen_instance_pool.get_or_insert_default()
+        } else {
+            &self.instance_buffer_pool
+        };
+        let mut writer = InstanceBufferWriter::new(&self.device, pool, self.is_unified_memory)?;
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
                 "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
@@ -840,7 +852,7 @@ impl MetalRenderer {
             damage,
         )?;
 
-        let instance_buffer_pool = self.instance_buffer_pool.clone();
+        let instance_buffer_pool = writer.pool.clone();
         let atlas_frame = self.sprite_atlas.begin_frame();
         let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
         let block = RcBlock::new(
@@ -2618,6 +2630,24 @@ mod tests {
         pool.lock().release(grown);
         let next = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
         assert!(std::ptr::eq(&*next.current.metal_buffer, &*buffer));
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_passes_do_not_reserve_main_frame_capacity() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(16), DevicePixels(16));
+        let scene = make_quad_scene(&[(0., 0., 16., 16., gpui::red())]);
+        let target = renderer.new_scene_texture(extent)?;
+        renderer.instance_buffer_pool.lock().reset(1024 * 1024);
+        renderer.encode_offscreen(&scene, &target)?;
+        renderer.render_scene(&scene, extent)?.waitUntilCompleted();
+        let pool = renderer.offscreen_instance_pool.as_ref().unwrap().lock();
+        assert_eq!(pool.buffers.len(), 1);
+        assert_eq!(pool.buffers[0].size, INITIAL_INSTANCE_BUFFER_SIZE);
+        drop(pool);
+        renderer.render_scene(&scene, extent)?.waitUntilCompleted();
+        assert!(renderer.offscreen_instance_pool.is_none());
         Ok(())
     }
 
