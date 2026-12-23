@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc};
 
 use crate::{
-    App, Asset, AssetLogger, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId,
+    App, Asset, AssetLogger, Bounds, Display, Element, GlobalElementId, Hitbox, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, ParsedSvg, Pixels, SharedString, StyleRefinement,
     Styled, TimedTransformation, Transformation, Window, element::ElementBox,
     scene::SpriteAnimation, svg_renderer::SvgContent,
@@ -159,6 +159,10 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
+                if style.display == Display::None {
+                    return;
+                }
+
                 let scale_factor = window.scale_factor();
                 let animation = self
                     .transformation
@@ -835,6 +839,136 @@ mod tests {
         }
 
         let (_, cx) = cx.add_window_view(|_, _| Line);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn svg_hidden_at_paint_is_not_painted_or_animated(cx: &mut TestAppContext) {
+        #[derive(Clone, Copy)]
+        enum HideStyle {
+            GroupHover,
+            Hover,
+            GroupDragOver,
+        }
+
+        struct IconRow(HideStyle);
+
+        impl Render for IconRow {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let spin = TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::default(),
+                );
+                let icon = svg()
+                    .data(SQUARE_SVG)
+                    .size(px(16.))
+                    .text_color(red())
+                    .with_timed_transformation(spin);
+                let icon = match self.0 {
+                    HideStyle::GroupHover => icon
+                        .group_hover("row", |style| style.hidden())
+                        .into_any_element(),
+                    HideStyle::Hover => icon.hover(|style| style.hidden()).into_any_element(),
+                    HideStyle::GroupDragOver => icon
+                        .id("icon")
+                        .group_drag_over::<crate::ExternalPaths>("row", |style| style.hidden())
+                        .into_any_element(),
+                };
+                div().group("row").size(px(48.)).child(icon)
+            }
+        }
+
+        let outside = point(px(100.), px(100.));
+        let inside = point(px(8.), px(8.));
+        let cases: [(
+            HideStyle,
+            fn(&mut VisualTestContext, crate::Point<crate::Pixels>),
+            fn(&mut VisualTestContext, crate::Point<crate::Pixels>),
+        ); 3] = [
+            (
+                HideStyle::GroupHover,
+                |cx, pos| cx.simulate_mouse_move(pos, None, crate::Modifiers::none()),
+                |cx, pos| cx.simulate_mouse_move(pos, None, crate::Modifiers::none()),
+            ),
+            (
+                HideStyle::Hover,
+                |cx, pos| cx.simulate_mouse_move(pos, None, crate::Modifiers::none()),
+                |cx, pos| cx.simulate_mouse_move(pos, None, crate::Modifiers::none()),
+            ),
+            (
+                HideStyle::GroupDragOver,
+                |cx, pos| {
+                    cx.simulate_event(crate::FileDropEvent::Entered {
+                        position: pos,
+                        paths: crate::ExternalPaths(Default::default()),
+                    });
+                },
+                |cx, _| cx.simulate_event(crate::FileDropEvent::Exited),
+            ),
+        ];
+
+        for (style, hide, show) in cases {
+            let (_, cx) = cx.add_window_view(move |_, _| IconRow(style));
+            cx.simulate_mouse_move(outside, None, crate::Modifiers::none());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.monochrome_sprites.len(), 1);
+                assert!(scene.animation_frame_interval().is_some());
+            });
+
+            hide(cx, inside);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert!(scene.monochrome_sprites.is_empty());
+                assert!(scene.animation_frame_interval().is_none());
+            });
+
+            show(cx, outside);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                assert_eq!(scene.monochrome_sprites.len(), 1);
+                assert!(scene.animation_frame_interval().is_some());
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn hidden_external_svg_is_not_loaded_until_shown(cx: &mut TestAppContext) {
+        struct HiddenExternal {
+            hidden: bool,
+        }
+
+        impl Render for HiddenExternal {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                svg()
+                    .external_path("virtual/icon.svg")
+                    .size(px(16.))
+                    .text_color(red())
+                    .when(self.hidden, |icon| icon.hidden())
+            }
+        }
+
+        let files = Arc::new(VirtualFiles::default());
+        cx.set_file_system(files.clone());
+        let (view, cx) = cx.add_window_view(|_, _| HiddenExternal { hidden: true });
+        cx.run_until_parked();
+        assert!(files.reads.lock().is_empty());
+        cx.update(|window, _| {
+            assert!(window.rendered_frame.scene.monochrome_sprites.is_empty());
+        });
+
+        view.update(cx, |view, cx| {
+            view.hidden = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(files.reads.lock().len(), 2);
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
