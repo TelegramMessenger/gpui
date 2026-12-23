@@ -682,8 +682,14 @@ impl AppleTextSystemState {
             let font_id = FontId(self.fonts.len());
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
-            let font =
-                font_kit::font::Font::from_core_graphics_font(requested_font.copy_to_CGFont());
+            // A font rebuilt from its `CGFont` would keep the optical size of this first use at
+            // every other size.
+            // SAFETY: a valid Core Text font; font-kit keeps its own reference.
+            let font = unsafe {
+                font_kit::loaders::core_text::Font::from_native_font(
+                    &requested_font.clone_with_font_size(16.0),
+                )
+            };
             self.fonts.push(LoadedFont {
                 face_info: font_face_info(&font),
                 metrics: font.metrics(),
@@ -1702,6 +1708,47 @@ mod tests {
         let fonts = AppleTextSystem::new();
         assert!(fonts.add_fonts(batch()).is_err());
         assert!(fonts.state.read().added_faces.is_empty());
+    }
+
+    #[test]
+    fn test_fallback_font_follows_the_optical_size() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for text in ["שלום", "Բարեւ"] {
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            fonts.layout_line(text, px(12.), &runs);
+            let line = fonts.layout_line(text, px(32.), &runs);
+
+            let mut width = 0.;
+            for run in &line.runs {
+                let native = fonts.state.read().fonts[run.font_id.0]
+                    .font
+                    .native_font()
+                    .clone_with_font_size(32.);
+                let glyphs = run
+                    .glyphs
+                    .iter()
+                    .map(|glyph| glyph.id.0 as u16)
+                    .collect::<Vec<_>>();
+                // SAFETY: `glyphs` holds `glyphs.len()` glyphs, and no advances are asked for.
+                width += unsafe {
+                    native.get_advances_for_glyphs(
+                        0,
+                        glyphs.as_ptr(),
+                        std::ptr::null_mut(),
+                        glyphs.len() as _,
+                    )
+                };
+            }
+            let expected = f32::from(line.width);
+            assert!(
+                (width as f32 - expected).abs() < 1.,
+                "{text}: glyphs are {width} px wide in a {expected} px line"
+            );
+        }
     }
 
     #[test]
