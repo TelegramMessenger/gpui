@@ -756,13 +756,15 @@ mod tests {
     fn test_heartbeat_returns_to_its_start(cx: &mut TestAppContext) {
         let (mut pose_after, _) = animate(
             TimedTransformation::new(Duration::from_secs(1))
-                .to(Transformation::scale(size(1.12, 1.12)))
+                .to(Transformation::scale(size(1.12, 0.)))
                 .with_scale_easing(Easing::Heartbeat),
             cx,
         );
 
-        assert!((pose_after(Duration::ZERO).rotation_scale[0][0] - 1.).abs() < 1e-3);
-        assert!((pose_after(Duration::from_millis(200)).rotation_scale[0][0] - 1.12).abs() < 1e-3);
+        assert_eq!(pose_after(Duration::ZERO).rotation_scale[0][0], 1.);
+        let first_beat = pose_after(Duration::from_millis(200)).rotation_scale;
+        assert_eq!(first_beat[0][0], 1.12);
+        assert_eq!(first_beat[1][1], 0.);
         // Each call advances the clock further, to 400ms and then 999ms.
         let second_beat = pose_after(Duration::from_millis(200)).rotation_scale[0][0];
         assert!(second_beat > 1.05 && second_beat < 1.09);
