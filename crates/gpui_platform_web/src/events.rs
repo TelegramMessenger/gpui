@@ -1110,7 +1110,9 @@ impl WebWindowInner {
                 let Some(format) = ImageFormat::from_mime_type(&item.type_()) else {
                     continue;
                 };
-                if let Ok(Some(file)) = item.get_as_file() {
+                if let Ok(Some(file)) = item.get_as_file()
+                    && file.size() > 0.0
+                {
                     image_files.push((format, file));
                 }
             }

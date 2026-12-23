@@ -205,6 +205,16 @@ try {
     await insert("ش");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Unsupported scripts should stay native");
+    await key("a", true);
+    await evaluate(`{
+        const clipboardData = new DataTransfer();
+        clipboardData.setData("text/plain", "pasted");
+        clipboardData.items.add(new File([], "empty.png", { type: "image/png" }));
+        document.querySelector("textarea").dispatchEvent(new ClipboardEvent("paste", { clipboardData }));
+        sendKey("a", true);
+        sendKey("c", true);
+    }`);
+    assert.equal(await evaluate("copiedText"), "pasted", "Empty image files should not delay text paste");
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
