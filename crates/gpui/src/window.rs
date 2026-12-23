@@ -17420,6 +17420,99 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_follows_a_paint_only_corner_curve(cx: &mut TestAppContext) {
+        use crate::CornerCurve::{Circular, Continuous};
+
+        let renders = Rc::new(Cell::new(0));
+        let child = cx.update(|app| {
+            fn_view(app, {
+                let renders = renders.clone();
+                move |_, _| {
+                    renders.set(renders.get() + 1);
+                    canvas(
+                        |_, _, _| (),
+                        |bounds, (), window, _| {
+                            let mut tile = Bounds::new(bounds.origin, size(px(30.), px(30.)));
+                            window.with_corner_curve(Circular, |window| {
+                                window.paint_quad(
+                                    crate::fill(tile, crate::blue()).corner_radii(px(8.)),
+                                );
+                            });
+                            tile.origin.x += px(40.);
+                            window.paint_quad(crate::fill(tile, crate::red()).corner_radii(px(8.)));
+                        },
+                    )
+                    .size_full()
+                    .into_any_element()
+                }
+            })
+        });
+        let curve = Rc::new(Cell::new(Circular));
+        let handle = cx.add_window(|_, _| {
+            FnView(Box::new({
+                let curve = curve.clone();
+                move |_, _| {
+                    let child = child.clone();
+                    let curve = curve.get();
+                    canvas(
+                        move |bounds, window, cx| {
+                            let mut child = cached_box(&child, 80.);
+                            child.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                            child
+                        },
+                        move |_, mut child, window, cx| {
+                            window.with_corner_curve(curve, |window| child.paint(window, cx));
+                        },
+                    )
+                    .size(px(80.))
+                    .into_any_element()
+                }
+            }))
+        });
+        let mut draw = |curve_value| {
+            curve.set(curve_value);
+            handle.update(cx, |_, _, cx| cx.notify()).unwrap();
+            for _ in 0..3 {
+                let (curves, next) = cx
+                    .update_window(handle.into(), |_, window, cx| {
+                        window.draw(cx).clear(cx);
+                        let curve_for = |color: crate::Hsla| {
+                            let mut strips = window
+                                .rendered_frame
+                                .scene
+                                .quads
+                                .iter()
+                                .filter(|q| {
+                                    q.background.solid == color && q.corner_radii.top_left.0 > 0.
+                                })
+                                .map(|q| q.corner_curve);
+                            let first = strips.next().expect("rounded tile");
+                            assert!(strips.all(|curve| curve == first));
+                            first
+                        };
+                        (
+                            [curve_for(crate::red()), curve_for(crate::blue())],
+                            window.simulate_next_frame(cx),
+                        )
+                    })
+                    .unwrap();
+                if next == 0 {
+                    return (curves, renders.get());
+                }
+            }
+            panic!("unchanged cached curve kept requesting frames");
+        };
+        let (initial, cold) = draw(Circular);
+        assert_eq!(initial, [Circular, Circular]);
+        assert_eq!(draw(Circular), (initial, cold));
+        let (changed, rebuilt) = draw(Continuous);
+        assert_eq!(changed, [Continuous, Circular]);
+        assert_eq!(rebuilt, cold + 1);
+        assert_eq!(draw(Continuous), (changed, rebuilt));
+        assert_eq!(draw(Circular), (initial, rebuilt + 1));
+    }
+
+    #[gpui::test]
     fn cached_view_follows_inherited_opacity(cx: &mut TestAppContext) {
         struct Child {
             renders: usize,

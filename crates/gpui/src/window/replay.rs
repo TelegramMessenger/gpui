@@ -26,6 +26,8 @@ impl PrepaintedView {
 struct ViewRecording {
     record: FrameRecordId,
     cache_key: Option<ViewCacheKey>,
+    /// A parent may choose this only while painting, after prepaint decided to reuse the view.
+    paint_corner_curve: crate::CornerCurve,
     deferred_parent_depth: Option<u32>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: AccessRecording,
@@ -164,6 +166,7 @@ impl Window {
                 *slot = Some(ViewRecording {
                     record,
                     cache_key: Some(cache_key),
+                    paint_corner_curve: window.corner_curve,
                     deferred_parent_depth: (window.rendered_frame.active_deferred_draws.len()
                         > first_draw)
                         .then(|| window.rendered_frame.records.depth() as u32),
@@ -216,13 +219,19 @@ impl Window {
                                 None => cx.detect_accessed_entities(paint).0,
                             }
                         });
-                        if opacity_changed && let Some(recording) = recording {
-                            recording.cache_key = None;
+                        if let Some(recording) = recording {
+                            recording.paint_corner_curve = window.corner_curve;
+                            if opacity_changed {
+                                recording.cache_key = None;
+                            }
                         }
                     } else {
                         window.reuse_paint_record(record);
                         window.rebind_reused_outer_groups(record, cx);
-                        if opacity_changed {
+                        if opacity_changed
+                            || recording
+                                .is_some_and(|r| r.paint_corner_curve != window.corner_curve)
+                        {
                             window.request_animation_frame();
                         }
                     }
