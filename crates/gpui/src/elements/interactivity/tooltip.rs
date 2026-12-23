@@ -1704,4 +1704,83 @@ mod tests {
         .unwrap();
         assert_eq!(target_builds.get(), 0);
     }
+
+    #[gpui::test]
+    fn moving_onto_a_tooltip_and_off_it_keeps_cached_views(cx: &mut TestAppContext) {
+        struct Label;
+
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(100.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct Button;
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("button")
+                    .size_full()
+                    .hoverable_tooltip(|_, cx| cx.new(|_| Label).into())
+            }
+        }
+
+        struct Content(usize);
+
+        impl Render for Content {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div().size_full()
+            }
+        }
+
+        struct Root {
+            button: crate::Entity<Button>,
+            content: crate::Entity<Content>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = || crate::StyleRefinement::default().size(px(50.));
+                div()
+                    .size_full()
+                    .child(self.button.clone().cached(style()))
+                    .child(self.content.clone().cached(style()))
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            button: cx.new(|_| Button),
+            content: cx.new(|_| Content(0)),
+        });
+        let move_to = |x, y, cx: &mut crate::VisualTestContext| {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        };
+        let wait = |delay, cx: &mut crate::VisualTestContext| {
+            cx.background_executor.advance_clock(delay);
+            cx.run_until_parked();
+        };
+        let renders = |cx: &mut crate::VisualTestContext| {
+            root.read_with(cx, |root, cx| root.content.read(cx).0)
+        };
+
+        move_to(20., 20., cx);
+        wait(DEFAULT_TOOLTIP_SHOW_DELAY, cx);
+        let bounds = cx.debug_bounds("tooltip").expect("the tooltip is shown");
+        assert!(!bounds.contains(&point(px(20.), px(20.))));
+        let before = renders(cx);
+
+        // Onto the tooltip, back to the button and onto the tooltip again.
+        for (x, y) in [(80., 80.), (10., 10.), (80., 80.)] {
+            move_to(x, y, cx);
+            wait(HOVERABLE_TOOLTIP_HIDE_DELAY, cx);
+            assert!(cx.debug_bounds("tooltip").is_some(), "hidden at {x}, {y}");
+        }
+        move_to(300., 300., cx);
+        assert_eq!(renders(cx), before, "the other view was drawn again");
+
+        wait(HOVERABLE_TOOLTIP_HIDE_DELAY, cx);
+        assert!(cx.debug_bounds("tooltip").is_none());
+    }
 }

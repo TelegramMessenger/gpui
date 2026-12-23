@@ -8669,7 +8669,7 @@ impl Window {
                 tooltip.bounds.contains(&self.mouse_position()) != tooltip.contains_mouse
             })
         {
-            self.refresh();
+            self.mark_dirty();
         }
 
         // Runs after the listeners, which check whether they were hovered.
