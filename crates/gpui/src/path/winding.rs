@@ -194,6 +194,10 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
     })
 }
 
+// Even with u32::MAX curves, the area and listing cost fit comfortably
+// in f32 up to this extent. Keep the original rounding for those paths.
+const MAX_F32_EXTENT: f32 = u32::MAX as f32;
+
 /// Picks the power-of-two cell size that minimizes the estimated time spent
 /// binning and shading. Smaller cells list each curve in more cells, which
 /// costs CPU time. Larger cells make the shader evaluate each listed curve at
@@ -205,7 +209,16 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
 /// ```text
 /// cost = listings * (LISTING_CPU_COST + area) + empty_cells * EMPTY_CELL_CPU_COST
 /// ```
-fn cell_size(curves: f32, length: f32, size: Point<f32>) -> f32 {
+fn cell_size<T>(curves: T, length: T, size: Point<f32>) -> f32
+where
+    T: Copy
+        + From<f32>
+        + PartialOrd
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Mul<Output = T>
+        + std::ops::Div<Output = T>,
+{
     // The CPU time of a listing and an empty cell, in shader evaluations,
     // measured about 634 and 207 on a desktop (RX 6600) and 68 and 21 on an
     // integrated GPU (HD 4600). Of the values in between, these lost the least
@@ -229,24 +242,32 @@ fn cell_size(curves: f32, length: f32, size: Point<f32>) -> f32 {
     while grid_cells(cell_size) > MAX_GRID_CELLS {
         cell_size *= 2.0;
     }
-    let mut best = (f32::INFINITY, cell_size);
+    let mut best = (T::from(f32::INFINITY), cell_size);
     loop {
         let listings = if cell_size >= extent {
             curves
         } else {
             // Since curves are monotone, each crosses about `(w + h) / cell_size` grid lines.
-            curves + length / cell_size
+            curves + length / T::from(cell_size)
         };
-        let area = cell_size.fast_min(size.x) * cell_size.fast_min(size.y) / 2.0;
-        let empty_cells = (grid_cells(cell_size) - listings).fast_max(0.0);
-        let cost = listings * (LISTING_CPU_COST + area) + empty_cells * EMPTY_CELL_CPU_COST;
+        let area = T::from(cell_size.fast_min(size.x)) * T::from(cell_size.fast_min(size.y))
+            / T::from(2.0);
+        let cells = T::from(grid_cells(cell_size));
+        let empty_cells = if cells > listings {
+            cells - listings
+        } else {
+            T::from(0.0)
+        };
+        let cost = listings * (T::from(LISTING_CPU_COST) + area)
+            + empty_cells * T::from(EMPTY_CELL_CPU_COST);
         if cost < best.0 {
             best = (cost, cell_size);
         }
-        if cell_size >= extent {
+        let next = cell_size * 2.0;
+        if cell_size >= extent || !next.is_finite() {
             return best.1;
         }
-        cell_size *= 2.0;
+        cell_size = next;
     }
 }
 
@@ -303,10 +324,11 @@ struct Span {
 }
 
 impl Binner {
-    fn scale(&mut self, curves: &[PathCurve], scale: f32) -> (Point<f32>, Point<f32>, f32) {
+    fn scale(&mut self, curves: &[PathCurve], scale: f32) -> (Point<f32>, Point<f32>, f64) {
         let mut min = point(f32::INFINITY, f32::INFINITY);
         let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
         let mut length = 0.0;
+        let mut wide_length = 0.0;
         self.input.clear();
         self.input.extend(curves.iter().map(|curve| {
             let curve = curve.scaled(scale);
@@ -315,9 +337,15 @@ impl Binner {
             max.x = max.x.fast_max(curve.max_x());
             min.y = min.y.fast_min(curve.p0.y);
             max.y = max.y.fast_max(curve.p1.y);
-            length += curve.max_x() - curve.min_x() + curve.p1.y - curve.p0.y;
+            let width = curve.max_x() - curve.min_x();
+            if width > MAX_F32_EXTENT || curve.p1.y - curve.p0.y > MAX_F32_EXTENT {
+                wide_length += f64::from(width) + (f64::from(curve.p1.y) - f64::from(curve.p0.y));
+            } else {
+                length += width + curve.p1.y - curve.p0.y;
+            }
             curve
         }));
+        let length = f64::from(length) + wide_length;
         (min, max, length)
     }
 
@@ -429,6 +457,13 @@ impl Binner {
         let mut tiles: Vec<PathTile> = Vec::with_capacity((grid.rows * grid.columns).min(4));
         // Each listing is copied at most once.
         let mut curves = Vec::with_capacity(keys.len());
+        // An inverted box marks tiles with no curves. Keep even that box
+        // finite on wide grids without changing ordinary geometry keys.
+        let empty = if grid.cell_size > MAX_F32_EXTENT {
+            f32::MAX
+        } else {
+            f32::INFINITY
+        };
         let mut peak_row_runs = 0;
         above.clear();
         let mut cell_start = 0;
@@ -499,8 +534,8 @@ impl Binner {
                         let curve_start = curves.len();
                         // Tiles are trimmed to their curves' extents, so the path is known to be
                         // filled for pixels outside this box.
-                        let mut curves_top_left = point(f32::INFINITY, f32::INFINITY);
-                        let mut curves_bottom_right = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                        let mut curves_top_left = point(empty, empty);
+                        let mut curves_bottom_right = point(-empty, -empty);
                         for curve in listed(keys, input, run.list) {
                             // The rasterizer snaps tile edges to its subpixel grid, so it can
                             // shade a pixel just outside a tile. Where the tile is trimmed, that
@@ -634,24 +669,32 @@ struct Grid {
 }
 
 impl Grid {
-    fn should_presort(&self, curves: usize, length: f32) -> bool {
+    fn should_presort(&self, curves: usize, length: f64) -> bool {
         const MIN_AVERAGE_CELLS: usize = 4;
         // Первая ячейка учитывается без пересечения границы. Остальные
         // оцениваем по средней длине монотонной кривой в координатах сетки.
         self.rows * self.columns >= MIN_AVERAGE_CELLS
             // Сумма шагов в любой перестановке должна помещаться в i32.
             && i32::try_from(curves).is_ok()
-            && length >= (MIN_AVERAGE_CELLS - 1) as f32 * self.cell_size * curves as f32
+            && length >= (MIN_AVERAGE_CELLS - 1) as f64 * f64::from(self.cell_size) * curves as f64
     }
 
-    fn covering(min: Point<f32>, max: Point<f32>, curves: usize, length: f32) -> Option<Self> {
+    fn covering(min: Point<f32>, max: Point<f32>, curves: usize, length: f64) -> Option<Self> {
         let left = (min.x - MARGIN).floor();
         let top = (min.y - MARGIN).floor();
         let size = point(max.x + MARGIN - left, max.y + MARGIN - top);
         if !(size.x.is_finite() && size.y.is_finite()) {
             return None;
         }
-        let cell_size = cell_size(curves as f32, length, size);
+        // Preserve f32 rounding at cost ties for ordinary paths.
+        let cell_size = if size.x.fast_max(size.y) > MAX_F32_EXTENT {
+            cell_size(curves as f64, length, size)
+        } else {
+            cell_size(curves as f32, length as f32, size)
+        };
+        if !cell_size.is_finite() {
+            return None;
+        }
         Some(Self {
             left,
             top,
@@ -671,12 +714,17 @@ impl Grid {
         row.fast_clamp(0.0, (self.rows - 1) as f32) as u32 as usize
     }
 
+    // The offset can overflow f32 even when adding the origin brings
+    // the edge back in range. The power-of-two step scales the index exactly.
+    // The last cell can extend past f32::MAX even when the path fits.
     fn x(&self, column: usize) -> f32 {
-        self.left + column as f32 * self.cell_size
+        let offset = column as f64 * f64::from(self.cell_size);
+        ((f64::from(self.left) + offset) as f32).fast_min(f32::MAX)
     }
 
     fn y(&self, row: usize) -> f32 {
-        self.top + row as f32 * self.cell_size
+        let offset = row as f64 * f64::from(self.cell_size);
+        ((f64::from(self.top) + offset) as f32).fast_min(f32::MAX)
     }
 
     fn cell(&self, column: usize, row: usize) -> Cell {
@@ -1004,6 +1052,82 @@ mod tests {
             "of {} curves in the whole path",
             all.curves().len()
         );
+    }
+
+    #[test]
+    fn large_finite_path_keeps_finite_tiles() {
+        let mut builder = PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                point(px(0.0), px(0.51)),
+                point(px(2.0e38), px(0.51)),
+                point(px(2.0e38), px(0.52)),
+            ],
+            true,
+        );
+        let check = |tiles: &PathTiles| {
+            assert!(!tiles.tiles().is_empty());
+            for tile in tiles.tiles() {
+                for p in [
+                    tile.top_left,
+                    tile.bottom_right,
+                    tile.reference,
+                    tile.curves_top_left,
+                    tile.curves_bottom_right,
+                ] {
+                    assert!(p.x.is_finite() && p.y.is_finite());
+                }
+            }
+            for curve in tiles.curves() {
+                for p in [curve.p0, curve.p1, curve.a, curve.b] {
+                    assert!(p.x.is_finite() && p.y.is_finite());
+                }
+                assert!(curve.sign.is_finite());
+            }
+        };
+        let triangle = builder.build().unwrap().bin(1.0);
+        check(&triangle);
+        assert_eq!((triangle.tiles().len(), triangle.curves().len()), (2, 5));
+
+        let rectangles = [
+            square(-1.69e38, -1.69e38, 1.69e38, 1.69e38),
+            square(-1.69e38, -1.0e38, 1.69e38, 1.0e38),
+            square(0.0, 0.0, 3.38e38, 3.38e38),
+            square(0.0, -1.0e38, 3.38e38, 1.0e38),
+            square(-1.0e38, 0.0, 1.0e38, 3.38e38),
+        ]
+        .map(|path| path.bin(1.0));
+        assert_eq!(
+            rectangles
+                .each_ref()
+                .map(|b| (b.tiles().len(), b.curves().len())),
+            [(9, 12); 5]
+        );
+        for (tiles, backdrop) in rectangles.iter().zip([-1, -1, 0, 0, 0]) {
+            check(tiles);
+            assert!(tiles.tiles().iter().any(|tile| {
+                tile.top_left.x <= 5.0
+                    && tile.top_left.y <= 5.0
+                    && tile.bottom_right.x > 5.0
+                    && tile.bottom_right.y > 5.0
+                    && tile.backdrop == backdrop
+            }));
+            assert!(
+                tiles
+                    .tiles()
+                    .iter()
+                    .any(|tile| tile.curve_count == 0 && tile.backdrop == -1)
+            );
+        }
+
+        for (min, max) in [
+            (point(-f32::MAX, 0.0), point(f32::MAX, 1.0)),
+            (point(0.0, -f32::MAX), point(1.0, f32::MAX)),
+        ] {
+            let grid = Grid::covering(point(0.0, 0.0), max, 3, 3.4e38).unwrap();
+            assert!(grid.x(grid.columns).is_finite() && grid.y(grid.rows).is_finite());
+            assert!(Grid::covering(min, max, 3, 3.4e38).is_none());
+        }
     }
 
     /// A path whose size overflows, at some scale or at any, is skipped.
