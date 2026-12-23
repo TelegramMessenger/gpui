@@ -2676,6 +2676,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         {
                             compose.feed(keysym);
                             compose_status = compose.status();
+                            if compose_status == xkb::Status::Cancelled {
+                                if let Some(pre_edit) = state.pre_edit_text.take() {
+                                    drop(state);
+                                    focused_window.handle_ime(ImeInput::InsertText(pre_edit));
+                                    state = client.borrow_mut();
+                                }
+                                // The cancelling key can itself start a new sequence.
+                                compose.feed(keysym);
+                                compose_status = compose.status();
+                            }
                             match compose_status {
                                 xkb::Status::Composing => {
                                     keystroke.key_char = None;
@@ -2692,21 +2702,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 xkb::Status::Composed => {
                                     state.pre_edit_text.take();
                                     apply_composed_text(&mut keystroke, &compose);
-                                }
-                                xkb::Status::Cancelled => {
-                                    let pre_edit = state.pre_edit_text.take();
-                                    let new_pre_edit = keystroke_underlying_dead_key(keysym);
-                                    state.pre_edit_text = new_pre_edit.clone();
-                                    drop(state);
-                                    if let Some(pre_edit) = pre_edit {
-                                        focused_window.handle_ime(ImeInput::InsertText(pre_edit));
-                                    }
-                                    if let Some(current_key) = new_pre_edit {
-                                        focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key, None));
-                                    }
-                                    compose.feed(keysym);
-                                    state = client.borrow_mut();
                                 }
                                 _ => {}
                             }
@@ -5308,7 +5303,11 @@ mod tests {
         enter();
         let table = xkb::compose::Table::new_from_buffer(
             &context,
-            "<Multi_key> <apostrophe> <e> : \"é\" eacute\n<dead_acute> <e> : \"é\" eacute\n",
+            concat!(
+                "<Multi_key> <apostrophe> <e> : \"é\" eacute\n",
+                "<dead_acute> <e> : \"é\" eacute\n",
+                "<apostrophe> <e> : \"é\" eacute\n",
+            ),
             "C",
             xkb::compose::FORMAT_TEXT_V1,
             xkb::compose::COMPILE_NO_FLAGS,
@@ -5408,6 +5407,20 @@ mod tests {
                 stroke("e", Some("e"), unmodified, true)
             );
         }
+
+        send_key(compose, Pressed);
+        send_key(compose, Released);
+        send_key(apostrophe, Pressed);
+        send_key(apostrophe, Released);
+        // The second apostrophe cancels the first sequence and starts another.
+        assert_eq!(
+            send_key(apostrophe, Pressed),
+            stroke("'", None, unmodified, false)
+        );
+        assert_eq!(send_key(apostrophe, Repeated), unfinished_repeat);
+        send_key(apostrophe, Released);
+        assert_eq!(send_key(e, Pressed), composed_press);
+        send_key(e, Released);
 
         update_modifier(altgr, Pressed, Down);
         assert!(send_key(apostrophe, Pressed).1.is_empty());
