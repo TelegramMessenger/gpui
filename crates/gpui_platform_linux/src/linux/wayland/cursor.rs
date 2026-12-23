@@ -171,14 +171,14 @@ impl Cursor {
         let (width, height) = buffer.dimensions();
         let (hot_x, hot_y) = buffer.hotspot();
 
-        // The theme may have no image of the requested size, and `wl_surface` raises a fatal
-        // `invalid_size` error for a size that the buffer scale doesn't divide.
-        let scale = (1..=scale)
+        // The theme may have no image of the requested size: `wl_surface` requires the buffer
+        // scale to divide the dimensions, and too large a divisor shrinks the cursor on screen.
+        let side = width.max(height);
+        let scale = (1..=self.scale)
             .rev()
-            .find(|&scale| {
-                width.is_multiple_of(scale as u32) && height.is_multiple_of(scale as u32)
-            })
-            .unwrap_or(1);
+            .filter(|&scale| width.is_multiple_of(scale) && height.is_multiple_of(scale))
+            .min_by_key(|&scale| (side / scale).abs_diff(self.size))
+            .unwrap_or(1) as i32;
 
         self.surface.set_buffer_scale(scale);
 
@@ -252,7 +252,17 @@ mod tests {
 
     #[test]
     fn buffer_scale_divides_the_cursor_image() {
-        for (side, output_scale, buffer_scale) in [(48, 2, 2), (64, 3, 2), (33, 2, 1)] {
+        for (size, side, output_scale, buffer_scale) in [
+            (24, 48, 2, 2),
+            (24, 64, 3, 2),
+            (24, 33, 2, 1),
+            (24, 24, 2, 1),
+            (24, 24, 3, 1),
+            (24, 32, 2, 2),
+            (24, 48, 3, 2),
+            (48, 96, 3, 2),
+            (96, 96, 2, 1),
+        ] {
             let (client, mut server) = UnixStream::pair().unwrap();
             let connection = Connection::from_socket(client).unwrap();
             let queue = connection.new_event_queue::<State>();
@@ -264,7 +274,7 @@ mod tests {
             let pointer = seat.get_pointer(&handle, ());
 
             // No installed theme has this cursor, so the theme asks the fallback for it.
-            let scaled_size = 24 * output_scale;
+            let scaled_size = size * output_scale;
             let mut theme =
                 CursorTheme::load_from_name(&connection, shm.clone(), "gpui-test", scaled_size)
                     .unwrap();
@@ -276,7 +286,7 @@ mod tests {
                     scaled_size,
                 }),
                 unused_themes: Vec::new(),
-                size: 24,
+                size,
                 scale: output_scale,
                 surface: compositor.create_surface(&handle, ()),
                 shm,
@@ -301,7 +311,7 @@ mod tests {
             ] {
                 assert!(
                     requests.contains(&expected),
-                    "{side}px image at scale {output_scale}: {expected:?} not in {requests:?}"
+                    "size {size}, {side}px image at scale {output_scale}: {expected:?} not in {requests:?}"
                 );
             }
         }
