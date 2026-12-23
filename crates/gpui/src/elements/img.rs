@@ -499,9 +499,13 @@ impl Element for Img {
                         }
                         Some(_) => {
                             if let Some(fallback) = self.style.fallback.as_ref() {
-                                let mut element = fallback();
-                                replacement_id = Some(element.request_layout(window, cx));
-                                layout_state.replacement = Some(element);
+                                replacement_id = Some(request_replacement_layout(
+                                    fallback(),
+                                    style,
+                                    &mut layout_state,
+                                    window,
+                                    cx,
+                                ));
                             }
                             if let Some(state) = &mut state {
                                 state.started_loading = None;
@@ -516,9 +520,13 @@ impl Element for Img {
                                 match self.style.loading.as_ref() {
                                     Some(loading) if elapsed >= LOADING_DELAY => {
                                         *wake = None;
-                                        let mut element = loading();
-                                        replacement_id = Some(element.request_layout(window, cx));
-                                        layout_state.replacement = Some(element);
+                                        replacement_id = Some(request_replacement_layout(
+                                            loading(),
+                                            style,
+                                            &mut layout_state,
+                                            window,
+                                            cx,
+                                        ));
                                     }
                                     Some(_) if wake.is_none() => {
                                         let current_view = window.current_view();
@@ -534,9 +542,13 @@ impl Element for Img {
                                 }
                             } else if let Some(loading) = self.style.loading.as_ref() {
                                 // Without an id there's no state to time the delay with.
-                                let mut element = loading();
-                                replacement_id = Some(element.request_layout(window, cx));
-                                layout_state.replacement = Some(element);
+                                replacement_id = Some(request_replacement_layout(
+                                    loading(),
+                                    style,
+                                    &mut layout_state,
+                                    window,
+                                    cx,
+                                ));
                             }
                         }
                     }
@@ -654,6 +666,20 @@ impl Element for Img {
             },
         )
     }
+}
+
+fn request_replacement_layout(
+    mut replacement: AnyElement,
+    style: &Style,
+    layout_state: &mut ImgLayoutState,
+    window: &mut Window,
+    cx: &mut App,
+) -> LayoutId {
+    let layout_id = window.with_text_style(style.text_style().cloned(), |window| {
+        replacement.request_layout(window, cx)
+    });
+    layout_state.replacement = Some(replacement);
+    layout_id
 }
 
 /// Lays out a loaded image whose sides are both set, at least one as a percentage.
@@ -823,6 +849,43 @@ mod tests {
         window.background_executor.advance_clock(LOADING_DELAY);
         window.run_until_parked();
         window.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui::test]
+    fn fallback_and_loading_elements_use_the_text_style_of_the_image(cx: &mut TestAppContext) {
+        use crate::StyledText;
+        use std::{cell::RefCell, rc::Rc};
+
+        let layouts = Rc::new(RefCell::new(Vec::new()));
+        let text = {
+            let layouts = layouts.clone();
+            move || {
+                let text = StyledText::new("No image");
+                layouts.borrow_mut().push(text.layout().clone());
+                text.into_any_element()
+            }
+        };
+        cx.add_empty_window()
+            .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                div()
+                    .child(
+                        img(test_image(0))
+                            .line_height(px(40.))
+                            .with_fallback(text.clone()),
+                    )
+                    .child(
+                        img(ImageSource::Custom(Arc::new(|_, _| None)))
+                            .line_height(px(50.))
+                            .with_loading(text),
+                    )
+            });
+
+        let line_heights: Vec<_> = layouts
+            .borrow()
+            .iter()
+            .map(|layout| layout.line_height())
+            .collect();
+        assert_eq!(line_heights, [px(40.), px(50.)]);
     }
 
     fn test_svg_image(cx: &TestAppContext) -> Arc<RenderImage> {
