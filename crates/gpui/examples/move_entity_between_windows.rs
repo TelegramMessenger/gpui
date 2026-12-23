@@ -107,7 +107,7 @@ impl Render for HelloWorld {
             .flex_col()
             .gap_3()
             .bg(rgb(0x505050))
-            .size(px(500.0))
+            .size_full()
             .justify_center()
             .items_center()
             .text_xl()
