@@ -3332,6 +3332,108 @@ mod display_mode_tests {
     }
 
     #[test]
+    fn resizing_a_headless_window_coalesces_bursts_and_skips_net_noop() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.set_initial_windowing(WindowingRequest::Headless);
+        run_app(platform, |cx| {
+            Box::pin(async move {
+                use gpui::{AppContext as _, Bounds, Point, WindowBounds, WindowOptions, px, size};
+
+                let initial = size(px(800.), px(600.));
+                let clamped_width = px(700.);
+                let observed = Rc::new(RefCell::new(Vec::new()));
+                let window = cx
+                    .update(|cx| {
+                        cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                    Point::default(),
+                                    initial,
+                                ))),
+                                ..WindowOptions::default()
+                            },
+                            {
+                                let observed = observed.clone();
+                                move |window, cx| {
+                                    cx.new(|cx| {
+                                        cx.observe_window_bounds(window, move |_, window, _| {
+                                            let bounds_size = window.bounds().size;
+                                            observed
+                                                .borrow_mut()
+                                                .push((bounds_size, window.viewport_size()));
+                                            if bounds_size.width > clamped_width {
+                                                window.resize(size(
+                                                    clamped_width,
+                                                    bounds_size.height,
+                                                ));
+                                            }
+                                        })
+                                        .detach();
+                                        gpui::Empty
+                                    })
+                                }
+                            },
+                        )
+                    })
+                    .await
+                    .expect("open a headless window");
+
+                let first = size(px(500.), px(350.));
+                let intermediate = size(px(600.), px(400.));
+                let oversized = size(px(900.), px(500.));
+                let clamped = size(clamped_width, px(500.));
+
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        window.resize(first);
+                        window.resize(intermediate);
+                    })
+                })
+                .expect("plain resize burst");
+                cx.spawn(async |_| {}).await;
+                assert_eq!(*observed.borrow(), vec![(intermediate, intermediate)]);
+
+                observed.borrow_mut().clear();
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        window.resize(first);
+                        window.resize(oversized);
+                    })
+                })
+                .expect("clamping resize burst");
+                cx.spawn(async |_| {}).await;
+                cx.spawn(async |_| {}).await;
+                assert_eq!(
+                    *observed.borrow(),
+                    vec![(oversized, oversized), (clamped, clamped)]
+                );
+
+                observed.borrow_mut().clear();
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        window.resize(intermediate);
+                        window.resize(clamped);
+                    })
+                })
+                .expect("round-trip resize");
+                cx.spawn(async |_| {}).await;
+                assert!(observed.borrow().is_empty());
+
+                cx.update(|cx| {
+                    window.update(cx, |_, window, _| {
+                        window.resize(intermediate);
+                        window.resize(clamped);
+                        window.resize(first);
+                    })
+                })
+                .expect("resize after round-trip");
+                cx.spawn(async |_| {}).await;
+                assert_eq!(*observed.borrow(), vec![(first, first)]);
+            })
+        });
+    }
+
+    #[test]
     fn fullscreen_headless_window_preserves_bounds_after_open() {
         let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
         platform.set_initial_windowing(WindowingRequest::Headless);

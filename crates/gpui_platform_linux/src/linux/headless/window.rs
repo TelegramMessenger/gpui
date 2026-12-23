@@ -18,12 +18,14 @@ use gpui::{
 
 struct HeadlessWindowState {
     bounds: Bounds<Pixels>,
+    reported_size: Size<Pixels>,
     /// Held while this window exists, so the platform can tell that headless windows are open.
     _lease: Rc<()>,
     input_handler: Option<PlatformInputHandler>,
     title: Option<String>,
     is_fullscreen: bool,
     is_maximized: bool,
+    resize_pending: bool,
     background_appearance: WindowBackgroundAppearance,
     sprite_atlas: Rc<HeadlessAtlas>,
     foreground_executor: ForegroundExecutor,
@@ -55,9 +57,12 @@ impl HeadlessWindow {
         lease: Rc<()>,
         foreground_executor: ForegroundExecutor,
     ) -> Self {
+        let bounds = params.window_bounds.get_bounds();
         Self(Rc::new(RefCell::new(HeadlessWindowState {
-            bounds: params.window_bounds.get_bounds(),
+            bounds,
+            reported_size: bounds.size,
             is_maximized: false,
+            resize_pending: false,
             background_appearance: WindowBackgroundAppearance::Opaque,
             sprite_atlas: Rc::new(HeadlessAtlas::default()),
             _lease: lease,
@@ -119,6 +124,10 @@ impl PlatformWindow for HeadlessWindow {
             return;
         }
         state.bounds.size = size;
+        if state.resize_pending {
+            return;
+        }
+        state.resize_pending = true;
         let window = Rc::downgrade(&self.0);
         // The caller is updating this window, so report the new size from a later task.
         state
@@ -129,7 +138,13 @@ impl PlatformWindow for HeadlessWindow {
                 };
                 let (size, callback) = {
                     let mut state = window.borrow_mut();
-                    (state.bounds.size, state.resize_callback.take())
+                    state.resize_pending = false;
+                    let size = state.bounds.size;
+                    if state.reported_size == size {
+                        return;
+                    }
+                    state.reported_size = size;
+                    (size, state.resize_callback.take())
                 };
                 if let Some(mut callback) = callback {
                     callback(size, scale_factor);
