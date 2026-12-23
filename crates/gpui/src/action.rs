@@ -5,6 +5,7 @@ pub use no_action::{NoAction, Unbind, is_no_action, is_unbind};
 use serde_json::json;
 use std::{
     any::{Any, TypeId},
+    collections::hash_map::Entry,
     fmt::Display,
 };
 
@@ -286,33 +287,25 @@ impl ActionRegistry {
 
     fn insert_action(&mut self, action: MacroActionData) {
         let name = action.name;
-        if self.by_name.contains_key(name) {
+        let data = || ActionData {
+            build: action.build,
+            json_schema: action.json_schema,
+        };
+        let Entry::Vacant(entry) = self.by_name.entry(name) else {
             panic!(
                 "Action with name `{name}` already registered \
                 (might be registered in `#[action(deprecated_aliases = [...])]`."
             );
-        }
-        self.by_name.insert(
-            name,
-            ActionData {
-                build: action.build,
-                json_schema: action.json_schema,
-            },
-        );
+        };
+        entry.insert(data());
         for &alias in action.deprecated_aliases {
-            if self.by_name.contains_key(alias) {
+            let Entry::Vacant(entry) = self.by_name.entry(alias) else {
                 panic!(
                     "Action with name `{alias}` already registered. \
                     `{alias}` is specified in `#[action(deprecated_aliases = [...])]` for action `{name}`."
                 );
-            }
-            self.by_name.insert(
-                alias,
-                ActionData {
-                    build: action.build,
-                    json_schema: action.json_schema,
-                },
-            );
+            };
+            entry.insert(data());
             self.deprecated_aliases.insert(alias, name);
             self.all_names.push(alias);
         }
