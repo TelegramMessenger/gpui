@@ -676,6 +676,7 @@ impl WebWindowInner {
 
             let mouse_event: &web_sys::MouseEvent = event.as_ref();
             let position = mouse_position_in_element(mouse_event);
+            this.state.borrow_mut().mouse_position = position;
             let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
             // macOS turns the vertical wheel sideways before the browser sees it. Other systems
