@@ -201,6 +201,8 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert_eq!(edits.next().await, Some(Edit::Commit(None, "é".into())));
         assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
         assert!(!cx.update(|cx| cx.is_cursor_visible()));
+        #[cfg(feature = "x11")]
+        check_cursor_after_pointer_leave(handle, cx).await;
         let status = async_process::Command::new("xdotool")
             .args(["mousemove", "--window", &id, "80", "80", "click", "1"])
             .status()
@@ -210,4 +212,61 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
         assert!(cx.update(|cx| cx.is_cursor_visible()));
     }
+}
+
+#[cfg(feature = "x11")]
+async fn check_cursor_after_pointer_leave(
+    handle: gpui::WindowHandle<TextField>,
+    cx: &mut AsyncApp,
+) {
+    use futures::channel::oneshot;
+    use x11rb::protocol::{xfixes::ConnectionExt as _, xproto::ConnectionExt as _};
+
+    let window_id: u32 = super::x11_window(handle, cx).parse().unwrap();
+    let (connection, _) = x11rb::connect(None).unwrap();
+    connection
+        .xfixes_query_version(5, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let cursor_has_pixels = || {
+        connection
+            .xfixes_get_cursor_image()
+            .unwrap()
+            .reply()
+            .unwrap()
+            .cursor_image
+            .iter()
+            .any(|pixel| pixel >> 24 != 0)
+    };
+    assert!(!cursor_has_pixels());
+
+    let status = async_process::Command::new("xdotool")
+        .args(["mousemove", "0", "0"])
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success());
+    loop {
+        let (send, frame) = oneshot::channel();
+        let hovered = handle
+            .update(cx, |_, window, _| {
+                window.on_next_frame(move |_, _| {
+                    let _ = send.send(());
+                });
+                window.is_window_hovered()
+            })
+            .unwrap();
+        if !hovered {
+            break;
+        }
+        frame.await.unwrap();
+    }
+
+    assert_eq!(
+        connection.get_input_focus().unwrap().reply().unwrap().focus,
+        window_id
+    );
+    assert!(cursor_has_pixels());
+    assert!(cx.update(|cx| cx.is_cursor_visible()));
 }

@@ -1695,7 +1695,12 @@ impl X11Client {
                 state.restore_cursor_after_hide();
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let scale_factor = self.0.borrow().scale_factor;
+                let mut state = self.0.borrow_mut();
+                if state.cursor_hidden_window == Some(event.event) {
+                    state.restore_cursor_after_hide();
+                }
+                let scale_factor = state.scale_factor;
+                drop(state);
                 let position = xinput_event_position(event.event_x, event.event_y, scale_factor);
                 self.handle_pointer_leave(event.event, position, &event);
             }
