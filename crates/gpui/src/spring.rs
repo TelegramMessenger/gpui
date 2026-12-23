@@ -464,7 +464,8 @@ impl Interpolate for Hsla {
         // The hue of a gray has no meaning, so keep the hue of the other color.
         let from_hue = if from.s == 0.0 { to.h } else { from.h };
         let to_hue = if to.s == 0.0 { from_hue } else { to.h };
-        let hue_delta = (to_hue - from_hue + 0.5).rem_euclid(1.0) - 0.5;
+        let delta = f64::from(to_hue) - f64::from(from_hue);
+        let hue_delta = ((delta + 0.5).rem_euclid(1.0) - 0.5) as f32;
         Self {
             h: (from_hue + hue_delta * phase).rem_euclid(1.0),
             s: f32::interpolate(from.s, to.s, phase),
@@ -694,6 +695,13 @@ mod tests {
         assert!((result.s - 0.75).abs() < EPSILON);
         assert!((result.l - 0.625).abs() < EPSILON);
         assert!((result.a - 0.75).abs() < EPSILON);
+
+        let green = crate::hsla(0.4, 1.0, 0.5, 1.0);
+        let pink = crate::hsla(0.9, 1.0, 0.5, 1.0);
+        for (start, end) in [(green, pink), (pink, green)] {
+            let midpoint = AnimationPhase(0.5).interpolate(start, end);
+            assert!((midpoint.h - 0.65).abs() < EPSILON, "{midpoint:?}");
+        }
     }
 
     #[test]
