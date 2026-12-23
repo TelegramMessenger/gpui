@@ -116,6 +116,63 @@ fn keymap_input(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+fn chord_hints(criterion: &mut Criterion<BenchMeasurement>) {
+    const CHORDS: [&str; 16] = [
+        "ctrl-k a", "ctrl-k b", "ctrl-k c", "ctrl-k d", "ctrl-k e", "ctrl-k f", "ctrl-k g",
+        "ctrl-k h", "ctrl-k i", "ctrl-k j", "ctrl-k k", "ctrl-k l", "ctrl-k m", "ctrl-k n",
+        "ctrl-k o", "ctrl-k p",
+    ];
+    let context = ["Workspace", "Pane", "Editor mode = browse"]
+        .map(|context| KeyContext::parse(context).unwrap());
+    let prefix = [Keystroke::parse("ctrl-k").unwrap()];
+    let mut group = criterion.benchmark_group("KeymapChordHints");
+    for count in [1, 16, 256, 1024] {
+        let mut bindings = Vec::new();
+        for index in 0..count {
+            let scope = index / CHORDS.len();
+            let view = VIEWS[scope % VIEWS.len()];
+            let mode = MODES[scope / VIEWS.len() % MODES.len()];
+            let predicate = format!("{view} && mode == {mode}");
+            bindings.push(KeyBinding::new(
+                CHORDS[index % CHORDS.len()],
+                Other,
+                Some(&predicate),
+            ));
+        }
+        for (case, disabled) in [("plain", false), ("disabled", true)] {
+            let mut keymap = Keymap::new(bindings.clone());
+            if disabled {
+                keymap.add_bindings([KeyBinding::new(CHORDS[0], gpui::NoAction, Some("Editor"))]);
+            }
+            let hints = keymap.possible_next_bindings_for_input(&prefix, &context);
+            let expected = bindings
+                .iter()
+                .take(count.min(CHORDS.len()))
+                .skip(usize::from(disabled))
+                .rev();
+            assert!(
+                hints
+                    .iter()
+                    .map(KeyBinding::keystrokes)
+                    .eq(expected.map(KeyBinding::keystrokes))
+            );
+            let report = MetricReport::new();
+            group.bench_function(BenchmarkId::new(case, count), |bencher| {
+                report.iter(bencher, || {
+                    black_box(
+                        keymap.possible_next_bindings_for_input(
+                            black_box(&prefix),
+                            black_box(&context),
+                        ),
+                    )
+                });
+            });
+            report.print("  ");
+        }
+    }
+    group.finish();
+}
+
 gpui::bench_group! {
     name = benches;
     config = Criterion::default()
@@ -123,6 +180,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = keymap_input
+    targets = keymap_input, chord_hints
 }
 gpui::bench_main!(benches);

@@ -394,57 +394,77 @@ impl Keymap {
         input: &[Keystroke],
         context_stack: &[KeyContext],
     ) -> Vec<KeyBinding> {
-        // Keeps `null` and `Unbind` bindings, which can disable candidates.
-        let bindings_extending_input = self
-            .input_candidates(input)
-            .filter(|(_, binding)| {
-                binding
-                    .match_keystrokes(input)
-                    .is_some_and(|pending| pending)
-            })
-            .collect::<Vec<_>>();
+        let mut bindings_extending_input = SmallVec::<[(usize, &KeyBinding); 2]>::new();
+        let mut candidates = SmallVec::<[(usize, usize, &KeyBinding); 2]>::new();
+        let mut disablers = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
+        for (ix, binding) in self.input_candidates(input) {
+            if binding.match_keystrokes(input) != Some(true) {
+                continue;
+            }
+            let Some(depth) = self.binding_enabled(binding, context_stack) else {
+                continue;
+            };
+            // Keep disabling bindings in the resolver, but never offer them as hints.
+            bindings_extending_input.push((ix, binding));
+            if is_no_action(&*binding.action) || is_unbind(&*binding.action) {
+                disablers.push((depth, BindingIndex(ix), binding));
+            } else {
+                candidates.push((depth, ix, binding));
+            }
+        }
 
         let mut full_input = SmallVec::<[&Keystroke; 4]>::new();
-        let mut candidates = bindings_extending_input
-            .iter()
-            .filter(|(_, binding)| !is_no_action(&*binding.action) && !is_unbind(&*binding.action))
-            .filter_map(|&(ix, binding)| {
-                let depth = self.binding_enabled(binding, context_stack)?;
-                // Use the typed input rather than the binding's own keystrokes. A typed keystroke
-                // can match through its physical key, like `alt-s`, or the character it produced,
-                // like `ß`.
-                full_input.clear();
-                full_input.extend(input.iter());
-                full_input.extend(
-                    binding.keystrokes[input.len()..]
-                        .iter()
-                        .map(AsKeystroke::as_keystroke),
-                );
-                let resolve = |typed: &[&Keystroke]| {
-                    self.resolve_bindings_for_input(
-                        typed,
-                        context_stack,
-                        bindings_extending_input.iter().copied(),
-                    )
-                };
-                // Another binding that runs on fewer keystrokes ends the input before this one.
-                if !(input.len() + 1..full_input.len()).all(|len| resolve(&full_input[..len]).1) {
-                    return None;
+        candidates.retain(|&mut (depth, ix, binding)| {
+            // The prefix already matched. With one key left, only a disabling binding
+            // matching that final key can suppress this hint.
+            if let [next] = &binding.keystrokes()[input.len()..] {
+                let mut matches = SmallVec::new();
+                for &disabler @ (_, _, other) in &disablers {
+                    if other.keystrokes.len() == binding.keystrokes.len()
+                        && next.inner().should_match(&other.keystrokes[input.len()])
+                    {
+                        matches.push(disabler);
+                    }
                 }
-                let (dispatched, _) = resolve(&full_input);
-                dispatched
+                if matches.is_empty() {
+                    return true;
+                }
+                matches.push((depth, BindingIndex(ix), binding));
+                return !Self::remove_disabled_bindings(matches).is_empty();
+            }
+            // Use the typed input rather than the binding's own keystrokes. A typed keystroke
+            // can match through its physical key, like `alt-s`, or the character it produced,
+            // like `ß`.
+            full_input.clear();
+            full_input.extend(input.iter());
+            full_input.extend(
+                binding.keystrokes[input.len()..]
                     .iter()
-                    .any(|(dispatched_ix, _)| *dispatched_ix == BindingIndex(ix))
-                    .then_some((depth, ix, binding))
-            })
-            .collect::<Vec<_>>();
+                    .map(AsKeystroke::as_keystroke),
+            );
+            let resolve = |typed: &[&Keystroke]| {
+                self.resolve_bindings_for_input(
+                    typed,
+                    context_stack,
+                    bindings_extending_input.iter().copied(),
+                )
+            };
+            // Another binding that runs on fewer keystrokes ends the input before this one.
+            if !(input.len() + 1..full_input.len()).all(|len| resolve(&full_input[..len]).1) {
+                return false;
+            }
+            let (dispatched, _) = resolve(&full_input);
+            dispatched
+                .iter()
+                .any(|(dispatched_ix, _)| *dispatched_ix == BindingIndex(ix))
+        });
         candidates.sort_unstable_by(|(depth_a, ix_a, _), (depth_b, ix_b, _)| {
             depth_b.cmp(depth_a).then(ix_b.cmp(ix_a))
         });
 
         candidates
-            .into_iter()
-            .map(|(_, _, binding)| binding.clone())
+            .iter()
+            .map(|&(_, _, binding)| binding.clone())
             .collect()
     }
 }
@@ -1292,6 +1312,39 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert!(result[0].action.partial_eq(&ActionBeta {}));
         assert!(result[1].action.partial_eq(&ActionAlpha {}));
+    }
+
+    #[test]
+    fn chord_hints_match_dispatch_when_switching_contexts() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-k alt-s->ß", ActionAlpha, Some("Editor")),
+            KeyBinding::new("ctrl-k ß", ActionBeta, Some("Workspace")),
+            KeyBinding::new("ctrl-k alt-s->ß", ActionGamma, Some("Editor")),
+            KeyBinding::new("ctrl-k ß", NoAction, Some("blocked")),
+            KeyBinding::new(
+                "ctrl-k alt-s->ß",
+                Unbind("test_only::ActionAlpha".into()),
+                Some("unbound"),
+            ),
+        ]);
+        let input = [
+            Keystroke::parse("ctrl-k").unwrap(),
+            Keystroke::parse("alt-s->ß").unwrap(),
+        ];
+        for (editor, count) in [("Editor", 3), ("Editor blocked", 0), ("Editor unbound", 2)] {
+            let context = [
+                KeyContext::parse("Workspace").unwrap(),
+                KeyContext::parse(editor).unwrap(),
+            ];
+            let hints = keymap.possible_next_bindings_for_input(&input[..1], &context);
+            let (dispatched, _) = keymap.bindings_for_input(&input, &context);
+            assert_eq!(hints.len(), count, "{editor}");
+            assert_eq!(
+                describe_bindings(&hints),
+                describe_bindings(&dispatched),
+                "{editor}"
+            );
+        }
     }
 
     #[test]
