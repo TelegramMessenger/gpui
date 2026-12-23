@@ -466,6 +466,8 @@ fn is_printable_key(key: &str) -> bool {
             | "f33"
             | "f34"
             | "f35"
+            | "pause"
+            | "printscreen"
             | "backspace"
             | "delete"
             | "left"
@@ -855,6 +857,15 @@ mod tests {
     use super::*;
     use crate::{KeyBinding, NoAction, TestAppContext};
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn pause_and_print_screen_do_not_type_or_start_composition() {
+        for key in ["pause", "printscreen", "shift-pause"] {
+            let stroke = Keystroke::parse(key).unwrap();
+            assert!(!stroke.is_ime_in_progress(), "{key}");
+            assert_eq!(stroke.with_simulated_ime().key_char, None, "{key}");
+        }
+    }
 
     #[test]
     fn display_uppercases_letters_outside_ascii() {
