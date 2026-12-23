@@ -210,14 +210,15 @@ impl Painter<'_> {
         color
     }
 
+    fn gradient_stops(&self, color_stops: &[ColorStop]) -> Vec<GradientStop> {
+        color_stops
+            .iter()
+            .map(|stop| GradientStop::new(stop.offset, self.color(stop.palette_index, stop.alpha)))
+            .collect()
+    }
+
     fn shader(&self, brush: Brush<'_>, transform: Transform) -> Option<Shader<'static>> {
         let point = |point: FontPoint<f32>| Point::from_xy(point.x, point.y);
-        let stops = |color_stops: &[ColorStop]| {
-            let stops = color_stops.iter().map(|stop| {
-                GradientStop::new(stop.offset, self.color(stop.palette_index, stop.alpha))
-            });
-            stops.collect::<Vec<_>>()
-        };
         match brush {
             Brush::Solid {
                 palette_index,
@@ -231,7 +232,7 @@ impl Painter<'_> {
             } => LinearGradient::new(
                 point(p0),
                 point(p1),
-                stops(color_stops),
+                self.gradient_stops(color_stops),
                 spread_mode(extend),
                 transform,
             ),
@@ -242,12 +243,12 @@ impl Painter<'_> {
                 r1,
                 color_stops,
                 extend,
-            } => RadialGradient::new(
+            } => self.radial_gradient(
                 point(c0),
                 r0,
                 point(c1),
                 r1,
-                stops(color_stops),
+                color_stops,
                 spread_mode(extend),
                 transform,
             ),
@@ -263,12 +264,169 @@ impl Painter<'_> {
                 // apart: https://github.com/linebender/tiny-skia/issues/192.
                 start_angle - 0.001,
                 end_angle,
-                stops(color_stops),
+                self.gradient_stops(color_stops),
                 spread_mode(extend),
                 // The angles are clockwise.
                 transform.pre_translate(c0.x, c0.y).pre_scale(1., -1.),
             ),
         }
+    }
+
+    fn radial_gradient(
+        &self,
+        mut c0: Point,
+        mut r0: f32,
+        mut c1: Point,
+        mut r1: f32,
+        color_stops: &[ColorStop],
+        mode: SpreadMode,
+        transform: Transform,
+    ) -> Option<Shader<'static>> {
+        if r0 >= 0.0 && r1 >= 0.0 {
+            return RadialGradient::new(
+                c0,
+                r0,
+                c1,
+                r1,
+                self.gradient_stops(color_stops),
+                mode,
+                transform,
+            );
+        }
+        // Skrifa normalizes color stops to 0..=1 by moving the circles along the cone, which can
+        // make one or both radii negative. tiny-skia rejects negative radii, so project onto r >= 0.
+        let dr = r1 - r0;
+        if dr == 0.0 {
+            return None;
+        }
+        let dx = c1.x - c0.x;
+        let dy = c1.y - c0.y;
+        let stops = match mode {
+            SpreadMode::Pad => {
+                let t_zero = -r0 / dr;
+                let c_zero = Point::from_xy(c0.x + dx * t_zero, c0.y + dy * t_zero);
+                if r0 <= 0.0 && r1 <= 0.0 {
+                    let (end_point, end_radius, stop) = if dr > 0.0 {
+                        (
+                            Point::from_xy(c_zero.x + dx, c_zero.y + dy),
+                            dr,
+                            color_stops.last()?,
+                        )
+                    } else {
+                        (
+                            Point::from_xy(c_zero.x - dx, c_zero.y - dy),
+                            -dr,
+                            color_stops.first()?,
+                        )
+                    };
+                    c0 = c_zero;
+                    r0 = 0.0;
+                    c1 = end_point;
+                    r1 = end_radius;
+                    let color = self.color(stop.palette_index, stop.alpha);
+                    // Keep two stops so tiny-skia preserves the conical mask instead of collapsing
+                    // to a solid fill across the whole path.
+                    vec![GradientStop::new(0.0, color), GradientStop::new(1.0, color)]
+                } else if r0 < 0.0 {
+                    c0 = c_zero;
+                    r0 = 0.0;
+                    self.truncate_stops_start(color_stops, t_zero)?
+                } else {
+                    c1 = c_zero;
+                    r1 = 0.0;
+                    self.truncate_stops_end(color_stops, t_zero)?
+                }
+            }
+            SpreadMode::Repeat | SpreadMode::Reflect => {
+                let step = if mode == SpreadMode::Reflect {
+                    2.0
+                } else {
+                    1.0
+                };
+                let mut periods = if dr > 0.0 {
+                    let mut periods = (-r0 / dr).ceil();
+                    if mode == SpreadMode::Reflect && periods.rem_euclid(2.0) != 0.0 {
+                        periods += 1.0;
+                    }
+                    periods
+                } else {
+                    let mut periods = (-r1 / dr).floor();
+                    if mode == SpreadMode::Reflect && periods.rem_euclid(2.0) != 0.0 {
+                        periods -= 1.0;
+                    }
+                    periods
+                };
+                if r0 + periods * dr < 0.0 || r1 + periods * dr < 0.0 {
+                    periods += if dr > 0.0 { step } else { -step };
+                }
+                c0 = Point::from_xy(c0.x + dx * periods, c0.y + dy * periods);
+                c1 = Point::from_xy(c1.x + dx * periods, c1.y + dy * periods);
+                r0 = (r0 + periods * dr).max(0.0);
+                r1 = (r1 + periods * dr).max(0.0);
+                self.gradient_stops(color_stops)
+            }
+        };
+        RadialGradient::new(c0, r0, c1, r1, stops, mode, transform)
+    }
+
+    fn truncate_stops_start(&self, stops: &[ColorStop], t_zero: f32) -> Option<Vec<GradientStop>> {
+        let idx = stops.partition_point(|stop| stop.offset <= t_zero);
+        if idx == stops.len() {
+            let stop = stops.last()?;
+            let color = self.color(stop.palette_index, stop.alpha);
+            return Some(vec![
+                GradientStop::new(0.0, color),
+                GradientStop::new(1.0, color),
+            ]);
+        }
+        let prev = stops[idx - 1];
+        let next = stops[idx];
+        let cut_color = lerp_color(
+            self.color(prev.palette_index, prev.alpha),
+            self.color(next.palette_index, next.alpha),
+            (t_zero - prev.offset) / (next.offset - prev.offset),
+        )?;
+        let span = 1.0 - t_zero;
+        let mut truncated = Vec::with_capacity(stops.len() - idx + 1);
+        truncated.push(GradientStop::new(0.0, cut_color));
+        for stop in &stops[idx..] {
+            truncated.push(GradientStop::new(
+                (stop.offset - t_zero) / span,
+                self.color(stop.palette_index, stop.alpha),
+            ));
+        }
+        Some(truncated)
+    }
+
+    fn truncate_stops_end(&self, stops: &[ColorStop], t_zero: f32) -> Option<Vec<GradientStop>> {
+        let idx = stops.partition_point(|stop| stop.offset < t_zero);
+        if idx == 0 {
+            let stop = stops.first()?;
+            let color = self.color(stop.palette_index, stop.alpha);
+            return Some(vec![
+                GradientStop::new(0.0, color),
+                GradientStop::new(1.0, color),
+            ]);
+        }
+        if idx == stops.len() {
+            return Some(self.gradient_stops(stops));
+        }
+        let prev = stops[idx - 1];
+        let next = stops[idx];
+        let cut_color = lerp_color(
+            self.color(prev.palette_index, prev.alpha),
+            self.color(next.palette_index, next.alpha),
+            (t_zero - prev.offset) / (next.offset - prev.offset),
+        )?;
+        let mut truncated = Vec::with_capacity(idx + 1);
+        for stop in &stops[..idx] {
+            truncated.push(GradientStop::new(
+                stop.offset / t_zero,
+                self.color(stop.palette_index, stop.alpha),
+            ));
+        }
+        truncated.push(GradientStop::new(1.0, cut_color));
+        Some(truncated)
     }
 
     /// Fills a path with a brush on the top layer.
@@ -440,6 +598,41 @@ impl OutlinePen for PathPen {
     }
 }
 
+fn srgb_to_linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(channel: f32) -> f32 {
+    if channel <= 0.0031308 {
+        channel * 12.92
+    } else {
+        1.055 * channel.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Option<Color> {
+    let alpha = (a.alpha() + (b.alpha() - a.alpha()) * t).clamp(0.0, 1.0);
+    if alpha == 0.0 {
+        return Some(Color::TRANSPARENT);
+    }
+    let lerp_channel = |from: f32, to: f32| {
+        let from_premul = srgb_to_linear(from) * a.alpha();
+        let to_premul = srgb_to_linear(to) * b.alpha();
+        let linear = (from_premul + (to_premul - from_premul) * t) / alpha;
+        linear_to_srgb(linear.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+    };
+    Color::from_rgba(
+        lerp_channel(a.red(), b.red()),
+        lerp_channel(a.green(), b.green()),
+        lerp_channel(a.blue(), b.blue()),
+        alpha,
+    )
+}
+
 fn spread_mode(extend: Extend) -> SpreadMode {
     match extend {
         Extend::Pad | Extend::Unknown => SpreadMode::Pad,
@@ -609,6 +802,255 @@ mod tests {
         ] {
             let error = render_character(character, pixels_per_em).err().unwrap();
             assert_eq!(error.to_string(), format!("color glyph is {expected}"));
+        }
+    }
+
+    fn font_with_radial_gradient(
+        c0: (i16, i16),
+        r0: u16,
+        c1: (i16, i16),
+        r1: u16,
+        extend: u8,
+        stops: &[(f32, u16, f32)],
+    ) -> Vec<u8> {
+        let mut data = FONT.to_vec();
+        let glyph_id = u16::try_from(
+            FontRef::new(&data)
+                .unwrap()
+                .charmap()
+                .map('A')
+                .unwrap()
+                .to_u32(),
+        )
+        .unwrap();
+
+        let mut colr = Vec::new();
+        // COLR v1 header (34 bytes).
+        colr.extend(1u16.to_be_bytes());
+        colr.extend(0u16.to_be_bytes());
+        colr.extend(0u32.to_be_bytes());
+        colr.extend(0u32.to_be_bytes());
+        colr.extend(0u16.to_be_bytes());
+        colr.extend(34u32.to_be_bytes()); // baseGlyphListOffset
+        colr.extend(0u32.to_be_bytes());
+        colr.extend(0u32.to_be_bytes());
+        colr.extend(0u32.to_be_bytes());
+        colr.extend(0u32.to_be_bytes());
+        // BaseGlyphList (10 bytes): 1 record pointing to PaintGlyph at +10.
+        colr.extend(1u32.to_be_bytes());
+        colr.extend(glyph_id.to_be_bytes());
+        colr.extend(10u32.to_be_bytes());
+        // PaintGlyph (6 bytes): format 10, paintOffset +6, glyph_id.
+        colr.push(10);
+        colr.extend([0, 0, 6]);
+        colr.extend(glyph_id.to_be_bytes());
+        // PaintRadialGradient (16 bytes): format 6, colorLineOffset +16.
+        colr.push(6);
+        colr.extend([0, 0, 16]);
+        colr.extend(c0.0.to_be_bytes());
+        colr.extend(c0.1.to_be_bytes());
+        colr.extend(r0.to_be_bytes());
+        colr.extend(c1.0.to_be_bytes());
+        colr.extend(c1.1.to_be_bytes());
+        colr.extend(r1.to_be_bytes());
+        // ColorLine: extend, numStops, stops (F2Dot14 offset, paletteIndex, F2Dot14 alpha).
+        colr.push(extend);
+        colr.extend((stops.len() as u16).to_be_bytes());
+        for &(offset, palette_index, alpha) in stops {
+            let fixed_offset = (offset * 16384.0).round() as i16;
+            let fixed_alpha = (alpha * 16384.0).round() as i16;
+            colr.extend(fixed_offset.to_be_bytes());
+            colr.extend(palette_index.to_be_bytes());
+            colr.extend(fixed_alpha.to_be_bytes());
+        }
+
+        while !data.len().is_multiple_of(4) {
+            data.push(0);
+        }
+        let colr_offset = data.len() as u32;
+        let colr_len = colr.len() as u32;
+        data.extend_from_slice(&colr);
+
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        for i in 0..num_tables {
+            let record = 12 + i * 16;
+            if &data[record..record + 4] == b"COLR" {
+                data[record + 8..record + 12].copy_from_slice(&colr_offset.to_be_bytes());
+                data[record + 12..record + 16].copy_from_slice(&colr_len.to_be_bytes());
+                break;
+            }
+        }
+        data
+    }
+
+    fn render_radial(font: &[u8], pixels_per_em: f32) -> Image {
+        let glyph_id = u16::try_from(
+            FontRef::new(font)
+                .unwrap()
+                .charmap()
+                .map('A')
+                .unwrap()
+                .to_u32(),
+        )
+        .unwrap();
+        render(font, 0, &[], glyph_id, pixels_per_em)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn pixel_at(image: &Image, x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * image.placement.width as usize + x) * 4;
+        image.data[offset..offset + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn radial_gradient_handles_negative_normalized_radii() {
+        // Pad with r0 < 0 < r1 and an interior stop at 0.5 (r = 230):
+        // stops [(-1.0, red), (0.5, blue), (1.0, blue)] normalize to r0 = -460, r1 = 460
+        // with stops [(0.0, red), (0.75, blue), (1.0, blue)]. Truncating at r = 0 (t = 0.5)
+        // must interpolate the center color and rescale the 0.75 stop to 0.5 (r = 230).
+        let font = font_with_radial_gradient(
+            (300, 300),
+            0,
+            (300, 300),
+            460,
+            0,
+            &[(-1.0, 0, 1.0), (0.5, 1, 1.0), (1.0, 1, 1.0)],
+        );
+        let image = render_radial(&font, 20.);
+        assert_eq!((image.placement.width, image.placement.height), (12, 12));
+        let center = pixel_at(&image, 6, 6);
+        assert_eq!(center[3], 255);
+        assert!(center[0] > 50 && center[2] > 170, "center={center:?}");
+        // Pixel (0, 6) center is ~276 font units from (300, 300): past the rescaled 0.5 stop
+        // (r = 230) so it must be pure blue, yet well before an unrescaled 0.75 stop (r = 345).
+        assert_eq!(pixel_at(&image, 0, 6), [0, 0, 255, 255]);
+
+        // Pad with transparent red (1, 0, 0, 0) to opaque blue (0, 0, 1, 1) at r0 = -100, r1 = 100:
+        // premultiplied linear interpolation at t = 0.5 gives blue (0, 0, 1, 0.5) with no red.
+        let font = font_with_radial_gradient(
+            (300, 300),
+            0,
+            (300, 300),
+            200,
+            0,
+            &[(-0.5, 0, 0.0), (0.5, 1, 1.0)],
+        );
+        let image = render_radial(&font, 20.);
+        let center = pixel_at(&image, 6, 6);
+        assert_eq!(
+            center[0], 0,
+            "transparent red leaked into center={center:?}"
+        );
+        assert_eq!(center[1], 0, "center={center:?}");
+        assert_eq!(center[2], 255, "center={center:?}");
+        assert!(
+            (150..255).contains(&center[3]),
+            "expected semi-transparent blue in center, got {center:?}"
+        );
+
+        // Pad with r0 > 0 > r1:
+        // stops [(0.0, red), (0.5, red), (1.5, blue)] normalize to r0 = 460, r1 = -230.
+        let font = font_with_radial_gradient(
+            (300, 300),
+            460,
+            (300, 300),
+            0,
+            0,
+            &[(0.0, 0, 1.0), (0.5, 0, 1.0), (1.5, 1, 1.0)],
+        );
+        let image = render_radial(&font, 20.);
+        let center = pixel_at(&image, 6, 6);
+        assert_eq!(center[3], 255);
+        assert!(center[0] > 110 && center[2] > 100, "center={center:?}");
+        assert_eq!(pixel_at(&image, 0, 0), [255, 0, 0, 255]);
+
+        // Pad with r0 > 0 > r1 where f32 rounding produces t_zero = 1.0 while the normalized last
+        // stop offset rounds to 0.99999994 (so partition_point returns stops.len()).
+        let font = font_with_radial_gradient(
+            (300, 300),
+            566,
+            (300, 300),
+            1,
+            0,
+            &[(-2.0, 0, 1.0), (16413.0 / 16384.0, 1, 1.0)],
+        );
+        let image = render_radial(&font, 20.);
+        assert!(image.data.chunks_exact(4).all(|pixel| pixel[3] == 255));
+
+        // Pad with both radii negative (r0 < r1 < 0) on a non-concentric cone:
+        // positive cone opens right from (0, 300) with last-stop blue; outside stays transparent.
+        let font = font_with_radial_gradient(
+            (0, 300),
+            0,
+            (600, 300),
+            300,
+            0,
+            &[(-1.5, 0, 1.0), (-0.5, 1, 1.0)],
+        );
+        let image = render_radial(&font, 10.);
+        assert_eq!(pixel_at(&image, 5, 3), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&image, 0, 0), [0, 0, 0, 0]);
+
+        // Pad with both radii negative (r1 < r0 < 0) on a non-concentric cone:
+        // positive cone opens right from (0, 300) with first-stop red; outside stays transparent.
+        let font = font_with_radial_gradient(
+            (600, 300),
+            300,
+            (0, 300),
+            0,
+            0,
+            &[(1.5, 0, 1.0), (1.75, 1, 1.0)],
+        );
+        let image = render_radial(&font, 10.);
+        assert_eq!(pixel_at(&image, 5, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&image, 0, 0), [0, 0, 0, 0]);
+
+        // Repeat and reflect shift the circles by a full period into non-negative radii.
+        for (extend, period_shift) in [(1u8, 1u16), (2u8, 2u16)] {
+            // dr > 0: normalized r0 = -100, r1 = 100 matches r0 = -100 + 200*shift, r1 = 100 + 200*shift.
+            let negative = font_with_radial_gradient(
+                (300, 300),
+                0,
+                (300, 300),
+                200,
+                extend,
+                &[(-0.5, 0, 1.0), (0.5, 1, 1.0)],
+            );
+            let shifted = font_with_radial_gradient(
+                (300, 300),
+                200 * period_shift - 100,
+                (300, 300),
+                200 * period_shift + 100,
+                extend,
+                &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+            );
+            let actual = render_radial(&negative, 20.);
+            let expected = render_radial(&shifted, 20.);
+            assert!(actual.data.chunks_exact(4).all(|pixel| pixel[3] == 255));
+            assert_eq!(actual.data, expected.data, "extend={extend}, dr>0");
+
+            // dr < 0: normalized r0 = 100, r1 = -100 matches r0 = 100 + 200*shift, r1 = -100 + 200*shift.
+            let negative = font_with_radial_gradient(
+                (300, 300),
+                200,
+                (300, 300),
+                0,
+                extend,
+                &[(0.5, 0, 1.0), (1.5, 1, 1.0)],
+            );
+            let shifted = font_with_radial_gradient(
+                (300, 300),
+                200 * period_shift + 100,
+                (300, 300),
+                200 * period_shift - 100,
+                extend,
+                &[(0.0, 0, 1.0), (1.0, 1, 1.0)],
+            );
+            let actual = render_radial(&negative, 20.);
+            let expected = render_radial(&shifted, 20.);
+            assert!(actual.data.chunks_exact(4).all(|pixel| pixel[3] == 255));
+            assert_eq!(actual.data, expected.data, "extend={extend}, dr<0");
         }
     }
 }
