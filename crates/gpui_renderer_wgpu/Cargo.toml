@@ -73,6 +73,10 @@ gpui = { workspace = true, features = ["bench-support"] }
 naga = { version = "31.0.1", features = ["wgsl-in"] }
 
 [[bench]]
+name = "rasterize_emoji"
+harness = false
+
+[[bench]]
 name = "layout_line"
 harness = false
 

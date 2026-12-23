@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod color_bitmap;
 mod cosmic_text_system;
 mod paint_graph;
 mod wgpu_atlas;

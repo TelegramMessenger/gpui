@@ -44,7 +44,7 @@ use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::paint_graph;
+use crate::{color_bitmap::ColorBitmaps, paint_graph};
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
@@ -69,6 +69,7 @@ struct Rasterizer {
     zeno_scratch: Scratch,
     scratch_outline: Outline,
     scratch_image: swash::scale::image::Image,
+    color_bitmaps: ColorBitmaps,
     pending_glyph: PendingGlyph,
     /// Append-only mirror of `CosmicTextSystemState::loaded_fonts`, synced lazily
     /// so warm glyph measurement and rasterization never contend with `layout_line`.
@@ -82,6 +83,7 @@ impl Rasterizer {
             zeno_scratch: Scratch::new(),
             scratch_outline: Outline::new(),
             scratch_image: swash::scale::image::Image::new(),
+            color_bitmaps: ColorBitmaps::new(),
             pending_glyph: PendingGlyph::None,
             fonts: Vec::new(),
         }
@@ -283,6 +285,16 @@ impl Rasterizer {
             // A glyph that can't be drawn gets its plain outline below.
             if let Some(Some(image)) = image.log_err() {
                 self.scratch_image = image;
+                return Ok(true);
+            }
+            // Swash would draw the same bitmap below, but takes much longer to scale it.
+            if self.color_bitmaps.render_into(
+                &mut self.scale_context,
+                font_ref,
+                glyph_id,
+                pixel_size * params.scale_factor,
+                &mut self.scratch_image,
+            ) {
                 return Ok(true);
             }
         }
