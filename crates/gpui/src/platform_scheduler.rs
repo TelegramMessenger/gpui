@@ -72,9 +72,6 @@ impl Scheduler for PlatformScheduler {
             unparker.unpark();
         });
         let mut cx = Context::from_waker(&waker);
-        if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
-            return true;
-        }
 
         let park_deadline = |deadline: Instant| {
             // Timer expirations are only delivered every ~15.6 milliseconds by default on Windows.
@@ -84,19 +81,20 @@ impl Scheduler for PlatformScheduler {
         };
 
         loop {
+            if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
+                return true;
+            }
+            // A future that keeps waking itself or outruns the timeout must not
+            // park or poll again once the deadline has elapsed.
+            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                return false;
+            }
             match deadline {
                 Some(deadline) if !park_deadline(deadline) && deadline <= Instant::now() => {
                     return false;
                 }
                 Some(_) => (),
                 None => parker.park(),
-            }
-            if let Poll::Ready(()) = future.as_mut().poll(&mut cx) {
-                break true;
-            }
-            // A future that keeps waking itself never lets the park above time out.
-            if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
-                return false;
             }
         }
     }
@@ -338,6 +336,55 @@ mod tests {
         });
         let result = foreground.block_with_timeout(Duration::ZERO, future);
         assert!(result.is_err(), "the timeout should have elapsed");
+    }
+
+    #[test]
+    fn block_with_timeout_does_not_repoll_after_deadline_elapses() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher::default()));
+
+        let yield_once = |polls: Arc<std::sync::atomic::AtomicUsize>, overrun: Option<Duration>| {
+            std::future::poll_fn(move |cx| {
+                if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if let Some(overrun) = overrun {
+                        let poll_start = Instant::now();
+                        while poll_start.elapsed() <= overrun {
+                            std::thread::yield_now();
+                        }
+                    }
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(42)
+                }
+            })
+        };
+
+        let zero_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let remaining = foreground
+            .block_with_timeout(Duration::ZERO, yield_once(zero_polls.clone(), None))
+            .err()
+            .expect("zero timeout must not run a second poll");
+        assert_eq!(zero_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(foreground.block_on(remaining), 42);
+
+        let overrun_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let timeout = Duration::from_millis(1);
+        let remaining = foreground
+            .block_with_timeout(timeout, yield_once(overrun_polls.clone(), Some(timeout)))
+            .err()
+            .expect("overrun first poll must not run a second poll");
+        assert_eq!(overrun_polls.load(Ordering::SeqCst), 1);
+        assert_eq!(foreground.block_on(remaining), 42);
+
+        let within_polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = foreground
+            .block_with_timeout(
+                Duration::from_secs(5),
+                yield_once(within_polls.clone(), None),
+            )
+            .ok();
+        assert_eq!(completed, Some(42));
+        assert_eq!(within_polls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
