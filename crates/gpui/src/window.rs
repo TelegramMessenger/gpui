@@ -64,7 +64,7 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, LazyCell, RefCell},
     cmp::Reverse,
     collections::BinaryHeap,
     fmt::{Debug, Display},
@@ -1936,6 +1936,10 @@ impl WindowGlyphCache {
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
         let key = params.key();
+        let raster_params = LazyCell::new(|| RenderGlyphParams {
+            font_size: text_system.glyph_raster_size(&params),
+            ..params
+        });
         let entry = match self.entries.get_mut(&key) {
             Some(entry) => entry,
             None => {
@@ -1945,7 +1949,7 @@ impl WindowGlyphCache {
                     self.hot_generation = 1;
                     self.font_margins = FxHashMap::default();
                 }
-                let raster_bounds = text_system.raster_bounds(&params)?;
+                let raster_bounds = text_system.raster_bounds(&raster_params)?;
                 self.entries.entry(key).or_insert(CachedGlyph {
                     raster_bounds,
                     tile: None,
@@ -1964,9 +1968,9 @@ impl WindowGlyphCache {
             return Ok(None);
         }
         let tile = sprite_atlas
-            .get_or_insert_with(params.clone().into(), &mut || {
+            .get_or_insert_with((*raster_params).clone().into(), &mut || {
                 let (size, bytes) =
-                    text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+                    text_system.rasterize_glyph_with_bounds(&raster_params, raster_bounds)?;
                 self.added_tile_bytes += bytes.len();
                 Ok(Some((size, Cow::Owned(bytes))))
             })?
@@ -12213,6 +12217,49 @@ mod tests {
             resolve(&mut cache, params, origin);
         }
         assert!(cache.entries.len() <= super::MAX_GLYPH_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn sizes_with_the_same_pixels_share_a_tile() {
+        use crate::{
+            FontId, GlyphId, HeadlessAtlas, RenderGlyphParams, TextSystem, WindowTextSystem,
+            text_system::font_resolution_tests::CountingTextSystem,
+        };
+        use std::sync::{Arc, atomic::Ordering};
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform.clone())));
+        let atlas = HeadlessAtlas::default();
+        let mut cache = super::WindowGlyphCache::new();
+        let mask = Bounds::new(Point::default(), size(ScaledPixels(20.), ScaledPixels(20.)));
+        let mut resolve = |font_size, x| {
+            let params = RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(42),
+                font_size: px(font_size),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let origin = point(ScaledPixels(x), ScaledPixels(0.));
+            cache
+                .resolve_glyph(params, origin, mask, &text_system, &atlas)
+                .unwrap()
+        };
+
+        // A glyph gets its tile once it's visible.
+        assert_eq!(resolve(13.75, 20.), None);
+        let glyph = resolve(13.75, 0.);
+        assert!(glyph.is_some());
+        for font_size in [14., 14.25] {
+            assert_eq!(resolve(font_size, 0.), glyph);
+        }
+        assert_eq!(platform.raster_bounds_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 1);
+        assert_ne!(resolve(14.75, 0.), glyph);
+        assert_eq!(platform.rasterize_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

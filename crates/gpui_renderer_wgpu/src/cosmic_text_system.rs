@@ -17,7 +17,7 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size, swap_rgba_pa_to_bgra,
+    ShapedRun, SharedString, Size, TextRenderingMode, point, px, size, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{
@@ -54,6 +54,7 @@ pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
 struct RasterFont {
     font: Arc<CosmicTextFont>,
     coords: Vec<swash::NormalizedCoord>,
+    hinted_sizes: crate::hinted_sizes::HintedSizes,
 }
 
 enum PendingGlyph {
@@ -104,6 +105,15 @@ impl Rasterizer {
             point(bounds.min.x, bounds.min.y),
             point(bounds.max.x, bounds.max.y),
         ))
+    }
+
+    fn raster_size(&mut self, params: &RenderGlyphParams) -> Pixels {
+        let raster_font = &mut self.fonts[params.font_id.0];
+        let pixel_size = f32::from(params.font_size) * params.scale_factor;
+        raster_font
+            .hinted_sizes
+            .whole_size(&raster_font.font, &raster_font.coords, pixel_size)
+            .map_or(params.font_size, |size| px(size / params.scale_factor))
     }
 
     fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -797,6 +807,7 @@ impl CosmicTextSystem {
                 .map(|loaded| RasterFont {
                     font: Arc::clone(&loaded.font),
                     coords: loaded.coords.clone(),
+                    hinted_sizes: Default::default(),
                 })
                 .collect()
         };
@@ -1073,6 +1084,17 @@ impl PlatformTextSystem for CosmicTextSystem {
         excluded: &[FontId],
     ) -> Option<FontId> {
         self.0.write().fallback_font(font_id, character, excluded)
+    }
+
+    fn glyph_raster_size(&self, params: &RenderGlyphParams) -> Pixels {
+        // Color glyphs aren't hinted.
+        if params.is_emoji {
+            return params.font_size;
+        }
+        self.lock_rasterizer_for(params.font_id)
+            .map_or(params.font_size, |mut rasterizer| {
+                rasterizer.raster_size(params)
+            })
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
@@ -4447,17 +4469,27 @@ mod tests {
 
     /// `data` with the field at `field_offset` of its `OS/2` table set to `value`.
     fn with_os2_field(data: &[u8], field_offset: usize, value: u16) -> Result<Vec<u8>> {
+        with_table_field(data, b"OS/2", field_offset, value)
+    }
+
+    /// `data` with the field at `field_offset` of its table `tag` set to `value`.
+    fn with_table_field(
+        data: &[u8],
+        tag: &[u8; 4],
+        field_offset: usize,
+        value: u16,
+    ) -> Result<Vec<u8>> {
         let record = data
             .windows(4)
-            .position(|tag| tag == b"OS/2")
-            .context("no OS/2 table")?;
+            .position(|bytes| bytes == tag)
+            .context("missing table")?;
         let offset = data
             .get(record + 8..record + 12)
             .context("truncated font")?;
         let field = u32::from_be_bytes(offset.try_into()?) as usize + field_offset;
         let mut data = data.to_vec();
         data.get_mut(field..field + 2)
-            .context("truncated OS/2 table")?
+            .context("truncated table")?
             .copy_from_slice(&value.to_be_bytes());
         Ok(data)
     }
@@ -5929,6 +5961,126 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A letter of the only font in `data`.
+    fn only_letter(data: &[u8], font_size: f32) -> Result<(CosmicTextSystem, RenderGlyphParams)> {
+        let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        system.add_fonts(vec![Cow::Owned(data.to_vec())])?;
+        let family = system.all_font_names().pop().context("no font")?;
+        let font_id = system.font_id(&Font {
+            weight: gpui::FontWeight::BOLD,
+            ..gpui::font(family)
+        })?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: system.glyph_for_char(font_id, 'm').context("missing m")?,
+            font_size: gpui::px(font_size),
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        Ok((system, params))
+    }
+
+    fn draw_glyph(
+        system: &CosmicTextSystem,
+        params: &RenderGlyphParams,
+    ) -> Result<(Bounds<DevicePixels>, Vec<u8>)> {
+        let bounds = system.glyph_raster_bounds(params)?;
+        let (_, pixels) = system.rasterize_glyph(params, bounds)?;
+        Ok((bounds, pixels))
+    }
+
+    #[test]
+    fn sizes_with_the_same_hinting_share_a_raster_size() -> Result<()> {
+        for data in [IBM_PLEX, LILEX] {
+            let (system, letter) = only_letter(data, 14.)?;
+            for scale_factor in [1., 1.25, 1.5, 2.] {
+                let with_size = |pixel_size: f32| RenderGlyphParams {
+                    font_size: gpui::px(pixel_size / scale_factor),
+                    scale_factor,
+                    ..letter
+                };
+                let shared_size = with_size(14.).font_size;
+                assert_ne!(system.glyph_raster_size(&with_size(14.6)), shared_size);
+                for pixel_size in [13.6, 14.4] {
+                    let params = with_size(pixel_size);
+                    assert_eq!(system.glyph_raster_size(&params), shared_size);
+                    for glyph_id in (0..200).step_by(30).map(GlyphId) {
+                        for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
+                            for subpixel_rendering in [false, true] {
+                                let params = RenderGlyphParams {
+                                    glyph_id,
+                                    subpixel_variant: point(subpixel_x, 0),
+                                    subpixel_rendering,
+                                    ..params
+                                };
+                                let shared = RenderGlyphParams {
+                                    font_size: shared_size,
+                                    ..params
+                                };
+                                if system.glyph_raster_bounds(&params)?.is_zero() {
+                                    assert!(system.glyph_raster_bounds(&shared)?.is_zero());
+                                    continue;
+                                }
+                                assert!(
+                                    draw_glyph(&system, &params)? == draw_glyph(&system, &shared)?,
+                                    "{params:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_with_pixels_of_their_own_keep_them() -> Result<()> {
+        const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf");
+        // Bit 3 of the flags asks for whole sizes.
+        let fractional_sizes = with_table_field(IBM_PLEX, b"head", 16, 0b0001)?;
+        let without_instructions = with_table_field(VARIABLE_FONT, b"head", 16, 0b1001)?;
+        for (data, font_size) in [
+            (&fractional_sizes[..], 13.6),
+            (&without_instructions, 13.6),
+            // These fonts turn their hinting off in small and in large sizes.
+            (IBM_PLEX, 8.4),
+            (LILEX, 240.4),
+        ] {
+            let (system, letter) = only_letter(data, font_size)?;
+            assert_eq!(system.glyph_raster_size(&letter), letter.font_size);
+            let whole = RenderGlyphParams {
+                font_size: letter.font_size.round(),
+                ..letter
+            };
+            assert!(draw_glyph(&system, &letter)? != draw_glyph(&system, &whole)?);
+        }
+
+        // Rounded, this size would be zero.
+        let (system, tiny) = only_letter(LILEX, 0.4)?;
+        assert_eq!(system.glyph_raster_size(&tiny), tiny.font_size);
+        let emoji = RenderGlyphParams {
+            font_size: gpui::px(13.6),
+            is_emoji: true,
+            ..tiny
+        };
+        assert_eq!(system.glyph_raster_size(&emoji), emoji.font_size);
+
+        // The tables have to stay in the order of their tags.
+        let mut with_bitmaps = IBM_PLEX.to_vec();
+        for (tag, bitmap_tag) in [(b"DSIG", b"EBDT"), (b"GDEF", b"EBLC")] {
+            let mut tags = with_bitmaps.windows(4);
+            let record = tags.position(|bytes| bytes == tag).context("no table")?;
+            with_bitmaps[record..record + 4].copy_from_slice(bitmap_tag);
+        }
+        let (system, letter) = only_letter(&with_bitmaps, 13.6)?;
+        assert_eq!(system.glyph_raster_size(&letter), letter.font_size);
         Ok(())
     }
 

@@ -688,6 +688,11 @@ impl TextSystem {
         }
     }
 
+    /// The font size in which to rasterize a glyph, shared by sizes with the same pixels.
+    pub(crate) fn glyph_raster_size(&self, params: &RenderGlyphParams) -> Pixels {
+        self.platform_text_system.glyph_raster_size(params)
+    }
+
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         // Nothing is visible at these sizes, but font libraries read zero as no size at all: Swash
@@ -1865,6 +1870,9 @@ pub(crate) mod font_resolution_tests {
         fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
             NoopTextSystem::new().glyph_for_char(font_id, ch)
         }
+        fn glyph_raster_size(&self, params: &RenderGlyphParams) -> Pixels {
+            params.font_size.round()
+        }
         fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
             self.raster_bounds_calls.fetch_add(1, Ordering::SeqCst);
             if params.glyph_id == GlyphId(0) {
@@ -1878,9 +1886,10 @@ pub(crate) mod font_resolution_tests {
         }
         fn rasterize_glyph(
             &self,
-            _params: &RenderGlyphParams,
+            params: &RenderGlyphParams,
             raster_bounds: Bounds<DevicePixels>,
         ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            assert_eq!(params.font_size, self.glyph_raster_size(params));
             self.rasterize_calls.fetch_add(1, Ordering::SeqCst);
             Ok((
                 raster_bounds.size,

@@ -379,6 +379,13 @@ impl PlatformTextSystem for WebTextSystem {
             .fallback_font(self.native_font_id(font_id), character, excluded)
     }
 
+    fn glyph_raster_size(&self, params: &RenderGlyphParams) -> Pixels {
+        if self.canvas_font(params.font_id).is_some() {
+            return params.font_size;
+        }
+        self.native.glyph_raster_size(params)
+    }
+
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         if self.canvas_font(params.font_id).is_none() {
             return self.native.glyph_raster_bounds(params);
