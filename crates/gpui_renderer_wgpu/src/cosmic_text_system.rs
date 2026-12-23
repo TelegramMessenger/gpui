@@ -425,6 +425,14 @@ struct UserFallbackCandidate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SystemFallbackFacesKey {
+    family_name: Option<&'static str>,
+    weight: u16,
+    style: Style,
+    stretch: Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SystemFallbackProbeKey {
     character: char,
     script: Option<Script>,
@@ -518,6 +526,9 @@ struct CosmicTextSystemState {
     promoted_system_faces: FxHashMap<cosmic_text::fontdb::ID, Option<cosmic_text::fontdb::ID>>,
     /// System family names already promoted into `font_system`.
     promoted_system_families: FxHashSet<String>,
+    /// The faces in `system_db` of the fallback families probed so far, or of all families, from
+    /// the best to the worst match for a weight, style and stretch.
+    system_fallback_faces: FxHashMap<SystemFallbackFacesKey, Arc<[cosmic_text::fontdb::ID]>>,
     /// Fallback probes already resolved against `system_db`.
     probed_system_fallbacks: FxHashSet<SystemFallbackProbeKey>,
     /// Characters confirmed absent from every non-forbidden face in `system_db`.
@@ -728,6 +739,7 @@ impl CosmicTextSystem {
                 system_db,
                 promoted_system_faces: FxHashMap::default(),
                 promoted_system_families: FxHashSet::default(),
+                system_fallback_faces: FxHashMap::default(),
                 probed_system_fallbacks: FxHashSet::default(),
                 uncovered_system_chars: FxHashSet::default(),
                 system_face_coverage: FxHashMap::default(),
@@ -2327,9 +2339,66 @@ impl CosmicTextSystemState {
         coverage.contains(character)
     }
 
+    /// Promotes the best face in `system_db` that has `character`, if it matches better than
+    /// `best_active_rank`. `None` for `family_name` stands for all families.
+    #[allow(clippy::too_many_arguments)]
+    fn promote_better_system_face(
+        &mut self,
+        family_name: Option<&'static str>,
+        character: char,
+        weight: Weight,
+        style: Style,
+        stretch: Stretch,
+        best_active_rank: Option<SystemFaceRank>,
+        excluded_sources: &[ExcludedFace],
+    ) -> Option<SystemFallbackOutcome> {
+        let key = SystemFallbackFacesKey {
+            family_name,
+            weight: weight.0,
+            style,
+            stretch,
+        };
+        let faces = self.system_fallback_faces.entry(key).or_insert_with(|| {
+            let forbidden = PlatformFallback.forbidden_fallback();
+            let faces = self.system_db.faces().filter(|face| match family_name {
+                Some(family_name) => face_has_family(face, family_name),
+                None => !face_in_any_family(face, forbidden),
+            });
+            let mut faces = faces.collect::<Vec<_>>();
+            faces.sort_by_cached_key(|face| system_face_sort_key(face, weight, style, stretch));
+            faces.iter().map(|face| face.id).collect()
+        });
+        for &id in &*faces.clone() {
+            let Some(face) = self.system_db.face(id) else {
+                continue;
+            };
+            if best_active_rank
+                .is_some_and(|rank| system_face_rank(face, weight, style, stretch) >= rank)
+            {
+                break;
+            }
+            if !self.promoted_system_faces.contains_key(&id)
+                && !is_excluded_face(face, excluded_sources)
+                && self.system_face_matches_weight_and_char(
+                    id,
+                    weight,
+                    character,
+                    family_name.is_some(),
+                )
+            {
+                return Some(if self.promote_system_face(id) {
+                    SystemFallbackOutcome::Promoted
+                } else {
+                    SystemFallbackOutcome::Covered
+                });
+            }
+        }
+        None
+    }
+
     fn promote_system_fallback_in_family(
         &mut self,
-        family_name: &str,
+        family_name: &'static str,
         character: char,
         weight: Weight,
         style: Style,
@@ -2370,32 +2439,16 @@ impl CosmicTextSystemState {
             }
         }
 
-        let mut system_candidates: SmallVec<[cosmic_text::fontdb::ID; 4]> = self
-            .system_db
-            .faces()
-            .filter(|face| {
-                !self.promoted_system_faces.contains_key(&face.id)
-                    && !is_excluded_face(face, excluded_sources)
-                    && face_has_family(face, family_name)
-                    && best_active_rank
-                        .is_none_or(|rank| system_face_rank(face, weight, style, stretch) < rank)
-            })
-            .map(|face| face.id)
-            .collect();
-        system_candidates.sort_by_key(|&id| {
-            system_face_sort_key(self.system_db.face(id).unwrap(), weight, style, stretch)
-        });
-        for id in system_candidates {
-            if self.system_face_matches_weight_and_char(id, weight, character, true) {
-                return Some(if self.promote_system_face(id) {
-                    SystemFallbackOutcome::Promoted
-                } else {
-                    SystemFallbackOutcome::Covered
-                });
-            }
-        }
-
-        best_active_rank.map(|_| SystemFallbackOutcome::Covered)
+        self.promote_better_system_face(
+            Some(family_name),
+            character,
+            weight,
+            style,
+            stretch,
+            best_active_rank,
+            excluded_sources,
+        )
+        .or(best_active_rank.map(|_| SystemFallbackOutcome::Covered))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2449,30 +2502,16 @@ impl CosmicTextSystemState {
                 .then(|| system_face_rank(face, weight, style, stretch))
         });
 
-        let mut other_candidates: Vec<cosmic_text::fontdb::ID> = self
-            .system_db
-            .faces()
-            .filter(|face| {
-                !self.promoted_system_faces.contains_key(&face.id)
-                    && !is_excluded_face(face, excluded_sources)
-                    && !face_in_any_family(face, forbidden)
-                    && current_rank
-                        .is_none_or(|rank| system_face_rank(face, weight, style, stretch) < rank)
-            })
-            .map(|face| face.id)
-            .collect();
-        other_candidates.sort_by_key(|&id| {
-            system_face_sort_key(self.system_db.face(id).unwrap(), weight, style, stretch)
-        });
-
-        for id in other_candidates {
-            if self.system_face_matches_weight_and_char(id, weight, character, false) {
-                return if self.promote_system_face(id) {
-                    SystemFallbackOutcome::Promoted
-                } else {
-                    SystemFallbackOutcome::Covered
-                };
-            }
+        if let Some(outcome) = self.promote_better_system_face(
+            None,
+            character,
+            weight,
+            style,
+            stretch,
+            current_rank,
+            excluded_sources,
+        ) {
+            return outcome;
         }
 
         if current_active_face.is_none() && excluded_sources.is_empty() {
@@ -3371,12 +3410,14 @@ fn face_in_any_family(face: &cosmic_text::fontdb::FaceInfo, families: &[&str]) -
         .any(|family_name| face_has_family(face, family_name))
 }
 
+type SystemFaceRank = (bool, u16, u16, u8, u16, u16);
+
 fn system_face_rank(
     face: &cosmic_text::fontdb::FaceInfo,
     weight: Weight,
     style: Style,
     stretch: Stretch,
-) -> (bool, u16, u16, u8, u16, u16) {
+) -> SystemFaceRank {
     let not_emoji = !face.post_script_name.contains("Emoji");
     let font_weight_diff = weight.0.abs_diff(face.weight.0);
     let font_stretch_diff = stretch.to_number().abs_diff(face.stretch.to_number());
@@ -5551,6 +5592,127 @@ mod tests {
             };
             assert_eq!(glyphs(&lazy_layout), glyphs(&eager_layout), "{text:?}");
         }
+        Ok(())
+    }
+
+    /// The family of the font that draws `text`, for text in the font `family`.
+    fn drawn_family(system: &CosmicTextSystem, text: &str, family: &str) -> Result<String> {
+        let font_id = system.font_id(&gpui::font(family.to_string()))?;
+        let len = text.len();
+        let layout = system.layout_line(text, gpui::px(14.), &[FontRun { len, font_id }]);
+        run_family_at(system, &layout, 0).context("no family")
+    }
+
+    /// This font has all the letters and symbols that the tests use.
+    const TOFU: &[u8] = include_bytes!("../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
+
+    #[test]
+    fn system_fallback_faces_are_ranked_once() -> Result<()> {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(NOTO_DEVANAGARI.to_vec());
+        system_db.load_font_data(TOFU.to_vec());
+        for weight in [700, 300, 400, 400] {
+            system_db.load_font_data(with_weight(NOTO_HEBREW, weight)?);
+        }
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let faces = || system.0.read().system_fallback_faces.clone();
+        let mut ranked = None;
+        for (letter, symbol) in [("\u{5d0}", "\u{2500}"), ("\u{5d1}", "\u{2502}")] {
+            assert_eq!(
+                drawn_family(&system, letter, "IBM Plex Sans")?,
+                "Noto Sans Hebrew"
+            );
+            // No fallback family has this one.
+            assert_eq!(
+                drawn_family(&system, symbol, "IBM Plex Sans")?,
+                "GpuiVisualTofu"
+            );
+            // No other face is better.
+            assert_eq!(system.0.read().font_system.db().len(), 3);
+            let ranked = ranked.get_or_insert_with(faces);
+            assert_eq!(faces().len(), ranked.len());
+            for (key, faces) in faces() {
+                assert!(Arc::ptr_eq(&faces, &ranked[&key]), "{key:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn system_fallback_faces_are_ranked_for_the_face_of_the_text() -> Result<()> {
+        // The weight, width or selection in the OS/2 table, its value in the font of the text and
+        // in the closer fallback, and the fallback for Hebrew. A Hebrew font is only preferred if
+        // it has the weight of the text.
+        for (field, value, closer_value, hebrew) in [
+            (4, 700, 600, "GpuiVisualSofa"),
+            (6, 3, 4, "Noto Sans Hebrew"),
+            (62, 1, 1, "Noto Sans Hebrew"),
+        ] {
+            let mut system_db = cosmic_text::fontdb::Database::new();
+            let closer = rename_family(TOFU, "GpuiVisualTofu", "GpuiVisualSofa");
+            system_db.load_font_data(TOFU.to_vec());
+            system_db.load_font_data(with_os2_field(&closer, field, closer_value)?);
+            system_db.load_font_data(NOTO_HEBREW.to_vec());
+            let system = CosmicTextSystem::from_locale_and_system_db(
+                "en-US".to_string(),
+                system_db,
+                "IBM Plex Sans",
+            );
+            let other = rename_family(IBM_PLEX, "IBM Plex Sans", "IBM Plex Some");
+            system.add_fonts(vec![
+                Cow::Borrowed(IBM_PLEX),
+                Cow::Owned(with_os2_field(&other, field, value)?),
+            ])?;
+            let loaded = || system.0.read().font_system.db().len();
+            for letter in ["\u{5d0}", "\u{5d1}"] {
+                assert_eq!(
+                    drawn_family(&system, letter, "IBM Plex Some")?,
+                    hebrew,
+                    "field {field}"
+                );
+                assert_eq!(loaded(), 3, "field {field}");
+            }
+            for symbol in ["\u{2500}", "\u{2502}"] {
+                assert_eq!(
+                    drawn_family(&system, symbol, "IBM Plex Sans")?,
+                    "GpuiVisualTofu",
+                    "field {field}"
+                );
+                assert_eq!(loaded(), 4, "field {field}");
+            }
+            assert_eq!(
+                drawn_family(&system, "\u{2500}", "IBM Plex Some")?,
+                "GpuiVisualSofa",
+                "field {field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn excluded_system_fallback_faces_are_skipped() -> Result<()> {
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        system_db.load_font_data(TOFU.to_vec());
+        system_db.load_font_data(rename_family(TOFU, "GpuiVisualTofu", "GpuiVisualSofa"));
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+        system.add_fonts(vec![Cow::Borrowed(IBM_PLEX)])?;
+        let primary = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let mut excluded = Vec::new();
+        for _ in 0..2 {
+            let fallback = system.fallback_font(primary, '\u{2500}', &excluded);
+            excluded.push(fallback.context("no fallback")?);
+        }
+        assert_ne!(excluded[0], excluded[1]);
+        assert_eq!(system.fallback_font(primary, '\u{2500}', &excluded), None);
         Ok(())
     }
 
