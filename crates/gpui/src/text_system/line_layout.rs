@@ -4904,9 +4904,11 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
 
             if shaped_x > last_base_shaped_x + force_width * 0.5 {
                 let forced_x = glyph_pos * force_width;
-                if (shaped_x - forced_x).abs() > px(1.) {
-                    position.x = forced_x;
-                }
+                position.x = if (shaped_x - forced_x).abs().0 <= 1. {
+                    shaped_x
+                } else {
+                    forced_x
+                };
                 last_base_shaped_x = shaped_x;
                 last_base_actual_x = position.x;
                 glyph_pos += 1;
