@@ -718,6 +718,7 @@ struct MacWindowState {
     // the titlebar or delay titlebar clicks (a delay first observed on macOS 27). Such
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
+    fullscreen_on_activation: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     is_exiting_fullscreen: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
@@ -1013,6 +1014,8 @@ impl MacWindowState {
     fn window_bounds(&self) -> WindowBounds {
         if self.is_fullscreen() {
             WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
+        } else if self.fullscreen_on_activation {
+            WindowBounds::Fullscreen(self.bounds())
         } else if let Some(state) = &self.simple_fullscreen_state {
             WindowBounds::Windowed(state.bounds)
         } else {
@@ -1054,6 +1057,7 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         let bounds = window_bounds.get_bounds();
+        let fullscreen = matches!(window_bounds, WindowBounds::Fullscreen(_));
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
@@ -1247,6 +1251,7 @@ impl MacWindow {
                     external_files_dragged: false,
                     first_mouse: false,
                     app_owns_titlebar_drag,
+                    fullscreen_on_activation: fullscreen && !show,
                     fullscreen_restore_bounds: Bounds::default(),
                     is_exiting_fullscreen: false,
                     simple_fullscreen_state: None,
@@ -1444,6 +1449,10 @@ impl MacWindow {
                 window_state.sheet_parent = sheet_parent;
             }
 
+            // AppKit orders a window front when it enters fullscreen.
+            if fullscreen && show {
+                window.toggle_fullscreen();
+            }
             Ok(window)
         })
     }
@@ -2023,6 +2032,10 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+        if lock.fullscreen_on_activation {
+            drop(lock);
+            self.toggle_fullscreen();
+        }
     }
 
     fn request_attention(&self) {
@@ -2209,7 +2222,8 @@ impl PlatformWindow for MacWindow {
     }
 
     fn toggle_fullscreen(&self) {
-        let this = self.0.lock();
+        let mut this = self.0.lock();
+        this.fullscreen_on_activation = false;
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor

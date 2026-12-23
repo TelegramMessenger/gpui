@@ -217,8 +217,39 @@ async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
 }
 
 #[test(window_manager)]
+async fn hidden_fullscreen_window_waits_for_activation(cx: &mut AsyncApp) {
+    let mut options = crate::desktop::window_options();
+    let bounds = options.window_bounds.unwrap().get_bounds();
+    options.window_bounds = Some(WindowBounds::Fullscreen(bounds));
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| EmptyView))
+        .await
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    handle
+        .update(cx, |_, window, _| {
+            assert!(!native_view(window).window().unwrap().isVisible());
+            assert!(!window.is_fullscreen());
+            assert_eq!(
+                window.window_bounds(),
+                WindowBounds::Fullscreen(window.bounds())
+            );
+        })
+        .unwrap();
+    check_fullscreen_restore(handle, |window| window.activate_window(), cx).await;
+}
+
+#[test(window_manager)]
 async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;
+    check_fullscreen_restore(handle, |window| window.toggle_fullscreen(), cx).await;
+}
+
+async fn check_fullscreen_restore(
+    handle: WindowHandle<EmptyView>,
+    enter_fullscreen: impl FnOnce(&mut Window),
+    cx: &mut AsyncApp,
+) {
     let initial = handle.update(cx, |_, window, _| window.bounds()).unwrap();
     // SAFETY: Both notification names are available on every supported macOS.
     let (enter, exit) = unsafe {
@@ -227,7 +258,7 @@ async fn fullscreen_restores_windowed_bounds(cx: &mut AsyncApp) {
             objc2_app_kit::NSWindowDidExitFullScreenNotification,
         )
     };
-    change_and_wait(handle, enter, |window| window.toggle_fullscreen(), cx).await;
+    change_and_wait(handle, enter, enter_fullscreen, cx).await;
     let frame = handle
         .update(cx, |_, window, _| {
             assert!(window.is_fullscreen());
