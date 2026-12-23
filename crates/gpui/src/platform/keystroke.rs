@@ -136,7 +136,7 @@ impl Keystroke {
         let mut key = None;
         let mut key_char = None;
 
-        let mut components = source.split('-').peekable();
+        let mut components = source.split('-');
         while let Some(component) = components.next() {
             if component.eq_ignore_ascii_case("ctrl") {
                 modifiers.control = true;
@@ -176,35 +176,45 @@ impl Keystroke {
             }
 
             // An empty source stays a keystroke without a key: `simulate_input` relies on it.
-            if component.is_empty() && !source.is_empty() {
-                // Splitting a final `-` key leaves exactly two empty components.
-                if components.next() == Some("") && components.next().is_none() {
-                    key = Some(String::from("-"));
-                    break;
-                }
-                return Err(InvalidKeystrokeError {
-                    keystroke: source.to_owned(),
-                });
-            }
-
-            let mut key_str = component.to_string();
-
-            if let Some(next) = components.peek() {
-                if next.len() > 1 && next.starts_with('>') {
-                    key_char = Some(String::from(&next[1..]));
-                    components.next();
-                    if components.peek().is_some() {
-                        key = Some(key_str);
-                        continue;
-                    }
-                } else {
+            let key_token = if component.is_empty() && !source.is_empty() {
+                // Splitting a `-` key leaves two empty components before either end-of-input
+                // or a `->key_char` suffix.
+                if components.next() != Some("") {
                     return Err(InvalidKeystrokeError {
                         keystroke: source.to_owned(),
                     });
                 }
+                "-"
+            } else {
+                component
+            };
+
+            if let Some(next) = components.next() {
+                let Some(rest) = next.strip_prefix('>') else {
+                    return Err(InvalidKeystrokeError {
+                        keystroke: source.to_owned(),
+                    });
+                };
+                key_char = if rest.is_empty() {
+                    // `key->-` splits into `[key, ">", ""]`.
+                    if components.next() == Some("") && components.next().is_none() {
+                        Some(String::from("-"))
+                    } else {
+                        return Err(InvalidKeystrokeError {
+                            keystroke: source.to_owned(),
+                        });
+                    }
+                } else if components.next().is_none() {
+                    Some(rest.to_owned())
+                } else {
+                    return Err(InvalidKeystrokeError {
+                        keystroke: source.to_owned(),
+                    });
+                };
             }
 
-            if component.len() == 1 && component.as_bytes()[0].is_ascii_uppercase() {
+            let mut key_str = key_token.to_string();
+            if key_token.len() == 1 && key_token.as_bytes()[0].is_ascii_uppercase() {
                 // Convert to shift + lowercase char
                 modifiers.shift = true;
                 key_str.make_ascii_lowercase();
@@ -219,6 +229,7 @@ impl Keystroke {
                 "\n" => "enter".into(),
                 _ => key_str,
             });
+            break;
         }
 
         // Allow for the user to specify a keystroke modifier as the key itself
@@ -932,5 +943,96 @@ mod tests {
                 assert!(binding.is_err(), "{source:?} loaded as {binding:?}");
             }
         });
+    }
+
+    #[test]
+    fn test_parse_minus_key_char_suffix() {
+        for (source, modifiers, key, key_char) in [
+            ("a->-", Modifiers::none(), "a", "-"),
+            ("slash->-", Modifiers::none(), "slash", "-"),
+            ("A->-", Modifiers::shift(), "a", "-"),
+            (">->-", Modifiers::none(), ">", "-"),
+            ("ctrl->->-", Modifiers::control(), ">", "-"),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(
+                (
+                    keystroke.modifiers,
+                    keystroke.key.as_str(),
+                    keystroke.key_char.as_deref(),
+                ),
+                (modifiers, key, Some(key_char)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_minus_key_with_key_char_suffix() {
+        for (source, modifiers, key_char) in [
+            ("-->_", Modifiers::none(), "_"),
+            ("shift--->_", Modifiers::shift(), "_"),
+            ("-->-", Modifiers::none(), "-"),
+            ("shift--->-", Modifiers::shift(), "-"),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(
+                (
+                    keystroke.modifiers,
+                    keystroke.key.as_str(),
+                    keystroke.key_char.as_deref(),
+                ),
+                (modifiers, "-", Some(key_char)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_greater_than_and_empty_keystroke() {
+        for (source, modifiers, key, key_char) in [
+            (">", Modifiers::none(), ">", None),
+            ("ctrl->", Modifiers::control(), ">", None),
+            ("shift->", Modifiers::shift(), ">", None),
+            ("ctrl->->a", Modifiers::control(), ">", Some("a")),
+            ("", Modifiers::none(), "", None),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(
+                (
+                    keystroke.modifiers,
+                    keystroke.key.as_str(),
+                    keystroke.key_char.as_deref(),
+                ),
+                (modifiers, key, key_char),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_trailing_and_invalid_key_char_suffixes() {
+        for source in [
+            "A->a-ctrl",
+            "a->b-c",
+            "a->b-",
+            "a->b--",
+            "a->b-c->d",
+            "a->",
+            "a->--",
+            "a->-b",
+            "-->",
+            "-->--",
+            "-->_-ctrl",
+            ">->",
+            "ctrl->->",
+            "->a",
+            "->-",
+            "ctrl-->a",
+            "--",
+        ] {
+            let parsed = Keystroke::parse(source);
+            assert!(parsed.is_err(), "{source:?} parsed as {parsed:?}");
+        }
     }
 }
