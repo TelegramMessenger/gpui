@@ -1144,7 +1144,11 @@ impl PlatformWindow for WebWindow {
 
     fn window_controls(&self) -> WindowControls {
         WindowControls {
-            fullscreen: true,
+            fullscreen: self
+                .inner
+                .browser_window
+                .document()
+                .is_some_and(|document| document.fullscreen_enabled()),
             maximize: false,
             minimize: false,
             window_menu: false,
