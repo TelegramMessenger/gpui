@@ -169,7 +169,8 @@ impl DebugFrameOverlay {
                 let mut sorted: Vec<Duration> = self.draw_durations.iter().copied().collect();
                 sorted.sort_unstable();
                 let percentile = |numerator: usize| {
-                    (!sorted.is_empty()).then(|| sorted[(sorted.len() - 1) * numerator / 100])
+                    (!sorted.is_empty())
+                        .then(|| sorted[(sorted.len() * numerator).div_ceil(100) - 1])
                 };
                 // Past five digits the count would break the column
                 // alignment, so it saturates instead.
@@ -370,6 +371,18 @@ mod tests {
         assert_eq!(lines[2], "10%  90.0 MS");
         assert_eq!(lines[3], "MAX 100.0 MS");
         assert_eq!(lines[4], "FRAMES   100");
+    }
+
+    #[test]
+    fn percentile_lows_of_few_frames_include_the_slowest() {
+        let mut overlay = DebugFrameOverlay::new();
+        overlay.set_mode(DebugFrameOverlayMode::Full);
+        overlay.record_frame(Duration::from_millis(80));
+        overlay.record_frame(Duration::from_millis(2));
+        let lines = overlay.lines();
+        assert_eq!(lines[1], "1%   80.0 MS");
+        assert_eq!(lines[2], "10%  80.0 MS");
+        assert_eq!(lines[3], "MAX  80.0 MS");
     }
 
     #[test]
