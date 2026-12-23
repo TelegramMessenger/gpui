@@ -1,7 +1,7 @@
 use crate::asset_cache::CachedLoad;
 use crate::{
     AnyEntity, App, AppContext, Asset, AssetLogger, ElementId, Entity, ImageAssetLoader,
-    ImageCacheError, RenderImage, Resource, Window, hash,
+    ImageCacheError, RenderImage, Resource, Window,
 };
 use gpui_util::collections::FxHashMap;
 use std::{fmt, sync::Arc};
@@ -125,7 +125,7 @@ impl<T: ImageCache> ImageCacheProvider for Entity<T> {
 }
 
 /// An implementation of ImageCache, that uses an LRU caching strategy to unload images when the cache is full
-pub struct RetainAllImageCache(FxHashMap<u64, ImageCacheItem>);
+pub struct RetainAllImageCache(FxHashMap<Resource, ImageCacheItem>);
 
 impl fmt::Debug for RetainAllImageCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,12 +160,14 @@ impl RetainAllImageCache {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
-        let hash = hash(source);
+        if let Some(item) = self.0.get(source) {
+            return item.use_image(window);
+        }
 
-        self.0
-            .entry(hash)
-            .or_insert_with(|| ImageCacheItem::new(source, cx))
-            .use_image(window)
+        let item = ImageCacheItem::new(source, cx);
+        let result = item.use_image(window);
+        self.0.insert(source.clone(), item);
+        result
     }
 
     /// Clear the image cache.
@@ -177,8 +179,7 @@ impl RetainAllImageCache {
 
     /// Remove the image from the cache by the given source.
     pub fn remove(&mut self, source: &Resource, window: &mut Window, cx: &mut App) {
-        let hash = hash(source);
-        if let Some(item) = self.0.remove(&hash) {
+        if let Some(item) = self.0.remove(source) {
             item.discard(window, cx);
         }
     }
@@ -300,6 +301,57 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         second.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
         child.read_with(cx, |child, _| assert_eq!(child.0, renders + 1));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[gpui::test]
+    fn distinct_resources_with_a_hash_collision_get_distinct_cache_entries(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{ParentElement, div, hash};
+
+        const FIRST_URI: &str = "https://example.com/img-00000000/assets/rfaaaaad";
+        const SECOND_URI: &str = "https://example.com/img-00011021/assets/88ddmla8";
+
+        struct CollisionImageView {
+            cache: Entity<RetainAllImageCache>,
+        }
+
+        impl Render for CollisionImageView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(img(FIRST_URI).image_cache(&self.cache))
+                    .child(img(SECOND_URI).image_cache(&self.cache))
+            }
+        }
+
+        let first = Resource::Uri(FIRST_URI.into());
+        let second = Resource::Uri(SECOND_URI.into());
+        assert_ne!(first, second);
+        assert_eq!(hash(&first), hash(&second));
+
+        cx.update(|cx| {
+            cx.set_http_client(FakeHttpClient::create(|_| std::future::pending()));
+        });
+        let cache = cx.update(RetainAllImageCache::new);
+        let (_, cx) = cx.add_window_view({
+            let cache = cache.clone();
+            move |_, _| CollisionImageView { cache }
+        });
+
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 2));
+
+        cache.update_in(cx, |cache, window, cx| {
+            cache.remove(&first, window, cx);
+            assert_eq!(cache.len(), 1);
+
+            cache.remove(&first, window, cx);
+            assert_eq!(cache.len(), 1);
+
+            cache.remove(&second, window, cx);
+            assert!(cache.is_empty());
+        });
     }
 
     #[gpui::test]
