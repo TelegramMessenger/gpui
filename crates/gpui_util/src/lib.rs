@@ -373,6 +373,9 @@ fn log_error_with_caller(
     arguments: fmt::Arguments<'_>,
     level: log::Level,
 ) {
+    if level > log::STATIC_MAX_LEVEL || level > log::max_level() {
+        return;
+    }
     #[cfg(not(windows))]
     let file = caller.file();
     #[cfg(windows)]
@@ -695,17 +698,28 @@ where
 #[cfg(test)]
 mod logging_tests {
     use super::{ResultExt, TryFutureExt, TryFutureExtBacktrace};
-    use log::{Level, Log, Metadata, Record};
+    use log::{Level, LevelFilter, Log, Metadata, Record};
     use std::{
         cell::RefCell,
         future::ready,
         pin::pin,
+        sync::{Mutex, MutexGuard, PoisonError},
         task::{Context, Poll, Waker},
     };
 
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_logger(max_level: LevelFilter) -> MutexGuard<'static, ()> {
+        let guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = log::set_logger(&TestLogger);
+        log::set_max_level(max_level);
+        RECORDS.take();
+        guard
+    }
+
     #[test]
     fn logging_preserves_diagnostics_and_callers() {
-        log::set_logger(&TestLogger).expect("failed to install test logger");
+        let _guard = lock_logger(LevelFilter::Error);
         let error = anyhow::anyhow!("root failure")
             .context("inner context")
             .context("outer context");
@@ -713,23 +727,68 @@ mod logging_tests {
         let debug = format!("{error:?}");
         let line = line!() + 1;
         assert_eq!(Err::<(), _>(&error).log_err(), None);
-        assert_logged(line, display);
+        assert_logged(Level::Error, line, display);
         let line = line!() + 1;
         assert_eq!(Err::<(), _>(&error).log_err_with_backtrace(), None);
-        assert_logged(line, &debug);
+        assert_logged(Level::Error, line, &debug);
         let mut context = Context::from_waker(Waker::noop());
         let line = line!() + 1;
         let mut future = pin!(ready(Err::<(), _>(&error)).log_err());
         assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
-        assert_logged(line, display);
+        assert_logged(Level::Error, line, display);
         let line = line!() + 1;
         let mut future = pin!(ready(Err::<(), _>(&error)).log_err_with_backtrace());
         assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
-        assert_logged(line, &debug);
+        assert_logged(Level::Error, line, &debug);
+    }
+
+    #[test]
+    fn logging_respects_max_level() {
+        let _guard = lock_logger(LevelFilter::Off);
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert_eq!(Err::<(), _>("off error").log_err(), None);
+        assert_eq!(Err::<(), _>("off backtrace").log_err_with_backtrace(), None);
+        super::log_err(&"off fn");
+        let mut future = pin!(ready(Err::<(), _>("off future")).log_err());
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
+        let mut future = pin!(ready(Err::<(), _>("off future bt")).log_err_with_backtrace());
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
+        assert!(RECORDS.take().is_empty());
+
+        log::set_max_level(LevelFilter::Error);
+        assert_eq!(Err::<(), _>("suppressed warn").warn_on_err(), None);
+        assert_eq!(
+            Err::<(), _>("suppressed debug").log_with_level(Level::Debug),
+            None
+        );
+        let mut future = pin!(ready(Err::<(), _>("suppressed future warn")).warn_on_err());
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
+        assert!(RECORDS.take().is_empty());
+
+        let line = line!() + 1;
+        assert_eq!(Err::<(), _>("kept error").log_err(), None);
+        assert_logged(Level::Error, line, "kept error");
+
+        log::set_max_level(LevelFilter::Warn);
+        assert_eq!(
+            Err::<(), _>("suppressed info").log_with_level(Level::Info),
+            None
+        );
+        assert!(RECORDS.take().is_empty());
+
+        let line = line!() + 1;
+        assert_eq!(Err::<(), _>("kept warn").warn_on_err(), None);
+        assert_logged(Level::Warn, line, "kept warn");
+
+        let line = line!() + 1;
+        let mut future = pin!(ready(Err::<(), _>("kept future warn")).warn_on_err());
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Ready(None));
+        assert_logged(Level::Warn, line, "kept future warn");
     }
 
     thread_local! {
-        static RECORDS: RefCell<Vec<(Option<u32>, String)>> = const { RefCell::new(Vec::new()) };
+        static RECORDS: RefCell<Vec<(Level, Option<u32>, String)>> = const { RefCell::new(Vec::new()) };
     }
 
     struct TestLogger;
@@ -743,16 +802,15 @@ mod logging_tests {
             assert_eq!(record.target(), "gpui_util::lib");
             assert_eq!(record.module_path(), Some("crates/gpui_util/src/lib.rs"));
             assert_eq!(record.file(), Some(file!()));
-            assert_eq!(record.level(), Level::Error);
             RECORDS.with_borrow_mut(|records| {
-                records.push((record.line(), record.args().to_string()));
+                records.push((record.level(), record.line(), record.args().to_string()));
             });
         }
 
         fn flush(&self) {}
     }
 
-    fn assert_logged(line: u32, message: &str) {
-        assert_eq!(RECORDS.take(), [(Some(line), message.to_owned())]);
+    fn assert_logged(level: Level, line: u32, message: &str) {
+        assert_eq!(RECORDS.take(), [(level, Some(line), message.to_owned())]);
     }
 }
