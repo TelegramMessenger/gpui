@@ -11,7 +11,7 @@ use calloop::EventLoop;
 use gpui::{GraphicalEnvironment, WindowKind};
 use wayland_client::{
     Connection, Dispatch, Proxy, WEnum,
-    protocol::{wl_keyboard, wl_seat},
+    protocol::{wl_keyboard, wl_registry, wl_seat},
 };
 
 use super::{WaylandClientState, WaylandClientStatePtr, WaylandConnection, WaylandWindow};
@@ -62,17 +62,24 @@ impl TestClient {
         at_start: &'static [RegistryEvent],
         later: &'static [RegistryEvent],
     ) -> Self {
-        Self::connect_inner(at_start, later, false)
+        Self::connect_inner(at_start, later, false, None)
     }
 
     pub(super) fn connect_with_foreground_executor(at_start: &'static [RegistryEvent]) -> Self {
-        Self::connect_inner(at_start, &[], true)
+        Self::connect_inner(at_start, &[], true, None)
+    }
+
+    /// Connects to a compositor whose seat has a keyboard, which repeats a held key after
+    /// `repeat_delay` milliseconds.
+    pub(super) fn connect_with_keyboard(repeat_delay: u32) -> Self {
+        Self::connect_inner(&[], &[], false, Some(repeat_delay))
     }
 
     fn connect_inner(
         at_start: &'static [RegistryEvent],
         later: &'static [RegistryEvent],
         foreground_executor: bool,
+        keyboard_repeat_delay: Option<u32>,
     ) -> Self {
         let event_loop = EventLoop::try_new().expect("event loop");
         let (common, main_receiver, power_receiver) = LinuxCommon::new(event_loop.get_signal());
@@ -91,7 +98,7 @@ impl TestClient {
         let requests = Arc::new(Mutex::new(Vec::new()));
         std::thread::spawn({
             let requests = requests.clone();
-            move || announce_globals(server, at_start, later, &requests)
+            move || announce_globals(server, at_start, later, keyboard_repeat_delay, &requests)
         });
         let wayland = WaylandConnection::attach(
             event_loop.handle(),
@@ -215,11 +222,13 @@ impl TestClient {
     }
 }
 
-/// Answers `wl_display.get_registry` and `wl_display.sync` until the client disconnects.
+/// Answers `wl_display.get_registry` and `wl_display.sync` until the client disconnects, and
+/// `wl_seat.get_keyboard` if there is a keyboard.
 fn announce_globals(
     mut socket: UnixStream,
     at_start: &[RegistryEvent],
     later: &[RegistryEvent],
+    keyboard_repeat_delay: Option<u32>,
     requests: &Mutex<Vec<Request>>,
 ) -> io::Result<()> {
     const DISPLAY: u32 = 1;
@@ -228,18 +237,35 @@ fn announce_globals(
 
     let mut registry = 0;
     let mut syncs = 0;
+    let mut seat = None;
     loop {
         let object = read_word(&mut socket)?;
         let size_and_opcode = read_word(&mut socket)?;
         let mut arguments = vec![0; (size_and_opcode >> 16) as usize - 8];
         socket.read_exact(&mut arguments)?;
+        let opcode = size_and_opcode as u16;
+        let words = arguments
+            .chunks_exact(4)
+            .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
+            .collect::<Vec<_>>();
+        if let Some(repeat_delay) = keyboard_repeat_delay
+            && let (Some(&first), Some(&last)) = (words.first(), words.last())
+        {
+            if (object, opcode, first) == (registry, wl_registry::REQ_BIND_OPCODE, FIRST_SEAT) {
+                seat = Some(last);
+                let keyboard = wl_seat::Capability::Keyboard.bits().to_ne_bytes();
+                let opcode = wl_seat::EVT_CAPABILITIES_OPCODE.into();
+                send_event(&mut socket, last, opcode, &keyboard)?;
+            } else if (Some(object), opcode) == (seat, wl_seat::REQ_GET_KEYBOARD_OPCODE) {
+                let repeat = [25u32.to_ne_bytes(), repeat_delay.to_ne_bytes()].concat();
+                let opcode = wl_keyboard::EVT_REPEAT_INFO_OPCODE.into();
+                send_event(&mut socket, last, opcode, &repeat)?;
+            }
+        }
         requests.lock().expect("requests").push(Request {
             object,
-            opcode: size_and_opcode as u16,
-            arguments: arguments
-                .chunks_exact(4)
-                .map(|word| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
-                .collect(),
+            opcode,
+            arguments: words,
         });
         if object != DISPLAY {
             continue;

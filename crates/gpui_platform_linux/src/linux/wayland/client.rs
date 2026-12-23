@@ -1634,6 +1634,12 @@ impl WaylandConnection {
             .roundtrip(&mut pointer)
             .context("failed to receive initial Wayland state")
             .log_err();
+        // The keyboard requested in that round trip sends its keymap in the next one. Key bindings
+        // that the app loads at startup need it.
+        event_queue
+            .roundtrip(&mut pointer)
+            .context("failed to receive the Wayland keymap")
+            .log_err();
 
         client.register_source(
             handle.insert_source(WaylandSource::new(conn, event_queue), {
@@ -3992,6 +3998,12 @@ mod tests {
         );
         assert_eq!(devices_with(Capability::Keyboard), (keyboard, None));
         assert_eq!(devices_with(Capability::empty()), (None, None));
+    }
+
+    #[test]
+    fn the_first_events_of_the_keyboard_arrive_before_the_app_starts() {
+        let client = TestClient::connect_with_keyboard(321);
+        assert_eq!(client.state().repeat.delay, Duration::from_millis(321));
     }
 
     #[test]
