@@ -1905,7 +1905,10 @@ impl App {
     ///
     /// This method returns None if the platform doesn't implement the method yet.
     pub fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
-        self.platform.window_stack()
+        self.platform.window_stack().map(|mut windows| {
+            windows.retain(|window| self.windows.contains_key(window.window_id()));
+            windows
+        })
     }
 
     /// Returns a handle to the window that is currently focused at the platform level, if one exists.
@@ -4769,6 +4772,62 @@ mod test {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         assert_eq!(observed.take(), [(active.window_id(), None)]);
+    }
+
+    #[gpui::test]
+    fn window_stack_excludes_windows_being_reported_closed(cx: &mut TestAppContext) {
+        let bottom = cx.add_window(|_, _| Empty);
+        let middle = cx.add_window(|_, _| Empty);
+        let top = cx.add_window(|_, _| Empty);
+
+        assert_eq!(cx.read(|cx| cx.window_stack()), None);
+
+        cx.platform()
+            .set_window_stack(Some(vec![top.into(), middle.into(), bottom.into()]));
+        assert_eq!(
+            cx.read(|cx| cx.window_stack()),
+            Some(vec![top.into(), middle.into(), bottom.into()])
+        );
+        assert_eq!(
+            top.update(cx, |_, _, cx| cx.window_stack()).unwrap(),
+            Some(vec![top.into(), middle.into(), bottom.into()])
+        );
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let observed = observed.clone();
+            cx.on_window_closed(move |cx, id| {
+                observed.borrow_mut().push((id, cx.window_stack()));
+                if id == middle.window_id() {
+                    bottom
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                }
+            })
+        });
+
+        top.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(
+            observed.take(),
+            [(top.window_id(), Some(vec![middle.into(), bottom.into()]))]
+        );
+        assert_eq!(
+            cx.read(|cx| cx.window_stack()),
+            Some(vec![middle.into(), bottom.into()])
+        );
+
+        middle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(
+            observed.take(),
+            [
+                (middle.window_id(), Some(vec![bottom.into()])),
+                (bottom.window_id(), Some(vec![])),
+            ]
+        );
+        assert_eq!(cx.read(|cx| cx.window_stack()), Some(vec![]));
     }
 
     #[gpui::test]

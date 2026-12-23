@@ -36,6 +36,7 @@ pub struct TestPlatform {
 
     windows: RefCell<BTreeMap<WindowId, Weak<Mutex<TestWindowState>>>>,
     active_window: Cell<Option<AnyWindowHandle>>,
+    window_stack: RefCell<Option<Vec<AnyWindowHandle>>>,
     pub(crate) menu_command_state:
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
     pub(crate) will_open_app_menu: RefCell<Option<Box<dyn FnMut()>>>,
@@ -241,6 +242,7 @@ impl TestPlatform {
             displays_changed_callback: Default::default(),
             windows: Default::default(),
             active_window: Default::default(),
+            window_stack: Default::default(),
             menu_command_state: Default::default(),
             will_open_app_menu: Default::default(),
             app_menu_action: Default::default(),
@@ -456,6 +458,11 @@ impl TestPlatform {
             .detach();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_window_stack(&self, stack: Option<Vec<AnyWindowHandle>>) {
+        *self.window_stack.borrow_mut() = stack;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn did_prompt_for_new_path(&self) -> bool {
         !self.prompts.borrow().new_path.is_empty()
@@ -643,6 +650,16 @@ impl Platform for TestPlatform {
 
     fn active_window(&self) -> Option<crate::AnyWindowHandle> {
         self.active_window.get()
+    }
+
+    fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        self.window_stack.borrow().as_ref().map(|stack| {
+            stack
+                .iter()
+                .copied()
+                .filter(|handle| self.window(*handle).is_some())
+                .collect()
+        })
     }
 
     fn open_window(
