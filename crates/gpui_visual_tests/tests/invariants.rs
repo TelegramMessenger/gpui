@@ -253,3 +253,43 @@ fn report(mismatches: Vec<Mismatch>) -> Result<()> {
         .collect();
     anyhow::bail!("{} images differ:\n{}", mismatches.len(), lines.join("\n"))
 }
+
+#[test]
+fn nested_clip_opacity_compounds_the_second_column_panels() -> Result<()> {
+    let mut renderer = SceneRenderer::new()?;
+    let scenes = catalog();
+    let scene = find(&scenes, "nested_clip_opacity");
+    let variant = Variant {
+        scale: ScaleFactor(1.0),
+        backdrop: Backdrop::Light,
+    };
+    let rendered = renderer.render(scene, variant)?;
+    let image = &rendered[0].image;
+
+    let outer_only = image.get_pixel(148, 84).0;
+    let overlap = image.get_pixel(176, 96).0;
+    let inner_only = image.get_pixel(204, 112).0;
+
+    let assert_near = |label: &str, actual: [u8; 4], expected: [u8; 4]| {
+        for (channel, (actual_value, expected_value)) in
+            actual.into_iter().zip(expected).enumerate()
+        {
+            assert!(
+                actual_value.abs_diff(expected_value) <= 2,
+                "{label} channel {channel}: got {actual_value}, expected ~{expected_value} ({actual:?})"
+            );
+        }
+    };
+
+    assert_near("outer panel", outer_only, [146, 177, 245, 255]);
+    assert_near("nested inner panel", inner_only, [255, 191, 191, 255]);
+    assert_near("panel overlap", overlap, [173, 133, 184, 255]);
+
+    let luma =
+        |px: [u8; 4]| 2126 * u32::from(px[0]) + 7152 * u32::from(px[1]) + 722 * u32::from(px[2]);
+    assert!(
+        luma(overlap) < luma(outer_only) && luma(overlap) < luma(inner_only),
+        "overlap {overlap:?} should be darker than outer {outer_only:?} and inner {inner_only:?}"
+    );
+    Ok(())
+}

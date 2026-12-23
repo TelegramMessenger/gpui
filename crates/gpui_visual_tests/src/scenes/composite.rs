@@ -88,27 +88,24 @@ impl Render for NestedClipOpacity {
                         ),
                 )
                 .child(
-                    div()
-                        .relative()
-                        .size(px(96.))
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(8.))
-                                .top(px(16.))
-                                .size(px(56.))
-                                .opacity(0.5)
-                                .bg(palette.accent),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(32.))
-                                .top(px(32.))
-                                .size(px(56.))
-                                .opacity(0.5)
-                                .bg(gpui::red()),
-                        ),
+                    div().relative().size(px(96.)).child(
+                        div()
+                            .absolute()
+                            .left(px(8.))
+                            .top(px(16.))
+                            .size(px(56.))
+                            .opacity(0.5)
+                            .bg(palette.accent)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(24.))
+                                    .top(px(16.))
+                                    .size(px(56.))
+                                    .opacity(0.5)
+                                    .bg(gpui::red()),
+                            ),
+                    ),
                 )
                 .child(
                     div()
