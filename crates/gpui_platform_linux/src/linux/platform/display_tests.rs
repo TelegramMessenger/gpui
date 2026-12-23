@@ -52,6 +52,106 @@ fn isolated_display_input_and_clipboard() {
     }
 }
 
+// While a window is resized, a window manager with a compositor shows each new size once the window
+// answers. The window's content must have that size by then.
+#[cfg(feature = "x11")]
+fn check_sync_requests_wait_for_the_frame(
+    event_loop: &mut calloop::EventLoop<()>,
+    window: &dyn gpui::PlatformWindow,
+) {
+    use x11rb::{
+        protocol::{
+            sync::ConnectionExt as _,
+            xproto::{
+                AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
+            },
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+        panic!("expected an XCB window");
+    };
+    let raw = raw.window.get();
+    let connection = Rc::new(x11rb::connect(None).unwrap().0);
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocols, request) = (atom(b"WM_PROTOCOLS"), atom(b"_NET_WM_SYNC_REQUEST"));
+    let property = atom(b"_NET_WM_SYNC_REQUEST_COUNTER");
+    let cookie = connection.get_property(false, raw, property, AtomEnum::CARDINAL, 0, 1);
+    let property = cookie.unwrap().reply().unwrap();
+    let counter = property.value32().unwrap().next().unwrap();
+    let answer = {
+        let connection = connection.clone();
+        move || {
+            let cookie = connection.sync_query_counter(counter).unwrap();
+            cookie.reply().unwrap().counter_value.lo
+        }
+    };
+    let configure = |number, change: &ConfigureWindowAux| {
+        let message = ClientMessageEvent::new(32, raw, protocols, [request, 0, number, 0, 0]);
+        connection
+            .send_event(false, raw, EventMask::NO_EVENT, message)
+            .unwrap();
+        connection.configure_window(raw, change).unwrap();
+    };
+
+    let resized = Rc::new(Cell::new(false));
+    let (at_frame, at_move) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+    window.on_resize(Box::new({
+        let resized = resized.clone();
+        move |_, _| resized.set(true)
+    }));
+    window.on_request_frame(Box::new({
+        let (resized, at_frame, answer) = (resized.clone(), at_frame.clone(), answer.clone());
+        move |_| {
+            if resized.take() {
+                at_frame.set(Some(answer()));
+            }
+        }
+    }));
+    window.on_moved(Box::new({
+        let (at_move, answer) = (at_move.clone(), answer.clone());
+        move || at_move.set(Some(answer()))
+    }));
+    let mut wait_until = |done: &dyn Fn() -> bool| {
+        connection.sync().unwrap();
+        for _ in 0..500 {
+            if done() {
+                break;
+            }
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+        }
+    };
+
+    wait_until(&|| window.visibility().is_visible());
+    configure(1, &ConfigureWindowAux::new().width(120));
+    wait_until(&|| at_frame.get().is_some());
+    assert_eq!(at_frame.take(), Some(0), "answered before the frame");
+    assert_eq!(answer(), 1, "no answer after the frame");
+
+    configure(2, &ConfigureWindowAux::new().x(20));
+    wait_until(&|| at_move.get().is_some());
+    assert_eq!(at_move.take(), Some(2), "a move waits for a frame");
+
+    // Neither a window that hides before its frame nor a hidden one draws the new size.
+    configure(3, &ConfigureWindowAux::new().width(140));
+    connection.unmap_window(raw).unwrap();
+    wait_until(&|| resized.get());
+    assert_eq!(answer(), 3, "a window that was hidden doesn't answer");
+    resized.set(false);
+    configure(4, &ConfigureWindowAux::new().width(160));
+    wait_until(&|| resized.get());
+    assert_eq!(answer(), 4, "a hidden window doesn't answer");
+    assert_eq!(at_frame.get(), None);
+    connection.map_window(raw).unwrap();
+    wait_until(&|| window.visibility().is_visible());
+}
+
 // The monitor's refresh rate changes in its settings, or a laptop is docked.
 #[cfg(feature = "x11")]
 fn check_refresh_rate_after_mode_change() {
@@ -94,6 +194,7 @@ fn check_refresh_rate_after_mode_change() {
     let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
         panic!("expected an XCB window");
     };
+    check_sync_requests_wait_for_the_frame(&mut event_loop, &*window);
     let mut wait_for = |wanted: &dyn Fn(Duration) -> bool| {
         for _ in 0..500 {
             event_loop

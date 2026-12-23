@@ -381,6 +381,8 @@ pub(crate) struct X11WindowState {
     colormap: Option<xproto::Colormap>,
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
+    /// The answer to the window manager's last resize, which is due after the next frame.
+    sync_counter_after_frame: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     /// The last bounds the window had while neither maximized nor fullscreen.
     restore_bounds: Bounds<Pixels>,
@@ -1003,6 +1005,7 @@ impl X11WindowState {
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                sync_counter_after_frame: None,
             })
         });
 
@@ -1035,6 +1038,8 @@ impl Drop for X11Window {
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
+        // The window can be dropped during the frame that its window manager waits for.
+        state.sync_counter_after_frame.take();
 
         maybe!({
             check_reply(
@@ -1359,6 +1364,18 @@ impl X11WindowStatePtr {
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame.get_or_insert(fun);
         }
+        self.answer_sync_request(&mut self.state.borrow_mut());
+    }
+
+    /// Lets the window manager show the last size it set, and send the next one.
+    fn answer_sync_request(&self, state: &mut X11WindowState) {
+        if let Some(value) = state.sync_counter_after_frame.take() {
+            check_reply(
+                || "X11 sync SetCounter failed.",
+                sync::set_counter(&self.xcb, state.counter_id, value),
+            )
+            .log_err();
+        }
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
@@ -1458,10 +1475,10 @@ impl X11WindowStatePtr {
                 state.scale_factor,
             );
             if let Some(value) = state.last_sync_counter.take() {
-                check_reply(
-                    || "X11 sync SetCounter failed.",
-                    sync::set_counter(&self.xcb, state.counter_id, value),
-                )?;
+                state.sync_counter_after_frame = Some(value);
+                if !is_resize || !state.visibility.is_visible() {
+                    self.answer_sync_request(&mut state);
+                }
             }
             result
         };
@@ -1531,6 +1548,9 @@ impl X11WindowStatePtr {
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
+        }
+        if !visibility.is_visible() {
+            self.answer_sync_request(&mut self.state.borrow_mut());
         }
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut fun) = callback {
