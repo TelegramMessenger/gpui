@@ -106,12 +106,7 @@ pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
     let (Some(character), None) = (characters.next(), characters.next()) else {
         return key;
     };
-    // Several scripts share the Arabic digits, so they belong to none.
-    if matches!(
-        character.script(),
-        Script::Latin | Script::Common | Script::Inherited
-    ) && !matches!(character, '\u{660}'..='\u{669}')
-    {
+    if character.script_extension().contains_script(Script::Latin) {
         return key;
     }
     if let Some(letter) = code.strip_prefix("Key") {
@@ -541,6 +536,8 @@ mod tests {
             ("с", "KeyC", false, "c"),
             ("ψ", "KeyC", false, "c"),
             ("ㅎ", "KeyG", false, "g"),
+            ("\u{64d}", "KeyS", true, "s"),
+            ("،", "KeyK", true, "k"),
             ("б", "Comma", false, ","),
             ("б", "Comma", true, "<"),
             // The digits of Persian, Arabic and Hindi layouts, and a Thai layout.
