@@ -890,7 +890,13 @@ impl Scene {
         if !self.native_views.is_empty() || self.quads.is_empty() {
             return;
         }
-        let has_reading_custom = self.customs.iter().any(|custom| custom.reads_target);
+        // Custom passes are sorted by draw order. A pass that runs after a
+        // cover sees the cover itself, so only earlier reads can block culling.
+        let readers = self
+            .customs
+            .iter()
+            .position(|custom| custom.reads_target)
+            .map_or(&[][..], |first| &self.customs[first..]);
         let mut occluders: SmallVec<[Occluder; MAX_OCCLUDERS]> = SmallVec::new();
         let mut smallest_index = 0usize;
         let mut smallest_area = f32::INFINITY;
@@ -899,10 +905,12 @@ impl Scene {
                 if occluders.len() == MAX_OCCLUDERS && occluder.area <= smallest_area {
                     continue;
                 }
-                if has_reading_custom
-                    && self.customs.iter().any(|custom| {
+                if readers
+                    .iter()
+                    .take_while(|custom| custom.order < quad.order)
+                    .any(|custom| {
                         custom.reads_target
-                            && custom.order < quad.order
+                            && custom.bounds.intersects(&quad.bounds)
                             && custom
                                 .bounds
                                 .intersect(&custom.content_mask.bounds)
@@ -3163,6 +3171,24 @@ mod tests {
         assert_eq!(scene.quads.len(), 2);
         assert!(scene.underlines.is_empty());
         assert!(scene.quads[0].order < scene.quads[1].order);
+    }
+
+    #[test]
+    fn only_earlier_backdrop_reads_prevent_a_quad_from_occluding() {
+        let mut scene = Scene::default();
+        let patch = test_quad(10., 2., 6., 6., 0.5);
+        scene.insert_primitive(patch);
+        scene.insert_primitive(effect_primitive(10.));
+        scene.insert_primitive(test_quad(0., 0., 80., 80., 1.));
+
+        scene.insert_primitive(test_quad(90., 2., 6., 6., 0.5));
+        scene.insert_primitive(test_quad(80., 0., 80., 80., 1.));
+        scene.insert_primitive(effect_primitive(90.));
+        scene.finish();
+
+        assert_eq!(scene.culled_primitives(), 1);
+        assert_eq!(scene.quads.len(), 3);
+        assert!(scene.quads.iter().any(|quad| quad.bounds == patch.bounds));
     }
 
     #[test]
