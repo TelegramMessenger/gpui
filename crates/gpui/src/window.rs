@@ -702,7 +702,10 @@ impl HitboxId {
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
-        let hit_test = &window.mouse_hit_test;
+        let hit_test = window
+            .scroll_hit_test
+            .as_ref()
+            .unwrap_or(&window.mouse_hit_test);
         hit_test.contains(self, hit_test.ids.len())
     }
 }
@@ -821,6 +824,9 @@ impl Hitbox {
     ///
     /// This can return `false` even when the hitbox contains the mouse, if a hitbox in front of
     /// this sets `HitboxBehavior::BlockMouse` (`InteractiveElement::occlude`).
+    ///
+    /// A trackpad gesture and its momentum stay with the hitboxes at the place where the gesture
+    /// started, even if the mouse is somewhere else by now.
     pub fn should_handle_scroll(&self, window: &Window) -> bool {
         self.id.should_handle_scroll(window)
     }
@@ -2067,6 +2073,10 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    /// What is under the start of the trackpad gesture whose scroll event is being dispatched, if
+    /// the pointer isn't there anymore.
+    scroll_hit_test: Option<HitTest>,
+    scroll_gesture: Option<crate::gestures::ScrollGesture>,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
     pub(crate) pointer_left: bool,
     /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
@@ -3322,6 +3332,8 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_hit_test: None,
+            scroll_gesture: None,
             pointer_left: false,
             pressed_buttons: FxHashMap::default(),
             button_press_sequence: 0,
@@ -8614,6 +8626,16 @@ impl Window {
             return;
         }
 
+        if let Some(scroll) = event.downcast_ref::<crate::ScrollEvent>() {
+            let now = cx.background_executor().now();
+            self.scroll_gesture =
+                crate::gestures::ScrollGesture::follow(self.scroll_gesture, scroll, now);
+            self.scroll_hit_test = self
+                .scroll_gesture
+                .filter(|gesture| gesture.position != scroll.position)
+                .map(|gesture| self.rendered_frame.hit_test(gesture.position));
+        }
+
         // An exit says the pointer is no longer here, so it can't claim the drag preview.
         if !event.is::<FileDropEvent>() && !event.is::<crate::MouseExitEvent>() {
             cx.move_drag_pointer(self.handle.window_id());
@@ -8644,6 +8666,7 @@ impl Window {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
 
+        self.scroll_hit_test = None;
         self.dispatched_mouse_down = None;
 
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>() {
@@ -16180,6 +16203,92 @@ mod tests {
                 point(ScaledPixels(28.), ScaledPixels(28.)),
             )
         );
+    }
+
+    #[gpui::test]
+    fn a_trackpad_gesture_scrolls_the_pane_where_it_started(cx: &mut TestAppContext) {
+        use crate::{HitboxBehavior, ScrollDelta, ScrollEvent};
+        use TouchPhase::{Cancelled, Ended, Moved, Started};
+
+        struct Panes {
+            hovered: Rc<Cell<&'static str>>,
+        }
+
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let pane = |name: &'static str| {
+                    let hovered = self.hovered.clone();
+                    let content = canvas(
+                        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                        move |_, hitbox, window, _| {
+                            window.on_mouse_event(move |_: &ScrollEvent, phase, window, _| {
+                                if phase.capture() && hitbox.is_hovered(window) {
+                                    hovered.set(name);
+                                }
+                            });
+                        },
+                    );
+                    div().id(name).size(px(100.)).overflow_y_scroll().child(
+                        div()
+                            .h(px(1000.))
+                            .debug_selector(move || name.into())
+                            .child(content.size_full()),
+                    )
+                };
+                let panes = div().flex().line_height(px(10.));
+                panes.child(pane("left")).child(pane("right"))
+            }
+        }
+
+        let trackpad = ScrollDelta::Pixels(point(px(0.), px(-10.)));
+        let wheel = ScrollDelta::Lines(point(0., -1.));
+        for end in [Ended, Cancelled] {
+            let hovered = Rc::new(Cell::new(""));
+            let panes = Panes {
+                hovered: hovered.clone(),
+            };
+            let (_, cx) = cx.add_window_view(|_, _| panes);
+            for (pause, touch_phase, x, delta, expected) in [
+                // The pointer goes to the other pane and then past both.
+                (0, Started, 50., trackpad, [-10., 0.]),
+                (0, Moved, 150., trackpad, [-20., 0.]),
+                (0, end, 150., trackpad, [-30., 0.]),
+                (16, Moved, 150., trackpad, [-40., 0.]),
+                (240, Moved, 500., trackpad, [-50., 0.]),
+                // The next gesture starts in the other pane.
+                (0, Started, 150., trackpad, [-50., -10.]),
+                (0, end, 50., trackpad, [-50., -20.]),
+                (0, Moved, 50., trackpad, [-50., -30.]),
+                // A device that doesn't report a start scrolls what is under the pointer.
+                (250, Moved, 50., trackpad, [-60., -30.]),
+                (0, Moved, 150., trackpad, [-60., -40.]),
+                // So does a wheel, also right after a gesture.
+                (0, Started, 50., trackpad, [-70., -40.]),
+                (0, Moved, 150., wheel, [-70., -50.]),
+                (0, Moved, 150., trackpad, [-70., -60.]),
+                // Fingers that rested start over where the pointer is.
+                (0, Started, 50., trackpad, [-80., -60.]),
+                (250, Moved, 150., trackpad, [-80., -70.]),
+                (0, Moved, 50., trackpad, [-80., -80.]),
+            ] {
+                cx.executor().advance_clock(Duration::from_millis(pause));
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(x), px(50.)),
+                    delta,
+                    touch_phase,
+                    ..Default::default()
+                });
+                let tops = ["left", "right"].map(|name| cx.debug_bounds(name).unwrap().top());
+                assert_eq!(tops, expected.map(px), "{touch_phase:?} at {x}");
+                let under_pointer = match x {
+                    50. => "left",
+                    150. => "right",
+                    _ => "",
+                };
+                assert_eq!(hovered.take(), under_pointer);
+                assert!(cx.update(|window, _| window.scroll_hit_test.is_none()));
+            }
+        }
     }
 
     #[gpui::test]

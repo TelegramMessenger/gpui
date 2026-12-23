@@ -628,7 +628,10 @@ impl MouseMoveEvent {
 #[derive(Clone, Debug, Default)]
 pub struct ScrollEvent {
     /// The position the scroll targets. For touch pans this is where the pan
-    /// started, so the whole gesture stays with the container it began on.
+    /// started, so the whole gesture stays with the container it began on. For
+    /// trackpad gestures this is where the pointer is, and
+    /// [`Hitbox::should_handle_scroll`](crate::Hitbox::should_handle_scroll)
+    /// tells which container they stay with.
     pub position: Point<Pixels>,
 
     /// The change in scroll position for this event.

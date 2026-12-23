@@ -109,6 +109,47 @@ impl OngoingScroll {
     }
 }
 
+/// A trackpad gesture, which scrolls the place where it started until its momentum ends.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollGesture {
+    pub(crate) position: Point<Pixels>,
+    last_event: Instant,
+    lifted: bool,
+}
+
+impl ScrollGesture {
+    const MAX_PAUSE: Duration = Duration::from_millis(250);
+
+    /// Returns the gesture that `event` is part of, given that of the previous event. There is none
+    /// for wheels and for devices that don't report where a gesture starts.
+    pub(crate) fn follow(
+        previous: Option<Self>,
+        event: &ScrollEvent,
+        now: Instant,
+    ) -> Option<Self> {
+        let mut gesture = if event.touch_phase == TouchPhase::Started {
+            Self {
+                position: event.position,
+                last_event: now,
+                lifted: false,
+            }
+        } else {
+            previous.filter(|_| event.delta.precise())?
+        };
+        if now.duration_since(gesture.last_event) >= Self::MAX_PAUSE {
+            // Momentum follows the lift at once, so this event is from another device.
+            if gesture.lifted {
+                return None;
+            }
+            // Fingers that rested, or whose lift got lost, start over where the pointer is.
+            gesture.position = event.position;
+        }
+        gesture.last_event = now;
+        gesture.lifted |= matches!(event.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
+        Some(gesture)
+    }
+}
+
 /// Feel constants consumed by gesture recognizers. Provided on a best-effort
 /// basis, depending on each platform's support, defaulting to GPUI's own
 /// (iOS flavored) values
