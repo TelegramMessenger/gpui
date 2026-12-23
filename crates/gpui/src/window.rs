@@ -5486,10 +5486,11 @@ impl Window {
             // The original pointer position can be outside the resized window even after
             // flipping the tooltip. Prefer the top left if the tooltip exceeds the viewport.
             let last_origin = window_bounds.bottom_right() - Point::from(tooltip_size);
-            tooltip_bounds.origin = tooltip_bounds
+            let origin = tooltip_bounds
                 .origin
                 .min(&last_origin)
                 .max(&window_bounds.origin);
+            tooltip_bounds.origin = self.pixel_snap_point(origin);
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
@@ -5500,9 +5501,7 @@ impl Window {
                 continue;
             }
 
-            self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
-                element.prepaint(window, cx)
-            });
+            self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
 
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
@@ -19042,6 +19041,41 @@ mod tests {
             }))
         });
         cx
+    }
+
+    #[gpui::test]
+    fn hovering_the_snapped_tooltip_edge_keeps_it_open(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size(px(50.))
+                    .hoverable_tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .size(px(100.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        cx.simulate_mouse_move(point(px(40.), px(40.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("tooltip").unwrap();
+
+        cx.simulate_mouse_move(
+            point(bounds.left(), px(80.)),
+            None,
+            crate::Modifiers::default(),
+        );
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("tooltip"), Some(bounds));
     }
 
     #[gpui::test]
