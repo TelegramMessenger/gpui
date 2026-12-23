@@ -241,9 +241,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
             assert_eq!(paste(compositor, target).await, TEXT.as_bytes());
         }
         #[cfg(feature = "x11")]
-        check_oversized_paste(cx).await;
-        #[cfg(feature = "x11")]
-        check_multiple_targets(cx);
+        check_selection_requests(cx).await;
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
@@ -634,6 +632,7 @@ async fn paste(compositor: &str, target: &str) -> Vec<u8> {
     } else {
         Command::new("xclip")
             .args(["-selection", "clipboard", "-out", "-target", target])
+            .kill_on_drop(true)
             .output()
             .await
     }
@@ -646,32 +645,12 @@ async fn paste(compositor: &str, target: &str) -> Vec<u8> {
     output.stdout
 }
 
-#[cfg(feature = "x11")]
-async fn check_oversized_paste(cx: &mut AsyncApp) {
-    use x11rb::connection::RequestConnection as _;
-
-    let (connection, _) = x11rb::connect(None).unwrap();
-    // Too long to be sent to another client in one request.
-    let oversized = "a".repeat(connection.maximum_request_bytes());
-    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(oversized)));
-    let output = Command::new("xclip")
-        .args(["-selection", "clipboard", "-out", "-target", "UTF8_STRING"])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .unwrap();
-    assert!(!output.status.success());
-
-    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
-    assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
-}
-
 // Clipboard managers request all targets at once to save the clipboard of an application.
 #[cfg(feature = "x11")]
-fn check_multiple_targets(cx: &mut AsyncApp) {
+async fn check_selection_requests(cx: &mut AsyncApp) {
     use std::time::Instant;
     use x11rb::{
-        connection::Connection as _,
+        connection::{Connection as _, RequestConnection as _},
         protocol::{
             Event as XEvent, xfixes,
             xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
@@ -780,6 +759,35 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
         reply.value32().unwrap().collect::<Vec<_>>(),
         [acquired_at.get().unwrap()]
     );
+
+    // Leave a manager's INCR request pending. A second client must still be able
+    // to paste the entire selection, even when it won't fit in one X11 request.
+    let oversized = TEXT.repeat(connection.maximum_request_bytes() / TEXT.len() + 1);
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(oversized.clone())));
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            window,
+            multiple,
+            atom("ATOM_PAIR"),
+            &[text, text],
+        )
+        .unwrap();
+    assert_eq!(request(multiple, multiple), multiple);
+    let header = read(text);
+    assert_eq!(header.type_, atom("INCR"));
+    assert_eq!(
+        header.value32().unwrap().next(),
+        Some(oversized.len() as u32)
+    );
+    let pasted = paste("X11", "UTF8_STRING").await;
+    assert_eq!(pasted.len(), oversized.len());
+    assert!(pasted == oversized.as_bytes());
+
+    // Closing the first requestor mid-transfer must not stop the clipboard worker.
+    drop(connection);
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
+    assert_eq!(paste("X11", "UTF8_STRING").await, TEXT.as_bytes());
 }
 
 #[derive(Debug, PartialEq)]

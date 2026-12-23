@@ -31,17 +31,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     errors::{ConnectionError, ReplyError},
     protocol::{
         Event, xfixes,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, Timestamp, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, Timestamp, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -96,6 +96,8 @@ thread_local! {
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
 const MAX_UNKNOWN_TARGET_NAMES: usize = 256;
+const MAX_INCR_TRANSFERS: usize = 32;
+const CHANGE_PROPERTY_HEADER_BYTES: usize = 24;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -172,7 +174,7 @@ impl XContext {
 
 #[derive(Default)]
 struct Selection {
-    data: RwLock<Option<Vec<ClipboardData>>>,
+    data: RwLock<Option<Vec<Arc<ClipboardData>>>>,
     /// X server time of the last ownership change. Also guards the condition variable.
     acquired_at: Mutex<Option<Timestamp>>,
     /// A condvar that is notified when the contents of this clipboard are changed.
@@ -187,6 +189,145 @@ struct ClipboardData {
 
     /// The atom representing the format in which the data is encoded.
     format: Atom,
+}
+
+struct IncrTransfer {
+    // The selection can change between chunks. All readers share the original bytes.
+    data: Arc<ClipboardData>,
+    target: Atom,
+    offset: usize,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+struct IncrTransfers {
+    // MULTIPLE can start several transfers to different properties of one window.
+    pending: FxHashMap<(Window, Atom), IncrTransfer>,
+}
+
+impl IncrTransfers {
+    fn has_requestor(&self, requestor: Window) -> bool {
+        self.pending.keys().any(|&(window, _)| window == requestor)
+    }
+
+    fn start(
+        &mut self,
+        owner: &Inner,
+        request: SelectionRequestEvent,
+        data: Arc<ClipboardData>,
+    ) -> Result<bool> {
+        let window = request.requestor;
+        let key = (window, request.property);
+        // Bound the number of old selections stalled readers can keep alive.
+        if self.pending.len() >= MAX_INCR_TRANSFERS
+            || window == owner.server.win_id
+            || request.property == NONE
+        {
+            return Ok(false);
+        }
+
+        let conn = &owner.server.conn;
+        let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        conn.change_window_attributes(window, &ChangeWindowAttributesAux::new().event_mask(mask))
+            .map_err(into_unknown)?
+            .ignore_error();
+        // ICCCM 2.7.2. The header gives a lower bound in bytes. Subscribe before
+        // writing it so we cannot miss the requestor deleting it to start the transfer.
+        let size = u32::try_from(data.bytes.len()).unwrap_or(u32::MAX);
+        let header = conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                request.property,
+                owner.atoms.INCR,
+                &[size],
+            )
+            .map_err(into_unknown)?;
+        match header.check() {
+            Ok(()) => {}
+            Err(ReplyError::X11Error(_)) => {
+                self.finish(conn, key)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(into_unknown(error)),
+        }
+        self.pending.insert(
+            key,
+            IncrTransfer {
+                data,
+                target: request.target,
+                offset: 0,
+                deadline: Instant::now() + LONG_TIMEOUT_DUR,
+            },
+        );
+        Ok(true)
+    }
+
+    fn send_chunk(&mut self, conn: &RustConnection, event: PropertyNotifyEvent) -> Result<bool> {
+        let key = (event.window, event.atom);
+        let Some(transfer) = self.pending.get_mut(&key) else {
+            return Ok(false);
+        };
+        // Keep chunks within the core X11 request limit, even with BIG-REQUESTS.
+        let limit = (usize::from(conn.setup().maximum_request_length) * 4)
+            .saturating_sub(CHANGE_PROPERTY_HEADER_BYTES);
+        let remaining = &transfer.data.bytes[transfer.offset..];
+        let chunk = &remaining[..remaining.len().min(limit)];
+        let write = conn
+            .change_property8(
+                PropMode::APPEND,
+                event.window,
+                event.atom,
+                transfer.target,
+                chunk,
+            )
+            .map_err(into_unknown)?;
+        match write.check() {
+            Ok(()) if !chunk.is_empty() => {
+                transfer.offset += chunk.len();
+                transfer.deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                Ok(true)
+            }
+            // An empty chunk terminates the transfer. A vanished window only affects this paste.
+            Ok(()) | Err(ReplyError::X11Error(_)) => {
+                self.finish(conn, key)?;
+                Ok(false)
+            }
+            Err(error) => Err(into_unknown(error)),
+        }
+    }
+
+    fn finish(&mut self, conn: &RustConnection, key: (Window, Atom)) -> Result<()> {
+        self.pending.remove(&key);
+        if !self.has_requestor(key.0) {
+            conn.change_window_attributes(
+                key.0,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
+            )
+            .map_err(into_unknown)?
+            .ignore_error();
+            conn.flush().map_err(into_unknown)?;
+        }
+        Ok(())
+    }
+
+    fn next_event(&mut self, conn: &RustConnection) -> Result<Event> {
+        while let Some((&key, transfer)) = self.pending.iter().min_by_key(|(_, t)| t.deadline) {
+            let now = Instant::now();
+            if now >= transfer.deadline {
+                self.finish(conn, key)?;
+                continue;
+            }
+            if let Some(event) = conn.poll_for_event().map_err(into_unknown)? {
+                return Ok(event);
+            }
+            // A concurrent ownership query can move events from the shared socket
+            // into x11rb's queue. Recheck that queue while a reader is waiting.
+            let until = transfer.deadline.min(now + Duration::from_millis(50));
+            wait_for_readable(conn.stream().as_raw_fd(), until).map_err(into_unknown)?;
+        }
+        conn.wait_for_event().map_err(into_unknown)
+    }
 }
 
 impl ClipboardData {
@@ -289,7 +430,7 @@ impl Inner {
 
     fn write(
         &self,
-        data: Vec<ClipboardData>,
+        data: Vec<Arc<ClipboardData>>,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
@@ -350,6 +491,7 @@ impl Inner {
             let ClipboardData { bytes, format } = data
                 .as_ref()
                 .and_then(|entries| entries.first())
+                .map(Arc::as_ref)
                 .cloned()
                 .ok_or(Error::ContentNotAvailable)?;
             if text_formats.contains(&format) {
@@ -739,13 +881,23 @@ impl Inner {
 
     /// Writes the requested target to the requested property. Returns whether the selection has
     /// this target.
-    fn convert(&self, selection: ClipboardKind, event: SelectionRequestEvent) -> Result<bool> {
+    fn convert(
+        &self,
+        selection: ClipboardKind,
+        event: SelectionRequestEvent,
+        transfers: &mut IncrTransfers,
+    ) -> Result<bool> {
+        if transfers
+            .pending
+            .contains_key(&(event.requestor, event.property))
+        {
+            return Ok(false);
+        }
         let text_aliases = [
             self.atoms.UTF8_MIME_0,
             self.atoms.UTF8_MIME_1,
             self.atoms.TEXT_MIME_UNKNOWN,
         ];
-        let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
             log::trace!(
@@ -780,7 +932,7 @@ impl Inner {
                 )
                 .map_err(into_unknown)?;
             self.server.conn.flush().map_err(into_unknown)?;
-            success = true;
+            return Ok(true);
         } else if event.target == self.atoms.TIMESTAMP {
             let Some(time) = *self.selection_of(selection).acquired_at.lock() else {
                 return Ok(false);
@@ -795,48 +947,43 @@ impl Inner {
                     &[time],
                 )
                 .map_err(into_unknown)?;
-            success = true;
-        } else {
-            log::trace!("Handling request for (probably) the clipboard contents.");
-            let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                let format = if text_aliases.contains(&event.target) {
-                    self.atoms.UTF8_STRING
-                } else {
-                    event.target
-                };
-                success = match data_list.iter().find(|d| d.format == format) {
-                    Some(data) => match self.server.conn.change_property8(
-                        PropMode::REPLACE,
-                        event.requestor,
-                        event.property,
-                        event.target,
-                        &data.bytes,
-                    ) {
-                        Ok(_) => {
-                            self.server.conn.flush().map_err(into_unknown)?;
-                            true
-                        }
-                        // The connection stays usable, so only this conversion fails.
-                        Err(ConnectionError::MaximumRequestLengthExceeded) => {
-                            log::warn!(
-                                "Clipboard contents of {} bytes are too large to send.",
-                                data.bytes.len()
-                            );
-                            false
-                        }
-                        Err(error) => return Err(into_unknown(error)),
-                    },
-                    None => false,
-                };
-            } else {
-                // This must mean that we lost ownership of the data
-                // since the other side requested the selection.
-                // Let's respond with the property set to none.
-                success = false;
-            }
+            return Ok(true);
         }
-        Ok(success)
+
+        let format = if text_aliases.contains(&event.target) {
+            self.atoms.UTF8_STRING
+        } else {
+            event.target
+        };
+        let Some(data) = self
+            .selection_of(selection)
+            .data
+            .read()
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|data| data.format == format))
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        let conn = &self.server.conn;
+        // A BIG-REQUESTS ChangeProperty needs an extra four-byte length field.
+        // x11rb also computes the data length in bits as a u32.
+        let direct_limit = conn
+            .maximum_request_bytes()
+            .saturating_sub(CHANGE_PROPERTY_HEADER_BYTES + 4)
+            .min((u32::MAX / 8) as usize);
+        if data.bytes.len() > direct_limit {
+            return transfers.start(self, event, data);
+        }
+        conn.change_property8(
+            PropMode::REPLACE,
+            event.requestor,
+            event.property,
+            event.target,
+            &data.bytes,
+        )
+        .map_err(into_unknown)?;
+        Ok(true)
     }
 
     /// Converts the selection to several targets. The requested property lists each of them with
@@ -845,6 +992,7 @@ impl Inner {
         &self,
         selection: ClipboardKind,
         event: SelectionRequestEvent,
+        transfers: &mut IncrTransfers,
     ) -> Result<bool> {
         let conn = &self.server.conn;
         let any = AtomEnum::ANY;
@@ -867,7 +1015,7 @@ impl Inner {
                 property: pair[1],
                 ..event
             };
-            if !self.convert(selection, request)? {
+            if !self.convert(selection, request, transfers)? {
                 // This is how the requestor learns which targets are missing.
                 pair[0] = NONE;
             }
@@ -883,7 +1031,11 @@ impl Inner {
         Ok(true)
     }
 
-    fn handle_selection_request(&self, mut event: SelectionRequestEvent) -> Result<()> {
+    fn handle_selection_request(
+        &self,
+        mut event: SelectionRequestEvent,
+        transfers: &mut IncrTransfers,
+    ) -> Result<()> {
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
@@ -895,13 +1047,13 @@ impl Inner {
         };
 
         let success = if event.target == self.atoms.MULTIPLE {
-            event.property != NONE && self.convert_multiple(selection, event)?
+            event.property != NONE && self.convert_multiple(selection, event, transfers)?
         } else {
             // ICCCM 2.2 lets older clients use the target as the reply property.
             if event.property == NONE {
                 event.property = event.target;
             }
-            self.convert(selection, event)?
+            self.convert(selection, event, transfers)?
         };
         // on failure we notify the requester of it
         let property = if success {
@@ -971,27 +1123,21 @@ impl Inner {
         self.server.conn.flush().map_err(into_unknown)?;
 
         *handover_state = ManagerHandoverState::InProgress;
-        let max_handover_duration = Duration::from_millis(100);
-
-        // Note that we are using a parking_lot condvar here, which doesn't wake up
-        // spuriously
-        let result = self
-            .handover_cv
-            .wait_for(&mut handover_state, max_handover_duration);
-
-        if *handover_state == ManagerHandoverState::Finished {
-            return Ok(());
+        // Each INCR chunk renews the short wait for a responsive manager.
+        // Keep an overall deadline so a slow reader cannot hold up exit indefinitely.
+        let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+        while *handover_state == ManagerHandoverState::InProgress {
+            let until = deadline.min(Instant::now() + Duration::from_millis(100));
+            if self
+                .handover_cv
+                .wait_until(&mut handover_state, until)
+                .timed_out()
+            {
+                log::warn!("Timed out handing the clipboard contents to the clipboard manager.");
+                break;
+            }
         }
-        if result.timed_out() {
-            log::warn!(
-                "Could not hand the clipboard contents over to the clipboard manager. The request timed out."
-            );
-            return Ok(());
-        }
-
-        Err(Error::unknown(
-            "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
-        ))
+        Ok(())
     }
 }
 
@@ -1129,31 +1275,34 @@ fn read_representations(
 }
 
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
-    fn handover_finished(clip: &Arc<Inner>, mut handover_state: MutexGuard<ManagerHandoverState>) {
-        log::trace!("Finishing clipboard manager handover.");
-        *handover_state = ManagerHandoverState::Finished;
-
-        // Not sure if unlocking the mutex is necessary here but better safe than sorry.
-        drop(handover_state);
-
-        clip.handover_cv.notify_all();
-    }
-
     log::trace!("Started serve requests thread.");
 
     let _guard = gpui_util::defer(|| {
         context.serve_stopped.store(true, Ordering::Release);
     });
 
-    let mut written = false;
+    let mut handover_requestor = None;
     let mut notified = false;
+    let mut transfers = IncrTransfers::default();
 
     loop {
-        match context.server.conn.wait_for_event().map_err(into_unknown)? {
-            Event::DestroyNotify(_) => {
+        match transfers.next_event(&context.server.conn)? {
+            Event::DestroyNotify(event) if event.window == context.server.win_id => {
                 // This window is being destroyed.
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
+            }
+            Event::DestroyNotify(event) => {
+                transfers
+                    .pending
+                    .retain(|&(window, _), _| window != event.window);
+            }
+            Event::PropertyNotify(event) if event.state == Property::DELETE => {
+                if transfers.send_chunk(&context.server.conn, event)?
+                    && handover_requestor == Some(event.window)
+                {
+                    context.handover_cv.notify_one();
+                }
             }
             Event::XfixesSelectionNotify(event) => {
                 if event.owner == context.server.win_id
@@ -1192,24 +1341,15 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 );
                 // Someone is requesting the clipboard content from us.
                 context
-                    .handle_selection_request(event)
+                    .handle_selection_request(event, &mut transfers)
                     .map_err(into_unknown)?;
 
-                // if we are in the progress of saving to the clipboard manager
-                // make sure we save that we have finished writing
-                let handover_state = context.handover_state.lock();
-                if *handover_state == ManagerHandoverState::InProgress {
-                    // A manager can ask for metadata before requesting the data to save.
-                    if event.target != context.atoms.TARGETS
-                        && event.target != context.atoms.TIMESTAMP
-                    {
-                        log::trace!("The contents were written to the clipboard manager.");
-                        written = true;
-                        // if we have written and notified, make sure to notify that we are done
-                        if notified {
-                            handover_finished(&context, handover_state);
-                        }
-                    }
+                if event.selection == context.atoms.CLIPBOARD
+                    && event.target != context.atoms.TARGETS
+                    && event.target != context.atoms.TIMESTAMP
+                    && *context.handover_state.lock() == ManagerHandoverState::InProgress
+                {
+                    handover_requestor = Some(event.requestor);
                 }
             }
             Event::SelectionNotify(event) => {
@@ -1225,29 +1365,24 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 }
                 let handover_state = context.handover_state.lock();
                 if *handover_state == ManagerHandoverState::InProgress {
-                    // Note that some clipboard managers send a selection notify
-                    // before even sending a request for the actual contents.
-                    // (That's why we use the "notified" & "written" flags)
-                    log::trace!(
-                        "The clipboard manager indicated that it's done requesting the contents from us."
-                    );
+                    // KDE can reply with property None before requesting the data.
                     notified = true;
-
-                    // One would think that we could also finish if the property
-                    // here is set 0, because that indicates failure. However
-                    // this is not the case; for example on KDE plasma 5.18, we
-                    // immediately get a SelectionNotify with property set to 0,
-                    // but following that, we also get a valid SelectionRequest
-                    // from the clipboard manager.
-                    if written {
-                        handover_finished(&context, handover_state);
-                    }
                 }
             }
             _event => {
                 // May be useful for debugging but nothing else really.
                 //log::trace!("Received unwanted event: {:?}", event);
             }
+        }
+        // Some managers acknowledge SAVE_TARGETS before requesting the data.
+        // Keep serving them until the last INCR terminator has been written.
+        if notified
+            && let Some(requestor) = handover_requestor
+            && !transfers.has_requestor(requestor)
+        {
+            *context.handover_state.lock() = ManagerHandoverState::Finished;
+            context.handover_cv.notify_all();
+            handover_requestor = None;
         }
     }
 }
@@ -1298,17 +1433,17 @@ impl Clipboard {
                 .reply()
                 .map_err(into_unknown)?
                 .atom;
-            data.push(ClipboardData {
+            data.push(Arc::new(ClipboardData {
                 bytes: image.bytes.clone(),
                 format,
-            });
+            }));
         }
         let text = item.text();
         if text.is_some() || data.is_empty() {
-            data.push(ClipboardData {
+            data.push(Arc::new(ClipboardData {
                 bytes: text.unwrap_or_default().into_bytes(),
                 format: self.inner.atoms.UTF8_STRING,
-            });
+            }));
         }
         self.inner.write(data, selection, wait)
     }
