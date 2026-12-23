@@ -818,10 +818,24 @@ fn display_key(
         "alt" if os == OperatingSystem::Mac => '⌥',
         "platform" if os == OperatingSystem::Mac => '⌘',
 
-        key if key.len() == 1 => key.chars().next().unwrap().to_ascii_uppercase(),
-        key => return f.write_str(key),
+        key => {
+            let mut characters = key.chars();
+            match (characters.next(), characters.next()) {
+                (Some(character), None) => uppercase_letter(character),
+                _ => return f.write_str(key),
+            }
+        }
     };
     f.write_char(key)
+}
+
+/// Keeps letters like `ß` and `ı`, whose uppercase form is not the same key.
+fn uppercase_letter(letter: char) -> char {
+    let mut uppercase = letter.to_uppercase();
+    match (uppercase.next(), uppercase.next()) {
+        (Some(uppercase), None) if uppercase.to_lowercase().eq([letter]) => uppercase,
+        _ => letter,
+    }
 }
 
 #[inline]
@@ -858,6 +872,24 @@ mod tests {
     use super::*;
     use crate::{KeyBinding, NoAction, TestAppContext};
     use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn display_uppercases_letters_outside_ascii() {
+        for (source, displayed) in [
+            ("cmd-a", "⌘A"),
+            ("cmd-ö", "⌘Ö"),
+            ("cmd-ф", "⌘Ф"),
+            ("cmd-ß", "⌘ß"),
+            ("cmd-ı", "⌘ı"),
+            ("cmd-µ", "⌘µ"),
+        ] {
+            let keystroke = Keystroke::parse(source).unwrap();
+            assert_eq!(
+                keystroke.display(OperatingSystem::Mac).to_string(),
+                displayed
+            );
+        }
+    }
 
     #[test]
     fn command_keys_do_not_start_composition() {
