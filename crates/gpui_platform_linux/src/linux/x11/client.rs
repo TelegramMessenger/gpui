@@ -218,14 +218,14 @@ struct PointerDeviceState {
 struct ScrollAxisState {
     /// Valuator number for looking up this axis's scroll value.
     valuator_number: Option<u16>,
-    /// Conversion factor from scroll units to lines.
+    /// Conversion factor from raw 32.32 fixed point units to lines.
     multiplier: f32,
     /// Last scroll value for calculating scroll delta.
     ///
     /// This gets set to `None` whenever it might be invalid - when devices change or when window focus changes.
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
-    scroll_value: Option<f32>,
+    scroll_value: Option<i64>,
 }
 
 pub(crate) struct X11ClientState {
@@ -2694,8 +2694,8 @@ fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32
     )
 }
 
-fn fp3232_to_f32(value: xinput::Fp3232) -> f32 {
-    value.integral as f32 + value.frac as f32 / u32::MAX as f32
+fn fp3232_to_raw(value: xinput::Fp3232) -> i64 {
+    i64::from(value.integral) << 32 | i64::from(value.frac)
 }
 
 fn detect_compositor_gpu(
@@ -2936,7 +2936,7 @@ fn scroll_data_to_axis_state(
 ) -> ScrollAxisState {
     ScrollAxisState {
         valuator_number: Some(data.number),
-        multiplier: SCROLL_LINES / fp3232_to_f32(data.increment),
+        multiplier: SCROLL_LINES / fp3232_to_raw(data.increment) as f32,
         scroll_value: old_axis_state_with_valid_scroll_value.and_then(|state| state.scroll_value),
     }
 }
@@ -2974,10 +2974,12 @@ fn get_axis_scroll_delta_and_update_state(
 ) -> Option<f32> {
     let axis_index = get_valuator_axis_index(&event.valuator_mask, axis.valuator_number?)?;
     if let Some(axis_value) = event.axisvalues.get(axis_index) {
-        let new_scroll = fp3232_to_f32(*axis_value);
+        // The value adds up all scrolling so far. Rounding it to `f32` before the subtraction
+        // would lose small steps.
+        let new_scroll = fp3232_to_raw(*axis_value);
         let delta_scroll = axis
             .scroll_value
-            .map(|old_scroll| (old_scroll - new_scroll) * axis.multiplier);
+            .map(|old_scroll| old_scroll.wrapping_sub(new_scroll) as f32 * axis.multiplier);
         axis.scroll_value = Some(new_scroll);
         delta_scroll
     } else {
@@ -3379,6 +3381,43 @@ mod tests {
     fn xinput_event_position_decodes_scaled_signed_fractions() {
         let position = xinput_event_position(-(3 << 15), 5 << 15, 2.0);
         assert_eq!(position, point(px(-0.75), px(1.25)));
+    }
+
+    #[test]
+    fn small_scroll_steps_are_kept_at_large_scroll_positions() {
+        let fp3232 = |value: f64| {
+            let integral = value.floor();
+            xinput::Fp3232 {
+                integral: integral as i32,
+                frac: ((value - integral) * 2_f64.powi(32)) as u32,
+            }
+        };
+        for start in [100_000.0, -100_000.0] {
+            let scroll_class = xinput::DeviceClassDataScroll {
+                number: 3,
+                scroll_type: xinput::ScrollType::VERTICAL,
+                flags: xinput::ScrollFlags::default(),
+                increment: fp3232(1.0),
+            };
+            let mut pointer = PointerDeviceState {
+                horizontal: ScrollAxisState::default(),
+                vertical: scroll_data_to_axis_state(&scroll_class, None),
+            };
+            let mut scroll_to = |step: f64| {
+                let event = xinput::MotionEvent {
+                    valuator_mask: vec![1 << 3],
+                    axisvalues: vec![fp3232(start + step / 256.0)],
+                    ..Default::default()
+                };
+                get_scroll_delta_and_update_state(&mut pointer, &event).map(|delta| delta.y)
+            };
+
+            assert_eq!(scroll_to(0.0), None);
+            for step in 1..=4 {
+                assert_eq!(scroll_to(step.into()), Some(-SCROLL_LINES / 256.0));
+            }
+            assert_eq!(scroll_to(3.0), Some(SCROLL_LINES / 256.0));
+        }
     }
 
     #[test]
