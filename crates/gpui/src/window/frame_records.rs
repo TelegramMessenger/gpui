@@ -314,6 +314,41 @@ struct RecordedLineLayouts {
     range: Range<LineLayoutIndex>,
 }
 
+const FLAG_PAINTED: u8 = 1 << 0;
+const FLAG_HAS_OUTER_GROUPS: u8 = 1 << 1;
+
+const LANE_LINE_LAYOUTS: u16 = 1 << 0;
+const LANE_TOOLTIP_REQUESTS: u16 = 1 << 1;
+const LANE_DEFERRED_DRAWS: u16 = 1 << 2;
+const LANE_INPUT_HANDLERS: u16 = 1 << 3;
+const LANE_CURSOR_STYLES: u16 = 1 << 4;
+const LANE_TAB_STOPS: u16 = 1 << 5;
+const LANE_PAINTED_IMAGES: u16 = 1 << 6;
+const LANE_WINDOW_CONTROL_HITBOXES: u16 = 1 << 7;
+const LANE_NATIVE_VIEW_HITBOXES: u16 = 1 << 8;
+const LANE_OUTER_GROUPS: u16 = 1 << 9;
+const LANE_DRAG_OVER_HOVER: u16 = 1 << 10;
+#[cfg(any(test, feature = "test-support"))]
+const LANE_DEBUG_BOUNDS: u16 = 1 << 11;
+
+const PAINT_SPARSE_LANES: u16 = {
+    let base = LANE_INPUT_HANDLERS
+        | LANE_CURSOR_STYLES
+        | LANE_TAB_STOPS
+        | LANE_PAINTED_IMAGES
+        | LANE_WINDOW_CONTROL_HITBOXES
+        | LANE_OUTER_GROUPS
+        | LANE_DRAG_OVER_HOVER;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        base | LANE_DEBUG_BOUNDS
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        base
+    }
+};
+
 /// Hot per-subtree frame output owned by a cached view, deferred draw, or window root.
 #[derive(Default)]
 pub(crate) struct FrameRecord {
@@ -327,9 +362,9 @@ pub(crate) struct FrameRecord {
     pub(crate) prepaint_children: Vec<Child>,
     pub(crate) paint_children: Vec<Child>,
     last_used_frame: u64,
-    painted: bool,
-    /// True if this record or a descendant holds an [`OuterGroupBinding`].
-    has_outer_groups: bool,
+    sparse_lanes: u16,
+    subtree_lanes: u16,
+    flags: u8,
     /// Consecutive recycles where each lane of this pooled child record was oversized at low usage.
     low_usage_frames: [u8; 11],
 }
@@ -350,6 +385,34 @@ struct RecordUsage {
 }
 
 impl FrameRecord {
+    #[inline]
+    fn is_painted(&self) -> bool {
+        self.flags & FLAG_PAINTED != 0
+    }
+
+    #[inline]
+    fn set_painted(&mut self, painted: bool) {
+        if painted {
+            self.flags |= FLAG_PAINTED;
+        } else {
+            self.flags &= !FLAG_PAINTED;
+        }
+    }
+
+    #[inline]
+    fn has_outer_groups(&self) -> bool {
+        self.flags & FLAG_HAS_OUTER_GROUPS != 0
+    }
+
+    #[inline]
+    fn set_has_outer_groups(&mut self, has_outer_groups: bool) {
+        if has_outer_groups {
+            self.flags |= FLAG_HAS_OUTER_GROUPS;
+        } else {
+            self.flags &= !FLAG_HAS_OUTER_GROUPS;
+        }
+    }
+
     fn usage(&self) -> RecordUsage {
         RecordUsage {
             hitboxes: self.hitboxes.len(),
@@ -704,9 +767,52 @@ impl FrameRecords {
         self.current == self.root
     }
 
+    #[inline]
+    fn propagate_lanes_to_open(&mut self, lanes: u16) {
+        for &ancestor in self.open.iter().rev() {
+            if let Some(record) = self.records.get_mut(ancestor) {
+                if (record.subtree_lanes & lanes) == lanes {
+                    break;
+                }
+                record.subtree_lanes |= lanes;
+            }
+        }
+    }
+
+    #[inline]
+    fn propagate_subtree_lanes(&mut self, lanes: u16) {
+        if let Some(current) = self.records.get_mut(self.current) {
+            if (current.subtree_lanes & lanes) == lanes {
+                return;
+            }
+            current.subtree_lanes |= lanes;
+        }
+        self.propagate_lanes_to_open(lanes);
+    }
+
+    #[inline]
+    fn mark_current_sparse_lane(&mut self, lane: u16) {
+        let current = &mut self.records[self.current];
+        current.sparse_lanes |= lane;
+        if current.subtree_lanes & lane == 0 {
+            current.subtree_lanes |= lane;
+            self.propagate_lanes_to_open(lane);
+        }
+    }
+
     pub(crate) fn push_line_layouts(&mut self, id: FrameRecordId, range: Range<LineLayoutIndex>) {
-        if !LineLayoutIndex::has_layouts(&range) || self.records.get(id).is_none() {
+        if !LineLayoutIndex::has_layouts(&range) {
             return;
+        }
+        let Some(record) = self.records.get_mut(id) else {
+            return;
+        };
+        record.sparse_lanes |= LANE_LINE_LAYOUTS;
+        record.subtree_lanes |= LANE_LINE_LAYOUTS;
+        if id == self.current {
+            self.propagate_lanes_to_open(LANE_LINE_LAYOUTS);
+        } else {
+            self.propagate_subtree_lanes(LANE_LINE_LAYOUTS);
         }
         let generation = self.frame_generation;
         Self::sparse_entry(&mut self.line_layouts, id)
@@ -718,7 +824,10 @@ impl FrameRecords {
         &self,
         id: FrameRecordId,
     ) -> SmallVec<[Range<LineLayoutIndex>; 2]> {
-        if self.line_layouts.is_empty() || self.records.get(id).is_none() {
+        let Some(record) = self.records.get(id) else {
+            return SmallVec::new();
+        };
+        if record.sparse_lanes & LANE_LINE_LAYOUTS == 0 {
             return SmallVec::new();
         }
         self.line_layouts
@@ -740,10 +849,18 @@ impl FrameRecords {
         from: &Range<LineLayoutIndex>,
         to: &Range<LineLayoutIndex>,
     ) {
-        if self.line_layouts.is_empty() || self.records.get(id).is_none() {
+        if self.line_layouts.is_empty() {
             return;
         }
-        if let Some(entries) = self.line_layouts.get_mut(&id) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        if record.subtree_lanes & LANE_LINE_LAYOUTS == 0 {
+            return;
+        }
+        let has_own = record.sparse_lanes & LANE_LINE_LAYOUTS != 0;
+        let child_count = record.paint_children.len();
+        if has_own && let Some(entries) = self.line_layouts.get_mut(&id) {
             for layouts in entries {
                 if layouts.generation == self.frame_generation.wrapping_sub(1)
                     && let Some(range) = LineLayoutIndex::moved_range(&layouts.range, from, to)
@@ -755,10 +872,10 @@ impl FrameRecords {
                 }
             }
         }
-        let mut child_ix = 0;
-        while let Some(child) = self.paint_child(id, child_ix) {
-            self.move_line_layouts(child.record, from, to);
-            child_ix += 1;
+        for child_ix in 0..child_count {
+            if let Some(child) = self.paint_child(id, child_ix) {
+                self.move_line_layouts(child.record, from, to);
+            }
         }
     }
 
@@ -777,16 +894,18 @@ impl FrameRecords {
     }
 
     pub(crate) fn is_reusable(&self, id: FrameRecordId) -> bool {
-        self.records.get(id).is_some_and(|record| record.painted)
+        self.records.get(id).is_some_and(FrameRecord::is_painted)
     }
 
     pub(super) fn record_drag_over_hover(&mut self, hitbox: DragOverHoverBinding) {
+        self.mark_current_sparse_lane(LANE_DRAG_OVER_HOVER);
         let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
         bindings.paint_generation = self.frame_generation;
         bindings.hitboxes.push(hitbox);
     }
 
     pub(super) fn record_hover_listener(&mut self, listener: HoverListener) {
+        self.mark_current_sparse_lane(LANE_DRAG_OVER_HOVER);
         let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
         bindings.paint_generation = self.frame_generation;
         bindings.hover_listeners.push(listener);
@@ -808,6 +927,7 @@ impl FrameRecords {
     ) -> Rc<Cell<HitboxId>> {
         let ancestor_levels = (self.open.len() - push_depth) as u32;
         self.mark_ancestors_have_outer_groups(push_depth);
+        self.mark_current_sparse_lane(LANE_OUTER_GROUPS);
         let bindings = Self::sparse_entry(&mut self.outer_groups, self.current);
         if let Some(existing) = bindings
             .iter()
@@ -832,6 +952,7 @@ impl FrameRecords {
             return;
         }
         self.mark_ancestors_have_outer_groups(0);
+        self.mark_current_sparse_lane(LANE_OUTER_GROUPS);
         let bindings = Self::sparse_entry(&mut self.outer_groups, self.current);
         if bindings
             .iter()
@@ -869,10 +990,12 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return false;
         };
-        if !record.has_outer_groups {
+        if !record.has_outer_groups() {
             return true;
         }
-        if let Some(bindings) = self.outer_groups.get(&id) {
+        if record.sparse_lanes & LANE_OUTER_GROUPS != 0
+            && let Some(bindings) = self.outer_groups.get(&id)
+        {
             for binding in bindings {
                 if binding.ancestor_levels <= rel_depth {
                     continue;
@@ -925,10 +1048,12 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        if !record.has_outer_groups {
+        if !record.has_outer_groups() {
             return;
         }
-        if let Some(bindings) = self.outer_groups.get(&id) {
+        if record.sparse_lanes & LANE_OUTER_GROUPS != 0
+            && let Some(bindings) = self.outer_groups.get(&id)
+        {
             for binding in bindings {
                 if binding.ancestor_levels > rel_depth {
                     let provider_depth =
@@ -950,11 +1075,11 @@ impl FrameRecords {
     pub(crate) fn mark_ancestors_have_outer_groups(&mut self, push_depth: usize) {
         if self.open.len() > push_depth {
             if let Some(record) = self.records.get_mut(self.current) {
-                record.has_outer_groups = true;
+                record.set_has_outer_groups(true);
             }
             for &ancestor in &self.open[push_depth + 1..] {
                 if let Some(record) = self.records.get_mut(ancestor) {
-                    record.has_outer_groups = true;
+                    record.set_has_outer_groups(true);
                 }
             }
         }
@@ -991,8 +1116,9 @@ impl FrameRecords {
         }
         let mut root_record = self.root_pool.take().unwrap_or_default();
         root_record.last_used_frame = self.frame_generation;
-        root_record.painted = false;
-        root_record.has_outer_groups = false;
+        root_record.sparse_lanes = 0;
+        root_record.subtree_lanes = 0;
+        root_record.flags = 0;
         let new_root = self.records.insert(root_record);
         self.root = new_root;
         self.current = new_root;
@@ -1027,7 +1153,7 @@ impl FrameRecords {
                 continue;
             };
             let reused = record.last_used_frame == self.frame_generation;
-            if reused && record.painted {
+            if reused && record.is_painted() {
                 continue;
             }
             if hidden_paint_clear || reused {
@@ -1122,30 +1248,30 @@ impl FrameRecords {
         );
     }
 
-    fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
-        if !self.input_handlers.is_empty() {
+    fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId, lanes: u16) {
+        if lanes & LANE_INPUT_HANDLERS != 0 {
             self.input_handlers.remove(&id);
         }
-        if !self.cursor_styles.is_empty() {
+        if lanes & LANE_CURSOR_STYLES != 0 {
             self.cursor_styles.remove(&id);
         }
-        if !self.tab_stops.is_empty() {
+        if lanes & LANE_TAB_STOPS != 0 {
             self.tab_stops.remove(&id);
         }
-        if !self.painted_images.is_empty() {
+        if lanes & LANE_PAINTED_IMAGES != 0 {
             self.painted_images.remove(&id);
         }
-        if !self.window_control_hitboxes.is_empty() {
+        if lanes & LANE_WINDOW_CONTROL_HITBOXES != 0 {
             self.window_control_hitboxes.remove(&id);
         }
-        if !self.outer_groups.is_empty() {
+        if lanes & LANE_OUTER_GROUPS != 0 {
             self.outer_groups.remove(&id);
         }
-        if !self.drag_over_hover.is_empty() {
+        if lanes & LANE_DRAG_OVER_HOVER != 0 {
             self.drag_over_hover.remove(&id);
         }
         #[cfg(any(test, feature = "test-support"))]
-        if !self.debug_bounds.is_empty() {
+        if lanes & LANE_DEBUG_BOUNDS != 0 {
             self.debug_bounds.remove(&id);
         }
     }
@@ -1154,8 +1280,10 @@ impl FrameRecords {
         let Some(record) = self.records.get_mut(id) else {
             return;
         };
-        record.painted = false;
-        record.has_outer_groups = false;
+        record.flags = 0;
+        let paint_lanes = record.sparse_lanes & PAINT_SPARSE_LANES;
+        record.sparse_lanes &= !PAINT_SPARSE_LANES;
+        record.subtree_lanes &= !PAINT_SPARSE_LANES;
         record.mouse_listeners.clear();
         record.paint_operations.clear();
         freed
@@ -1167,7 +1295,9 @@ impl FrameRecords {
                 .drain(..)
                 .map(|child| (child.record, true)),
         );
-        self.clear_paint_sparse_lanes(id);
+        if paint_lanes != 0 {
+            self.clear_paint_sparse_lanes(id, paint_lanes);
+        }
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool, usage: RecordUsage) {
@@ -1182,8 +1312,9 @@ impl FrameRecords {
         record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
-        record.painted = false;
-        record.has_outer_groups = false;
+        record.sparse_lanes = 0;
+        record.subtree_lanes = 0;
+        record.flags = 0;
         if is_root {
             let current_root = self.records.get(self.root);
             self.root_retention.shrink(&mut record, current_root, usage);
@@ -1205,26 +1336,32 @@ impl FrameRecords {
             return;
         };
         let usage = record.usage();
+        let lanes = record.sparse_lanes;
         freed.dispatch_nodes.append(&mut record.dispatch_nodes);
         freed.element_states.append(&mut record.element_states);
         freed.layout_scopes.append(&mut record.layout_scopes);
-        if !self.line_layouts.is_empty() {
-            self.line_layouts.remove(&id);
+        if lanes != 0 {
+            if lanes & LANE_LINE_LAYOUTS != 0 {
+                self.line_layouts.remove(&id);
+            }
+            if lanes & LANE_DEFERRED_DRAWS != 0
+                && let Some(mut draws) = self.deferred_draws.remove(&id)
+            {
+                freed
+                    .deferred_draws
+                    .extend(draws.drain(..).map(|(_, dd)| dd));
+            }
+            if lanes & LANE_TOOLTIP_REQUESTS != 0 {
+                self.tooltip_requests.remove(&id);
+            }
+            if lanes & LANE_NATIVE_VIEW_HITBOXES != 0 {
+                self.native_view_hitboxes.remove(&id);
+            }
+            let paint_lanes = lanes & PAINT_SPARSE_LANES;
+            if paint_lanes != 0 {
+                self.clear_paint_sparse_lanes(id, paint_lanes);
+            }
         }
-        if !self.deferred_draws.is_empty()
-            && let Some(mut draws) = self.deferred_draws.remove(&id)
-        {
-            freed
-                .deferred_draws
-                .extend(draws.drain(..).map(|(_, dd)| dd));
-        }
-        if !self.tooltip_requests.is_empty() {
-            self.tooltip_requests.remove(&id);
-        }
-        if !self.native_view_hitboxes.is_empty() {
-            self.native_view_hitboxes.remove(&id);
-        }
-        self.clear_paint_sparse_lanes(id);
 
         if push_children {
             self.sweep_stack.extend(
@@ -1240,8 +1377,9 @@ impl FrameRecords {
     fn allocate(&mut self) -> FrameRecordId {
         let mut record = self.record_pool.pop().unwrap_or_default();
         record.last_used_frame = self.frame_generation;
-        record.painted = false;
-        record.has_outer_groups = false;
+        record.sparse_lanes = 0;
+        record.subtree_lanes = 0;
+        record.flags = 0;
         let id = self.records.insert(record);
         if self.tx_depth > 0 {
             self.allocated_in_tx.push(id);
@@ -1296,10 +1434,10 @@ impl FrameRecords {
             let prev = record.last_used_frame;
             if prev != self.frame_generation {
                 if self.tx_depth > 0 {
-                    self.reused_in_tx.push((id, prev, record.painted));
+                    self.reused_in_tx.push((id, prev, record.is_painted()));
                 }
                 record.last_used_frame = self.frame_generation;
-                record.painted = false;
+                record.set_painted(false);
             }
         }
     }
@@ -1307,9 +1445,13 @@ impl FrameRecords {
     /// Attaches an already-prepared record to `current.prepaint_children` (used to
     /// attach deferred draw records to the root in priority order).
     pub(crate) fn attach_prepaint_child(&mut self, id: FrameRecordId) {
+        let child_lanes = self.records.get(id).map_or(0, |record| record.subtree_lanes);
         let parent = self.current();
         let offset = parent.hitboxes.len() as u32;
         parent.prepaint_children.push(Child { record: id, offset });
+        if child_lanes != 0 {
+            self.propagate_subtree_lanes(child_lanes);
+        }
     }
 
     /// Begins painting into `id` and inserts a child link and a paint operation
@@ -1326,9 +1468,12 @@ impl FrameRecords {
     }
 
     fn attach_paint_child(&mut self, id: FrameRecordId) {
-        if let Some(record) = self.records.get_mut(id) {
-            record.painted = true;
-        }
+        let child_lanes = if let Some(record) = self.records.get_mut(id) {
+            record.set_painted(true);
+            record.subtree_lanes
+        } else {
+            0
+        };
         let is_root = self.is_at_root();
         let current = self.current;
         let parent = &mut self.records[current];
@@ -1344,6 +1489,9 @@ impl FrameRecords {
             }
             parent.paint_operations.push_child(id);
         }
+        if child_lanes != 0 {
+            self.propagate_subtree_lanes(child_lanes);
+        }
     }
 
     // --- Recording helpers for sparse rare lanes ---
@@ -1355,11 +1503,13 @@ impl FrameRecords {
 
     pub(crate) fn push_tooltip_request(&mut self, request: TooltipRequest) {
         let after = self.records[self.current].prepaint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_TOOLTIP_REQUESTS);
         Self::sparse_entry(&mut self.tooltip_requests, self.current).push((after, request));
     }
 
     pub(crate) fn push_deferred_draw(&mut self, draw_id: DeferredDrawId) {
         let after = self.records[self.current].prepaint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_DEFERRED_DRAWS);
         Self::sparse_entry(&mut self.deferred_draws, self.current).push((after, draw_id));
     }
 
@@ -1369,32 +1519,38 @@ impl FrameRecords {
         hitbox_ix: usize,
     ) {
         let after = self.records[self.current].prepaint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_NATIVE_VIEW_HITBOXES);
         Self::sparse_entry(&mut self.native_view_hitboxes, self.current)
             .push((after, (native_view_id, hitbox_ix)));
     }
 
     pub(crate) fn push_input_handler(&mut self, handler: PlatformInputHandler) {
         let after = self.records[self.current].paint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_INPUT_HANDLERS);
         Self::sparse_entry(&mut self.input_handlers, self.current)
             .push((after, CheckoutSlot::Present(handler)));
     }
 
     pub(crate) fn push_cursor_style(&mut self, request: CursorStyleRequest) {
         let after = self.records[self.current].paint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_CURSOR_STYLES);
         Self::sparse_entry(&mut self.cursor_styles, self.current).push((after, request));
     }
 
     pub(super) fn push_tab_stop(&mut self, op: TabStopOperation) {
         let after = self.records[self.current].paint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_TAB_STOPS);
         Self::sparse_entry(&mut self.tab_stops, self.current).push((after, op));
     }
 
     pub(super) fn push_painted_image(&mut self, key: ImageTileKey) {
+        self.mark_current_sparse_lane(LANE_PAINTED_IMAGES);
         Self::sparse_entry(&mut self.painted_images, self.current).push(key);
     }
 
     pub(crate) fn push_window_control_hitbox(&mut self, area: WindowControlArea, hitbox: HitboxId) {
         let after = self.records[self.current].paint_children.len() as u32;
+        self.mark_current_sparse_lane(LANE_WINDOW_CONTROL_HITBOXES);
         Self::sparse_entry(&mut self.window_control_hitboxes, self.current)
             .push((after, (area, hitbox)));
     }
@@ -1429,6 +1585,7 @@ impl FrameRecords {
 
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
     pub(crate) fn push_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.mark_current_sparse_lane(LANE_DEBUG_BOUNDS);
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
     }
 
@@ -1507,18 +1664,30 @@ impl FrameRecords {
         self.tx_depth += 1;
         let record_id = self.current;
         let record = &self.records[record_id];
+        let lanes = record.sparse_lanes;
         FrameRecordsCheckpoint {
             record: record_id,
             hitboxes: record.hitboxes.len(),
             dispatch_nodes: record.dispatch_nodes.len(),
             element_states: record.element_states.len(),
             prepaint_children: record.prepaint_children.len(),
-            tooltip_requests: self.tooltip_requests.get(&record_id).map_or(0, |v| v.len()),
-            deferred_draws: self.deferred_draws.get(&record_id).map_or(0, |v| v.len()),
-            native_view_hitboxes: self
-                .native_view_hitboxes
-                .get(&record_id)
-                .map_or(0, |v| v.len()),
+            tooltip_requests: if lanes & LANE_TOOLTIP_REQUESTS != 0 {
+                self.tooltip_requests.get(&record_id).map_or(0, |v| v.len())
+            } else {
+                0
+            },
+            deferred_draws: if lanes & LANE_DEFERRED_DRAWS != 0 {
+                self.deferred_draws.get(&record_id).map_or(0, |v| v.len())
+            } else {
+                0
+            },
+            native_view_hitboxes: if lanes & LANE_NATIVE_VIEW_HITBOXES != 0 {
+                self.native_view_hitboxes
+                    .get(&record_id)
+                    .map_or(0, |v| v.len())
+            } else {
+                0
+            },
             allocated_in_tx: self.allocated_in_tx.len(),
             reused_in_tx: self.reused_in_tx.len(),
             touched_states_in_tx: self.touched_states_in_tx.len(),
@@ -1559,7 +1728,9 @@ impl FrameRecords {
         self.tx_depth = self.tx_depth.saturating_sub(1);
         let record_id = checkpoint.record;
         let mut freed = FreedRecords::default();
+        let mut lanes = 0u16;
         if let Some(record) = self.records.get_mut(record_id) {
+            lanes = record.sparse_lanes;
             record.hitboxes.truncate(checkpoint.hitboxes);
             freed
                 .dispatch_nodes
@@ -1571,25 +1742,40 @@ impl FrameRecords {
                 .prepaint_children
                 .truncate(checkpoint.prepaint_children);
         }
-        if let Some(tooltips) = self.tooltip_requests.get_mut(&record_id) {
+        let mut cleared_lanes = 0u16;
+        if lanes & LANE_TOOLTIP_REQUESTS != 0
+            && let Some(tooltips) = self.tooltip_requests.get_mut(&record_id)
+        {
             tooltips.truncate(checkpoint.tooltip_requests);
             if tooltips.is_empty() {
                 self.tooltip_requests.remove(&record_id);
+                cleared_lanes |= LANE_TOOLTIP_REQUESTS;
             }
         }
-        if let Some(draws) = self.deferred_draws.get_mut(&record_id) {
+        if lanes & LANE_DEFERRED_DRAWS != 0
+            && let Some(draws) = self.deferred_draws.get_mut(&record_id)
+        {
             freed
                 .deferred_draws
                 .extend(draws.drain(checkpoint.deferred_draws..).map(|(_, dd)| dd));
             if draws.is_empty() {
                 self.deferred_draws.remove(&record_id);
+                cleared_lanes |= LANE_DEFERRED_DRAWS;
             }
         }
-        if let Some(natives) = self.native_view_hitboxes.get_mut(&record_id) {
+        if lanes & LANE_NATIVE_VIEW_HITBOXES != 0
+            && let Some(natives) = self.native_view_hitboxes.get_mut(&record_id)
+        {
             natives.truncate(checkpoint.native_view_hitboxes);
             if natives.is_empty() {
                 self.native_view_hitboxes.remove(&record_id);
+                cleared_lanes |= LANE_NATIVE_VIEW_HITBOXES;
             }
+        }
+        if cleared_lanes != 0
+            && let Some(record) = self.records.get_mut(record_id)
+        {
+            record.sparse_lanes &= !cleared_lanes;
         }
 
         // Restore `last_used_frame` and `painted` on any cached records reused during the
@@ -1600,7 +1786,7 @@ impl FrameRecords {
         {
             if let Some(record) = self.records.get_mut(reused_id) {
                 record.last_used_frame = prev_gen;
-                record.painted = prev_painted;
+                record.set_painted(prev_painted);
             }
         }
 
@@ -1675,6 +1861,7 @@ impl FrameRecords {
     fn walk_sparse_fwd<'a, T: 'a, A: smallvec::Array<Item = (u32, T)> + 'a>(
         &'a self,
         id: FrameRecordId,
+        lane: u16,
         children: fn(&FrameRecord) -> &[Child],
         map: &'a SparseMap<SmallVec<A>>,
         visit: &mut impl FnMut(FrameRecordId, &'a T),
@@ -1682,7 +1869,14 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
+        if record.subtree_lanes & lane == 0 {
+            return;
+        }
+        let entries = if record.sparse_lanes & lane != 0 {
+            map.get(&id).map(SmallVec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
         let mut entry_ix = 0;
         for (child_ix, child) in children(record).iter().enumerate() {
             while let Some((after, item)) = entries.get(entry_ix)
@@ -1691,7 +1885,7 @@ impl FrameRecords {
                 visit(id, item);
                 entry_ix += 1;
             }
-            self.walk_sparse_fwd(child.record, children, map, visit);
+            self.walk_sparse_fwd(child.record, lane, children, map, visit);
         }
         for (_, item) in &entries[entry_ix..] {
             visit(id, item);
@@ -1702,17 +1896,23 @@ impl FrameRecords {
     fn walk_paint_sparse<'a, C: 'a>(
         &'a self,
         id: FrameRecordId,
+        lane: u16,
         map: &'a SparseMap<C>,
         visit: &mut impl FnMut(&'a C),
     ) {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        if let Some(entries) = map.get(&id) {
+        if record.subtree_lanes & lane == 0 {
+            return;
+        }
+        if record.sparse_lanes & lane != 0
+            && let Some(entries) = map.get(&id)
+        {
             visit(entries);
         }
         for child in &record.paint_children {
-            self.walk_paint_sparse(child.record, map, visit);
+            self.walk_paint_sparse(child.record, lane, map, visit);
         }
     }
 
@@ -1720,6 +1920,7 @@ impl FrameRecords {
     fn walk_sparse_rev<'a, T: 'a, A: smallvec::Array<Item = (u32, T)> + 'a>(
         &'a self,
         id: FrameRecordId,
+        lane: u16,
         children: fn(&FrameRecord) -> &[Child],
         map: &'a SparseMap<SmallVec<A>>,
         visit: &mut impl FnMut(FrameRecordId, usize, &'a T) -> ControlFlow<()>,
@@ -1727,14 +1928,21 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return ControlFlow::Continue(());
         };
-        let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
+        if record.subtree_lanes & lane == 0 {
+            return ControlFlow::Continue(());
+        }
+        let entries = if record.sparse_lanes & lane != 0 {
+            map.get(&id).map(SmallVec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
         let mut entry_end = entries.len();
         for (child_ix, child) in children(record).iter().enumerate().rev() {
             while entry_end > 0 && (entries[entry_end - 1].0 as usize) > child_ix {
                 entry_end -= 1;
                 visit(id, entry_end, &entries[entry_end].1)?;
             }
-            self.walk_sparse_rev(child.record, children, map, visit)?;
+            self.walk_sparse_rev(child.record, lane, children, map, visit)?;
         }
         for (ix, (_, item)) in entries[..entry_end].iter().enumerate().rev() {
             visit(id, ix, item)?;
@@ -1752,6 +1960,7 @@ impl FrameRecords {
         }
         self.walk_sparse_rev(
             id,
+            LANE_DEFERRED_DRAWS,
             |record| &record.prepaint_children,
             &self.deferred_draws,
             &mut |_, _, draw| {
@@ -1771,6 +1980,7 @@ impl FrameRecords {
         }
         self.walk_sparse_fwd(
             id,
+            LANE_DEFERRED_DRAWS,
             |r| &r.prepaint_children,
             &self.deferred_draws,
             &mut |_, dd_id| out.push(*dd_id),
@@ -1784,6 +1994,7 @@ impl FrameRecords {
         }
         let _ = self.walk_sparse_rev(
             self.root,
+            LANE_TOOLTIP_REQUESTS,
             |r| &r.prepaint_children,
             &self.tooltip_requests,
             &mut |_, _, req| {
@@ -1803,6 +2014,7 @@ impl FrameRecords {
         }
         let _ = self.walk_sparse_rev(
             self.root,
+            LANE_CURSOR_STYLES,
             |r| &r.paint_children,
             &self.cursor_styles,
             &mut |_, _, req| visit(req),
@@ -1819,6 +2031,7 @@ impl FrameRecords {
         let mut found = None;
         let _ = self.walk_sparse_rev(
             self.root,
+            LANE_INPUT_HANDLERS,
             |r| &r.paint_children,
             &self.input_handlers,
             &mut |id, ix, slot| {
@@ -1862,6 +2075,7 @@ impl FrameRecords {
         }
         self.walk_sparse_fwd(
             self.root,
+            LANE_TAB_STOPS,
             |r| &r.paint_children,
             &self.tab_stops,
             &mut |_, op| tab_stops.apply(op),
@@ -1871,9 +2085,14 @@ impl FrameRecords {
     pub(super) fn collect_painted_images(&self, out: &mut Vec<ImageTileKey>) {
         out.clear();
         if !self.painted_images.is_empty() {
-            self.walk_paint_sparse(self.root, &self.painted_images, &mut |images| {
-                out.extend_from_slice(images);
-            });
+            self.walk_paint_sparse(
+                self.root,
+                LANE_PAINTED_IMAGES,
+                &self.painted_images,
+                &mut |images| {
+                    out.extend_from_slice(images);
+                },
+            );
         }
     }
 
@@ -1885,6 +2104,7 @@ impl FrameRecords {
         if !self.window_control_hitboxes.is_empty() {
             self.walk_sparse_fwd(
                 self.root,
+                LANE_WINDOW_CONTROL_HITBOXES,
                 |r| &r.paint_children,
                 &self.window_control_hitboxes,
                 &mut |_, &entry| out.push(entry),
@@ -1920,6 +2140,7 @@ impl FrameRecords {
         let mut ordered = SmallVec::<[(FrameRecordId, NativeViewId, usize); 4]>::new();
         self.walk_sparse_fwd(
             self.root,
+            LANE_NATIVE_VIEW_HITBOXES,
             |r| &r.prepaint_children,
             &self.native_view_hitboxes,
             &mut |record_id, &(native_id, hitbox_ix)| {
@@ -1955,6 +2176,7 @@ impl FrameRecords {
         let mut ordered = SmallVec::<[(FrameRecordId, usize); 4]>::new();
         self.walk_sparse_fwd(
             self.root,
+            LANE_NATIVE_VIEW_HITBOXES,
             |r| &r.prepaint_children,
             &self.native_view_hitboxes,
             &mut |record_id, &(_, hitbox_ix)| ordered.push((record_id, hitbox_ix)),
@@ -1985,11 +2207,16 @@ impl FrameRecords {
     ) {
         out.clear();
         if !self.debug_bounds.is_empty() {
-            self.walk_paint_sparse(self.root, &self.debug_bounds, &mut |entries| {
-                for (selector, bounds) in entries {
-                    out.insert(selector.clone(), *bounds);
-                }
-            });
+            self.walk_paint_sparse(
+                self.root,
+                LANE_DEBUG_BOUNDS,
+                &self.debug_bounds,
+                &mut |entries| {
+                    for (selector, bounds) in entries {
+                        out.insert(selector.clone(), *bounds);
+                    }
+                },
+            );
         }
     }
 
@@ -2072,6 +2299,7 @@ impl FrameRecords {
         }
         self.walk_sparse_fwd(
             self.root,
+            LANE_TOOLTIP_REQUESTS,
             |r| &r.prepaint_children,
             &self.tooltip_requests,
             &mut |_, _| out.push(true),
@@ -2087,6 +2315,7 @@ impl FrameRecords {
         }
         let _ = self.walk_sparse_rev(
             self.root,
+            LANE_INPUT_HANDLERS,
             |r| &r.paint_children,
             &self.input_handlers,
             &mut |_, _, slot| {
@@ -2465,13 +2694,13 @@ mod tests {
         records.finish_frame(prev, &mut freed);
 
         let visible = records.get(child).unwrap();
-        assert!(visible.painted);
+        assert!(visible.is_painted());
         assert_eq!(visible.paint_operations.operations.len(), 2);
         assert_eq!(visible.mouse_listeners.len(), 1);
         assert_eq!(records.tab_stops[&child].len(), 1);
 
         let hidden = records.get(hidden_child).unwrap();
-        assert!(!hidden.painted);
+        assert!(!hidden.is_painted());
         assert!(hidden.paint_operations.operations.is_empty());
         assert!(hidden.mouse_listeners.is_empty());
         assert!(!records.tab_stops.contains_key(&hidden_child));
@@ -2768,9 +2997,7 @@ mod tests {
             records.end_record();
             records.begin_paint(child);
             records.push_window_control_hitbox(WindowControlArea::Drag, HitboxId::placeholder());
-            records
-                .drag_over_hover
-                .insert(child, DragOverHoverBindings::default());
+            records.record_hover_listener(Rc::new(|_, _| {}));
             if index > 0 {
                 records.push_debug_bounds(format!("node-{index}"), Bounds::default());
             }
@@ -3099,5 +3326,167 @@ mod tests {
         );
         assert_eq!(records.line_layouts.len(), 1);
         assert!(records.line_layouts.contains_key(&kept));
+    }
+
+    #[test]
+    fn sparse_lanes_and_subtree_pruning_match_full_tree_across_reuse_rollback_and_hiding() {
+        fn unpruned_walk_fwd<T, A: smallvec::Array<Item = (u32, T)>>(
+            records: &FrameRecords,
+            id: FrameRecordId,
+            children: fn(&FrameRecord) -> &[Child],
+            map: &SparseMap<SmallVec<A>>,
+            visit: &mut impl FnMut(FrameRecordId, &T),
+        ) {
+            let Some(record) = records.records.get(id) else {
+                return;
+            };
+            let entries = map.get(&id).map(SmallVec::as_slice).unwrap_or(&[]);
+            let mut entry_ix = 0;
+            for (child_ix, child) in children(record).iter().enumerate() {
+                while let Some((after, item)) = entries.get(entry_ix)
+                    && (*after as usize) <= child_ix
+                {
+                    visit(id, item);
+                    entry_ix += 1;
+                }
+                unpruned_walk_fwd(records, child.record, children, map, visit);
+            }
+            for (_, item) in &entries[entry_ix..] {
+                visit(id, item);
+            }
+        }
+
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        let prev = records.begin_frame();
+        let mut reused_branch = FrameRecordId::default();
+        let mut moved_leaf = FrameRecordId::default();
+        let mut hidden_branch = FrameRecordId::default();
+        for g in 0..10 {
+            let group = records.begin_prepaint();
+            let mut leaves = Vec::new();
+            for i in 0..20 {
+                let leaf = records.begin_prepaint();
+                if g == 2 && i == 7 {
+                    records.push_deferred_draw(DeferredDrawId {
+                        index: 11,
+                        generation: 1,
+                    });
+                }
+                if g == 5 && i == 13 {
+                    let cp = records.checkpoint();
+                    records.push_deferred_draw(DeferredDrawId {
+                        index: 99,
+                        generation: 1,
+                    });
+                    let rb = records.rollback_checkpoint(cp);
+                    assert_eq!(rb.deferred_draws.len(), 1);
+                    assert_eq!(
+                        records.get(leaf).unwrap().sparse_lanes & LANE_DEFERRED_DRAWS,
+                        0
+                    );
+                }
+                records.end_record();
+                if g == 2 && i == 15 {
+                    records.push_line_layouts(
+                        leaf,
+                        LineLayoutIndex::for_test(1, 4, 0)..LineLayoutIndex::for_test(1, 8, 0),
+                    );
+                    moved_leaf = leaf;
+                }
+                leaves.push(leaf);
+            }
+            records.end_record();
+            records.push_line_layouts(
+                group,
+                LineLayoutIndex::for_test(1, 0, 0)..LineLayoutIndex::for_test(1, 10, 0),
+            );
+            records.begin_paint(group);
+            for (i, &leaf) in leaves.iter().enumerate() {
+                records.begin_paint(leaf);
+                if (g == 2 && i == 3) || (g == 7 && i == 18) || (g == 4 && i == 2) {
+                    records.push_window_control_hitbox(
+                        WindowControlArea::Drag,
+                        HitboxId::placeholder(),
+                    );
+                }
+                if g == 2 && i == 19 {
+                    records.push_cursor_style(CursorStyleRequest {
+                        hitbox_id: None,
+                        style: crate::CursorStyle::PointingHand,
+                    });
+                }
+                records.end_record();
+            }
+            records.end_record();
+            if g == 2 {
+                reused_branch = group;
+            }
+            if g == 4 {
+                hidden_branch = group;
+            }
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let mut fast_dd = Vec::new();
+        records.deferred_draws_in(records.root(), &mut fast_dd);
+        let mut ref_dd = Vec::new();
+        unpruned_walk_fwd(
+            &records,
+            records.root(),
+            |r| &r.prepaint_children,
+            &records.deferred_draws,
+            &mut |_, dd| ref_dd.push(*dd),
+        );
+        assert_eq!(fast_dd, ref_dd);
+        assert_eq!(fast_dd.len(), 1);
+
+        let mut fast_wc = Vec::new();
+        records.collect_window_control_hitboxes(&mut fast_wc);
+        let mut ref_wc = Vec::new();
+        unpruned_walk_fwd(
+            &records,
+            records.root(),
+            |r| &r.paint_children,
+            &records.window_control_hitboxes,
+            &mut |_, &entry| ref_wc.push(entry),
+        );
+        assert_eq!(fast_wc, ref_wc);
+        assert_eq!(fast_wc.len(), 3);
+        assert_eq!(records.cursor_styles_in_order().len(), 1);
+
+        let prev = records.begin_frame();
+        records.reuse_prepaint(reused_branch);
+        records.reuse_paint(reused_branch);
+        records.reuse_prepaint(hidden_branch);
+        let from = LineLayoutIndex::for_test(1, 0, 0)..LineLayoutIndex::for_test(1, 10, 0);
+        let to = LineLayoutIndex::for_test(1, 100, 0)..LineLayoutIndex::for_test(1, 110, 0);
+        records.move_line_layouts(reused_branch, &from, &to);
+        records.finish_frame(prev, &mut freed);
+
+        let mut reused_wc = Vec::new();
+        records.collect_window_control_hitboxes(&mut reused_wc);
+        assert_eq!(reused_wc.len(), 1);
+        assert_eq!(records.cursor_styles_in_order().len(), 1);
+        let mut reused_dd = Vec::new();
+        records.deferred_draws_in(records.root(), &mut reused_dd);
+        assert_eq!(reused_dd.len(), 1);
+        assert_eq!(
+            records.get(hidden_branch).unwrap().subtree_lanes & PAINT_SPARSE_LANES,
+            0
+        );
+
+        let prev = records.begin_frame();
+        let moved = records.previous_line_layouts(moved_leaf);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].start.lines_index(), 104);
+        assert_eq!(moved[0].end.lines_index(), 108);
+        records.finish_frame(prev, &mut freed);
+
+        assert!(records.line_layouts.is_empty());
+        assert!(records.deferred_draws.is_empty());
+        assert!(records.window_control_hitboxes.is_empty());
+        assert!(records.cursor_styles.is_empty());
     }
 }
