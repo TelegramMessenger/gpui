@@ -706,9 +706,9 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
         )
         .unwrap();
     let clipboard = atom("CLIPBOARD");
-    let request = |property| {
+    let request = |target, property| {
         connection
-            .convert_selection(window, clipboard, multiple, property, x11rb::CURRENT_TIME)
+            .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
             .unwrap();
         connection.flush().unwrap();
         let asked = Instant::now();
@@ -720,14 +720,19 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    // A request without a list fails alone. The clipboard keeps answering.
-    assert_eq!(request(x11rb::NONE), x11rb::NONE);
-    assert_eq!(request(multiple), multiple, "the request failed");
-
     let read = |property| {
-        let cookie = connection.get_property(false, window, property, AtomEnum::ANY, 0, 1024);
+        let cookie = connection.get_property(true, window, property, AtomEnum::ANY, 0, 1024);
         cookie.unwrap().reply().unwrap()
     };
+
+    // Older clients omit the destination property for a single target.
+    assert_eq!(request(text, x11rb::NONE), text);
+    assert_eq!(read(text).value, TEXT.as_bytes());
+    assert_eq!(request(image, x11rb::NONE), x11rb::NONE);
+
+    // MULTIPLE still needs a list, even when one exists under the target's name.
+    assert_eq!(request(multiple, x11rb::NONE), x11rb::NONE);
+    assert_eq!(request(multiple, multiple), multiple, "the request failed");
     assert_eq!(read(text).value, TEXT.as_bytes());
     let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
     assert_eq!(converted, [x11rb::NONE, image, text, text]);

@@ -848,7 +848,7 @@ impl Inner {
         Ok(true)
     }
 
-    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
+    fn handle_selection_request(&self, mut event: SelectionRequestEvent) -> Result<()> {
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
@@ -860,8 +860,12 @@ impl Inner {
         };
 
         let success = if event.target == self.atoms.MULTIPLE {
-            self.convert_multiple(selection, event)?
+            event.property != NONE && self.convert_multiple(selection, event)?
         } else {
+            // ICCCM 2.2 lets older clients use the target as the reply property.
+            if event.property == NONE {
+                event.property = event.target;
+            }
             self.convert(selection, event)?
         };
         // on failure we notify the requester of it
