@@ -19,7 +19,7 @@ use crate::{
     AtlasTextureId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{OpenLayer, PaintOperations, Primitive, SpriteAnimation},
     text_system::LineLayoutIndex,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -288,8 +288,8 @@ struct RecordedLineLayouts {
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<RecordedHitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
-    /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
-    pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
+    /// Primitives, layers, and markers for child records in exact paint order.
+    pub(crate) paint_operations: PaintOperations<FrameRecordId>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -311,6 +311,8 @@ struct RecordUsage {
     hitboxes: usize,
     mouse_listeners: usize,
     paint_operations: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
     dispatch_nodes: usize,
     element_states: usize,
     layout_scopes: usize,
@@ -323,7 +325,9 @@ impl FrameRecord {
         RecordUsage {
             hitboxes: self.hitboxes.len(),
             mouse_listeners: self.mouse_listeners.len(),
-            paint_operations: self.paint_operations.len(),
+            paint_operations: self.paint_operations.operations.len(),
+            monochrome_sprites: self.paint_operations.monochrome_sprites.len(),
+            subpixel_sprites: self.paint_operations.subpixel_sprites.len(),
             dispatch_nodes: self.dispatch_nodes.len(),
             element_states: self.element_states.len(),
             layout_scopes: self.layout_scopes.len(),
@@ -352,7 +356,15 @@ impl FrameRecord {
         let lanes = [
             lane_status(&self.hitboxes, usage.hitboxes),
             lane_status(&self.mouse_listeners, usage.mouse_listeners),
-            lane_status(&self.paint_operations, usage.paint_operations),
+            lane_status(&self.paint_operations.operations, usage.paint_operations),
+            lane_status(
+                &self.paint_operations.monochrome_sprites,
+                usage.monochrome_sprites,
+            ),
+            lane_status(
+                &self.paint_operations.subpixel_sprites,
+                usage.subpixel_sprites,
+            ),
             lane_status(&self.dispatch_nodes, usage.dispatch_nodes),
             lane_status(&self.element_states, usage.element_states),
             lane_status(&self.layout_scopes, usage.layout_scopes),
@@ -366,7 +378,18 @@ impl FrameRecord {
             if u32::from(self.low_usage_frames) >= FRAME_RECORD_SHRINK_FRAMES {
                 shrink_lane(&mut self.hitboxes, usage.hitboxes);
                 shrink_lane(&mut self.mouse_listeners, usage.mouse_listeners);
-                shrink_lane(&mut self.paint_operations, usage.paint_operations);
+                shrink_lane(
+                    &mut self.paint_operations.operations,
+                    usage.paint_operations,
+                );
+                shrink_lane(
+                    &mut self.paint_operations.monochrome_sprites,
+                    usage.monochrome_sprites,
+                );
+                shrink_lane(
+                    &mut self.paint_operations.subpixel_sprites,
+                    usage.subpixel_sprites,
+                );
                 shrink_lane(&mut self.dispatch_nodes, usage.dispatch_nodes);
                 shrink_lane(&mut self.element_states, usage.element_states);
                 shrink_lane(&mut self.layout_scopes, usage.layout_scopes);
@@ -385,6 +408,8 @@ struct RootRecordRetention {
     hitboxes: BufferRetention,
     mouse_listeners: BufferRetention,
     paint_operations: BufferRetention,
+    monochrome_sprites: BufferRetention,
+    subpixel_sprites: BufferRetention,
     dispatch_nodes: BufferRetention,
     element_states: BufferRetention,
     layout_scopes: BufferRetention,
@@ -393,6 +418,8 @@ struct RootRecordRetention {
     pending_hitboxes: Option<usize>,
     pending_mouse_listeners: Option<usize>,
     pending_paint_operations: Option<usize>,
+    pending_monochrome_sprites: Option<usize>,
+    pending_subpixel_sprites: Option<usize>,
     pending_dispatch_nodes: Option<usize>,
     pending_element_states: Option<usize>,
     pending_layout_scopes: Option<usize>,
@@ -449,11 +476,25 @@ impl RootRecordRetention {
             usage.mouse_listeners,
         );
         Self::shrink_lane(
-            &mut record.paint_operations,
-            other.map_or(0, |r| r.paint_operations.capacity()),
+            &mut record.paint_operations.operations,
+            other.map_or(0, |r| r.paint_operations.operations.capacity()),
             &mut self.paint_operations,
             &mut self.pending_paint_operations,
             usage.paint_operations,
+        );
+        Self::shrink_lane(
+            &mut record.paint_operations.monochrome_sprites,
+            other.map_or(0, |r| r.paint_operations.monochrome_sprites.capacity()),
+            &mut self.monochrome_sprites,
+            &mut self.pending_monochrome_sprites,
+            usage.monochrome_sprites,
+        );
+        Self::shrink_lane(
+            &mut record.paint_operations.subpixel_sprites,
+            other.map_or(0, |r| r.paint_operations.subpixel_sprites.capacity()),
+            &mut self.subpixel_sprites,
+            &mut self.pending_subpixel_sprites,
+            usage.subpixel_sprites,
         );
         Self::shrink_lane(
             &mut record.dispatch_nodes,
@@ -1188,8 +1229,8 @@ impl FrameRecords {
         parent.prepaint_children.push(Child { record: id, offset });
     }
 
-    /// Begins painting into `id` and inserts a child link + [`PaintOperation::Child`]
-    /// into the current parent record.
+    /// Begins painting into `id` and inserts a child link and a paint operation
+    /// for it into the current parent record.
     pub(crate) fn begin_paint(&mut self, id: FrameRecordId) {
         self.attach_paint_child(id);
         self.open.push(self.current);
@@ -1211,14 +1252,14 @@ impl FrameRecords {
         let offset = parent.mouse_listeners.len() as u32;
         parent.paint_children.push(Child { record: id, offset });
         // Root streams directly into Scene, so only non-root cached records buffer
-        // `PaintOperation::Child` markers for later replay.
+        // child markers for later replay.
         if !is_root {
             if let Some((record_id, layer)) = self.open_layers.last_mut()
                 && *record_id == current
             {
                 layer.invalidate();
             }
-            parent.paint_operations.push(PaintOperation::Child(id));
+            parent.paint_operations.push_child(id);
         }
     }
 
@@ -1290,14 +1331,7 @@ impl FrameRecords {
     pub(super) fn painted_tiles(&self) -> FxHashSet<(AtlasTextureId, TileId)> {
         self.records
             .values()
-            .flat_map(|record| &record.paint_operations)
-            .filter_map(|operation| match operation {
-                PaintOperation::Primitive(Primitive::MonochromeSprite(sprite))
-                | PaintOperation::AnimatedSprite(sprite, _) => Some(sprite.tile),
-                PaintOperation::Primitive(Primitive::SubpixelSprite(sprite)) => Some(sprite.tile),
-                PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => Some(sprite.tile),
-                _ => None,
-            })
+            .flat_map(|record| record.paint_operations.tiles())
             .map(|tile| (tile.texture_id, tile.tile_id))
             .collect()
     }
@@ -1320,25 +1354,20 @@ impl FrameRecords {
         {
             outer.invalidate();
         }
-        let ops = &mut self.records[current].paint_operations;
-        let start_ix = ops.len();
-        ops.push(PaintOperation::StartLayer);
-        self.open_layers.push((current, OpenLayer::new(start_ix)));
+        let layer = self.records[current].paint_operations.push_layer();
+        self.open_layers.push((current, layer));
     }
 
     pub(crate) fn pop_layer(&mut self) {
         let current = self.current;
-        if let Some((record_id, layer)) = self.open_layers.pop() {
+        let layer = self.open_layers.pop().and_then(|(record_id, layer)| {
             debug_assert_eq!(record_id, current);
-            if record_id == current {
-                layer.finish(&mut self.records[current].paint_operations);
-            }
-        }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::EndLayer);
+            (record_id == current).then_some(layer)
+        });
+        self.records[current].paint_operations.pop_layer(layer);
     }
 
+    #[inline]
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) -> bool {
         let primitive = primitive.into();
         let clipped_bounds = primitive.clipped_bounds();
@@ -1353,7 +1382,7 @@ impl FrameRecords {
         }
         self.records[current]
             .paint_operations
-            .push(PaintOperation::Primitive(primitive));
+            .push_primitive(primitive);
         true
     }
 
@@ -1370,7 +1399,7 @@ impl FrameRecords {
         }
         self.records[current]
             .paint_operations
-            .push(PaintOperation::AnimatedSprite(sprite, animation));
+            .push_animated_sprite(sprite, animation);
     }
 
     // --- Transaction checkpoint & rollback ---
@@ -1953,6 +1982,13 @@ impl FrameRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        AtlasTextureId, AtlasTextureKind, AtlasTile, ContentMask, Quad, ScaledPixels,
+        SpriteAnimationId, SubpixelSprite, TileId, TimedTransformation, TransformationMatrix,
+        Underline, hsla, point, px, size,
+    };
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+    use std::time::Duration;
 
     #[test]
     fn rollback_preserves_reused_child_inside_newly_allocated_parent() {
@@ -1998,6 +2034,160 @@ mod tests {
         freed.clear();
         records.finish_frame(prev_root, &mut freed);
         assert!(records.get(reused_child).is_none());
+    }
+
+    /// Paints random primitives, layers and nested records into both a record and a scene.
+    fn paint_randomly(
+        rng: &mut StdRng,
+        depth: usize,
+        records: &mut FrameRecords,
+        scene: &mut Scene,
+    ) {
+        let square = |x: f32, y: f32| Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(10.), ScaledPixels(10.)),
+        };
+        // Some primitives lie outside the mask and are culled.
+        let content_mask = ContentMask {
+            bounds: Bounds {
+                origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+                size: size(ScaledPixels(90.), ScaledPixels(90.)),
+            },
+        };
+        for _ in 0..rng.random_range(0..12) {
+            let bounds = square(
+                rng.random_range(0..12) as f32 * 8.,
+                rng.random_range(0..12) as f32 * 8.,
+            );
+            let color = hsla(rng.random_range(0. ..1.), 1., 0.5, 1.);
+            let tile = AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: rng.random_range(0..2),
+                    kind: AtlasTextureKind::Monochrome,
+                },
+                tile_id: TileId(rng.random_range(0..1_000)),
+                padding: 0,
+                bounds: Bounds::default(),
+            };
+            let monochrome_sprite = MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                tile,
+                bounds,
+                content_mask,
+                color,
+                transformation: TransformationMatrix::unit(),
+            };
+            let primitive = match rng.random_range(0..12) {
+                0..=2 => monochrome_sprite.into(),
+                3..=5 => SubpixelSprite {
+                    order: 0,
+                    pad: 0,
+                    tile,
+                    bounds,
+                    content_mask,
+                    color,
+                    transformation: TransformationMatrix::unit(),
+                }
+                .into(),
+                6 => Quad {
+                    bounds,
+                    content_mask,
+                    background: color.into(),
+                    ..Default::default()
+                }
+                .into(),
+                7 => Underline {
+                    order: 0,
+                    wave_thickness: ScaledPixels(1.),
+                    bounds,
+                    content_mask,
+                    color,
+                    thickness: ScaledPixels(1.),
+                    wavy: false.into(),
+                }
+                .into(),
+                8 => {
+                    let animation = SpriteAnimation::new(
+                        TimedTransformation::new(Duration::from_secs(1)),
+                        point(px(0.), px(0.)),
+                        1.,
+                    );
+                    records.insert_animated_sprite(monochrome_sprite, animation);
+                    scene.insert_animated_sprite(monochrome_sprite, animation);
+                    continue;
+                }
+                9 | 10 if depth < 4 => {
+                    records.push_layer();
+                    scene.push_layer();
+                    paint_randomly(rng, depth + 1, records, scene);
+                    records.pop_layer();
+                    scene.pop_layer();
+                    continue;
+                }
+                11 if depth < 4 => {
+                    let child = records.begin_prepaint();
+                    records.end_record();
+                    records.begin_paint(child);
+                    paint_randomly(rng, depth + 1, records, scene);
+                    records.end_record();
+                    continue;
+                }
+                _ => continue,
+            };
+            let primitive: Primitive = primitive;
+            records.insert_primitive(primitive.clone());
+            scene.insert_primitive(primitive);
+        }
+    }
+
+    #[test]
+    fn a_replayed_record_matches_painting_into_the_scene() {
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut records = FrameRecords::default();
+            // Later rounds paint into recycled records.
+            for _ in 0..3 {
+                let prev = records.begin_frame();
+                let record = records.begin_prepaint();
+                records.end_record();
+                let mut painted = Scene::default();
+                records.begin_paint(record);
+                paint_randomly(&mut rng, 0, &mut records, &mut painted);
+                records.end_record();
+                records.finish_frame(prev, &mut FreedRecords::default());
+                painted.finish();
+
+                let tiles = records.painted_tiles();
+                let sprite_tiles = painted
+                    .monochrome_sprites
+                    .iter()
+                    .map(|sprite| sprite.tile)
+                    .chain(painted.subpixel_sprites.iter().map(|sprite| sprite.tile));
+                for tile in sprite_tiles {
+                    assert!(
+                        tiles.contains(&(tile.texture_id, tile.tile_id)),
+                        "seed {seed}"
+                    );
+                }
+
+                for _ in 0..2 {
+                    let mut replayed = Scene::default();
+                    records.flatten_record(record, &mut replayed);
+                    replayed.finish();
+                    assert_eq!(replayed.quads, painted.quads, "seed {seed}");
+                    assert_eq!(replayed.underlines, painted.underlines, "seed {seed}");
+                    assert_eq!(
+                        replayed.monochrome_sprites, painted.monochrome_sprites,
+                        "seed {seed}"
+                    );
+                    assert_eq!(
+                        replayed.subpixel_sprites, painted.subpixel_sprites,
+                        "seed {seed}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2209,7 +2399,7 @@ mod tests {
         let mut records = FrameRecords::default();
         let mut freed = FreedRecords::default();
 
-        // Frame 1: child spikes paint_operations well above 16 KiB.
+        // Frame 1: child spikes every vector of paint_operations well above 16 KiB.
         let prev = records.begin_frame();
         let child = records.begin_prepaint();
         records.end_record();
@@ -2217,6 +2407,41 @@ mod tests {
         for _ in 0..512 {
             records.push_layer();
             records.pop_layer();
+        }
+        let bounds = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+            size: size(ScaledPixels(10.), ScaledPixels(10.)),
+        };
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Monochrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        for _ in 0..2_048 {
+            records.insert_primitive(MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                tile,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: hsla(0., 0., 0., 1.),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        for _ in 0..2_048 {
+            records.insert_primitive(SubpixelSprite {
+                order: 0,
+                pad: 0,
+                tile,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: hsla(0., 0., 0., 1.),
+                transformation: TransformationMatrix::unit(),
+            });
         }
         records.end_record();
         records.finish_frame(prev, &mut freed);
