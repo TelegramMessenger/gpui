@@ -46,6 +46,7 @@ fn main() {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(0),
             frame_index: 0,
+            size: Default::default(),
         });
         let start = Instant::now();
         atlas
@@ -117,6 +118,7 @@ fn run(
         AtlasKey::Image(RenderImageParams {
             image_id: ImageId(sprite),
             frame_index: 0,
+            size: Default::default(),
         })
     };
     let glyph_size = gpui::size(DevicePixels(16), DevicePixels(16));

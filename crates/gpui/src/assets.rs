@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+mod downscale;
 mod image;
 #[cfg(feature = "image")]
 mod image_adapter;
@@ -19,6 +20,7 @@ mod image_cache;
 mod image_loader;
 mod image_source;
 
+pub(crate) use downscale::{downscale_bgra, image_atlas_size};
 pub use image::Image;
 pub use image_cache::{
     AnyImageCache, ImageCache, ImageCacheItem, ImageCacheProvider, RetainAllImageCache,
@@ -119,6 +121,9 @@ impl ImageId {
 pub struct RenderImageParams {
     pub image_id: ImageId,
     pub frame_index: usize,
+    /// The size the frame is stored at in the atlas. Smaller than the frame when the image is
+    /// drawn much smaller than its source, so the same frame can be stored at several sizes.
+    pub size: Size<DevicePixels>,
 }
 
 /// Tightly packed, straight-alpha BGRA8 pixels in top-to-bottom row order.

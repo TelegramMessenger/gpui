@@ -1721,6 +1721,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let size = Size {
             width: DevicePixels(1025),
@@ -1754,6 +1755,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size: Default::default(),
             });
             let pixels = bgra.repeat(64 * 64);
             atlas
@@ -1788,6 +1790,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(index),
                 frame_index: 0,
+                size: Default::default(),
             });
             let tile = atlas
                 .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
@@ -1824,6 +1827,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size: Default::default(),
             })
         };
         let insert = |id| {
@@ -1891,6 +1895,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(side as usize),
                 frame_index: 0,
+                size: Default::default(),
             });
             let size = gpui::size(DevicePixels(side), DevicePixels(side));
             let pixels = vec![0x7f; (side * side * 4) as usize];
@@ -1917,6 +1922,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let size = Size::new(DevicePixels(2), DevicePixels(2));
         let result = atlas.get_or_insert_with(key.clone(), &mut || {
@@ -1982,6 +1988,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let size = Size {
             width: DevicePixels(1),
@@ -2010,6 +2017,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                size: Default::default(),
             })
         };
         let insert = |key: AtlasKey| {
@@ -2111,10 +2119,12 @@ mod tests {
         let wide_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let small_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(2),
             frame_index: 0,
+            size: Default::default(),
         });
 
         let wide_tile = atlas
@@ -2158,6 +2168,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image_id),
                 frame_index: 0,
+                size: Default::default(),
             })
         };
         let insert = |key: AtlasKey, size: Size<DevicePixels>| {
@@ -2227,6 +2238,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size: Default::default(),
             })
         };
         let insert = |id| {
@@ -2277,6 +2289,7 @@ mod tests {
                 AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(id),
                     frame_index: 0,
+                    size: Default::default(),
                 })
             };
             let insert = |id| {
@@ -2320,6 +2333,7 @@ mod tests {
                 let key = AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(id),
                     frame_index: 0,
+                    size: Default::default(),
                 });
                 atlas
                     .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
@@ -2349,6 +2363,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size: Default::default(),
             });
             atlas
                 .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
@@ -2371,6 +2386,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(id),
                 frame_index: 0,
+                size,
             });
             atlas
                 .get_or_insert_with(key, &mut || {
@@ -2434,10 +2450,12 @@ mod tests {
         let small_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let large_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(2),
             frame_index: 0,
+            size: Default::default(),
         });
         let small = Size {
             width: DevicePixels(64),
@@ -2504,6 +2522,7 @@ mod tests {
                 let key = AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(id),
                     frame_index: 0,
+                    size: Default::default(),
                 });
                 atlas.get_or_insert_with(key.clone(), &mut || {
                     Ok(Some((sprite_size, Cow::Borrowed(&payload))))
@@ -2549,6 +2568,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(99),
             frame_index: 0,
+            size: Default::default(),
         });
         let size = Size {
             width: DevicePixels(32),
@@ -2585,6 +2605,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(7),
             frame_index: 0,
+            size: Default::default(),
         });
         let size = Size {
             width: DevicePixels(64),
@@ -2632,6 +2653,7 @@ mod tests {
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let pixels = vec![0x31; 4096 * 2049 * 4];
         for (format, pending) in [
@@ -2662,6 +2684,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image),
                 frame_index: 0,
+                size: Default::default(),
             });
             atlas
                 .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?;
@@ -2694,6 +2717,7 @@ mod tests {
                 let key = AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(0),
                     frame_index: 0,
+                    size: Default::default(),
                 });
                 atlas
                     .get_or_insert_with(key.clone(), &mut || {
@@ -2707,6 +2731,7 @@ mod tests {
                 let key = AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(image),
                     frame_index: 0,
+                    size: Default::default(),
                 });
                 atlas
                     .get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?
@@ -2738,6 +2763,7 @@ mod tests {
             let key = AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image),
                 frame_index: 0,
+                size: Default::default(),
             });
             atlas
                 .get_or_insert_with(key.clone(), &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?;
@@ -2829,6 +2855,7 @@ mod tests {
         let image_key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
             frame_index: 0,
+            size: Default::default(),
         });
         let image_tile = atlas
             .get_or_insert_with(image_key, &mut || {

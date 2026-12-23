@@ -259,6 +259,7 @@ mod tests {
         AtlasKey::Image(RenderImageParams {
             image_id: ImageId(id),
             frame_index: 0,
+            size: Default::default(),
         })
     }
 
