@@ -97,6 +97,8 @@ struct ScrollAnchor {
     pending_end: bool,
     /// The offset may run past `position`'s item into items that layout has yet to measure.
     past_unmeasured: bool,
+    /// The list was scrolled up to get here, so it isn't at its end, however close.
+    scrolled_up: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -655,6 +657,7 @@ impl ListState {
         drop(cursor);
         state.set_scroll_anchor(Some(scroll_top));
         if let Some(anchor) = state.scroll_anchor.as_mut() {
+            anchor.scrolled_up = new_pixel_offset < start_pixel_offset;
             anchor.past_unmeasured = past_unmeasured;
             if past_unmeasured {
                 // A pending remeasure would clamp the offset to the item's height.
@@ -1061,9 +1064,8 @@ impl StateInner {
         }
         drop(cursor);
 
-        let changed = boundary.is_some()
-            || new_scroll_top != current_scroll_top.min(scroll_max)
-            || (delta > px(0.) && self.follow_state.is_following());
+        let moved = boundary.is_some() || new_scroll_top != current_scroll_top.min(scroll_max);
+        let changed = moved || (delta > px(0.) && self.follow_state.is_following());
         let scroll_top = if let Some((item_ix, pending)) = boundary {
             let position = ListOffset {
                 item_ix,
@@ -1090,6 +1092,9 @@ impl StateInner {
 
         if delta > px(0.) {
             self.follow_state.stop_following();
+            if let Some(anchor) = self.scroll_anchor.as_mut() {
+                anchor.scrolled_up = moved;
+            }
         }
 
         let mut visible_range = Self::visible_range(&self.items, visible_height, &scroll_top);
@@ -1548,7 +1553,8 @@ impl StateInner {
         self.overdraw_text
             .borrow_mut()
             .retain(|ix, _| measured_range.contains(ix) && !drawn_range.contains(ix));
-        if !preserve_anchor || (!provisional && at_bottom) {
+        let scrolled_up = scroll_anchor.is_some_and(|anchor| anchor.scrolled_up);
+        if !preserve_anchor || (!provisional && at_bottom && !scrolled_up) {
             follow_state.start_following();
         }
         let items = if measurements_changed {
@@ -4683,6 +4689,58 @@ mod test {
             state.is_following_tail(),
             "follow_tail should re-engage after scrolling back to the bottom"
         );
+    }
+
+    #[gpui::test]
+    fn slow_scrolling_leaves_the_followed_tail(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (overdraw, alignment) in [
+            (100., crate::ListAlignment::Top),
+            (0., crate::ListAlignment::Top),
+            (100., crate::ListAlignment::Bottom),
+        ] {
+            let state = ListState::new(100, alignment, px(overdraw));
+            let draw = |cx: &mut VisualTestContext| {
+                draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
+            };
+            let scroll = |delta: f32, cx: &mut VisualTestContext| {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(1.), px(1.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
+                    ..Default::default()
+                });
+            };
+            state.set_follow_mode(FollowMode::Tail);
+            draw(cx);
+            assert!(state.is_following_tail());
+
+            // A slow trackpad gesture moves by less than a pixel per frame.
+            for _ in 0..20 {
+                scroll(0.5, cx);
+                draw(cx);
+                assert!(!state.is_following_tail());
+            }
+            assert_eq!(state.logical_scroll_top(), list_offset(95, 40.));
+
+            for _ in 0..20 {
+                scroll(-0.5, cx);
+                draw(cx);
+            }
+            assert!(state.is_following_tail());
+            state.scroll_by(px(-0.5));
+            draw(cx);
+            assert!(!state.is_following_tail());
+            scroll(-0.5, cx);
+            draw(cx);
+            assert!(state.is_following_tail());
+
+            // Rows that fit leave nothing to scroll away from.
+            state.splice(0..99, 0);
+            draw(cx);
+            scroll(5., cx);
+            draw(cx);
+            assert!(state.is_following_tail());
+        }
     }
 
     /// When an item is spliced to unmeasured (0px) while follow_tail
