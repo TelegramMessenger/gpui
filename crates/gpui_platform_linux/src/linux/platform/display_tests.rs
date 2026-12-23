@@ -648,7 +648,8 @@ async fn paste(compositor: &str, target: &str) -> Vec<u8> {
 // Clipboard managers request all targets at once to save the clipboard of an application.
 #[cfg(feature = "x11")]
 async fn check_selection_requests(cx: &mut AsyncApp) {
-    use std::time::Instant;
+    use crate::linux::x11::wait_for_readable;
+    use std::{os::fd::AsRawFd as _, time::Instant};
     use x11rb::{
         connection::{Connection as _, RequestConnection as _},
         protocol::{
@@ -688,6 +689,23 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
         image, image, text, text, timestamp, timestamp, targets, targets,
     ];
     let acquired_at = Cell::new(None);
+    let selection_reply = || {
+        connection.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match connection.poll_for_event().unwrap() {
+                Some(XEvent::XfixesSelectionNotify(event)) => {
+                    acquired_at.set(Some(event.selection_timestamp));
+                }
+                Some(XEvent::SelectionNotify(event)) => break event,
+                Some(_) => {}
+                None => assert!(
+                    wait_for_readable(connection.stream().as_raw_fd(), deadline).unwrap(),
+                    "no answer"
+                ),
+            }
+        }
+    };
     xfixes::query_version(&connection, 1, 0)
         .unwrap()
         .reply()
@@ -716,19 +734,7 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
         connection
             .convert_selection(window, clipboard, target, property, x11rb::CURRENT_TIME)
             .unwrap();
-        connection.flush().unwrap();
-        let asked = Instant::now();
-        loop {
-            match connection.poll_for_event().unwrap() {
-                Some(XEvent::XfixesSelectionNotify(event)) => {
-                    acquired_at.set(Some(event.selection_timestamp));
-                }
-                Some(XEvent::SelectionNotify(event)) => break event.property,
-                _ => {}
-            }
-            assert!(asked.elapsed() < Duration::from_secs(5), "no answer");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        selection_reply().property
     };
     let read = |property| {
         let cookie = connection.get_property(true, window, property, AtomEnum::ANY, 0, 1024);
@@ -739,6 +745,26 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
     assert_eq!(request(text, x11rb::NONE), text);
     assert_eq!(read(text).value, TEXT.as_bytes());
     assert_eq!(request(image, x11rb::NONE), x11rb::NONE);
+
+    // A paste triggered before the copy must not see the new selection.
+    let copied = acquired_at.get().unwrap();
+    let earlier = if copied == 1 { u32::MAX } else { copied - 1 };
+    for (target, time, expected) in [
+        (text, earlier, x11rb::NONE),
+        (multiple, earlier, x11rb::NONE),
+        (text, copied, text),
+    ] {
+        connection
+            .convert_selection(window, clipboard, target, target, time)
+            .unwrap();
+        let reply = selection_reply();
+        assert_eq!(reply.time, time);
+        assert_eq!(reply.property, expected);
+        if expected == x11rb::NONE {
+            assert_eq!(read(text).type_, x11rb::NONE);
+        }
+    }
+    assert_eq!(read(text).value, TEXT.as_bytes());
 
     // MULTIPLE still needs a list, even when one exists under the target's name.
     assert_eq!(request(multiple, x11rb::NONE), x11rb::NONE);

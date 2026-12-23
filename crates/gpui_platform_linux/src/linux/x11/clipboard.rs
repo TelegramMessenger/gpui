@@ -344,6 +344,18 @@ impl IncrTransfers {
     }
 }
 
+impl Selection {
+    /// ICCCM 2.2 asks owners to refuse requests from before they took ownership.
+    /// Without XFixes we don't know when that was.
+    fn request_is_stale(&self, time: Timestamp) -> bool {
+        time != x11rb::CURRENT_TIME
+            && self.acquired_at.lock().is_some_and(|acquired| {
+                // X server time wraps every 2^32 milliseconds.
+                (time.wrapping_sub(acquired) as i32) < 0
+            })
+    }
+}
+
 impl ClipboardData {
     /// Decodes the text and turns its Windows line endings into Unix ones, as other backends do.
     fn into_text(self, latin1: Atom) -> Result<String> {
@@ -378,7 +390,7 @@ fn is_selection_reply(
     event.requestor == requestor && event.selection == selection && event.target == target
 }
 
-fn wait_for_readable(fd: RawFd, deadline: Instant) -> std::io::Result<bool> {
+pub(crate) fn wait_for_readable(fd: RawFd, deadline: Instant) -> std::io::Result<bool> {
     let mut pollfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -1025,22 +1037,25 @@ impl Inner {
         Ok(true)
     }
 
+    /// Returns whether the requestor received a successful conversion.
     fn handle_selection_request(
         &self,
         mut event: SelectionRequestEvent,
         transfers: &mut IncrTransfers,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
                 log::warn!(
                     "Received a selection request to a selection other than the CLIPBOARD, PRIMARY or SECONDARY. This is unexpected."
                 );
-                return Ok(());
+                return Ok(false);
             }
         };
 
-        let success = if event.target == self.atoms.MULTIPLE {
+        let success = if self.selection_of(selection).request_is_stale(event.time) {
+            false
+        } else if event.target == self.atoms.MULTIPLE {
             event.property != NONE && self.convert_multiple(selection, event, transfers)?
         } else {
             // ICCCM 2.2 lets older clients use the target as the reply property.
@@ -1074,7 +1089,8 @@ impl Inner {
             )
             .map_err(into_unknown)?;
 
-        self.server.conn.flush().map_err(into_unknown)
+        self.server.conn.flush().map_err(into_unknown)?;
+        Ok(success)
     }
 
     fn ask_clipboard_manager_to_request_our_data(&self) -> Result<()> {
@@ -1333,12 +1349,13 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     context.atom_name(event.selection),
                     context.atom_name(event.target),
                 );
-                // Someone is requesting the clipboard content from us.
-                context
+                // A refused request cannot complete a clipboard manager's handover.
+                let served = context
                     .handle_selection_request(event, &mut transfers)
                     .map_err(into_unknown)?;
 
-                if event.selection == context.atoms.CLIPBOARD
+                if served
+                    && event.selection == context.atoms.CLIPBOARD
                     && event.target != context.atoms.TARGETS
                     && event.target != context.atoms.TIMESTAMP
                     && *context.handover_state.lock() == ManagerHandoverState::InProgress
@@ -1679,6 +1696,17 @@ mod tests {
     use x11rb::x11_utils::Serialize;
 
     pub(super) static CLIPBOARD_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn selection_requests_across_server_time_wraparound() {
+        let selection = Selection::default();
+        assert!(!selection.request_is_stale(1), "no XFixes timestamp");
+        *selection.acquired_at.lock() = Some(u32::MAX);
+        assert!(!selection.request_is_stale(1));
+        *selection.acquired_at.lock() = Some(1);
+        assert!(selection.request_is_stale(u32::MAX));
+        assert!(!selection.request_is_stale(x11rb::CURRENT_TIME));
+    }
 
     #[test]
     fn incr_reserve_hint_uses_x11_element_count() {

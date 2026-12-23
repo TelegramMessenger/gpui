@@ -7,6 +7,8 @@ mod xim_handler;
 
 pub(crate) use client::*;
 pub(crate) use clipboard::wait_for_clipboard_handovers;
+#[cfg(test)]
+pub(crate) use clipboard::wait_for_readable;
 pub(crate) use display::*;
 pub(crate) use event::*;
 pub(crate) use window::*;
