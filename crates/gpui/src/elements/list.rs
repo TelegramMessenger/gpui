@@ -372,9 +372,15 @@ impl ListState {
             let size_hint = size(px(0.), height);
             state.item_height_hint = Some(height);
             state.items = SumTree::from_iter(
-                state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: Some(item.size_hint().unwrap_or(size_hint)),
-                    focus_handle: item.focus_handle(),
+                state.items.iter().map(|item| match item {
+                    ListItem::Unmeasured {
+                        size_hint: previous_hint,
+                        focus_handle,
+                    } => ListItem::Unmeasured {
+                        size_hint: Some(previous_hint.unwrap_or(size_hint)),
+                        focus_handle: focus_handle.clone(),
+                    },
+                    ListItem::Measured { .. } => item.clone(),
                 }),
                 (),
             );
@@ -3550,6 +3556,21 @@ mod test {
             assert_eq!(state.max_offset_for_scrollbar().y, px(800.));
             assert_eq!(state.is_scrolled_to_end(), Some(false));
         }
+    }
+
+    #[gpui::test]
+    fn test_uniform_height_hint_keeps_measured_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
+        let bounds = state.bounds_for_item(1);
+        assert_eq!(bounds.map(|bounds| bounds.size.height), Some(px(50.)));
+
+        // The 4 rows in the viewport keep their size, and the other 16 take the hint.
+        let state = state.with_uniform_item_height(px(40.));
+        assert_eq!(state.bounds_for_item(1), bounds);
+        assert_eq!(state.bounds_for_item(4), None);
+        assert_eq!(state.max_offset_for_scrollbar().y, px(640.));
     }
 
     #[gpui::test]
