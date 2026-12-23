@@ -853,10 +853,16 @@ impl LineLayout {
             .map_or(self.width, |at| self.glyph(at).position.x)
     }
 
-    /// The corresponding Font at the given index
+    /// The font of the shaped cluster containing the given UTF-8 byte index.
     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
-        self.glyph_for_index(index)
-            .map(|at| self.runs[at.run_ix].font_id)
+        let at = match self.glyph_for_index(index) {
+            Some(at) if self.glyph(at).index == index => at,
+            _ => {
+                let start = self.visual_index_from(index, VisualCaretDirection::Left, 0)?;
+                self.glyph_for_index(start)?
+            }
+        };
+        Some(self.runs[at.run_ix].font_id)
     }
 
     /// Writing direction of the shaped run that paints the cluster at `index`.
@@ -5865,6 +5871,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn font_inside_a_ligature_belongs_to_its_cluster() {
+        let system = ContextualTextSystem::default();
+        let runs = [
+            FontRun {
+                len: 2,
+                font_id: FontId(0),
+            },
+            FontRun {
+                len: 1,
+                font_id: FontId(1),
+            },
+        ];
+        let layout = system.layout_line("fiX", px(16.), &runs);
+        assert_eq!(layout.font_id_for_index(1), Some(FontId(0)));
+        assert_eq!(layout.font_id_for_index(2), Some(FontId(1)));
+        let layout = system.layout_line("fi", px(16.), &runs[..1]);
+        assert_eq!(layout.font_id_for_index(1), Some(FontId(0)));
+        assert_eq!(layout.font_id_for_index(2), None);
     }
 
     fn make_layout(glyphs: Vec<ShapedGlyph>) -> LineLayout {
