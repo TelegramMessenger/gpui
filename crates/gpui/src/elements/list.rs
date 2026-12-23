@@ -928,8 +928,8 @@ impl ListState {
 
     /// Returns the current scroll offset adjusted for the scrollbar.
     ///
-    /// The returned offset has a negative `y` component representing
-    /// how far the content has scrolled.
+    /// The negative `y` component represents how far the content has scrolled,
+    /// limited to the range reported by [`Self::max_offset_for_scrollbar`].
     pub fn scroll_px_offset_for_scrollbar(&self) -> Point<Pixels> {
         let state = &self.0.borrow();
 
@@ -937,7 +937,8 @@ impl ListState {
             return Point::new(px(0.), -state.max_scroll_offset());
         }
 
-        Point::new(px(0.), -state.scroll_top(&state.logical_scroll_top()))
+        let offset = state.scroll_top(&state.logical_scroll_top());
+        Point::new(px(0.), -offset.clamp(px(0.), state.max_scroll_offset()))
     }
 
     /// Return the bounds of the viewport in pixels.
@@ -5037,6 +5038,26 @@ mod test {
     }
 
     #[gpui::test]
+    fn scrollbar_stays_on_track_between_layouts(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        state.scroll_to(list_offset(0, 12.));
+        assert_eq!(state.max_offset_for_scrollbar().y, px(0.));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(0.));
+
+        draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-12.));
+        state.scroll_to(list_offset(1, -12.));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-38.));
+        state.scroll_to(list_offset(0, -12.));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(0.));
+
+        state.scroll_to_end();
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-300.));
+        assert_eq!(state.logical_scroll_top().item_ix, state.item_count());
+    }
+
+    #[gpui::test]
     fn test_bottom_aligned_scrollbar_offset_at_end(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
 
@@ -5575,8 +5596,11 @@ mod test {
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
             view.clone().into_any_element()
         });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(300.));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-300.));
 
         state.set_offset_from_scrollbar(point(px(0.), px(-300.)));
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-300.));
         state.scrollbar_drag_ended();
 
         cx.draw(point(px(0.), px(0.)), size(px(100.), px(200.)), |_, _| {
@@ -5589,6 +5613,7 @@ mod test {
              the bottom of its track, even when content has grown during the drag \
              (so frozen_bottom < live_bottom)"
         );
+        assert_eq!(state.scroll_px_offset_for_scrollbar().y, px(-800.));
     }
 
     #[gpui::test]
