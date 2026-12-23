@@ -2733,7 +2733,7 @@ impl Interactivity {
                 self.paint_drag_over_handler(hitbox, window, cx);
 
                 if style.visibility == Visibility::Hidden {
-                    self.paint_hover_group_handler(element_state.as_deref(), window, cx);
+                    self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
                     // A hover or an active style can show the element, or be what hides it.
                     if let Some(hitbox) = hitbox {
                         self.paint_hover_listener(hitbox, element_state.as_deref(), window);
@@ -2755,7 +2755,7 @@ impl Interactivity {
                     return;
                 }
                 if hitbox.is_none() {
-                    self.paint_hover_group_handler(element_state.as_deref(), window, cx);
+                    self.paint_hover_group_handler(hitbox, element_state.as_deref(), window, cx);
                 }
 
                 let mut tab_group = None;
@@ -3837,6 +3837,7 @@ impl Interactivity {
 
     fn paint_hover_group_handler(
         &self,
+        hitbox: Option<&Hitbox>,
         element_state: Option<&InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
@@ -3844,7 +3845,7 @@ impl Interactivity {
         let Some(group_hover) = &self.group_hover_style else {
             return;
         };
-        if let Some(group_hitbox) = GroupHitboxes::get(&group_hover.group, window, cx) {
+        if let Some(group_hitbox) = self.styling_group(&group_hover.group, hitbox, window, cx) {
             let was_hovered = group_hitbox.is_hovered(window);
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
@@ -4057,7 +4058,7 @@ impl Interactivity {
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 conditions.group_hover = if let Some(group_hitbox_id) =
-                    GroupHitboxes::get(&group_hover.group, window, cx)
+                    self.styling_group(&group_hover.group, hitbox, window, cx)
                 {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if !window.invalidator.is_paint()
@@ -10831,6 +10832,35 @@ mod tests {
         assert_eq!(widths(), [30., 30.]);
         cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
         assert_eq!(widths(), [30., 10.]);
+    }
+
+    #[gpui::test]
+    fn group_hover_paints_the_element_that_declares_the_group(cx: &mut TestAppContext) {
+        struct Row(Rc<Cell<bool>>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted = self.0.clone();
+                painted.set(false);
+                // The pointer starts at the origin, so keep the row away from it.
+                div().p(px(10.)).child(
+                    div()
+                        .id("row")
+                        .group("row")
+                        .invisible()
+                        .size(px(50.))
+                        .group_hover("row", |style| style.visible())
+                        .child(canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))),
+                )
+            }
+        }
+
+        let painted = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view(|_, _| Row(painted.clone()));
+        assert!(!painted.get());
+
+        cx.simulate_mouse_move(point(px(25.), px(25.)), None, Modifiers::none());
+        assert!(painted.get());
     }
 
     #[gpui::test]
