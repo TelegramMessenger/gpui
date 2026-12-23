@@ -3057,6 +3057,27 @@ mod tests {
     }
 
     #[crate::test]
+    fn disabled_chord_does_not_delay_a_shortcut_that_types_its_prefix(cx: &mut TestAppContext) {
+        let (cx, shortcut_count, chord_count) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("alt-s", TestAction, None),
+                KeyBinding::new("ß a", SecondaryTestAction, None),
+                KeyBinding::new("alt-s a", NoAction, None),
+            ],
+        );
+
+        // Option-S matches both spellings of the prefix. No continuation can run.
+        cx.simulate_keystrokes("alt-s->ß");
+        assert_eq!(shortcut_count.get(), 1);
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+
+        // A dedicated ß key still starts the chord.
+        cx.simulate_keystrokes("ß a");
+        assert_eq!(chord_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pending_chords_are_disabled_by_context_depth(cx: &mut TestAppContext) {
         struct NestedContextsView {
             focus_handle: FocusHandle,

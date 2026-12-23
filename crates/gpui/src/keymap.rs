@@ -317,8 +317,10 @@ impl Keymap {
                 // NoAction or Unbind, no other binding can remove it from its group.
                 newest_pending = Some(BindingIndex(ix));
             } else {
+                // The prefix already matched, possibly through the physical key in one
+                // binding and its character in another. Group by what remains to type.
                 pending_bindings
-                    .entry(typed_keystrokes(binding).collect())
+                    .entry(typed_keystrokes(binding).skip(input.len()).collect())
                     .or_default()
                     .push((depth, BindingIndex(ix), binding));
             }
@@ -1560,6 +1562,29 @@ mod tests {
         ];
         let (dispatched, _) = keymap.bindings_for_input(&typed_then_a, &[]);
         assert!(dispatched.is_empty());
+    }
+
+    #[test]
+    fn pending_chords_keep_distinct_continuations_and_targeted_unbinds() {
+        let mut keymap = Keymap::new(vec![
+            KeyBinding::new("ctrl-k ß a", ActionAlpha, None),
+            KeyBinding::new("ctrl-k ß b", ActionBeta, None),
+            KeyBinding::new("ctrl-k alt-s a", NoAction, None),
+            KeyBinding::new("ctrl-k alt-s b", Unbind(ActionBeta.name().into()), None),
+        ]);
+        let prefix = [
+            Keystroke::parse("ctrl-k").unwrap(),
+            Keystroke::parse("alt-s->ß").unwrap(),
+        ];
+
+        // Unbind targets the declared keys, so the character binding for b survives.
+        assert!(keymap.bindings_for_input(&prefix, &[]).1);
+        keymap.add_bindings([KeyBinding::new(
+            "ctrl-k ß b",
+            Unbind(ActionBeta.name().into()),
+            None,
+        )]);
+        assert!(!keymap.bindings_for_input(&prefix, &[]).1);
     }
 
     #[test]
