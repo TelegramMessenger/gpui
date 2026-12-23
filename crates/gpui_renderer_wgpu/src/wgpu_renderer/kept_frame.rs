@@ -1,4 +1,4 @@
-use super::{Scissor, WgpuRendererCore, effect};
+use super::{Scissor, WgpuRendererCore, effect, scroll};
 use anyhow::Result;
 use gpui::{
     Bounds, Corners, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
@@ -12,6 +12,8 @@ use smallvec::{SmallVec, smallvec};
 pub(super) struct KeptFrame {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    #[cfg(test)]
+    scroll_repaint: Option<i64>,
 }
 
 impl KeptFrame {
@@ -23,13 +25,28 @@ impl KeptFrame {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Self { texture, view }
+        Self {
+            texture,
+            view,
+            #[cfg(test)]
+            scroll_repaint: None,
+        }
     }
+}
+
+pub(super) enum FrameCopy<'a> {
+    Present(&'a wgpu::Texture),
+    Scroll {
+        kept: &'a wgpu::Texture,
+        scroll: scroll::Scroll,
+    },
 }
 
 /// When at least this share of a window changed, copying the kept frame costs more than drawing
@@ -40,7 +57,7 @@ impl WgpuRendererCore {
     /// Draws `scene` to `target`, but only shades what changed since the last call.
     ///
     /// A frame is kept from the second one in a row that changes little, until two in a row
-    /// change most of the window, as in a scrolling one. Without a kept frame, everything is
+    /// change most of the window after accounting for scrolling. Without a kept frame, everything is
     /// drawn to the target itself.
     pub(super) fn render_changes(
         &mut self,
@@ -54,29 +71,37 @@ impl WgpuRendererCore {
             width: DevicePixels(extent.width as i32),
             height: DevicePixels(extent.height as i32),
         };
-        let damage = self.damage.advance(
-            scene,
-            &self.atlas.take_changes(),
-            FrameTarget {
-                width: extent.width,
-                height: extent.height,
-                clear_color: [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
-                    .map(|channel| channel as f32),
-            },
-            1,
-        );
+        let frame_target = FrameTarget {
+            width: extent.width,
+            height: extent.height,
+            clear_color: [clear_color.r, clear_color.g, clear_color.b, clear_color.a]
+                .map(|channel| channel as f32),
+        };
+        let atlas = self.atlas.take_changes();
+        let damage = self.damage.advance(scene, &atlas, frame_target, 1);
         let regions = damage
             .separate_regions()
             .into_iter()
             .map(Bounds::from)
             .collect::<SmallVec<[Bounds<DevicePixels>; MAX_DAMAGE_REGIONS]>>();
         let regions = effect::cover_reads(scene, &regions, size);
-        let changed = regions
-            .iter()
-            .map(|region| f64::from(region.size.width.0) * f64::from(region.size.height.0))
-            .sum::<f64>();
-        let mostly_changed =
-            changed >= MOSTLY_CHANGED * f64::from(extent.width) * f64::from(extent.height);
+        let changed = regions.iter().copied().map(scroll::pixels).sum::<i64>();
+        let scroll = if target.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            scroll::advance(
+                &mut self.scroll_history,
+                scene,
+                &atlas,
+                frame_target,
+                damage.bounds.into(),
+                changed,
+            )
+        } else {
+            self.scroll_history = None;
+            None
+        };
+        let mostly_changed = scroll.is_none()
+            && changed as f64
+                >= MOSTLY_CHANGED * f64::from(extent.width) * f64::from(extent.height);
         let last_mostly_changed = std::mem::replace(&mut self.mostly_changed, mostly_changed);
 
         // Taken out until the frame is drawn, so that the one after a failure starts over.
@@ -100,16 +125,40 @@ impl WgpuRendererCore {
                 (KeptFrame::new(device, self.target_format, extent), None)
             }
         };
-        self.render_frame_damaged(
-            scene,
-            &kept.texture,
-            &kept.view,
-            size,
-            clear_color,
-            regions.as_deref(),
-            Some(target),
-            None,
-        )?;
+        let scroll = scroll.filter(|_| regions.is_some());
+        #[cfg(test)]
+        let kept = KeptFrame {
+            scroll_repaint: scroll
+                .as_ref()
+                .map(|(_, repair)| repair.iter().copied().map(scroll::pixels).sum()),
+            ..kept
+        };
+        if let Some((scroll, repair)) = scroll {
+            self.render_frame_damaged(
+                scene,
+                target,
+                target_view,
+                size,
+                clear_color,
+                Some(&repair),
+                Some(FrameCopy::Scroll {
+                    kept: &kept.texture,
+                    scroll,
+                }),
+                None,
+            )?;
+        } else {
+            self.render_frame_damaged(
+                scene,
+                &kept.texture,
+                &kept.view,
+                size,
+                clear_color,
+                regions.as_deref(),
+                Some(FrameCopy::Present(target)),
+                None,
+            )?;
+        }
         self.kept_frame = Some(kept);
         Ok(())
     }
@@ -808,6 +857,152 @@ mod tests {
         resize_surface(&mut renderer, 128, 96);
         let (partial, full) = partial_and_full(&mut renderer, &red)?;
         assert!(partial == full);
+        Ok(())
+    }
+
+    #[test]
+    fn scrolled_pixels_match_full_redraw() -> Result<()> {
+        use gpui::{FontId, GlyphId, MonochromeSprite, RenderGlyphParams, TransformationMatrix};
+
+        let mut renderer = renderer(237, 237)?;
+        let tile = renderer
+            .core
+            .atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(1),
+                    font_size: gpui::px(12.),
+                    subpixel_variant: point(0, 0),
+                    scale_factor: 1.,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(7, 9),
+                        (0..63).map(|i| (i * 37) as u8).collect::<Vec<_>>().into(),
+                    )))
+                },
+            )?
+            .context("missing test glyph")?;
+        let mut seed = 0x5eed_u32;
+        let mut random = |end: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % end
+        };
+        for horizontal in [false, true] {
+            let rect = |x, y, w, h| {
+                if horizontal {
+                    bounds(y, x, h, w)
+                } else {
+                    bounds(x, y, w, h)
+                }
+            };
+            let mut offset = 0;
+            let mut copied = 0;
+            let mut clip = ContentMask::default();
+            for frame in 0..128 {
+                offset += (random(31) as i32 - 15).max(-12);
+                if frame % 9 == 0 {
+                    clip.bounds = rect(14., 10. + random(10) as f32, 208., 200. + random(8) as f32);
+                }
+                let mut list = Scene::default();
+                for row in -1..=11 {
+                    let y = (row * 20 + offset.rem_euclid(20)) as f32;
+                    let index = row - offset.div_euclid(20);
+                    let color = gpui::rgb((index as u32).wrapping_mul(0x4937ad) & 0xffffff);
+                    list.insert_primitive(Quad {
+                        bounds: rect(17., y, 198., 18.),
+                        background: Hsla::from(color).opacity(0.7).into(),
+                        content_mask: clip,
+                        corner_radii: Corners::all((index.rem_euclid(5) as f32).into()),
+                        ..Quad::default()
+                    });
+                    for column in 0..5 {
+                        list.insert_primitive(MonochromeSprite {
+                            order: 0,
+                            animation: Default::default(),
+                            tile,
+                            bounds: Bounds::new(
+                                rect(30. + 14. * column as f32, y + 4., 0., 0.).origin,
+                                size(7.0.into(), 9.0.into()),
+                            ),
+                            content_mask: clip,
+                            color: if index % 3 == 0 {
+                                gpui::white()
+                            } else {
+                                gpui::black()
+                            },
+                            transformation: TransformationMatrix::unit(),
+                        });
+                    }
+                }
+                // A fixed header, a thumb and a highlight that sometimes disappears.
+                list.insert_primitive(quad(rect(24., 14., 144., 13.), gpui::blue().opacity(0.6)));
+                list.insert_primitive(quad(
+                    rect(211., 40. + random(112) as f32, 4., 39.),
+                    gpui::green(),
+                ));
+                if random(3) != 0 {
+                    list.insert_primitive(quad(
+                        rect(80., 50.25 + random(120) as f32, 27., 8.),
+                        gpui::red().opacity(0.5),
+                    ));
+                }
+                list.finish();
+                // An acquired surface need not contain the margins of the last frame.
+                let surface = renderer.render_target.as_ref().unwrap();
+                let size = surface.size();
+                let texture = surface.texture.clone();
+                let view = surface.view.clone();
+                renderer.core.render_frame(
+                    &Scene::default(),
+                    &texture,
+                    &view,
+                    size,
+                    wgpu::Color::WHITE,
+                    None,
+                )?;
+                let clear = if frame < 64 {
+                    wgpu::Color::BLACK
+                } else {
+                    wgpu::Color::TRANSPARENT
+                };
+                if frame == 32 {
+                    renderer.core.set_subpixel_layout(true);
+                }
+                if frame == 96 {
+                    renderer.core.release_surface_attachments();
+                }
+                renderer
+                    .core
+                    .render_changes(&list, &texture, &view, clear)?;
+                let partial = renderer.read_image()?;
+                renderer
+                    .core
+                    .render_frame(&list, &texture, &view, size, clear, None)?;
+                let full = renderer.read_image()?;
+                assert!(partial == full, "horizontal={horizontal}, frame {frame}");
+                if let Some(area) = renderer
+                    .core
+                    .kept_frame
+                    .as_ref()
+                    .and_then(|k| k.scroll_repaint)
+                {
+                    assert!(![32, 64, 96].contains(&frame));
+                    assert!(area < 237 * 237 / 2);
+                    copied += 1;
+                }
+            }
+            assert!(
+                copied >= 70,
+                "only {copied} copies, horizontal={horizontal}"
+            );
+        }
         Ok(())
     }
 }

@@ -728,8 +728,9 @@ mod custom;
 mod effect;
 mod group_targets;
 mod kept_frame;
+mod scroll;
 use group_targets::GroupTargetPool;
-use kept_frame::{KeptFrame, uncovered};
+use kept_frame::{FrameCopy, KeptFrame, uncovered};
 struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
@@ -756,6 +757,7 @@ struct WgpuRendererCore {
     depth_texture: Option<DepthTexture>,
     kept_frame: Option<KeptFrame>,
     damage: FrameDamage,
+    scroll_history: Option<scroll::History>,
     /// Whether the last frame changed most of the window.
     mostly_changed: bool,
     target_format: wgpu::TextureFormat,
@@ -2171,6 +2173,7 @@ impl WgpuRendererCore {
             depth_texture: None,
             kept_frame: None,
             damage: FrameDamage::default(),
+            scroll_history: None,
             mostly_changed: false,
             target_format,
             max_texture_size,
@@ -2190,6 +2193,7 @@ impl WgpuRendererCore {
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
         self.kept_frame = None;
+        self.scroll_history = None;
         self.rebuild_pipelines_with_depth(
             surface_format,
             alpha_mode,
@@ -2255,10 +2259,11 @@ impl WgpuRendererCore {
             self.gamma_dirty = true;
         }
         self.damage.reset();
+        self.scroll_history = None;
     }
 
-    /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
-    /// `copy_to`.
+    /// Draws the parts of `scene` in `damage`, or all of it, and updates the other
+    /// texture of a kept frame in the same submission.
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -2267,7 +2272,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
-        copy_to: Option<&wgpu::Texture>,
+        copy_to: Option<FrameCopy<'_>>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -2324,7 +2329,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
-        copy_to: Option<&wgpu::Texture>,
+        copy_to: Option<FrameCopy<'_>>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         self.group_targets.prepare(
@@ -2372,7 +2377,7 @@ impl WgpuRendererCore {
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
         damage: Option<&[Bounds<DevicePixels>]>,
-        copy_to: Option<&wgpu::Texture>,
+        copy_to: Option<FrameCopy<'_>>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -2435,6 +2440,9 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
+        if let Some(FrameCopy::Scroll { kept, scroll }) = &copy_to {
+            scroll.prepare(&mut encoder, kept, frame_texture);
+        }
         let reads_frame = effects_on
             && effects.any(|placed| {
                 placed
@@ -2464,12 +2472,16 @@ impl WgpuRendererCore {
                 &mut queries,
             )?;
         }
-        if let Some(target) = copy_to {
-            encoder.copy_texture_to_texture(
+        match copy_to {
+            Some(FrameCopy::Present(target)) => encoder.copy_texture_to_texture(
                 frame_texture.as_image_copy(),
                 target.as_image_copy(),
                 frame_texture.size(),
-            );
+            ),
+            Some(FrameCopy::Scroll { kept, scroll }) => {
+                scroll.finish(&mut encoder, frame_texture, kept)
+            }
+            None => {}
         }
 
         Ok(self
@@ -3753,6 +3765,7 @@ impl WgpuRendererCore {
     fn release_surface_attachments(&mut self) {
         self.depth_texture = None;
         self.kept_frame = None;
+        self.scroll_history = None;
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
         self.instance_scratch.release();
