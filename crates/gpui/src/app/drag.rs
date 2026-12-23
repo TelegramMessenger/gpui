@@ -107,7 +107,7 @@ impl App {
         }) {
             self.drag.platform = None;
         }
-        window.refresh();
+        self.refresh_drag_windows(window);
         true
     }
 
@@ -121,8 +121,19 @@ impl App {
             return false;
         };
         drag.item.cursor_style = Some(cursor_style);
-        window.refresh();
+        self.refresh_drag_windows(window);
         true
+    }
+
+    /// Redraws `window` and the window that shows the drag, which can be another one.
+    fn refresh_drag_windows(&mut self, window: &mut Window) {
+        window.refresh();
+        let window_id = window.window_handle().window_id();
+        if let Some(pointer_window) = self.drag.pointer_window.filter(|id| *id != window_id)
+            && let Some(Some(pointer_window)) = self.windows.get_mut(pointer_window)
+        {
+            pointer_window.refresh();
+        }
     }
 
     pub(crate) fn active_drag_value(&self) -> Option<&Arc<dyn Any>> {
