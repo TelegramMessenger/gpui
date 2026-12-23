@@ -29,7 +29,7 @@ fn dominant_axis(delta: Point<Pixels>) -> Axis {
     }
 }
 
-fn lock_delta_to_axis(delta: &mut Point<Pixels>, axis: Axis) {
+pub(crate) fn lock_delta_to_axis(delta: &mut Point<Pixels>, axis: Axis) {
     match axis {
         Axis::Vertical => delta.x = Pixels::ZERO,
         Axis::Horizontal => delta.y = Pixels::ZERO,

@@ -2122,6 +2122,9 @@ pub struct Window {
     capture_button: Option<MouseButton>,
     /// The button of the mouse down event that is being dispatched.
     dispatched_mouse_down: Option<MouseButton>,
+    /// The axis that the scroll event being dispatched is limited to, because an element with
+    /// `restrict_scroll_to_axis` scrolled along it.
+    pub(crate) locked_scroll_axis: Option<crate::Axis>,
     /// Дополнительные кнопки, удерживаемые во время перетаскивания.
     secondary_drag_buttons: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -3367,6 +3370,7 @@ impl Window {
             captured_hitbox: None,
             capture_button: None,
             dispatched_mouse_down: None,
+            locked_scroll_axis: None,
             secondary_drag_buttons: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
@@ -8645,6 +8649,7 @@ impl Window {
         }
 
         self.dispatched_mouse_down = None;
+        self.locked_scroll_axis = None;
 
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>() {
             if self.releases_drag(mouse_up.button) {

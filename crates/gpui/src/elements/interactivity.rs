@@ -3923,9 +3923,15 @@ impl Interactivity {
                         );
                     }
 
+                    let locked_axis = window.locked_scroll_axis;
+                    if let Some(axis) = locked_axis {
+                        crate::gestures::lock_delta_to_axis(&mut delta, axis);
+                    }
+
                     // A wheel may have only one axis, but a finger can move along either.
-                    let scroll_from_other_axis =
-                        !restrict_scroll_to_axis && event.source != ScrollSource::Touch;
+                    let scroll_from_other_axis = !restrict_scroll_to_axis
+                        && locked_axis.is_none()
+                        && event.source != ScrollSource::Touch;
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
@@ -3955,6 +3961,17 @@ impl Interactivity {
                             delta_y = Pixels::ZERO;
                         } else {
                             delta_x = Pixels::ZERO;
+                        }
+                    }
+                    // The containers around this element get the event next. Keep them on the axis
+                    // that it scrolls along.
+                    if restrict_scroll_to_axis {
+                        let scrolls_x = !delta_x.is_zero() && scroll_max.x > PrecisePixels::ZERO;
+                        let scrolls_y = !delta_y.is_zero() && scroll_max.y > PrecisePixels::ZERO;
+                        if scrolls_x && delta.y.is_zero() {
+                            window.locked_scroll_axis = Some(crate::Axis::Horizontal);
+                        } else if scrolls_y && delta.x.is_zero() {
+                            window.locked_scroll_axis = Some(crate::Axis::Vertical);
                         }
                     }
                     // A stationary axis may have a programmatic offset for the next layout.
@@ -11340,6 +11357,113 @@ mod tests {
             assert_eq!(viewport.top(), px(outer));
             assert_eq!(content.y - viewport.top(), px(inner));
         }
+    }
+
+    #[gpui::test]
+    fn scrolling_an_axis_locked_element_keeps_the_containers_around_it_on_the_axis(
+        cx: &mut TestAppContext,
+    ) {
+        use TouchPhase::{Moved, Started};
+
+        struct Viewport(Box<dyn Fn() -> AnyElement>);
+
+        impl Render for Viewport {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let viewport = div().size(px(100.)).line_height(px(20.));
+                viewport.child((self.0)())
+            }
+        }
+
+        type Event = (TouchPhase, [f32; 2], ScrollDelta, [f32; 2]);
+        let mut check = |name, build: Box<dyn Fn() -> AnyElement>, events: &[Event]| {
+            let (_, cx) = cx.add_window_view(|_, _| Viewport(build));
+            for &(touch_phase, [x, y], delta, [content_x, content_y]) in events {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(x), px(y)),
+                    delta,
+                    touch_phase,
+                    ..Default::default()
+                });
+                let content = cx.debug_bounds("content").unwrap();
+                let expected = point(px(content_x), px(content_y));
+                assert_eq!(content.origin, expected, "{name}, {delta:?}");
+            }
+        };
+        let pixels = |x, y| ScrollDelta::Pixels(point(px(x), px(y)));
+        let lines = |x, y| ScrollDelta::Lines(point(x, y));
+
+        // Only the first row has more content than fits.
+        let row = |ix: usize| {
+            let content = div().h_full().when_else(
+                ix == 0,
+                |content| content.w(px(400.)).debug_selector(|| "content".into()),
+                |content| content.w(px(50.)),
+            );
+            let row = div().id(ix).h(px(60.)).overflow_x_scroll();
+            row.child(content)
+        };
+        let locked_row = move |ix| row(ix).restrict_scroll_to_axis().into_any_element();
+        let events = [
+            (Started, [25., 25.], pixels(-40., -3.), [-40., 0.]),
+            (Moved, [25., 25.], pixels(-2., -4.), [-42., 0.]),
+            (Started, [25., 25.], lines(-1., 0.), [-62., 0.]),
+            (Started, [25., 25.], pixels(-400., -3.), [-300., 0.]),
+            (Started, [25., 25.], pixels(-40., -3.), [-300., 0.]),
+            (Started, [25., 25.], pixels(-2., -10.), [-300., -10.]),
+            (Started, [25., 25.], lines(1., -1.), [-280., -30.]),
+            (Started, [25., 75.], pixels(-5., -3.), [-280., -33.]),
+        ];
+        let rows_in_div = move || {
+            let rows = div().id("rows").size_full().overflow_y_scroll();
+            rows.children((0..9).map(locked_row)).into_any_element()
+        };
+        check("div", Box::new(rows_in_div), &events);
+        let state = crate::ListState::new(9, crate::ListAlignment::Top, px(0.));
+        let rows_in_list = move || {
+            let rows = crate::list(state.clone(), move |ix, _, _| locked_row(ix));
+            rows.size_full().into_any_element()
+        };
+        check("list", Box::new(rows_in_list), &events);
+        let rows_in_uniform_list = move || {
+            let rows = uniform_list("rows", 9, move |range, _, _| {
+                range.map(locked_row).collect()
+            });
+            rows.size_full().into_any_element()
+        };
+        check("uniform_list", Box::new(rows_in_uniform_list), &events);
+
+        let free_rows = move || {
+            let rows = div().id("rows").size_full().overflow_y_scroll();
+            rows.children((0..9).map(row)).into_any_element()
+        };
+        let events = [
+            (Started, [25., 25.], pixels(-40., -3.), [-40., -3.]),
+            (Started, [25., 25.], lines(-1., 0.), [-60., -23.]),
+        ];
+        check("free rows", Box::new(free_rows), &events);
+
+        // Only the first column has more content than fits.
+        let columns_in_board = || {
+            let column = |id, content| {
+                let column = div().id(id).flex_none().w(px(60.)).h_full();
+                let column = column.overflow_y_scroll().restrict_scroll_to_axis();
+                column.child(content)
+            };
+            let content = div().h(px(400.)).debug_selector(|| "content".into());
+            let board = div().id("board").flex().size_full().overflow_x_scroll();
+            board
+                .child(column("long", content))
+                .child(column("short", div().h(px(50.))))
+                .child(div().flex_none().w(px(200.)))
+                .into_any_element()
+        };
+        let events = [
+            (Started, [25., 25.], pixels(-3., -40.), [0., -40.]),
+            (Started, [25., 25.], lines(0., -1.), [0., -60.]),
+            (Started, [25., 25.], lines(-1., -1.), [-20., -80.]),
+            (Started, [75., 25.], lines(0., -1.), [-40., -80.]),
+        ];
+        check("board", Box::new(columns_in_board), &events);
     }
 
     #[gpui::test]

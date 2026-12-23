@@ -2242,6 +2242,9 @@ impl Element for List {
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
+                if window.locked_scroll_axis == Some(Axis::Horizontal) {
+                    return;
+                }
                 let Some((scroll_event, changed)) =
                     list_state
                         .0
