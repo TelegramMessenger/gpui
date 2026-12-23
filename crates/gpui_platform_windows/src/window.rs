@@ -204,6 +204,7 @@ struct WindowsWindowState {
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     zoom_on_show: Cell<bool>,
     pending_minimize: Cell<Option<Task<()>>>,
+    pending_native_state: Cell<Option<NativeWindowState>>,
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
@@ -296,6 +297,7 @@ impl WindowsWindowState {
             pending_show: Cell::new(None),
             zoom_on_show: Cell::new(false),
             pending_minimize: Cell::new(None),
+            pending_native_state: Cell::new(None),
             hwnd,
             direct_manipulation,
             a11y: A11yState::default(),
@@ -810,7 +812,48 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    fn apply_native_window_state(&self) {
+        if !self.is_registered() {
+            return;
+        }
+        let Some(saved) = self.state.pending_native_state.take() else {
+            return;
+        };
+        if self.state.is_fullscreen() {
+            return;
+        }
+        let display = self.state.display.get();
+        let frame = RestoreFrame {
+            bounds: saved.frame,
+            monitor: display.handle,
+            capture_scale: display.scale_factor(),
+        }
+        .on_a_display(display)
+        .bounds;
+        if self.state.pending_show.get().is_some() {
+            self.state.pending_dpi_change_frame.set(Some(frame));
+            self.place_requested_frame(frame, false).log_err();
+            self.state.pending_dpi_change_frame.set(None);
+            self.state
+                .zoom_on_show
+                .set(saved.maximized != self.state.is_maximized());
+        } else if is_shown_and_not_minimized(self.hwnd) {
+            if self.state.is_maximized() {
+                self.show_window(SW_SHOWNOACTIVATE);
+            }
+            self.state
+                .place_frame(frame, SET_WINDOW_POS_FLAGS::default());
+            if saved.maximized {
+                self.show_window(SW_MAXIMIZE);
+            }
+        } else {
+            self.state.place_minimized(frame).log_err();
+        }
+        self.state.sync_after_placement();
+    }
+
     fn show_initially(&self) {
+        self.apply_native_window_state();
         if !self.is_registered() {
             return;
         }
@@ -1493,6 +1536,35 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
+    fn native_window_state(&self) -> Option<Vec<u8>> {
+        if self.state.is_fullscreen() {
+            return None;
+        }
+        let maximized = matches!(self.state.restore.get(), Some(Restore::Maximized(_)))
+            != self.state.zoom_on_show.get();
+        Some(
+            NativeWindowState {
+                frame: self.state.restore_frame().bounds,
+                maximized,
+            }
+            .encode(),
+        )
+    }
+
+    fn restore_native_window_state(&self, state: &[u8]) {
+        let Some(saved) = NativeWindowState::decode(state) else {
+            log::warn!("ignoring unrecognized native window state");
+            return;
+        };
+        self.state.pending_native_state.set(Some(saved));
+        let window = self.inner.clone();
+        self.inner
+            .resources
+            .executor
+            .spawn(async move { window.apply_native_window_state() })
+            .detach();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
     }
@@ -2145,6 +2217,40 @@ enum Restore {
         style: WINDOW_STYLE,
         frame: RestoreFrame,
     },
+}
+
+#[derive(Copy, Clone)]
+struct NativeWindowState {
+    frame: Bounds<DevicePixels>,
+    maximized: bool,
+}
+
+impl NativeWindowState {
+    fn encode(self) -> Vec<u8> {
+        let Bounds { origin, size } = self.frame;
+        serde_json::json!({
+            "frame": [origin.x.0, origin.y.0, size.width.0, size.height.0],
+            "maximized": self.maximized,
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    fn decode(state: &[u8]) -> Option<Self> {
+        let state: serde_json::Value = serde_json::from_slice(state).ok()?;
+        let [x, y, width, height] =
+            serde_json::from_value::<[i16; 4]>(state.get("frame")?.clone()).ok()?;
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(Self {
+            frame: Bounds::new(
+                point(DevicePixels(x.into()), DevicePixels(y.into())),
+                size(DevicePixels(width.into()), DevicePixels(height.into())),
+            ),
+            maximized: state.get("maximized")?.as_bool()?,
+        })
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -6752,5 +6858,194 @@ pub(crate) mod tests {
             top_offset: Cell::new(top),
             caption_height: Cell::new(top),
         }
+    }
+
+    async fn open_hidden_window(
+        cx: &mut gpui::AsyncWindowContext,
+        window_bounds: gpui::WindowBounds,
+    ) -> anyhow::Result<gpui::WindowHandle<gpui::Empty>> {
+        use gpui::{AppContext, Empty, WindowOptions};
+
+        let options = WindowOptions {
+            window_bounds: Some(window_bounds),
+            show: false,
+            ..Default::default()
+        };
+        cx.open_window(options, |_, cx| cx.new(|_| Empty)).await
+    }
+
+    async fn show_window(
+        cx: &mut gpui::AsyncWindowContext,
+        window: gpui::WindowHandle<gpui::Empty>,
+    ) -> anyhow::Result<()> {
+        window.update(cx, |_, window, _| window.activate_window())?;
+        cx.foreground_executor().spawn(async {}).await;
+        Ok(())
+    }
+
+    #[test]
+    fn native_window_state_restores_the_placement_of_another_window() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+            let saved = Bounds::new(point(px(100.), px(80.)), size(px(420.), px(310.)));
+            let other = Bounds::new(point(px(300.), px(200.)), size(px(500.), px(350.)));
+            for source in [
+                WindowBounds::Windowed(saved),
+                WindowBounds::Maximized(saved),
+            ] {
+                for target in [
+                    WindowBounds::Windowed(other),
+                    WindowBounds::Maximized(other),
+                ] {
+                    for shown_first in [false, true] {
+                        let case = format!("{source:?} into {target:?}, shown {shown_first}");
+                        let from = open_hidden_window(cx, source).await?;
+                        show_window(cx, from).await?;
+                        let (expected, state) = from.update(cx, |_, window, _| {
+                            let expected = (window.window_bounds(), window.is_maximized());
+                            (expected, window.native_window_state())
+                        })?;
+                        let state = state.context("no native window state")?;
+
+                        let to = open_hidden_window(cx, target).await?;
+                        if shown_first {
+                            show_window(cx, to).await?;
+                        }
+                        to.update(cx, |_, window, _| {
+                            window.restore_native_window_state(&state);
+                        })?;
+                        cx.foreground_executor().spawn(async {}).await;
+                        if !shown_first {
+                            show_window(cx, to).await?;
+                        }
+
+                        let actual = to.update(cx, |_, window, _| {
+                            (window.window_bounds(), window.is_maximized())
+                        })?;
+                        anyhow::ensure!(actual == expected, "{case}: {actual:?} != {expected:?}");
+                        for window in [from, to] {
+                            window.update(cx, |_, window, _| window.remove_window())?;
+                        }
+                        cx.foreground_executor().spawn(async {}).await;
+                    }
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn native_window_state_applies_before_the_window_is_first_shown() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::{cell::RefCell, rc::Rc};
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+            let saved = Bounds::new(point(px(100.), px(80.)), size(px(420.), px(310.)));
+            let other = Bounds::new(point(px(300.), px(200.)), size(px(500.), px(350.)));
+            let from = open_hidden_window(cx, WindowBounds::Windowed(saved)).await?;
+            let (expected, state) = from.update(cx, |_, window, _| {
+                (window.window_bounds(), window.native_window_state())
+            })?;
+            let state = state.context("no native window state")?;
+
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(other)),
+                show: false,
+                ..Default::default()
+            };
+            let observed = seen.clone();
+            cx.open_window(options, move |window, cx| {
+                window.activate_window();
+                window.restore_native_window_state(&state);
+                cx.new(|cx: &mut gpui::Context<Empty>| {
+                    cx.observe_window_bounds(window, move |_, window, _| {
+                        let visible = super::is_shown_and_not_minimized(window_hwnd(window));
+                        observed
+                            .borrow_mut()
+                            .push((window.window_bounds(), visible));
+                    })
+                    .detach();
+                    Empty
+                })
+            })
+            .await?;
+            cx.foreground_executor().spawn(async {}).await;
+
+            let seen = seen.borrow();
+            let first = seen.iter().find(|(bounds, _)| *bounds == expected);
+            anyhow::ensure!(first == Some(&(expected, false)), "{seen:?}");
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn unusable_native_window_state_leaves_the_window_in_place() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+            let bounds = Bounds::new(point(px(100.), px(80.)), size(px(420.), px(310.)));
+            let window = open_hidden_window(cx, WindowBounds::Windowed(bounds)).await?;
+            let before = window.update(cx, |_, window, _| window.window_bounds())?;
+            for state in [
+                &b"bplist00"[..],
+                b"{}",
+                br#"{"frame":[0,0,0,100],"maximized":false}"#,
+                br#"{"frame":[0,0,100,-1],"maximized":false}"#,
+                br#"{"frame":[2147483647,0,100,100],"maximized":false}"#,
+                br#"{"frame":[0,0,100,100]}"#,
+            ] {
+                window.update(cx, |_, window, _| window.restore_native_window_state(state))?;
+                cx.foreground_executor().spawn(async {}).await;
+                let after = window.update(cx, |_, window, _| window.window_bounds())?;
+                anyhow::ensure!(after == before, "{}", String::from_utf8_lossy(state));
+            }
+
+            window.update(cx, |_, window, _| window.toggle_fullscreen())?;
+            cx.foreground_executor().spawn(async {}).await;
+            let state = window.update(cx, |_, window, _| window.native_window_state())?;
+            anyhow::ensure!(state.is_none(), "fullscreen windows have no state");
+            Ok(())
+        })?
+    }
+
+    #[test]
+    fn native_window_state_from_a_missing_display_is_brought_on_screen() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+
+        let _desktop = private_desktop()?;
+        inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+            let bounds = Bounds::new(point(px(100.), px(80.)), size(px(500.), px(350.)));
+            let window = open_hidden_window(cx, WindowBounds::Maximized(bounds)).await?;
+            show_window(cx, window).await?;
+            let state = br#"{"frame":[30000,30000,420,310],"maximized":false}"#;
+            window.update(cx, |_, window, _| window.restore_native_window_state(state))?;
+            cx.foreground_executor().spawn(async {}).await;
+
+            let (maximized, bounds, display, scale) = window.update(cx, |_, window, cx| {
+                (
+                    window.is_maximized(),
+                    window.bounds(),
+                    window.display(cx).map(|display| display.bounds()),
+                    window.scale_factor(),
+                )
+            })?;
+            let display = display.context("no display")?;
+            anyhow::ensure!(!maximized);
+            anyhow::ensure!(
+                display.contains(&bounds.center()),
+                "{bounds:?} on {display:?}"
+            );
+            let restored = bounds.to_device_pixels(scale).size;
+            anyhow::ensure!(
+                restored == size(DevicePixels(420), DevicePixels(310)),
+                "{restored:?}"
+            );
+            Ok(())
+        })?
     }
 }
