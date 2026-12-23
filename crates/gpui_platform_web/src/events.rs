@@ -11,7 +11,8 @@ use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
     clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
-    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char, wheel_delta,
+    keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
+    should_defer_keydown_to_ime_mirror, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
@@ -758,14 +759,14 @@ impl WebWindowInner {
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
             // from delivering the corresponding beforeinput/input events.
-            if this.touch_input
-                && this.ime_mirror.virtual_keyboard_enabled()
-                && this.state.borrow().input_handler.is_some()
-                && !modifiers.platform
-                && !modifiers.control
-                && !modifiers.alt
-                && (key_char.is_some() || matches!(key.as_str(), "backspace" | "delete" | "enter"))
-            {
+            if should_defer_keydown_to_ime_mirror(
+                this.touch_input,
+                this.ime_mirror.virtual_keyboard_enabled(),
+                this.state.borrow().input_handler.is_some(),
+                &key,
+                key_char.as_deref(),
+                modifiers,
+            ) {
                 return;
             }
 

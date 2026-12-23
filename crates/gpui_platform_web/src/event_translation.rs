@@ -187,6 +187,31 @@ pub(crate) fn is_modifier_only_key(key: &str) -> bool {
     )
 }
 
+/// Whether a `keydown` event should be left to the hidden input element so the
+/// software keyboard edits the mirror itself and delivers `beforeinput`/`input`.
+///
+/// Editing keys with `Shift` held (`Shift+Enter`, `Shift+Backspace`,
+/// `Shift+Delete`) are dispatched to GPUI directly instead: letting them reach
+/// the mirror drops the `Shift` modifier (for example, `beforeinput` turns
+/// `Shift+Enter` into a plain `enter` keystroke).
+pub(crate) fn should_defer_keydown_to_ime_mirror(
+    touch_input: bool,
+    virtual_keyboard_enabled: bool,
+    has_input_handler: bool,
+    key: &str,
+    key_char: Option<&str>,
+    modifiers: Modifiers,
+) -> bool {
+    touch_input
+        && virtual_keyboard_enabled
+        && has_input_handler
+        && !modifiers.platform
+        && !modifiers.control
+        && !modifiers.alt
+        && (key_char.is_some()
+            || (!modifiers.shift && matches!(key, "backspace" | "delete" | "enter")))
+}
+
 /// Whether the hidden input element would send a key to GPUI a second time if a key press
 /// that was already dispatched kept its default action.
 pub(crate) fn input_element_repeats_key(key: &str) -> bool {
@@ -570,6 +595,91 @@ mod tests {
             assert_eq!(renamed_key_from_dom_key(dom_key), Some(name), "{dom_key}");
         }
         assert_eq!(renamed_key_from_dom_key("PageUp"), None);
+    }
+
+    #[test]
+    fn shifted_editing_keys_are_not_deferred_to_the_ime_mirror() {
+        let none = Modifiers::none();
+        let shift = Modifiers::shift();
+
+        let plain = ["enter", "backspace", "delete"]
+            .map(|key| should_defer_keydown_to_ime_mirror(true, true, true, key, None, none));
+        assert_eq!(plain, [true, true, true]);
+
+        let shifted = ["enter", "backspace", "delete"]
+            .map(|key| should_defer_keydown_to_ime_mirror(true, true, true, key, None, shift));
+        assert_eq!(shifted, [false, false, false]);
+
+        for (key, key_char, modifiers) in [
+            ("a", Some("a"), none),
+            ("a", Some("A"), shift),
+            ("!", Some("!"), shift),
+            ("space", Some(" "), none),
+            ("space", Some(" "), shift),
+        ] {
+            assert!(
+                should_defer_keydown_to_ime_mirror(true, true, true, key, key_char, modifiers),
+                "{modifiers:?} {key} ({key_char:?}) should defer to IME mirror"
+            );
+        }
+
+        for key in ["tab", "escape", "left"] {
+            assert!(
+                !should_defer_keydown_to_ime_mirror(true, true, true, key, None, none),
+                "{key} should not defer to IME mirror"
+            );
+        }
+    }
+
+    #[test]
+    fn ime_mirror_deferral_requires_touch_input_and_no_shortcut_modifiers() {
+        let none = Modifiers::none();
+
+        for modifiers in [
+            Modifiers::control(),
+            Modifiers::alt(),
+            Modifiers::super_key(),
+            Modifiers::control_shift(),
+            Modifiers::control() | Modifiers::alt(),
+        ] {
+            assert!(
+                !should_defer_keydown_to_ime_mirror(true, true, true, "a", Some("a"), modifiers),
+                "{modifiers:?} + char should not defer to IME mirror"
+            );
+            assert!(
+                !should_defer_keydown_to_ime_mirror(true, true, true, "enter", None, modifiers),
+                "{modifiers:?} + enter should not defer to IME mirror"
+            );
+        }
+
+        for (touch_input, virtual_keyboard_enabled, has_input_handler) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(
+                !should_defer_keydown_to_ime_mirror(
+                    touch_input,
+                    virtual_keyboard_enabled,
+                    has_input_handler,
+                    "a",
+                    Some("a"),
+                    none,
+                ),
+                "char should not defer when touch={touch_input}, vk={virtual_keyboard_enabled}, handler={has_input_handler}"
+            );
+            assert!(
+                !should_defer_keydown_to_ime_mirror(
+                    touch_input,
+                    virtual_keyboard_enabled,
+                    has_input_handler,
+                    "enter",
+                    None,
+                    none,
+                ),
+                "enter should not defer when touch={touch_input}, vk={virtual_keyboard_enabled}, handler={has_input_handler}"
+            );
+        }
     }
 
     #[test]
