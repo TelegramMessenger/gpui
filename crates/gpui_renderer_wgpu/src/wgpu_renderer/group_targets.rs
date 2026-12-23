@@ -49,7 +49,7 @@ impl GroupTargetPool {
         max_texture_size: u32,
         groups: &[CompositeGroup],
     ) -> anyhow::Result<()> {
-        if !self.hold_retirement {
+        if !self.hold_retirement && !self.retired.is_empty() {
             self.reclaim(device, false)?;
         }
         if !self.live.is_empty() {
@@ -352,6 +352,11 @@ mod tests {
         assert_eq!(pool.retired.len(), 1);
         assert_eq!(pool.retired[0].targets[0].id, c);
         assert!(pool.free.iter().map(|target| target.id).eq([b, d, a]));
+
+        pool.retired[0].done.store(true, Ordering::Release);
+        pool.prepare(&context.device, format, 8192, &[])?;
+        assert!(pool.retired.is_empty());
+        assert!(pool.free.is_empty());
         Ok(())
     }
 
