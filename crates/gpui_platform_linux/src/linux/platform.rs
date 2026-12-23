@@ -1735,7 +1735,6 @@ pub(super) fn keystroke_from_xkb(
     mut modifiers: gpui::Modifiers,
     keycode: Keycode,
 ) -> gpui::Keystroke {
-    let key_utf32 = state.key_get_utf32(keycode);
     let key_utf8 = state.key_get_utf8(keycode);
     let key_sym = state.key_get_one_sym(keycode);
 
@@ -1831,7 +1830,7 @@ pub(super) fn keystroke_from_xkb(
                 // map ctrl-a to `a`
                 // ctrl-0..9 may emit control codes like ctrl-[, but
                 // we don't want to map them to `[`
-                } else if key_utf32 <= 0x1f
+                } else if key <= '\u{001f}'
                     && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
                     let symbol = if key_sym.raw() > 0x7f {
@@ -1840,7 +1839,7 @@ pub(super) fn keystroke_from_xkb(
                         None
                     };
                     symbol
-                        .unwrap_or((key_utf32 as u8 + 0x40) as char)
+                        .unwrap_or((key as u8 + 0x40) as char)
                         .to_ascii_lowercase()
                         .to_string()
                 } else {
@@ -1863,9 +1862,8 @@ pub(super) fn keystroke_from_xkb(
         }
     }
 
-    // Ignore control characters (and DEL) for the purposes of key_char
-    let key_char =
-        (key_utf32 >= 32 && key_utf32 != 127 && !key_utf8.is_empty()).then_some(key_utf8);
+    let key_char = (!key_utf8.is_empty() && !key_utf8.bytes().any(|byte| byte.is_ascii_control()))
+        .then_some(key_utf8);
 
     gpui::Keystroke {
         modifiers,
@@ -2733,6 +2731,38 @@ mod tests {
         }
         // The Latin layout decides where the symbols are.
         assert_eq!(shortcuts("us(dvorak),ru", 1), shortcuts("us(dvorak)", 0));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn keystrokes_keep_text_with_multiple_codepoints() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            r#"xkb_keymap {
+                xkb_keycodes "test" { <AD08> = 31; <RTRN> = 36; <DELE> = 119; };
+                xkb_types "test" { };
+                xkb_compat "test" { };
+                xkb_symbols "test" {
+                    key <AD08> { [ { i, j } ] };
+                    key <RTRN> { [ Return ] };
+                    key <DELE> { [ Delete ] };
+                };
+            };"#
+            .into(),
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("раскладка должна компилироваться");
+        let mut state = State::new(&keymap);
+
+        for (name, expected) in [("AD08", Some("ij")), ("RTRN", None), ("DELE", None)] {
+            let code = keymap.key_by_name(name).expect("клавиша есть в раскладке");
+            state.update_key(code, xkb::KeyDirection::Down);
+            let keystroke = keystroke_from_xkb(&state, modifiers_from_xkb(&state), code);
+            assert_eq!(keystroke.key_char.as_deref(), expected, "{name}");
+            state.update_key(code, xkb::KeyDirection::Up);
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
