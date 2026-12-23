@@ -1,6 +1,8 @@
-use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug};
+use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug, sync::Arc};
 
-use crate::{Bias, ContextLessSummary, Dimension, Edit, Item, KeyedItem, SeekTarget, SumTree};
+use crate::{
+    Bias, ContextLessSummary, Dimension, Edit, Item, KeyedItem, Node, SeekTarget, SumTree,
+};
 
 /// A cheaply-cloneable ordered map based on a [SumTree](crate::SumTree).
 #[derive(Clone, PartialEq, Eq)]
@@ -148,20 +150,33 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     where
         F: FnOnce(&mut V) -> T,
     {
-        let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
-        let key = MapKeyRef(Some(key));
-        let mut new_tree = cursor.slice(&key, Bias::Left);
-        let mut result = None;
-        if key.cmp(&cursor.end(), ()) == Ordering::Equal {
-            let mut updated = cursor.item().unwrap().clone();
-            result = Some(f(&mut updated.value));
-            new_tree.push(updated, ());
-            cursor.next();
+        let (.., entry) = self
+            .0
+            .find::<MapKeyRef<'_, K>, _>((), &MapKeyRef(Some(key)), Bias::Left);
+        // Return early so that a missing key doesn't clone nodes shared with other trees.
+        if entry?.key != *key {
+            return None;
         }
-        new_tree.append(cursor.suffix(), ());
-        drop(cursor);
-        self.0 = new_tree;
-        result
+        let mut tree = &mut self.0;
+        loop {
+            match Arc::make_mut(&mut tree.0) {
+                Node::Internal {
+                    child_summaries,
+                    child_trees,
+                    ..
+                } => {
+                    let index = child_summaries
+                        .iter()
+                        .position(|last_key| last_key.0.as_ref() >= Some(key))?;
+                    tree = &mut child_trees[index];
+                }
+                // Summaries only contain keys, so they stay as they are.
+                Node::Leaf { items, .. } => {
+                    let entry = items.iter_mut().find(|entry| entry.key == *key)?;
+                    return Some(f(&mut entry.value));
+                }
+            }
+        }
     }
 
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut predicate: F) {
@@ -362,6 +377,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, mem, rc::Rc};
 
     #[test]
     fn get_and_contains_key_do_not_clone_keys() {
@@ -441,6 +457,79 @@ mod tests {
         map.insert(6, "f");
         map.retain(|key, _| *key % 2 == 0);
         assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&4, &"d"), (&6, &"f")]);
+    }
+
+    #[test]
+    fn update_clones_nothing_in_an_unshared_map() {
+        #[derive(Debug)]
+        struct Counted(u32, Rc<Cell<usize>>);
+
+        impl Clone for Counted {
+            fn clone(&self) -> Self {
+                self.1.set(self.1.get() + 1);
+                Self(self.0, self.1.clone())
+            }
+        }
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl Eq for Counted {}
+        impl PartialOrd for Counted {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Counted {
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.0.cmp(&other.0)
+            }
+        }
+
+        let clones = Rc::new(Cell::new(0));
+        let counted = |value| Counted(value, clones.clone());
+        let mut map = TreeMap::from_ordered_entries((0..100).map(|i| (counted(i * 2), counted(i))));
+        clones.set(0);
+        for i in 0..100 {
+            let updated = map.update(&counted(i * 2), |value| mem::replace(&mut value.0, i + 1));
+            assert_eq!(updated, Some(i));
+            assert_eq!(map.update(&counted(i * 2 + 1), |_| ()), None);
+        }
+        assert_eq!(clones.get(), 0);
+        assert!(map.values().map(|value| value.0).eq(1..=100));
+    }
+
+    #[test]
+    fn update_keeps_other_entries_and_snapshots() {
+        for len in [0, 1, 4, 5, 100] {
+            let mut map = TreeMap::from_ordered_entries((0..len).map(|i| (i * 2, i)));
+            let snapshot = map.clone();
+            for key in -1..=len * 2 {
+                let before = map.clone();
+                let mut expected = map
+                    .iter()
+                    .map(|(k, v)| (*k, *v))
+                    .collect::<BTreeMap<_, _>>();
+                let result = expected.get_mut(&key).map(|value| {
+                    *value += 1000;
+                    *value
+                });
+                let updated = map.update(&key, |value| {
+                    *value += 1000;
+                    *value
+                });
+                assert_eq!(updated, result);
+                assert!(map.iter().eq(expected.iter()));
+                assert_eq!(Arc::ptr_eq(&map.0.0, &before.0.0), result.is_none());
+            }
+            assert_eq!(
+                snapshot,
+                TreeMap::from_ordered_entries((0..len).map(|i| (i * 2, i)))
+            );
+            map.insert(-1, 0);
+            assert_eq!(map.first(), Some((&-1, &0)));
+        }
     }
 
     #[test]
