@@ -310,7 +310,7 @@ impl Element for Img {
                 cx,
                 |style, window, cx| {
                     let mut replacement_id = None;
-                    let mut percentage_ratio = None;
+                    let mut percentage_image_size = None;
 
                     let cache = window.resolve_image_cache(self.image_cache.as_ref());
                     match self.source.use_data(cache, window, cx) {
@@ -461,7 +461,7 @@ impl Element for Img {
                                     | Length::Auto => false,
                                 })
                             {
-                                percentage_ratio = Some(image_ratio);
+                                percentage_image_size = Some(image_size);
                             }
 
                             if let Some(state) = &mut state
@@ -541,8 +541,8 @@ impl Element for Img {
                         }
                     }
 
-                    match percentage_ratio {
-                        Some(ratio) => request_percentage_layout(style, ratio, window),
+                    match percentage_image_size {
+                        Some(image_size) => request_percentage_layout(style, image_size, window),
                         None => window.request_layout_with_style(style, replacement_id, cx),
                     }
                 },
@@ -658,7 +658,11 @@ impl Element for Img {
 
 /// Lays out a loaded image whose sides are both set, at least one as a percentage.
 /// A percentage of an indefinite size behaves as `auto`, which the image's ratio sizes.
-fn request_percentage_layout(style: &Style, ratio: f32, window: &mut Window) -> LayoutId {
+fn request_percentage_layout(
+    style: &Style,
+    image_size: crate::Size<Pixels>,
+    window: &mut Window,
+) -> LayoutId {
     use crate::taffy::LeafMeasurement;
 
     // Measuring the image must not keep flex and grid items from shrinking it.
@@ -679,18 +683,28 @@ fn request_percentage_layout(style: &Style, ratio: f32, window: &mut Window) -> 
     // Layout only reads the measured length of a side it could not resolve.
     window.request_keyed_measure(
         style,
-        ratio,
+        image_size,
         |key, previous| key == previous,
-        move |&ratio, _, available_space, _, _, _| {
+        |&image_size, _, available_space, _, _, _| {
             let definite = |space| match space {
-                AvailableSpace::Definite(length) => length,
-                AvailableSpace::MinContent | AvailableSpace::MaxContent => Pixels::ZERO,
+                AvailableSpace::Definite(length) => Some(length),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => None,
+            };
+            let size = match (
+                definite(available_space.width),
+                definite(available_space.height),
+            ) {
+                (None, None) => image_size,
+                (width, height) => {
+                    let ratio = image_size.width / image_size.height;
+                    size(
+                        height.unwrap_or_default() * ratio,
+                        width.unwrap_or_default() / ratio,
+                    )
+                }
             };
             LeafMeasurement {
-                size: size(
-                    definite(available_space.height) * ratio,
-                    definite(available_space.width) / ratio,
-                ),
+                size,
                 first_baseline: None,
             }
         },
@@ -1622,6 +1636,38 @@ mod tests {
                     sprite.bounds.size,
                     size(px(40.), px(30.)).scale(window.scale_factor())
                 );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn full_size_image_paints_at_intrinsic_size_without_definite_space(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let frame =
+            crate::ImageFrame::from_bgra(40, 30, [0, 0, 255, 255].repeat(40 * 30), Duration::ZERO)
+                .unwrap();
+        let image = Arc::new(RenderImage::from_frames([frame]));
+        let natural = size(px(40.), px(30.));
+        let square = size(px(60.), px(60.));
+        let wide = size(px(80.), px(60.));
+
+        for (space, expected) in [
+            (square.into(), square),
+            (AvailableSpace::min_size(), natural),
+            (
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                natural,
+            ),
+            (wide.into(), wide),
+        ] {
+            window.draw(point(px(0.), px(0.)), space, |_, _| {
+                img(image.clone()).size_full().object_fit(ObjectFit::Cover)
+            });
+            window.update(|window, _| {
+                let [sprite] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                    panic!("expected one painted image at {space:?}");
+                };
+                assert_eq!(sprite.bounds.size, expected.scale(window.scale_factor()));
             });
         }
     }
