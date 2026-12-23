@@ -8,7 +8,7 @@ use crate::{
         scale_to_device_pixels,
     },
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
@@ -151,12 +151,10 @@ pub(crate) struct TaffyLayoutEngine {
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
-    computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
     frame_peak_scratch: usize,
     node_retention: BufferRetention,
     absolute_layouts_retention: BufferRetention,
-    computed_layouts_retention: BufferRetention,
     scratch_retention: BufferRetention,
 }
 
@@ -282,17 +280,6 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(
     }
 }
 
-fn shrink_set<T: Eq + std::hash::Hash>(
-    set: &mut FxHashSet<T>,
-    retention: &mut BufferRetention,
-    used: usize,
-) {
-    let min_capacity = MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<T>().max(1);
-    if let Some(target) = retention.shrink_target(set.capacity(), used, min_capacity) {
-        set.shrink_to(target);
-    }
-}
-
 fn new_taffy_tree(capacity: usize) -> TaffyTree {
     let mut taffy = TaffyTree::with_capacity(capacity);
     taffy.disable_rounding();
@@ -312,12 +299,10 @@ impl TaffyLayoutEngine {
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
             absolute_layouts: FxHashMap::default(),
-            computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
             frame_peak_scratch: 0,
             node_retention: BufferRetention::default(),
             absolute_layouts_retention: BufferRetention::default(),
-            computed_layouts_retention: BufferRetention::default(),
             scratch_retention: BufferRetention::default(),
         }
     }
@@ -329,12 +314,10 @@ impl TaffyLayoutEngine {
         self.contexts = SecondaryMap::new();
         self.cache = LayoutCache::default();
         self.absolute_layouts = FxHashMap::default();
-        self.computed_layouts = FxHashSet::default();
         self.layout_bounds_scratch_space = Vec::new();
         self.frame_peak_scratch = 0;
         self.node_retention.reset();
         self.absolute_layouts_retention.reset();
-        self.computed_layouts_retention.reset();
         self.scratch_retention.reset();
     }
 
@@ -381,14 +364,6 @@ impl TaffyLayoutEngine {
             absolute_used,
         );
 
-        let computed_used = self.computed_layouts.len();
-        self.computed_layouts.clear();
-        shrink_set(
-            &mut self.computed_layouts,
-            &mut self.computed_layouts_retention,
-            computed_used,
-        );
-
         let scratch_used = self.frame_peak_scratch;
         self.frame_peak_scratch = 0;
         shrink_vec(
@@ -426,7 +401,6 @@ impl TaffyLayoutEngine {
     #[cfg(test)]
     pub(crate) fn aux_allocated_bytes(&self) -> usize {
         self.absolute_layouts.capacity() * size_of::<(LayoutId, AbsoluteLayout)>()
-            + self.computed_layouts.capacity() * size_of::<LayoutId>()
             + self.layout_bounds_scratch_space.capacity() * size_of::<LayoutId>()
             + self.cache.scopes.capacity() * size_of::<(PathHash, LayoutScope)>()
             + self.cache.requested_scopes.capacity() * size_of::<PathHash>()
@@ -521,7 +495,7 @@ impl TaffyLayoutEngine {
         }
         let ordinal = scope.requested;
         scope.requested += 1;
-        let id = if let Some(&id) = scope.nodes.get(ordinal) {
+        let (id, children_changed) = if let Some(&id) = scope.nodes.get(ordinal) {
             let node = &mut cache.nodes[node_key(id)];
             debug_assert_ne!(
                 node.frame, frame,
@@ -535,10 +509,7 @@ impl TaffyLayoutEngine {
                     taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
                 }
             }
-            if !taffy.child_ids(id).eq(children.iter().copied()) {
-                taffy.set_children(id, children).expect(EXPECT_MESSAGE);
-            }
-            id
+            (id, !taffy.child_ids(id).eq(children.iter().copied()))
         } else {
             let style = LayoutStyle::new(style, rem_size, scale_factor);
             let taffy_style = style.to_taffy();
@@ -558,15 +529,21 @@ impl TaffyLayoutEngine {
                 cache.nodes.insert(node_key(id), node);
                 id
             };
-            if !children.is_empty() {
-                // Unlike `new_with_children`, this detaches children from their previous parents.
-                taffy.set_children(id, children).expect(EXPECT_MESSAGE);
-            }
             scope.nodes.push(id);
-            id
+            (id, !children.is_empty())
         };
 
         cache.nodes[node_key(id)].frame = frame;
+        if children_changed {
+            // Unlike `new_with_children`, this detaches children from their previous parents.
+            taffy.set_children(id, children).expect(EXPECT_MESSAGE);
+            // A child may have been measured as a root before its parent was requested.
+            if !self.absolute_layouts.is_empty() {
+                for &child in children {
+                    self.invalidate_absolute_layout(child.into());
+                }
+            }
+        }
         id
     }
 
@@ -692,22 +669,7 @@ impl TaffyLayoutEngine {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
 
-        if !self.computed_layouts.insert(id) {
-            let stack = &mut self.layout_bounds_scratch_space;
-            stack.push(id);
-            self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
-            while let Some(id) = stack.pop() {
-                self.absolute_layouts.remove(&id);
-                stack.extend(
-                    self.taffy
-                        .children(id.into())
-                        .expect(EXPECT_MESSAGE)
-                        .into_iter()
-                        .map(LayoutId::from),
-                );
-                self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
-            }
-        }
+        self.invalidate_absolute_layout(id);
 
         let scale_factor = window.scale_factor();
 
@@ -921,6 +883,25 @@ impl TaffyLayoutEngine {
         Size {
             width: Pixels(gutter.width / scale_factor),
             height: Pixels(gutter.height / scale_factor),
+        }
+    }
+
+    fn invalidate_absolute_layout(&mut self, id: LayoutId) {
+        // Computing absolute bounds caches every ancestor, so an uncached node
+        // cannot have a cached descendant.
+        if self.absolute_layouts.remove(&id).is_none() || self.absolute_layouts.is_empty() {
+            return;
+        }
+        let stack = &mut self.layout_bounds_scratch_space;
+        stack.push(id);
+        self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
+        while let Some(parent) = stack.pop() {
+            for child in self.taffy.child_ids(parent.0).map(LayoutId::from) {
+                if self.absolute_layouts.remove(&child).is_some() {
+                    stack.push(child);
+                }
+            }
+            self.frame_peak_scratch = self.frame_peak_scratch.max(stack.len());
         }
     }
 
@@ -1840,6 +1821,39 @@ mod tests {
                 }),
             ],
         );
+    }
+
+    #[crate::test]
+    fn parent_layout_updates_bounds_of_a_separately_measured_subtree(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let viewport = size(px(200.), px(200.));
+        cx.draw(point(px(0.), px(0.)), viewport, |window, cx| {
+            for attach_first in [false, true] {
+                let mut style = Style::default();
+                style.size.width = relative(1.).into();
+                style.size.height = px(20.).into();
+                let leaf = window.request_layout(style.clone(), [], cx);
+                let subtree = window.request_layout(style, [leaf], cx);
+                let attach = |window: &mut Window, cx: &mut App| {
+                    let mut parent = Style::default();
+                    parent.size.width = px(120.).into();
+                    parent.padding = Edges::all(px(10.).into());
+                    window.request_layout(parent, [subtree], cx)
+                };
+                let parent = attach_first.then(|| attach(window, cx));
+                window.compute_layout(subtree, viewport.into(), cx);
+                assert_eq!(window.layout_bounds(leaf).size.width, px(200.));
+
+                let parent = parent.unwrap_or_else(|| attach(window, cx));
+                window.compute_layout(parent, viewport.into(), cx);
+                assert_eq!(
+                    window.layout_bounds(leaf),
+                    Bounds::new(point(px(10.), px(10.)), size(px(100.), px(20.))),
+                    "attach_first = {attach_first}"
+                );
+            }
+            div()
+        });
     }
 
     #[crate::test]
