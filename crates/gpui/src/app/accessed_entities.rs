@@ -80,6 +80,7 @@ impl TrackedEntities {
         changes
     }
 
+    #[inline(always)]
     fn add(
         &mut self,
         recording: &AccessRecording,
@@ -88,9 +89,17 @@ impl TrackedEntities {
     ) {
         let mut state = recording.0.borrow_mut();
         state.uses += 1;
-        if state.uses > 1 {
-            return;
+        if state.uses == 1 {
+            self.add_contents(&state, is_alive, added);
         }
+    }
+
+    fn add_contents(
+        &mut self,
+        state: &RecordingState,
+        is_alive: &impl Fn(EntityId) -> bool,
+        added: &mut Vec<EntityId>,
+    ) {
         for &entity in &state.entities {
             if is_alive(entity) {
                 let uses = self.uses.entry(entity).or_insert(0);
