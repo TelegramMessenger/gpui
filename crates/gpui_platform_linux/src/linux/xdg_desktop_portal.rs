@@ -84,44 +84,6 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         sender.send(Event::TextRenderingMode(mode))?;
     }
 
-    if let Ok(initial_appearance) = settings.color_scheme().await {
-        sender.send(Event::WindowAppearance(
-            window_appearance_from_color_scheme(initial_appearance),
-        ))?;
-    }
-    if let Ok(initial_theme) = settings
-        .read::<String>("org.gnome.desktop.interface", "cursor-theme")
-        .await
-    {
-        sender.send(Event::CursorTheme(initial_theme))?;
-    }
-
-    // If u32 is used here, it throws invalid type error
-    if let Ok(initial_size) = settings
-        .read::<i32>("org.gnome.desktop.interface", "cursor-size")
-        .await
-    {
-        if let Some(size) = cursor_size(initial_size) {
-            sender.send(Event::CursorSize(size))?;
-        }
-    }
-
-    if let Ok(initial_layout) = settings
-        .read::<String>("org.gnome.desktop.wm.preferences", "button-layout")
-        .await
-    {
-        sender.send(Event::ButtonLayout(initial_layout))?;
-    }
-
-    if let Ok(initial_scale) = settings
-        .read::<f64>("org.gnome.desktop.interface", "text-scaling-factor")
-        .await
-    {
-        if let Some(scale) = text_scale_factor(initial_scale) {
-            sender.send(Event::TextScaleFactor(scale))?;
-        }
-    }
-
     if let Ok(mut cursor_theme_changed) = settings
         .receive_setting_changed_with_args("org.gnome.desktop.interface", "cursor-theme")
         .await
@@ -181,15 +143,55 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         }));
     }
 
-    let mut appearance_changed = settings.receive_color_scheme_changed().await?;
-    listeners.push(Box::pin(async move {
-        while let Some(scheme) = appearance_changed.next().await {
-            sender.send(Event::WindowAppearance(
-                window_appearance_from_color_scheme(scheme),
-            ))?;
+    if let Ok(mut appearance_changed) = settings.receive_color_scheme_changed().await {
+        let sender = sender.clone();
+        listeners.push(Box::pin(async move {
+            while let Some(scheme) = appearance_changed.next().await {
+                sender.send(Event::WindowAppearance(
+                    window_appearance_from_color_scheme(scheme),
+                ))?;
+            }
+            anyhow::Ok(())
+        }));
+    }
+
+    if let Ok(initial_appearance) = settings.color_scheme().await {
+        sender.send(Event::WindowAppearance(
+            window_appearance_from_color_scheme(initial_appearance),
+        ))?;
+    }
+    if let Ok(initial_theme) = settings
+        .read::<String>("org.gnome.desktop.interface", "cursor-theme")
+        .await
+    {
+        sender.send(Event::CursorTheme(initial_theme))?;
+    }
+
+    // If u32 is used here, it throws invalid type error
+    if let Ok(initial_size) = settings
+        .read::<i32>("org.gnome.desktop.interface", "cursor-size")
+        .await
+    {
+        if let Some(size) = cursor_size(initial_size) {
+            sender.send(Event::CursorSize(size))?;
         }
-        anyhow::Ok(())
-    }));
+    }
+
+    if let Ok(initial_layout) = settings
+        .read::<String>("org.gnome.desktop.wm.preferences", "button-layout")
+        .await
+    {
+        sender.send(Event::ButtonLayout(initial_layout))?;
+    }
+
+    if let Ok(initial_scale) = settings
+        .read::<f64>("org.gnome.desktop.interface", "text-scaling-factor")
+        .await
+    {
+        if let Some(scale) = text_scale_factor(initial_scale) {
+            sender.send(Event::TextScaleFactor(scale))?;
+        }
+    }
 
     for result in futures::future::join_all(listeners).await {
         result?;
@@ -346,9 +348,11 @@ fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
 #[cfg(test)]
 mod tests {
     use super::{
-        FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, cursor_size, text_rendering_mode,
-        text_scale_factor,
+        Event, FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, XDPEventSource,
+        cursor_size, text_rendering_mode, text_scale_factor,
     };
+    use ashpd::zbus::{Connection, OwnedVariant, Variant, fdo};
+    use std::{collections::BTreeMap, time::Duration};
 
     #[test]
     fn cursor_size_ignores_non_positive_updates() {
@@ -415,5 +419,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    const PRIVATE_BUS_ENV: &str = "GPUI_TEST_SETTINGS_BUS";
+
+    /// The portal is found on the session bus, so this runs in a child process with a private one.
+    #[test]
+    fn settings_changed_during_the_first_read_are_not_missed() {
+        if std::env::var_os(PRIVATE_BUS_ENV).is_some() {
+            check_settings_changed_during_the_first_read();
+            return;
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name = format!("{module}::settings_changed_during_the_first_read_are_not_missed");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the child runs"
+        )]
+        let output = gpui_util::new_std_command("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(PRIVATE_BUS_ENV, "1")
+            .output()
+            .expect("run the test on a private bus");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    /// A portal whose settings change right after they are read.
+    struct ChangingPortal;
+
+    #[ashpd::zbus::interface(name = "org.freedesktop.portal.Settings", crate = "ashpd::zbus")]
+    impl ChangingPortal {
+        #[zbus(property, name = "version")]
+        fn version(&self) -> u32 {
+            2
+        }
+
+        async fn read(
+            &self,
+            #[zbus(connection)] connection: &Connection,
+            namespace: String,
+            key: String,
+        ) -> fdo::Result<OwnedVariant> {
+            let (before, after) = match key.as_str() {
+                "color-scheme" => (Variant::from(2u32), Variant::from(1u32)),
+                "cursor-theme" => (Variant::from("Adwaita"), Variant::from("Yaru")),
+                "cursor-size" => (Variant::from(24i32), Variant::from(48i32)),
+                "button-layout" => (Variant::from(":close"), Variant::from("close:")),
+                "text-scaling-factor" => (Variant::from(1f64), Variant::from(2f64)),
+                _ => return Err(fdo::Error::Failed("no such setting".into())),
+            };
+            connection
+                .emit_signal(
+                    None::<&str>,
+                    PORTAL_PATH,
+                    "org.freedesktop.portal.Settings",
+                    "SettingChanged",
+                    &(&namespace, &key, after),
+                )
+                .await?;
+            before
+                .try_to_owned()
+                .map_err(|error| fdo::Error::Failed(error.to_string()))
+        }
+    }
+
+    const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+
+    fn check_settings_changed_during_the_first_read() {
+        let _portal = async_io::block_on(
+            ashpd::zbus::connection::Builder::session()
+                .serve_at(PORTAL_PATH, ChangingPortal)
+                .name("org.freedesktop.portal.Desktop")
+                .build(),
+        )
+        .expect("serve the portal");
+
+        let mut event_loop = calloop::EventLoop::<BTreeMap<_, _>>::try_new().unwrap();
+        let (common, _main, _power) = crate::linux::LinuxCommon::new(event_loop.get_signal());
+        let source = XDPEventSource::new(&common.foreground_executor.background_executor());
+        event_loop
+            .handle()
+            .insert_source(source, |event, _, settings| {
+                let (name, value) = match event {
+                    Event::WindowAppearance(appearance) => {
+                        ("appearance", format!("{appearance:?}"))
+                    }
+                    Event::CursorTheme(theme) => ("cursor theme", theme),
+                    Event::CursorSize(size) => ("cursor size", size.to_string()),
+                    Event::ButtonLayout(layout) => ("button layout", layout),
+                    Event::TextScaleFactor(scale) => ("text scale", scale.to_string()),
+                    Event::TextRenderingMode(mode) => ("text rendering", format!("{mode:?}")),
+                };
+                settings.insert(name, value);
+            })
+            .unwrap();
+
+        let latest = BTreeMap::from(
+            [
+                ("appearance", "Dark"),
+                ("button layout", "close:"),
+                ("cursor size", "48"),
+                ("cursor theme", "Yaru"),
+                ("text scale", "2"),
+            ]
+            .map(|(name, value)| (name, value.to_owned())),
+        );
+        let mut settings = BTreeMap::new();
+        for _ in 0..1000 {
+            if settings == latest {
+                break;
+            }
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut settings)
+                .unwrap();
+        }
+        assert_eq!(settings, latest);
     }
 }
