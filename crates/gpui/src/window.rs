@@ -72,7 +72,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{ControlFlow, Index, IndexMut, Range},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
     time::Duration,
@@ -689,7 +689,7 @@ impl HitboxId {
         hovered
     }
 
-    fn hit_test(self, window: &Window) -> bool {
+    pub(crate) fn hit_test(self, window: &Window) -> bool {
         if window.pointer_left {
             return false;
         }
@@ -907,6 +907,14 @@ pub(crate) struct TooltipBounds {
     bounds: Bounds<Pixels>,
     contains_mouse: bool,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum PendingTooltipUpdate {
+    Frame,
+    Scroll,
+}
+
+pub(crate) type PendingTooltipCheck = dyn Fn(PendingTooltipUpdate, &mut Window, &mut App) -> bool;
 
 #[derive(Clone)]
 pub(crate) struct TooltipRequest {
@@ -2057,6 +2065,7 @@ pub struct Window {
     next_native_view_id: NativeViewId,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
+    pending_tooltip_checks: Vec<Weak<PendingTooltipCheck>>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
     dirty_views_retention: BufferRetention,
@@ -3313,6 +3322,7 @@ impl Window {
             next_native_view_id: NativeViewId::FIRST,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
+            pending_tooltip_checks: Vec::new(),
             dirty_views: FxHashSet::default(),
             dirty_views_retention: BufferRetention::default(),
             processed_view_notifications: 0,
@@ -5040,6 +5050,8 @@ impl Window {
             }
         }
 
+        self.update_pending_tooltips(PendingTooltipUpdate::Frame, cx);
+
         self.invalidator.set_phase(DrawPhase::Focus);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
@@ -5970,6 +5982,21 @@ impl Window {
             .records
             .push_tooltip_request(TooltipRequest { id, tooltip });
         id
+    }
+
+    pub(crate) fn track_pending_tooltip(&mut self, check: &Rc<PendingTooltipCheck>) {
+        self.pending_tooltip_checks
+            .retain(|check| check.strong_count() != 0);
+        self.pending_tooltip_checks.push(Rc::downgrade(check));
+    }
+
+    fn update_pending_tooltips(&mut self, update: PendingTooltipUpdate, cx: &mut App) {
+        if self.pending_tooltip_checks.is_empty() {
+            return;
+        }
+        let mut checks = mem::take(&mut self.pending_tooltip_checks);
+        checks.retain(|check| check.upgrade().is_some_and(|check| check(update, self, cx)));
+        self.pending_tooltip_checks = checks;
     }
 
     /// Paints the rounded corners of the quads, shadows and images in `f` with `curve`.
@@ -8577,6 +8604,10 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<crate::ScrollEvent>() {
+            self.update_pending_tooltips(PendingTooltipUpdate::Scroll, cx);
+        }
+
         // The press can move the focus or the caret, so type a waiting character before it.
         if event.is::<crate::MouseDownEvent>()
             && self.pending_input.as_ref().is_some_and(|pending| {

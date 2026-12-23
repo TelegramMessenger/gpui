@@ -1,5 +1,6 @@
 use crate::elements::interactivity::tooltip::{
-    ActiveTooltip, rebuild_visible_tooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    ActiveTooltip, TooltipHitTest, rebuild_visible_tooltip, register_tooltip_mouse_handlers,
+    set_tooltip_on_window,
 };
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
@@ -1893,16 +1894,16 @@ impl Element for InteractiveText {
 
                     // This is called during prepaint, before the window's hit test is updated,
                     // so test the hitboxes of this frame.
-                    let check_is_hovered_during_prepaint = Rc::new({
+                    let check_tooltip_hover = Rc::new({
                         let tooltip_source = tooltip.tooltip_source.clone();
                         let is_pressed = is_pressed.clone();
-                        move |window: &Window| {
+                        move |window: &Window, hit_test: TooltipHitTest| {
                             let position = window.mouse_position();
                             !window.last_input_was_keyboard()
                                 && !is_pressed(window)
                                 && tooltip_source.borrow().as_ref().is_some_and(
                                     |(text_layout, hitbox_id)| {
-                                        hitbox_id.is_hovered_at(position, window)
+                                        hit_test.is_hovered(*hitbox_id, window)
                                             && text_layout.index_for_position(position).is_ok()
                                     },
                                 )
@@ -1968,7 +1969,7 @@ impl Element for InteractiveText {
                         self.tooltip_id,
                         build_tooltip,
                         check_is_hovered,
-                        check_is_hovered_during_prepaint,
+                        check_tooltip_hover,
                         tooltip.long_press_tooltip_active.clone(),
                         None,
                         window,

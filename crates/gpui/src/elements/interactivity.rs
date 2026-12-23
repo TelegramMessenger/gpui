@@ -1,5 +1,5 @@
 use crate::elements::interactivity::tooltip::{
-    ActiveTooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
+    ActiveTooltip, TooltipHitTest, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
@@ -3543,18 +3543,16 @@ impl Interactivity {
                 // This is called during prepaint, before the window's hit test is updated, so test
                 // the hitboxes of this frame. The source hitbox is updated every prepaint, so the
                 // check follows the element when it moves.
-                let check_is_hovered_during_prepaint = Rc::new({
+                let check_tooltip_hover = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let source_hitbox = element_state.tooltip_source_hitbox.clone();
-                    move |window: &Window| {
+                    move |window: &Window, hit_test: TooltipHitTest| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
                             && source_hitbox
                                 .as_ref()
                                 .and_then(|hitbox_id| hitbox_id.get())
-                                .is_some_and(|hitbox_id| {
-                                    hitbox_id.is_hovered_at(window.mouse_position(), window)
-                                })
+                                .is_some_and(|hitbox_id| hit_test.is_hovered(hitbox_id, window))
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3568,7 +3566,7 @@ impl Interactivity {
                     self.tooltip_id,
                     build_tooltip,
                     check_is_hovered,
-                    check_is_hovered_during_prepaint,
+                    check_tooltip_hover,
                     long_press_tooltip_active,
                     self.tooltip_show_delay,
                     window,
