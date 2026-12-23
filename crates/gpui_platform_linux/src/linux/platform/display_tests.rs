@@ -665,13 +665,12 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
     use x11rb::{
         connection::Connection as _,
         protocol::{
-            Event as XEvent,
+            Event as XEvent, xfixes,
             xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, PropMode, WindowClass},
         },
         wrapper::ConnectionExt as _,
     };
 
-    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
     let (connection, screen) = x11rb::connect(None).unwrap();
     let window = connection.generate_id().unwrap();
     connection
@@ -696,13 +695,33 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
     let multiple = atom("MULTIPLE");
     let text = atom("UTF8_STRING");
     let image = atom("image/png");
+    let timestamp = atom("TIMESTAMP");
+    let targets = atom("TARGETS");
+    let mut pairs = [
+        image, image, text, text, timestamp, timestamp, targets, targets,
+    ];
+    let acquired_at = Cell::new(None);
+    xfixes::query_version(&connection, 1, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    xfixes::select_selection_input(
+        &connection,
+        window,
+        atom("CLIPBOARD"),
+        xfixes::SelectionEventMask::SET_SELECTION_OWNER,
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(TEXT.into())));
     connection
         .change_property32(
             PropMode::REPLACE,
             window,
             multiple,
             atom("ATOM_PAIR"),
-            &[image, image, text, text],
+            &pairs,
         )
         .unwrap();
     let clipboard = atom("CLIPBOARD");
@@ -713,8 +732,12 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
         connection.flush().unwrap();
         let asked = Instant::now();
         loop {
-            if let Some(XEvent::SelectionNotify(event)) = connection.poll_for_event().unwrap() {
-                break event.property;
+            match connection.poll_for_event().unwrap() {
+                Some(XEvent::XfixesSelectionNotify(event)) => {
+                    acquired_at.set(Some(event.selection_timestamp));
+                }
+                Some(XEvent::SelectionNotify(event)) => break event.property,
+                _ => {}
             }
             assert!(asked.elapsed() < Duration::from_secs(5), "no answer");
             std::thread::sleep(Duration::from_millis(5));
@@ -730,7 +753,20 @@ fn check_multiple_targets(cx: &mut AsyncApp) {
     };
     assert_eq!(read(text).value, TEXT.as_bytes());
     let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
-    assert_eq!(converted, [x11rb::NONE, image, text, text]);
+    pairs[0] = x11rb::NONE;
+    assert_eq!(converted, pairs);
+    assert!(
+        read(targets)
+            .value32()
+            .unwrap()
+            .any(|target| target == timestamp)
+    );
+    let reply = read(timestamp);
+    assert_eq!(reply.type_, u32::from(AtomEnum::INTEGER));
+    assert_eq!(
+        reply.value32().unwrap().collect::<Vec<_>>(),
+        [acquired_at.get().unwrap()]
+    );
 }
 
 #[derive(Debug, PartialEq)]

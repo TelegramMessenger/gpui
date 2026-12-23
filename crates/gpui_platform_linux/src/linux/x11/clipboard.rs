@@ -37,11 +37,11 @@ use x11rb::{
     connection::Connection,
     errors::{ConnectionError, ReplyError},
     protocol::{
-        Event,
+        Event, xfixes,
         xproto::{
             Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
             PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            SelectionRequestEvent, Time, Timestamp, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -63,6 +63,7 @@ x11rb::atom_manager! {
         CLIPBOARD_MANAGER,
         SAVE_TARGETS,
         TARGETS,
+        TIMESTAMP,
         MULTIPLE,
         ATOM,
         INCR,
@@ -172,11 +173,11 @@ impl XContext {
 #[derive(Default)]
 struct Selection {
     data: RwLock<Option<Vec<ClipboardData>>>,
-    /// Mutex around nothing to use with the below condvar.
-    mutex: Mutex<()>,
+    /// X server time of the last ownership change. Also guards the condition variable.
+    acquired_at: Mutex<Option<Timestamp>>,
     /// A condvar that is notified when the contents of this clipboard are changed.
     ///
-    /// This is associated with `Self::mutex`.
+    /// This is associated with `Self::acquired_at`.
     data_changed: Condvar,
 }
 
@@ -252,10 +253,26 @@ fn wait_for_readable(fd: RawFd, deadline: Instant) -> std::io::Result<bool> {
 impl Inner {
     fn new(display: &str) -> Result<Self> {
         let server = XContext::new(display)?;
-        let atoms = Atoms::new(&server.conn)
-            .map_err(into_unknown)?
-            .reply()
-            .map_err(into_unknown)?;
+        let atoms = Atoms::new(&server.conn).map_err(into_unknown)?;
+        let timestamps = match xfixes::query_version(&server.conn, 1, 0) {
+            Ok(version) => version.reply().map_err(into_unknown)?.major_version >= 1,
+            Err(ConnectionError::UnsupportedExtension) => false,
+            Err(error) => return Err(into_unknown(error)),
+        };
+        let atoms = atoms.reply().map_err(into_unknown)?;
+        // XFixes reports the exact time assigned to SetSelectionOwner(CurrentTime)
+        // before any requests for that selection, without a round trip on each copy.
+        if timestamps {
+            for selection in [atoms.CLIPBOARD, atoms.PRIMARY, atoms.SECONDARY] {
+                xfixes::select_selection_input(
+                    &server.conn,
+                    server.win_id,
+                    selection,
+                    xfixes::SelectionEventMask::SET_SELECTION_OWNER,
+                )
+                .map_err(into_unknown)?;
+            }
+        }
 
         Ok(Self {
             display: display.to_owned(),
@@ -301,7 +318,7 @@ impl Inner {
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
         // dropping the `data_guard` and calling `wait[_for]` and that we don't we wake other
         // threads in that position.
-        let mut guard = selection.mutex.lock();
+        let mut guard = selection.acquired_at.lock();
 
         // Notify any existing waiting threads that we have changed the data in the selection.
         // It is important that the mutex is locked to prevent this notification getting lost.
@@ -734,6 +751,9 @@ impl Inner {
             targets.push(self.atoms.TARGETS);
             targets.push(self.atoms.MULTIPLE);
             targets.push(self.atoms.SAVE_TARGETS);
+            if self.selection_of(selection).acquired_at.lock().is_some() {
+                targets.push(self.atoms.TIMESTAMP);
+            }
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
                 for data in data_list {
@@ -758,6 +778,21 @@ impl Inner {
                 )
                 .map_err(into_unknown)?;
             self.server.conn.flush().map_err(into_unknown)?;
+            success = true;
+        } else if event.target == self.atoms.TIMESTAMP {
+            let Some(time) = *self.selection_of(selection).acquired_at.lock() else {
+                return Ok(false);
+            };
+            self.server
+                .conn
+                .change_property32(
+                    PropMode::REPLACE,
+                    event.requestor,
+                    event.property,
+                    AtomEnum::INTEGER,
+                    &[time],
+                )
+                .map_err(into_unknown)?;
             success = true;
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
@@ -1116,6 +1151,14 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
             }
+            Event::XfixesSelectionNotify(event) => {
+                if event.owner == context.server.win_id
+                    && let Some(kind) = context.kind_of(event.selection)
+                {
+                    *context.selection_of(kind).acquired_at.lock() =
+                        Some(event.selection_timestamp);
+                }
+            }
             Event::SelectionClear(event) => {
                 // TODO: check if this works
                 // Someone else has new content in the clipboard, so it is
@@ -1132,7 +1175,8 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                     // thread has unlocked its `data_guard` and is just about to sleep.
                     // It is also important that the RwLock is kept write-locked for the same
                     // reason.
-                    let _guard = selection.mutex.lock();
+                    let mut acquired_at = selection.acquired_at.lock();
+                    *acquired_at = None;
                     selection.data_changed.notify_all();
                 }
             }
@@ -1151,9 +1195,10 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 // make sure we save that we have finished writing
                 let handover_state = context.handover_state.lock();
                 if *handover_state == ManagerHandoverState::InProgress {
-                    // Only set written, when the actual contents were written,
-                    // not just a response to what TARGETS we have.
-                    if event.target != context.atoms.TARGETS {
+                    // A manager can ask for metadata before requesting the data to save.
+                    if event.target != context.atoms.TARGETS
+                        && event.target != context.atoms.TIMESTAMP
+                    {
                         log::trace!("The contents were written to the clipboard manager.");
                         written = true;
                         // if we have written and notified, make sure to notify that we are done
