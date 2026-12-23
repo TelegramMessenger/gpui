@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ops::Range,
     rc::Rc,
     slice,
@@ -192,7 +193,7 @@ struct DirectXRenderPipelines {
 struct DirectXGlobalElements {
     rasterizer: ID3D11RasterizerState,
     global_params_buffer: Option<ID3D11Buffer>,
-    batch_params_buffer: Option<ID3D11Buffer>,
+    batch_params: BatchParamsBuffer,
     sampler: Option<ID3D11SamplerState>,
 }
 
@@ -620,7 +621,7 @@ impl D3D11Renderer {
             device_context
                 .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
             device_context
-                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params.buffer)));
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
@@ -1114,10 +1115,7 @@ impl D3D11Renderer {
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             quads,
             draw_solid,
         )
@@ -1303,10 +1301,7 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.shadow_pipeline.draw_range(
             &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             start as u32,
             len as u32,
         )
@@ -1319,10 +1314,7 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.quad_pipeline.draw_range(
             &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             start as u32,
             len as u32,
         )
@@ -1335,10 +1327,7 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.path_tile_pipeline.draw_range(
             &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             tile_range.start as u32,
             tile_range.len() as u32,
         )
@@ -1351,10 +1340,7 @@ impl D3D11Renderer {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.underline_pipeline.draw_range(
             &devices.device_context,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             start as u32,
             len as u32,
         )
@@ -1376,10 +1362,7 @@ impl D3D11Renderer {
         self.pipelines.mono_sprites.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -1402,10 +1385,7 @@ impl D3D11Renderer {
         self.pipelines.subpixel_sprites.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -1428,10 +1408,7 @@ impl D3D11Renderer {
         self.pipelines.poly_sprites.draw_range_with_texture(
             &devices.device_context,
             &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
+            &self.globals.batch_params,
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
@@ -1664,7 +1641,10 @@ impl DirectComposition {
 impl DirectXGlobalElements {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
-        let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let batch_params = BatchParamsBuffer {
+            buffer: create_constant_buffer::<BatchParams>(device)?,
+            uploaded_start: Cell::new(None),
+        };
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1687,7 +1667,7 @@ impl DirectXGlobalElements {
         Ok(Self {
             rasterizer: create_rasterizer_state(device)?,
             global_params_buffer,
-            batch_params_buffer,
+            batch_params,
             sampler,
         })
     }
@@ -1711,6 +1691,30 @@ struct GlobalParams {
 struct BatchParams {
     start_index: u32,
     _padding: [u32; 3],
+}
+
+struct BatchParamsBuffer {
+    buffer: Option<ID3D11Buffer>,
+    uploaded_start: Cell<Option<u32>>,
+}
+
+impl BatchParamsBuffer {
+    fn set_start(&self, device_context: &ID3D11DeviceContext, first_instance: u32) -> Result<()> {
+        if self.uploaded_start.get() != Some(first_instance) {
+            update_buffer(
+                device_context,
+                self.buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                &[BatchParams {
+                    start_index: first_instance,
+                    _padding: [0; 3],
+                }],
+            )?;
+            self.uploaded_start.set(Some(first_instance));
+        }
+        Ok(())
+    }
 }
 
 struct StructuredBuffer<T> {
@@ -1873,12 +1877,12 @@ impl<T> PipelineState<T> {
     fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
-        batch_params_buffer: &ID3D11Buffer,
+        batch_params: &BatchParamsBuffer,
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
+        batch_params.set_start(device_context, first_instance)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
@@ -1898,13 +1902,13 @@ impl<T> PipelineState<T> {
         &self,
         device_context: &ID3D11DeviceContext,
         texture: &[Option<ID3D11ShaderResourceView>],
-        batch_params_buffer: &ID3D11Buffer,
+        batch_params: &BatchParamsBuffer,
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
-        update_batch_start(device_context, batch_params_buffer, first_instance)?;
+        batch_params.set_start(device_context, first_instance)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&self.instances.view),
@@ -1981,7 +1985,7 @@ impl OpaqueQuadPipeline {
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
-        batch_params_buffer: &ID3D11Buffer,
+        batch_params: &BatchParamsBuffer,
         quads: &[Quad],
         draw_solid: bool,
     ) -> Result<()> {
@@ -1995,7 +1999,7 @@ impl OpaqueQuadPipeline {
         quad_pipeline.ensure_range(0, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        batch_params.set_start(device_context, quad_count - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -2428,22 +2432,6 @@ fn update_buffer<T>(
 }
 
 #[inline]
-fn update_batch_start(
-    device_context: &ID3D11DeviceContext,
-    buffer: &ID3D11Buffer,
-    first_instance: u32,
-) -> Result<()> {
-    update_buffer(
-        device_context,
-        buffer,
-        &[BatchParams {
-            start_index: first_instance,
-            _padding: [0; 3],
-        }],
-    )
-}
-
-#[inline]
 fn set_pipeline_state(
     device_context: &ID3D11DeviceContext,
     buffer_view: &[Option<ID3D11ShaderResourceView>],
@@ -2600,6 +2588,66 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    fn quad_and_underline_batches(count: u32) -> Scene {
+        let mut scene = Scene::default();
+        for i in 0..count {
+            let x = (i % 64 * 8) as f32;
+            let y = (i / 64 * 8) as f32;
+            let color = if i % 2 == 0 {
+                gpui::red()
+            } else {
+                gpui::blue()
+            };
+            let mut quad = solid_quad(x, y, 6.0, 4.0, color.opacity(0.5));
+            quad.order = 2 * i;
+            scene.quads.push(quad);
+
+            let bounds = scaled_bounds(x, y + 4.0, 6.0, 2.0);
+            scene.underlines.push(Underline {
+                order: 2 * i + 1,
+                bounds,
+                content_mask: ContentMask { bounds },
+                color: gpui::green(),
+                wave_thickness: 2.0.into(),
+                thickness: 2.0.into(),
+                wavy: false.into(),
+            });
+        }
+        scene.finish();
+        scene
+    }
+
+    #[test]
+    fn batch_offsets_select_the_right_instances_across_frames() -> Result<()> {
+        let mut renderer = test_renderer(32, 8)?;
+        let mut mixed_image = None;
+        for count in [4, 1, 1, 4] {
+            let scene = quad_and_underline_batches(count);
+            assert_eq!(scene.batches().count(), 2 * count as usize);
+            renderer.render(&scene, TEST_CLEAR_COLOR)?;
+            let image = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            for i in 0..count as usize {
+                let x = i * 8 + 2;
+                let quad = image.pixels()[32 + x];
+                let color_channel = if i % 2 == 0 { 2 } else { 0 };
+                assert!(quad[color_channel] > 0, "quad {i}: {quad:?}");
+                assert_eq!(quad[2 - color_channel], 0, "quad {i}: {quad:?}");
+                let underline = image.pixels()[4 * 32 + x];
+                assert!(underline[1] > 0, "underline {i}: {underline:?}");
+            }
+            if count == 4 {
+                if let Some(expected) = &mixed_image {
+                    assert!(&image == expected);
+                } else {
+                    mixed_image = Some(image);
+                }
+            } else {
+                assert_eq!(image.pixels()[32 + 10], [0, 0, 0, 255]);
+            }
+        }
+        Ok(())
     }
 
     fn test_shadow(x: f32, y: f32) -> Shadow {
