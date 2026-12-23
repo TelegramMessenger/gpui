@@ -6101,6 +6101,8 @@ mod tests {
 
         let events = Rc::new(RefCell::new(Vec::new()));
         let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        let pointer = point(px(5.), px(5.));
+        cx.simulate_mouse_move(pointer, None, Modifiers::none());
         for (position, expected) in [
             (point(px(10.), px(10.)), &["left"][..]),
             (point(px(60.), px(10.)), &["right"]),
@@ -6113,6 +6115,7 @@ mod tests {
                 ..Default::default()
             });
             assert_eq!(events.take(), expected, "pinch at {position:?}");
+            cx.update(|window, _| assert_eq!(window.mouse_position(), pointer));
         }
     }
 

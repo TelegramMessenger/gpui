@@ -482,6 +482,7 @@ pub(crate) struct WaylandClientState {
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
+    pinch_center: Point<Pixels>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     data_device: Option<wl_data_device::WlDataDevice>,
@@ -1470,6 +1471,7 @@ impl WaylandConnection {
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
+            pinch_center: Point::default(),
             cursor_shape_device: None,
             data_device,
             primary_selection,
@@ -3376,8 +3378,9 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 fingers: _,
             } => {
                 state.pinch_scale = 1.0;
+                state.pinch_center = state.mouse_location.unwrap_or_default();
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position: state.pinch_center,
                     delta: 0.0,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Started,
@@ -3385,14 +3388,15 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
                 drop(state);
                 window.handle_input(input);
             }
-            zwp_pointer_gesture_pinch_v1::Event::Update { time: _, scale, .. } => {
+            zwp_pointer_gesture_pinch_v1::Event::Update { dx, dy, scale, .. } => {
+                state.pinch_center += point(px(dx as f32), px(dy as f32));
                 let new_absolute_scale = scale as f32;
                 let previous_scale = state.pinch_scale;
                 let zoom_delta = pinch_delta(previous_scale, new_absolute_scale);
                 state.pinch_scale = new_absolute_scale;
 
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position: state.pinch_center,
                     delta: zoom_delta,
                     modifiers: state.modifiers,
                     phase: TouchPhase::Moved,
@@ -3407,7 +3411,7 @@ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
             } => {
                 state.pinch_scale = 1.0;
                 let input = PlatformInput::Pinch(PinchEvent {
-                    position: state.mouse_location.unwrap_or(point(px(0.0), px(0.0))),
+                    position: state.pinch_center,
                     delta: 0.0,
                     modifiers: state.modifiers,
                     phase: if cancelled == 0 {
@@ -5793,6 +5797,72 @@ mod tests {
                 (MouseButton::Right, 1),
             ]
         );
+    }
+
+    #[test]
+    fn pinch_center_moves_independently_of_the_pointer() {
+        use zwp_pointer_gesture_pinch_v1::{Event, ZwpPointerGesturePinchV1};
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let positions = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let positions = positions.clone();
+            move |input| {
+                if let PlatformInput::Pinch(event) = input {
+                    positions.borrow_mut().push(event.position);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let backend = client.connection().backend().downgrade();
+        let pinch = ZwpPointerGesturePinchV1::inert(backend.clone());
+        client.send(
+            &wl_pointer::WlPointer::inert(backend),
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        let begin = |serial| Event::Begin {
+            serial,
+            time: 0,
+            surface: window.0.surface(),
+            fingers: 2,
+        };
+        client.send(&pinch, begin(2));
+        for (dx, dy) in [(2.5, -1.0), (-1.0, 3.0)] {
+            client.send(
+                &pinch,
+                Event::Update {
+                    time: 0,
+                    dx,
+                    dy,
+                    scale: 1.0,
+                    rotation: 0.0,
+                },
+            );
+        }
+        client.send(
+            &pinch,
+            Event::End {
+                serial: 3,
+                time: 0,
+                cancelled: 0,
+            },
+        );
+        client.send(&pinch, begin(4));
+
+        let start = point(px(30.), px(40.));
+        let end = point(px(31.5), px(42.));
+        assert_eq!(
+            *positions.borrow(),
+            [start, point(px(32.5), px(39.)), end, end, start]
+        );
+        assert_eq!(window.mouse_position(), start);
     }
 
     #[test]

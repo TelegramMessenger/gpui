@@ -8186,6 +8186,7 @@ impl Window {
         let file_drag_left =
             matches!(event, PlatformInput::FileDrop(FileDropEvent::Exited)) && cx.has_active_drag();
 
+        let mut pointer_before_pinch = None;
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -8244,7 +8245,11 @@ impl Window {
                 PlatformInput::Scroll(scroll_wheel)
             }
             PlatformInput::Pinch(pinch) => {
-                self.mouse_position = pinch.position;
+                // On Wayland the pinch center moves independently of the pointer.
+                if pinch.position != self.mouse_position {
+                    pointer_before_pinch = Some(self.mouse_position);
+                    self.mouse_position = pinch.position;
+                }
                 self.modifiers = pinch.modifiers;
                 PlatformInput::Pinch(pinch)
             }
@@ -8334,6 +8339,12 @@ impl Window {
         }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
+            if let Some(position) = pointer_before_pinch {
+                self.mouse_position = position;
+                self.rendered_frame
+                    .hit_test_into(position, &mut self.mouse_hit_test);
+                self.reset_cursor_style(cx);
+            }
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
