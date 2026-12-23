@@ -1,5 +1,5 @@
 use crate::display::WebDisplay;
-use crate::event_translation::{ClickState, TouchIds, ime_mirror_bounds};
+use crate::event_translation::{CanvasResizeState, ClickState, TouchIds, ime_mirror_bounds};
 use crate::events::{EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
@@ -64,7 +64,7 @@ pub(crate) struct WebWindowInner {
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
     /// The DOM `buttons` of the mouse or pen press in progress on the canvas, or zero.
     pub(crate) held_buttons: Cell<u16>,
-    pub(crate) last_physical_size: Cell<(u32, u32)>,
+    last_canvas_size: CanvasResizeState,
     pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
     /// Set while the hidden input is refocused to show or hide the keyboard.
@@ -221,7 +221,7 @@ impl WebWindow {
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
             held_buttons: Cell::new(0),
-            last_physical_size: Cell::new((0, 0)),
+            last_canvas_size: CanvasResizeState::default(),
             notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             suppress_focus_status_events: Cell::new(false),
@@ -319,32 +319,6 @@ impl WebWindow {
                     (pw, ph, lw, lh)
                 };
 
-            let scale_changed = inner.notify_scale.replace(false);
-            let prev = inner.last_physical_size.get();
-            let size_changed = prev != (physical_width, physical_height);
-
-            if !scale_changed && !size_changed {
-                return;
-            }
-            inner
-                .last_physical_size
-                .set((physical_width, physical_height));
-
-            // Skip rendering to a zero-size canvas (e.g. display:none).
-            if physical_width == 0 || physical_height == 0 {
-                {
-                    let mut s = inner.state.borrow_mut();
-                    s.bounds.size = Size::default();
-                    s.scale_factor = dpr_f32;
-                }
-                // Still fire the callback so GPUI knows the window is gone.
-                inner.with_callback(
-                    |callbacks| &mut callbacks.resize,
-                    |callback| callback(Size::default(), dpr_f32),
-                );
-                return;
-            }
-
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
             let clamped_width = physical_width.min(max_texture_dimension);
             let clamped_height = physical_height.min(max_texture_dimension);
@@ -362,6 +336,30 @@ impl WebWindow {
                 } else {
                     (logical_width, logical_height)
                 };
+
+            let scale_changed = inner.notify_scale.replace(false);
+            let size_changed = inner.last_canvas_size.update(
+                (physical_width, physical_height),
+                (logical_width, logical_height),
+            );
+            if !scale_changed && !size_changed {
+                return;
+            }
+
+            // Skip rendering to a zero-size canvas (e.g. display:none).
+            if physical_width == 0 || physical_height == 0 {
+                {
+                    let mut s = inner.state.borrow_mut();
+                    s.bounds.size = Size::default();
+                    s.scale_factor = dpr_f32;
+                }
+                // Still fire the callback so GPUI knows the window is gone.
+                inner.with_callback(
+                    |callbacks| &mut callbacks.resize,
+                    |callback| callback(Size::default(), dpr_f32),
+                );
+                return;
+            }
 
             inner
                 .pending_physical_size

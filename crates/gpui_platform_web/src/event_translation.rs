@@ -3,6 +3,7 @@ use gpui::{
     px, size,
 };
 use gpui_util::collections::FxHashMap;
+use std::cell::Cell;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -278,6 +279,26 @@ pub(crate) fn mouse_release(
         return (MouseButton::Right, modifiers);
     }
     (button, modifiers)
+}
+
+#[derive(Default)]
+pub(crate) struct CanvasResizeState {
+    last_size: Cell<(u32, u32, f32, f32)>,
+}
+
+impl CanvasResizeState {
+    pub(crate) fn update(&self, physical: (u32, u32), logical: (f32, f32)) -> bool {
+        // Разные размеры contentRect могут округлиться до одних и тех же
+        // физических пикселей. У скрытого холста логический размер всегда нулевой.
+        let (width, height) = physical;
+        let (w, h) = if width == 0 || height == 0 {
+            (0., 0.)
+        } else {
+            logical
+        };
+        let observed = (width, height, w, h);
+        self.last_size.replace(observed) != observed
+    }
 }
 
 /// The scroll delta of a wheel event with this DOM `deltaMode` in a window of `page` size.
@@ -800,6 +821,18 @@ mod tests {
         // A press that started outside the canvas, and a button that did not change.
         assert_eq!(chorded_press(0, 0, 1), None);
         assert_eq!(chorded_press(1, 0, 1), None);
+    }
+
+    #[test]
+    fn fractional_canvas_resize_can_keep_the_same_physical_size() {
+        let state = CanvasResizeState::default();
+        for logical in [(100.125, 50.125), (100.375, 50.125), (100.375, 50.375)] {
+            assert!(state.update((100, 50), logical));
+            assert!(!state.update((100, 50), logical));
+        }
+        assert!(state.update((200, 100), (100.375, 50.375)));
+        assert!(state.update((0, 50), (0., 50.125)));
+        assert!(!state.update((0, 50), (0., 50.375)));
     }
 
     #[test]
