@@ -684,7 +684,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
     out.border_color = hsla_to_rgba(quad.border_color);
     let simple = !is_shaped(quad)
-        && (quad.background.tag == 0u || (quad.background.tag == 1u && is_aligned(quad.bounds)));
+        && (quad.background.tag == 0u || is_aligned(quad.bounds));
     let borderless = !has_border(quad.border_widths)
         && quad.border_color.a == 0.0
         && quad.background.tag <= 1u;
@@ -768,6 +768,9 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
             bounds.origin,
             input.position.xy,
         );
+        if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+            return blend_color(background, 1.0);
+        }
     }
     let unrounded = !has_rounded_corners(corner_radii);
 
@@ -1076,7 +1079,7 @@ fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     var color: vec4<f32>;
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u && input.background_tag <= 1u) {
         color = blend_color(solid_or_gradient_color(input), 1.0);
     } else if ((input.quad_id & BORDERLESS_QUAD_FLAG) != 0u) {
         color = borderless_quad_color(input);
