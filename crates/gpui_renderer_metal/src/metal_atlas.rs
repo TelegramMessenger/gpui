@@ -489,10 +489,14 @@ impl MetalAtlasTexture {
     }
 
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<AtlasTile> {
-        if !self.dedicated && self.allocated_tiles >= MAX_PACKED_TILES_PER_TEXTURE {
+        let extent = size_to_etagere(size);
+        if !self.dedicated
+            && (self.allocated_tiles >= MAX_PACKED_TILES_PER_TEXTURE
+                || self.allocator.free_space() < extent.area())
+        {
             return None;
         }
-        let allocation = self.allocator.allocate(size_to_etagere(size))?;
+        let allocation = self.allocator.allocate(extent)?;
         if self.is_image && !self.dedicated {
             if self.allocated_tiles == 0 {
                 // The first allocation includes etagere's shelf padding without any end-of-row slack.
@@ -994,6 +998,37 @@ mod tests {
         atlas.remove(&wide_key);
         assert!(atlas.metal_texture(wide_tile.texture_id).is_none());
         assert!(atlas.metal_texture(small_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn test_reuses_an_exact_fit_behind_a_full_page() {
+        let atlas = create_atlas();
+        let tile_size = size(DevicePixels(512), DevicePixels(512));
+        let key = make_image_key(0, 0);
+        let first = insert_tile(&atlas, key.clone(), tile_size);
+        for index in 1..4 {
+            let tile = insert_tile(&atlas, make_image_key(index, 0), tile_size);
+            assert_eq!(tile.texture_id, first.texture_id);
+        }
+        let second = insert_tile(&atlas, make_image_key(4, 0), tile_size);
+        assert_ne!(second.texture_id, first.texture_id);
+        for index in 5..8 {
+            let tile = insert_tile(&atlas, make_image_key(index, 0), tile_size);
+            assert_eq!(tile.texture_id, second.texture_id);
+        }
+
+        let frame = atlas.begin_frame();
+        atlas.remove(&key);
+        let pending = make_image_key(8, 0);
+        let spill = insert_tile(&atlas, pending.clone(), tile_size);
+        assert_ne!(spill.texture_id, first.texture_id);
+        assert_ne!(spill.texture_id, second.texture_id);
+        atlas.remove(&pending);
+        drop(frame);
+
+        let replacement = insert_tile(&atlas, make_image_key(9, 0), tile_size);
+        assert_eq!(replacement.texture_id, first.texture_id);
+        assert_eq!(replacement.bounds, first.bounds);
     }
 
     #[test]
