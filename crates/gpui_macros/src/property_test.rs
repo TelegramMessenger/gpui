@@ -68,7 +68,7 @@ pub(crate) fn test(args: TokenStream, item: TokenStream) -> TokenStream {
 
             ::gpui::run_test_once(
                 __seed,
-                Box::new(move |dispatcher| #test_ret_ty {
+                ::std::boxed::Box::new(move |dispatcher| #test_ret_ty {
                     #run_test_body
                 }),
             )
@@ -245,4 +245,14 @@ fn is_path_with_last_segment(arg: &FnArg, last_segment: &str) -> bool {
         .segments
         .last()
         .is_some_and(|seg| seg.ident == last_segment)
+}
+
+#[cfg(test)]
+mod tests {
+    struct Box(u8);
+
+    #[gpui::property_test]
+    fn caller_can_define_box(value: u8) {
+        assert_eq!(Box(value).0, value);
+    }
 }
