@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
-use image::error::UnsupportedErrorKind;
+use image::error::{ImageFormatHint, UnsupportedErrorKind};
 use image::metadata::{LoopCount, Orientation};
 use image::{AnimationDecoder as _, DynamicImage, Frame, Rgba, RgbaImage};
 use smallvec::SmallVec;
@@ -73,7 +73,7 @@ fn static_decoder(
     match image::ImageReader::with_format(Cursor::new(bytes), format).into_decoder() {
         Ok(decoder) => Ok(Some(decoder)),
         Err(image::ImageError::Unsupported(error))
-            if matches!(error.kind(), UnsupportedErrorKind::Format(_)) =>
+            if error.kind() == UnsupportedErrorKind::Format(ImageFormatHint::Exact(format)) =>
         {
             Ok(None)
         }
@@ -600,6 +600,92 @@ mod tests {
         }
         assert!(DefaultImageDecoder.formats().contains(&format));
         assert!(DefaultImageDecoder.extensions().contains(&"dds"));
+    }
+
+    #[test]
+    fn unsupported_variants_of_linked_decoders_return_errors_instead_of_none() {
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        let mut uncompressed_dds = [0u8; 128 + 4];
+        uncompressed_dds[..4].copy_from_slice(b"DDS ");
+        uncompressed_dds[4..8].copy_from_slice(&124_u32.to_le_bytes());
+        uncompressed_dds[8..12].copy_from_slice(&0x1007_u32.to_le_bytes());
+        uncompressed_dds[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        uncompressed_dds[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        uncompressed_dds[76..80].copy_from_slice(&32_u32.to_le_bytes());
+        uncompressed_dds[80..84].copy_from_slice(&0x41_u32.to_le_bytes());
+        uncompressed_dds[88..92].copy_from_slice(&32_u32.to_le_bytes());
+        uncompressed_dds[92..96].copy_from_slice(&0x00ff_0000_u32.to_le_bytes());
+        uncompressed_dds[96..100].copy_from_slice(&0x0000_ff00_u32.to_le_bytes());
+        uncompressed_dds[100..104].copy_from_slice(&0x0000_00ff_u32.to_le_bytes());
+        uncompressed_dds[104..108].copy_from_slice(&0xff00_0000_u32.to_le_bytes());
+        uncompressed_dds[108..112].copy_from_slice(&0x1000_u32.to_le_bytes());
+
+        let xyze_hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n\x00\x00\x00\x00";
+
+        let dds_format = ImageFormat::from_mime_type("image/vnd-ms.dds").unwrap();
+        let hdr_format = ImageFormat::from_mime_type("image/vnd.radiance").unwrap();
+
+        for (name, bytes, format) in [
+            ("uncompressed.dds", uncompressed_dds.as_slice(), &dds_format),
+            ("xyze.hdr", xyze_hdr.as_slice(), &hdr_format),
+        ] {
+            for declared in [None, Some(format)] {
+                let error = DefaultImageDecoder
+                    .decode(bytes, declared, ImageDecodeLimits::default())
+                    .expect_err(&format!(
+                        "{name} (declared={declared:?}) should fail instead of returning Ok(None)"
+                    ));
+                assert!(
+                    matches!(
+                        error.downcast_ref::<image::ImageError>(),
+                        Some(image::ImageError::Unsupported(_))
+                    ),
+                    "{name}: expected ImageError::Unsupported cause, got {error:#}"
+                );
+            }
+        }
+
+        struct Assets(Vec<u8>, Vec<u8>);
+
+        impl crate::AssetSource for Assets {
+            fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+                match path {
+                    "uncompressed.dds" => Ok(Some(Cow::Owned(self.0.clone()))),
+                    "xyze.hdr" => Ok(Some(Cow::Owned(self.1.clone()))),
+                    _ => Ok(None),
+                }
+            }
+
+            fn list(&self, _: &str) -> Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let mut app = crate::TestApp::with_text_system_and_assets(
+            Arc::new(crate::NoopTextSystem),
+            Arc::new(Assets(uncompressed_dds.to_vec(), xyze_hdr.to_vec())),
+        );
+        for path in ["uncompressed.dds", "xyze.hdr"] {
+            let resource = crate::Resource::Embedded(path.into());
+            app.update(|cx| cx.fetch_asset::<crate::ImageAssetLoader>(&resource));
+            let result = app.update(|cx| cx.fetch_asset::<crate::ImageAssetLoader>(&resource));
+            match result {
+                Some(Err(ImageCacheError::Other(error))) => {
+                    assert!(
+                        matches!(
+                            error.downcast_ref::<image::ImageError>(),
+                            Some(image::ImageError::Unsupported(_))
+                        ),
+                        "{path}: expected ImageError::Unsupported cause, got {error:#}"
+                    );
+                }
+                other => panic!(
+                    "{path}: expected ImageCacheError::Other without SVG fallback, got {other:?}"
+                ),
+            }
+        }
     }
 
     #[test]
