@@ -468,14 +468,15 @@ impl AtlasBackend for WgpuAtlasTextures {
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
         let pixels = &bytes[..required];
+        let mut rgba = Vec::new();
         if required <= MAX_UPLOAD_BAND_BYTES
             || self.color_texture_format != wgpu::TextureFormat::Rgba8Unorm
             || kind == AtlasTextureKind::Monochrome
         {
-            self.upload_texture(tile.texture_id, tile.bounds, pixels);
+            self.upload_texture(tile.texture_id, tile.bounds, pixels, &mut rgba);
         } else {
             for (bounds, band) in upload_bands(tile.bounds, bytes_per_pixel, pixels) {
-                self.upload_texture(tile.texture_id, bounds, band);
+                self.upload_texture(tile.texture_id, bounds, band, &mut rgba);
             }
         }
         Ok(tile)
@@ -524,7 +525,9 @@ impl AtlasBackend for WgpuAtlasTextures {
                     self.released_texture_bytes = self
                         .released_texture_bytes
                         .saturating_add(texture.byte_size);
-                    self.submit_past_limit();
+                    if self.upload_limit_reached() {
+                        self.submit_uploads();
+                    }
                 }
             } else {
                 *texture_slot = Some(texture);
@@ -709,7 +712,13 @@ impl WgpuAtlasTextures {
         }
     }
 
-    fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
+    fn upload_texture(
+        &mut self,
+        id: AtlasTextureId,
+        bounds: Bounds<DevicePixels>,
+        bytes: &[u8],
+        rgba: &mut Vec<[u8; 4]>,
+    ) {
         let Some(texture) = self.storage.get(id) else {
             return;
         };
@@ -780,15 +789,18 @@ impl WgpuAtlasTextures {
                 .flush_if_target(id, &self.storage, &self.queue);
             self.mask_strip
                 .flush_if_target(id, &self.storage, &self.queue);
-            let data = swizzle_upload_data(bytes, format);
-            texture.write_texture(&self.queue, bounds, &data, row_bytes);
+            let data = swizzle_upload_data(bytes, format, rgba);
+            texture.write_texture(&self.queue, bounds, data, row_bytes);
         }
         self.changes.add(id, bounds);
         self.pending_upload_bytes = self.pending_upload_bytes.saturating_add(bytes.len());
         self.pending_upload_padding_bytes = self
             .pending_upload_padding_bytes
             .saturating_add(padding_bytes);
-        self.submit_past_limit();
+        if self.upload_limit_reached() {
+            *rgba = Vec::new();
+            self.submit_uploads();
+        }
     }
 
     fn flush_strips(&mut self) {
@@ -796,16 +808,17 @@ impl WgpuAtlasTextures {
         self.mask_strip.flush(&self.storage, &self.queue);
     }
 
-    fn submit_past_limit(&mut self) {
-        let held = self
-            .pending_upload_bytes
+    fn upload_limit_reached(&self) -> bool {
+        self.pending_upload_bytes
             .saturating_add(self.pending_upload_padding_bytes)
-            .saturating_add(self.released_texture_bytes);
-        if held >= MAX_STAGED_UPLOAD_BYTES {
-            self.flush_strips();
-            self.queue.submit([]);
-            self.reset_queued_bytes();
-        }
+            .saturating_add(self.released_texture_bytes)
+            >= MAX_STAGED_UPLOAD_BYTES
+    }
+
+    fn submit_uploads(&mut self) {
+        self.flush_strips();
+        self.queue.submit([]);
+        self.reset_queued_bytes();
     }
 
     fn reset_queued_bytes(&mut self) {
@@ -1026,14 +1039,17 @@ fn upload_bands(
     })
 }
 
-fn swizzle_upload_data<'a>(bytes: &'a [u8], format: wgpu::TextureFormat) -> Cow<'a, [u8]> {
-    match format {
-        wgpu::TextureFormat::Rgba8Unorm => {
-            let pixels = rgba_pixels(bytes).collect::<Vec<_>>();
-            Cow::Owned(pixels.into_flattened())
-        }
-        _ => Cow::Borrowed(bytes),
+fn swizzle_upload_data<'a>(
+    bytes: &'a [u8],
+    format: wgpu::TextureFormat,
+    rgba: &'a mut Vec<[u8; 4]>,
+) -> &'a [u8] {
+    if format != wgpu::TextureFormat::Rgba8Unorm {
+        return bytes;
     }
+    rgba.clear();
+    rgba.extend(rgba_pixels(bytes));
+    rgba.as_flattened()
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -1454,19 +1470,24 @@ mod tests {
     #[test]
     fn swizzle_upload_data_preserves_bgra_uploads() {
         let input = vec![0x10, 0x20, 0x30, 0x40];
-        assert_eq!(
-            swizzle_upload_data(&input, wgpu::TextureFormat::Bgra8Unorm).as_ref(),
-            input.as_slice()
-        );
+        let mut rgba = Vec::new();
+        let result = swizzle_upload_data(&input, wgpu::TextureFormat::Bgra8Unorm, &mut rgba);
+        assert_eq!(result, input.as_slice());
+        assert_eq!(result.as_ptr(), input.as_ptr());
+        assert_eq!(rgba.capacity(), 0);
     }
 
     #[test]
-    fn swizzle_upload_data_converts_bgra_to_rgba() {
+    fn rgba_upload_reuses_the_buffer_for_a_short_final_band() {
         let input = vec![0x10, 0x20, 0x30, 0x40, 0xAA, 0xBB, 0xCC, 0xDD];
-        assert_eq!(
-            swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm).as_ref(),
-            &[0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
-        );
+        let mut rgba = Vec::new();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let first = swizzle_upload_data(&input, format, &mut rgba);
+        assert_eq!(first, &[0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]);
+        let buffer = first.as_ptr();
+        let last = swizzle_upload_data(&input[4..], format, &mut rgba);
+        assert_eq!(last, &[0xCC, 0xBB, 0xAA, 0xDD]);
+        assert_eq!(last.as_ptr(), buffer);
     }
 
     #[test]
