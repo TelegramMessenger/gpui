@@ -1270,7 +1270,9 @@ impl<T: KeyedItem> SumTree<T> {
                     .as_ref()
                     .is_some_and(|old_item| old_item.key() < new_key)
                 {
-                    new_tree.extend(buffered_items.drain(..), cx);
+                    if !buffered_items.is_empty() {
+                        new_tree.extend(buffered_items.drain(..), cx);
+                    }
                     let slice = cursor.slice(&new_key, Bias::Left);
                     new_tree.append(slice, cx);
                     old_item = cursor.item();
@@ -1291,7 +1293,9 @@ impl<T: KeyedItem> SumTree<T> {
                 }
             }
 
-            new_tree.extend(buffered_items, cx);
+            if !buffered_items.is_empty() {
+                new_tree.extend(buffered_items, cx);
+            }
             new_tree.append(cursor.suffix(), cx);
             new_tree
         };
