@@ -7274,6 +7274,28 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_image_with_fit(
+            bounds,
+            image_bounds,
+            corner_radii,
+            data,
+            frame_index,
+            grayscale,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_image_with_fit(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        object_fit: Option<&crate::ObjectFit>,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -7343,7 +7365,7 @@ impl Window {
                 let end = start + extent * texels;
                 start < texels - 0.5 && end > 0.5 && (start.fract() != 0. || end.fract() != 0.)
             };
-            if data.svg.is_none()
+            if (data.svg.is_none() || matches!(object_fit, Some(crate::ObjectFit::Cover)))
                 && corner_radii == Corners::default()
                 && (needs_mask(x_offset_ratio, width_ratio, tile_width)
                     || needs_mask(y_offset_ratio, height_ratio, tile_height))

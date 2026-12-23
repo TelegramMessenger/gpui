@@ -639,13 +639,14 @@ impl Element for Img {
                         .fit(bounds, data.render_size(frame_index));
                     let corner_radii = style.corner_radii.to_pixels(window.rem_size());
                     window
-                        .paint_image(
+                        .paint_image_with_fit(
                             bounds,
                             new_bounds,
                             corner_radii,
                             data,
                             frame_index,
                             self.style.grayscale,
+                            Some(&self.style.object_fit),
                         )
                         .log_err();
                 } else if let Some(replacement) = &mut layout_state.replacement {
@@ -884,6 +885,38 @@ mod tests {
             assert_eq!(
                 sprite.tile.bounds.size,
                 size(DevicePixels(12), DevicePixels(1))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn capped_vector_svg_cover_preserves_fractional_texel_sampling(cx: &mut TestAppContext) {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16384" height="1">
+            <rect width="8192" height="1" fill="red"/>
+            <rect x="8192" width="8192" height="1" fill="blue"/>
+        </svg>"#;
+        let image = cx
+            .read(App::svg_renderer)
+            .render_single_frame(svg, 1.)
+            .unwrap();
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.);
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(2.), px(1.)));
+        window.draw(bounds.origin, bounds.size, |_, _| {
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        });
+        window.update(|window, _| {
+            let [sprite] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                panic!("covered SVG should paint one sprite");
+            };
+            assert_eq!(sprite.content_mask.bounds, bounds.scale(1.));
+            assert_eq!(sprite.bounds.size.width.0, 16384.);
+            assert_eq!(
+                sprite.tile.bounds.size,
+                size(DevicePixels(8192), DevicePixels(1))
             );
         });
     }
