@@ -537,11 +537,15 @@ fn linear_gradient_color(
     return vec4<f32>(color.rgb + dither * (1.0 / 255.0), color.a + dither * (1.5 / 255.0));
 }
 
-fn pattern_lengths(background: Background) -> vec3<f32> {
-    return vec3<f32>(
+fn background_params(background: Background, gradient_axis: vec4<f32>) -> vec4<f32> {
+    if (background.tag == 1u) {
+        return gradient_axis;
+    }
+    return vec4<f32>(
         background.gradient_angle_or_pattern_height,
         background.colors[0].percentage,
         background.colors[1].percentage,
+        0.0,
     );
 }
 
@@ -699,11 +703,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.corner_radii = corners_to_vec4(quad.corner_radii);
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
-    out.background_params = select(
-        vec4<f32>(pattern_lengths(quad.background), 0.0),
-        background.gradient_axis,
-        background.tag == 1u,
-    );
+    out.background_params = background_params(quad.background, background.gradient_axis);
     out.styles = vec2<u32>(background.gradient_flags, quad.styles);
     return out;
 }
@@ -1453,13 +1453,13 @@ struct PathPaint {
 
 struct PathTileVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) paint: u32,
+    @location(0) @interpolate(flat) pattern_origin: vec2<f32>,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(1) @interpolate(flat) background_color0: vec4<f32>,
     @location(2) @interpolate(flat) background_color1: vec4<f32>,
     @location(3) @interpolate(flat) styles: vec3<u32>,
     @location(4) @interpolate(flat) curve_box: vec4<f32>,
-    @location(5) @interpolate(flat) gradient_axis: vec4<f32>,
+    @location(5) @interpolate(flat) background_params: vec4<f32>,
     @location(6) @interpolate(flat) curve_range: vec2<u32>,
     @location(7) @interpolate(flat) backdrop: i32,
     @location(8) @interpolate(flat) reference: vec2<f32>,
@@ -1481,8 +1481,8 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
 
     var out = PathTileVarying();
     out.position = to_device_position_impl(position);
-    out.paint = tile.paint;
-    out.curve_range = vec2<u32>(tile.curve_start, tile.curve_count);
+    out.pattern_origin = paint.bounds.origin;
+    out.curve_range = vec2<u32>(tile.curve_start, tile.curve_start + tile.curve_count);
     out.backdrop = tile.backdrop;
     out.reference = tile.reference;
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
@@ -1490,7 +1490,7 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.styles = vec3<u32>(background.tag, background.gradient_flags, paint.even_odd);
-    out.gradient_axis = background.gradient_axis;
+    out.background_params = background_params(paint.color, background.gradient_axis);
     return out;
 }
 
@@ -1556,28 +1556,17 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
     }
 }
 
-@fragment
-fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
-    let tag = input.styles.x;
+fn path_coverage(input: PathTileVarying) -> f32 {
     let center = floor(input.position.xy) + 0.5;
-    if (tag <= 1u && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        var fill = input.background_color0;
-        if (tag == 1u) {
-            fill = linear_gradient_color(
-                input.background_color0,
-                input.background_color1,
-                input.styles.y,
-                input.gradient_axis,
-                input.position.xy,
-            );
-        }
-        return blend_color(fill, 1.0);
+    // The binner trims each tile so pixels outside its curve box are fully covered.
+    if (any(center < input.curve_box.xy) || any(center > input.curve_box.zw)) {
+        return 1.0;
     }
 
     var winding = vec2<f32>(f32(input.backdrop));
     var weight = vec2<f32>(0.0);
-    for (var i = 0u; i < input.curve_range.y; i++) {
-        let curve = load_path_curve(input.curve_range.x + i);
+    for (var i = input.curve_range.x; i < input.curve_range.y; i++) {
+        let curve = load_path_curve(i);
         if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
             break;
         }
@@ -1590,15 +1579,19 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
     // Weight the winding computed by each ray by its nearest crossing's distance from the pixel center,
     // using Slug's technique.
-    var coverage = max(
+    let coverage = max(
         abs(dot(winding, weight)) / max(weight.x + weight.y, 1.0 / 65536.0),
         min(abs(winding.x), abs(winding.y)));
     if (input.styles.z != 0u) {
-        coverage = 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0);
-    } else {
-        coverage = saturate(coverage);
+        return 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0);
     }
+    return saturate(coverage);
+}
 
+@fragment
+fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+    let tag = input.styles.x;
+    let coverage = path_coverage(input);
     if (coverage == 0.0) {
         return vec4<f32>(0.0);
     }
@@ -1609,16 +1602,15 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
             input.background_color0,
             input.background_color1,
             input.styles.y,
-            input.gradient_axis,
+            input.background_params,
             input.position.xy,
         );
     } else if (tag >= 2u) {
-        let paint = load_path_paint(input.paint);
         color = pattern_color(
             tag,
             input.background_color0,
-            pattern_lengths(paint.color),
-            paint.bounds.origin,
+            input.background_params.xyz,
+            input.pattern_origin,
             input.position.xy,
         );
     }
