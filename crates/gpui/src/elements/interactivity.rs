@@ -7191,6 +7191,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scrolling_reaches_the_margin_after_the_last_child(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let column = div()
+                .id("column")
+                .size_full()
+                .flex()
+                .flex_col()
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().flex_none().h(px(80.)))
+                .child(div().flex_none().h(px(40.)).mb(px(30.)));
+            ScrollView::wrap(column, cx)
+        });
+        assert_eq!(handle.max_offset().y, px(50.));
+    }
+
+    #[gpui::test]
     fn scroll_handle_reveals_or_aligns_and_clamps_after_removal(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let column = ScrollColumn {

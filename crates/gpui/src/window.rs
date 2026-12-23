@@ -6857,6 +6857,16 @@ impl Window {
             .layout_is_hidden(layout_id)
     }
 
+    /// How far the margins of a laid out element reach past its bottom right corner.
+    pub(crate) fn layout_end_margin(&mut self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_end_margin(layout_id, scale_factor)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
