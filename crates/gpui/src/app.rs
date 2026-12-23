@@ -2728,6 +2728,23 @@ impl App {
             .ok()
     }
 
+    /// Like [`Self::with_window`], but uses `fallback` while the entity has no current window,
+    /// for example because the window that showed it closed.
+    pub(crate) fn with_window_or<R>(
+        &mut self,
+        entity_id: EntityId,
+        fallback: WindowId,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        let window_id = self
+            .current_window_by_entity
+            .get(&entity_id)
+            .copied()
+            .unwrap_or(fallback);
+        self.update_window_id(window_id, |_, window, cx| f(window, cx))
+            .ok()
+    }
+
     fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
         self.current_window_by_entity
             .entry(entity_id)
@@ -4461,6 +4478,48 @@ mod test {
         assert_eq!(
             owner.read_with(cx, |windows, _| windows.clone()),
             [second.into()]
+        );
+    }
+
+    #[gpui::test]
+    fn window_callbacks_outlive_the_window_that_created_their_entity(cx: &mut TestAppContext) {
+        struct Source;
+        impl crate::EventEmitter<()> for Source {}
+
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let source = cx.new(|_| Source);
+        let owner = first.update(cx, |_, _, cx| cx.new(|_| Vec::new())).unwrap();
+
+        let _subscriptions = second
+            .update(cx, |_, window, cx| {
+                let subscriptions = owner.update(cx, |_, cx| {
+                    cx.defer_in(window, |calls: &mut Vec<_>, window, _| {
+                        calls.push(("defer_in", window.window_handle()));
+                    });
+                    [
+                        cx.observe_in(&source, window, |calls, _, window, _| {
+                            calls.push(("observe_in", window.window_handle()));
+                        }),
+                        cx.subscribe_in(&source, window, |calls, _, _: &(), window, _| {
+                            calls.push(("subscribe_in", window.window_handle()));
+                        }),
+                    ]
+                });
+                first
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+                subscriptions
+            })
+            .unwrap();
+        source.update(cx, |_, cx| {
+            cx.notify();
+            cx.emit(());
+        });
+
+        assert_eq!(
+            owner.read_with(cx, |calls, _| calls.clone()),
+            ["defer_in", "observe_in", "subscribe_in"].map(|name| (name, second.into()))
         );
     }
 
