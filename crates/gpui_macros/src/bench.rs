@@ -1,8 +1,8 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    Expr, FnArg, ItemFn, LitInt, LitStr, Token, Type, parse::Parser, punctuated::Punctuated,
-    spanned::Spanned,
+    Expr, FnArg, ItemFn, LitInt, LitStr, Token, Type, Visibility, parse::Parser,
+    punctuated::Punctuated, spanned::Spanned,
 };
 
 pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
@@ -95,7 +95,7 @@ pub(crate) fn bench(args: TokenStream, function: TokenStream) -> TokenStream {
         ));
     }
 
-    let visibility = inner_fn.vis.clone();
+    let visibility = std::mem::replace(&mut inner_fn.vis, Visibility::Inherited);
     let outer_fn_name = inner_fn.sig.ident.clone();
     let inner_fn_name = format_ident!("__gpui_bench_{}", outer_fn_name);
     inner_fn.sig.ident = inner_fn_name.clone();
