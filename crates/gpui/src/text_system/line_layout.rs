@@ -4227,6 +4227,27 @@ impl LineLayoutCache {
         Text: AsRef<str>,
         SharedString: From<Text>,
     {
+        let (layout, ()) =
+            self.layout_wrapped_line_and_text(text, font_size, runs, wrap_width, max_lines, |_| ());
+        layout
+    }
+
+    /// Like [`Self::layout_wrapped_line`], but also returns the result of `read_text`, which is
+    /// given the text from the line's cache key. A caller that has no [`SharedString`] of its own
+    /// can clone that one instead of copying `text`.
+    pub(super) fn layout_wrapped_line_and_text<Text, R>(
+        &self,
+        text: Text,
+        font_size: Pixels,
+        runs: &[FontRun],
+        wrap_width: Option<Pixels>,
+        max_lines: Option<usize>,
+        read_text: impl FnOnce(&SharedString) -> R,
+    ) -> (Arc<WrappedLineLayout>, R)
+    where
+        Text: AsRef<str>,
+        SharedString: From<Text>,
+    {
         let _font_generation = self.clear_if_font_generation_changed();
         let constraint = LineConstraint::Wrapped {
             wrap_width,
@@ -4251,13 +4272,14 @@ impl LineLayoutCache {
             if let Some((key, line)) = state.lines.lookup(&unwrapped, recording, |line| {
                 Arc::strong_count(&line.layout) == 1
             }) {
-                return line.wrapped_layout(&key.text, wrap_width, max_lines);
+                let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
+                return (layout, read_text(&key.text));
             }
         }
-        if let Some((_, wrap)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
-            return wrap.layout.clone();
+        if let Some((key, wrap)) = state.wrapped_lines.lookup(&lookup, recording, |_| true) {
+            return (wrap.layout.clone(), read_text(&key.text));
         }
-        let (layout, entry) = self.with_line(
+        let (layout, text, entry) = self.with_line(
             &mut state,
             text,
             font_size,
@@ -4265,6 +4287,7 @@ impl LineLayoutCache {
             None,
             |line, key, line_cached| {
                 let layout = line.wrapped_layout(&key.text, wrap_width, max_lines);
+                let text = read_text(&key.text);
                 let entry = (line_cached && has_room).then(|| {
                     let key = CacheKey {
                         text: key.text.clone(),
@@ -4280,7 +4303,7 @@ impl LineLayoutCache {
                     };
                     (key, wrap)
                 });
-                (layout, entry)
+                (layout, text, entry)
             },
         );
 
@@ -4291,7 +4314,7 @@ impl LineLayoutCache {
         {
             state.wrapped_lines.insert(key, wrap);
         }
-        layout
+        (layout, text)
     }
 
     pub(super) fn layout_line<Text>(
@@ -5020,6 +5043,45 @@ mod tests {
         let state = text_system.line_layout_cache.state.borrow();
         let (key, _) = state.lines.entries.iter().next().unwrap();
         assert_eq!(key.text.as_ptr(), text.as_ptr());
+    }
+
+    #[test]
+    fn hard_lines_share_their_text_with_the_layout_cache() {
+        let mut system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let assert_shared = |system: &WindowTextSystem, text: &'static str| {
+            let runs = [TextRun {
+                len: text.len(),
+                ..Default::default()
+            }];
+            let shape = |width| {
+                system
+                    .shape_text(text.into(), px(14.), &runs, Some(px(width)), None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect_vec()
+            };
+            let lines = shape(100.);
+            for width in [100., 50.] {
+                system.finish_frame();
+                for (line, again) in lines.iter().zip_eq(shape(width)) {
+                    assert_eq!(line.as_ptr(), again.as_ptr());
+                }
+            }
+        };
+        // Each line is long enough to be stored on the heap rather than inline.
+        assert_shared(
+            &system,
+            "let sum = add(first, second);\nlet product = multiply(sum, 2);",
+        );
+        // This leaves room for two more lines, but not for their wrapped layouts.
+        system.line_layout_cache.byte_budget =
+            2 * system.line_layout_cache.state.borrow().retained_bytes;
+        assert_shared(
+            &system,
+            "let rest = remainder(sum, 2);\nlet ratio = divide(first, second);",
+        );
     }
 
     #[test]

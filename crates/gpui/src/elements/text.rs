@@ -783,10 +783,11 @@ impl TextMeasure {
 
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.as_ref() {
-                let width = match (known_dimensions.width, text_style.line_clamp, hard_line_end) {
-                    // The clamp hides hard lines, so start and middle truncation cut the
-                    // text as a whole, within the combined width of the visible rows.
-                    (None, Some(rows), None) if text.split('\n').nth(rows).is_some() => {
+                let width = match (known_dimensions.width, text_style.line_clamp, text_overflow) {
+                    // Middle truncation uses the combined width of the visible rows.
+                    (None, Some(rows), TextOverflow::TruncateMiddle(_))
+                        if text.split('\n').nth(rows).is_some() =>
+                    {
                         available_width.map(|width| width * rows)
                     }
                     _ => width,
@@ -875,6 +876,45 @@ impl TextMeasure {
                 Cow::Borrowed(&[][..]),
                 SmallVec::new(),
             )
+        } else if text_style.white_space == WhiteSpace::Nowrap
+            && truncate_from == TruncateFrom::Start
+            && let Some(max_lines) = text_style.line_clamp
+            && let Some((last_hidden_break, _)) = text.rmatch_indices('\n').nth(max_lines - 1)
+        {
+            // Shape the first visible row with its affix so kerning counts toward the fit.
+            let start = last_hidden_break + 1;
+            let visible = SharedString::from(format!("{truncation_affix}{}", &text[start..]));
+            let visible_runs =
+                crate::text_system::truncate_runs(runs, 0..start, truncation_affix, truncate_from);
+            let lines = window
+                .text_system()
+                .shape_text(visible.clone(), font_size, &visible_runs, None, None)
+                .log_err()
+                .unwrap_or_default();
+            let (shown, runs, mut cuts) = cx
+                .text_system()
+                .line_wrapper(text_style.font(), font_size)
+                .truncate_hard_lines(
+                    &visible,
+                    &lines,
+                    visible.len(),
+                    truncate_width.unwrap_or(Pixels::MAX),
+                    truncation_affix,
+                    &visible_runs,
+                    truncate_from,
+                );
+            // Cuts run from the last row to the first. Merge a cut on the first
+            // row with the hidden prefix and map all cuts back to source bytes.
+            if cuts.last().is_none_or(|cut| cut.start != 0) {
+                cuts.push(0..truncation_affix.len());
+            }
+            for cut in &mut cuts {
+                if cut.start != 0 {
+                    cut.start = start + cut.start.saturating_sub(truncation_affix.len());
+                }
+                cut.end = start + cut.end.saturating_sub(truncation_affix.len());
+            }
+            (shown, Cow::Owned(runs.into_owned()), cuts)
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
@@ -1739,12 +1779,14 @@ impl Element for InteractiveText {
                         let is_pressed = is_pressed.clone();
                         move |window: &Window| {
                             let position = window.mouse_position();
-                            tooltip_source.borrow().as_ref().is_some_and(
-                                |(text_layout, hitbox_id)| {
-                                    hitbox_id.is_hovered_at(position, window)
-                                        && text_layout.index_for_position(position).is_ok()
-                                },
-                            ) && !is_pressed(window)
+                            !window.last_input_was_keyboard()
+                                && !is_pressed(window)
+                                && tooltip_source.borrow().as_ref().is_some_and(
+                                    |(text_layout, hitbox_id)| {
+                                        hitbox_id.is_hovered_at(position, window)
+                                            && text_layout.index_for_position(position).is_ok()
+                                    },
+                                )
                         }
                     });
 
@@ -2036,7 +2078,11 @@ mod tests {
             (&end, 3..6, "ab\ncdefghij\nk", "ab\ncde…\nk"),
             (&start, 3..6, "ab\ncdefghij\nk", "ab\n…hij\nk"),
             // The clamp hides a hard line.
-            (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…nop\nqrst"),
+            (&start, 2..3, "a\nb\nc", "…b\nc"),
+            (&start, 1..2, "a\nb\nc", "…c"),
+            (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbb\n…ccc"),
+            (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…mnop\nqrst"),
+            (&start, 2..3, "abcdefghijkl\nlmnop\nqrst", "…nop\nqrst"),
         ] {
             for max_lines in clamps {
                 let text = StyledText::new(text);
@@ -2073,6 +2119,8 @@ mod tests {
             (WhiteSpace::Normal, &end, 1, "title\nbody"),
             (WhiteSpace::Normal, &end, 2, "a\nthe title\nbody"),
             (WhiteSpace::Normal, &start, 1, "body\nthe end"),
+            (WhiteSpace::Nowrap, &start, 1, "body\nthe end"),
+            (WhiteSpace::Nowrap, &start, 2, "body\nfirst\nlast"),
         ]
         .map(|(white_space, overflow, max_lines, source)| {
             let text = StyledText::new(source);
@@ -2090,7 +2138,15 @@ mod tests {
         });
         assert_eq!(
             shown,
-            ["title…", "a\ntitle…", "title…", "a\nthe title…", "…the end"]
+            [
+                "title…",
+                "a\ntitle…",
+                "title…",
+                "a\nthe title…",
+                "…the end",
+                "…the end",
+                "…first\nlast"
+            ]
         );
         cx.quit();
     }
@@ -2664,6 +2720,47 @@ mod tests {
     }
 
     #[crate::test]
+    fn interactive_text_tooltip_hides_after_a_key_press(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _};
+        use std::time::Duration;
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                InteractiveText::new("text", StyledText::new("some text"))
+                    .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into()))
+            }
+        }
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        cx.simulate_mouse_move(point(px(2.), px(2.)), None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        cx.simulate_keystrokes("a");
+        let kept = cx.debug_bounds("tooltip").is_some();
+
+        cx.simulate_mouse_move(point(px(3.), px(2.)), None, Default::default());
+        cx.simulate_keystrokes("a");
+        wait(cx);
+        let shown = cx.debug_bounds("tooltip").is_some();
+        assert_eq!((kept, shown), (false, false));
+    }
+
+    #[crate::test]
     fn interactive_text_tooltip_stops_at_the_snapped_border(cx: &mut TestAppContext) {
         use crate::{AppContext as _, InteractiveElement as _};
         use std::time::Duration;
@@ -2899,6 +2996,35 @@ mod tests {
             cx.simulate_click(links.at(shown.len() - 1), Default::default());
             assert_eq!(*links.clicks.borrow(), [1], "{shown}");
         }
+    }
+
+    #[crate::test]
+    fn interactive_text_keeps_links_on_the_last_nowrap_lines(cx: &mut TestAppContext) {
+        let source = "αβγ\nfirst\nlong line ending in second";
+        let first = source.find("first").unwrap();
+        let second = source.find("second").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source,
+            ranges: vec![first..first + 5, second..source.len()],
+            overflow: Some(TextOverflow::TruncateStart("…".into())),
+            line_clamp: Some(2),
+            ..Default::default()
+        });
+        cx.simulate_resize(size(px(120.), px(100.)));
+        cx.run_until_parked();
+        let links = view.read_with(cx, |links, _| links.clone());
+        let shown = links.layout.text();
+        assert!(
+            shown.starts_with("…first\n…") && shown.ends_with("second"),
+            "{shown}"
+        );
+        for word in ["first", "second"] {
+            let position = links.at(shown.find(word).unwrap());
+            cx.simulate_mouse_move(position, None, Default::default());
+            assert_eq!(links.hovers.borrow().last(), Some(&source.find(word)));
+            cx.simulate_click(position, Default::default());
+        }
+        assert_eq!(*links.clicks.borrow(), [0, 1]);
     }
 
     #[crate::test]

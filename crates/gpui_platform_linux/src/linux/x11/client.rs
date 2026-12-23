@@ -487,6 +487,15 @@ impl X11Connection {
             .reply()
             .context("Failed to get XCB atoms")?;
 
+        // Sent when a monitor changes its mode, or is plugged in or removed.
+        for screen in &xcb_connection.setup().roots {
+            check_reply(
+                || "Failed to select RandR events",
+                xcb_connection.randr_select_input(screen.root, randr::NotifyMask::SCREEN_CHANGE),
+            )
+            .log_err();
+        }
+
         let root = xcb_connection.setup().roots[0].root;
         let compositor_present = check_compositor_present(&xcb_connection, x_root_index);
         let supported_atoms = read_net_supported(&xcb_connection, &atoms, root);
@@ -994,6 +1003,18 @@ impl X11Client {
         }
     }
 
+    /// The interval at which a visible window redraws.
+    #[cfg(test)]
+    pub(crate) fn refresh_interval(&self, win: xproto::Window) -> Option<Duration> {
+        // Events that were read along with a reply don't wake the event loop.
+        let xcb_connection = self.0.borrow().xcb_connection.clone();
+        self.process_x11_events(&xcb_connection).log_err();
+        match self.0.borrow().windows.get(&win)?.refresh_state {
+            Some(RefreshState::PeriodicRefresh { refresh_rate, .. }) => Some(refresh_rate),
+            _ => None,
+        }
+    }
+
     pub(crate) fn get_window(&self, win: xproto::Window) -> Option<X11WindowStatePtr> {
         let state = self.0.borrow();
         state
@@ -1330,6 +1351,14 @@ impl X11Client {
                 self.0
                     .borrow_mut()
                     .follow_monitor_refresh_rate(event.window);
+            }
+            Event::RandrScreenChangeNotify(event) => {
+                let mut state = self.0.borrow_mut();
+                state.query_monitor_refresh_rates(event.root).log_err();
+                let windows = state.windows.keys().copied().collect::<Vec<_>>();
+                for window in windows {
+                    state.follow_monitor_refresh_rate(window);
+                }
             }
             Event::PropertyNotify(event) => {
                 if event.state == xproto::Property::NEW_VALUE {
@@ -1992,7 +2021,7 @@ impl X11Client {
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
-        let compositor_gpu = state.compositor_gpu.take();
+        let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
             .resource_database
@@ -2448,38 +2477,13 @@ impl X11ClientState {
                 self.run_refresh_loop(x_window, refresh_rate);
             }
             (true, None) => {
-                let Some(screen_resources) = get_reply(
-                    || "Failed to get screen resources",
-                    self.xcb_connection
-                        .randr_get_screen_resources_current(x_window),
-                )
-                .log_err() else {
+                if self
+                    .query_monitor_refresh_rates(x_window)
+                    .log_err()
+                    .is_none()
+                {
                     return;
-                };
-
-                // Ideally this would be re-queried when screen configurations change.
-                self.monitor_refresh_rates = screen_resources
-                    .crtcs
-                    .iter()
-                    .filter_map(|crtc| {
-                        let crtc_info = self
-                            .xcb_connection
-                            .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
-                            .ok()?
-                            .reply()
-                            .ok()?;
-
-                        let mode = screen_resources
-                            .modes
-                            .iter()
-                            .find(|m| m.id == crtc_info.mode)?;
-                        let area = Bounds::new(
-                            point(crtc_info.x.into(), crtc_info.y.into()),
-                            size(crtc_info.width.into(), crtc_info.height.into()),
-                        );
-                        Some((area, mode_refresh_rate(mode)))
-                    })
-                    .collect();
+                }
                 let Some(window_ref) = self.windows.get(&x_window) else {
                     return;
                 };
@@ -2497,7 +2501,40 @@ impl X11ClientState {
         }
     }
 
-    /// Restarts the refresh loop of a window that moved to a monitor with another refresh rate.
+    /// Reads the refresh rates of the monitors on the screen of `x_window`.
+    fn query_monitor_refresh_rates(&mut self, x_window: xproto::Window) -> anyhow::Result<()> {
+        let screen_resources = get_reply(
+            || "Failed to get screen resources",
+            self.xcb_connection
+                .randr_get_screen_resources_current(x_window),
+        )?;
+
+        self.monitor_refresh_rates = screen_resources
+            .crtcs
+            .iter()
+            .filter_map(|crtc| {
+                let crtc_info = self
+                    .xcb_connection
+                    .randr_get_crtc_info(*crtc, x11rb::CURRENT_TIME)
+                    .ok()?
+                    .reply()
+                    .ok()?;
+
+                let mode = screen_resources
+                    .modes
+                    .iter()
+                    .find(|m| m.id == crtc_info.mode)?;
+                let area = Bounds::new(
+                    point(crtc_info.x.into(), crtc_info.y.into()),
+                    size(crtc_info.width.into(), crtc_info.height.into()),
+                );
+                Some((area, mode_refresh_rate(mode)))
+            })
+            .collect();
+        Ok(())
+    }
+
+    /// Restarts the refresh loop of a window whose monitor now has another refresh rate.
     fn follow_monitor_refresh_rate(&mut self, x_window: xproto::Window) {
         let Some(window_ref) = self.windows.get(&x_window) else {
             return;
@@ -3184,12 +3221,7 @@ fn get_scale_factor(
 
     // TODO: Use scale factor from XSettings here
 
-    if let Some(dpi) = resource_database
-        .get_value::<f32>("Xft.dpi", "Xft.dpi")
-        .ok()
-        .flatten()
-    {
-        let scale = dpi / 96.0; // base dpi
+    if let Some(scale) = xft_dpi_scale_factor(resource_database) {
         log::info!("Using scale factor from Xft.dpi: {}", scale);
         return scale;
     }
@@ -3201,6 +3233,20 @@ fn get_scale_factor(
 
     log::info!("Using default scale factor: 1.0");
     1.0
+}
+
+fn xft_dpi_scale_factor(resource_database: &Database) -> Option<f32> {
+    let dpi = resource_database
+        .get_value::<f32>("Xft.dpi", "Xft.dpi")
+        .ok()
+        .flatten()?;
+    let scale = dpi / 96.0; // base dpi
+    if valid_scale_factor(scale) {
+        Some(scale)
+    } else {
+        log::warn!("Ignoring invalid Xft.dpi value {dpi} (scale factor {scale})");
+        None
+    }
 }
 
 fn get_randr_scale_factor(connection: &XCBConnection, screen_index: usize) -> Option<f32> {
@@ -4097,5 +4143,37 @@ mod tests {
 
         // Assert pressing space while on the Czech layout still types a space.
         assert_eq!(key_event_state.key_get_utf8(space), " ");
+    }
+
+    #[test]
+    fn xft_dpi_scale_factor_accepts_valid_values() {
+        for (data, expected) in [
+            ("Xft.dpi: 96\n", 1.0),
+            ("Xft.dpi: 144\n", 1.5),
+            ("Xft.dpi: 72\n", 0.75),
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), Some(expected), "for {data:?}");
+        }
+    }
+
+    #[test]
+    fn xft_dpi_scale_factor_rejects_invalid_and_missing_values() {
+        for data in [
+            "",
+            "Xcursor.size: 24\n",
+            "Xft.dpi: 0\n",
+            "Xft.dpi: -0\n",
+            "Xft.dpi: -96\n",
+            "Xft.dpi: NaN\n",
+            "Xft.dpi: inf\n",
+            "Xft.dpi: -inf\n",
+            "Xft.dpi: 1e-40\n",
+            "Xft.dpi: 1e-37\n",
+            "Xft.dpi: invalid\n",
+        ] {
+            let db = Database::new_from_data(data.as_bytes());
+            assert_eq!(xft_dpi_scale_factor(&db), None, "for {data:?}");
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::{
     WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperations, Primitive, SpriteAnimation},
+    scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1426,6 +1426,20 @@ impl FrameRecords {
         true
     }
 
+    /// Records sprites into the current record and layer, which stay the same until it is dropped.
+    #[inline]
+    pub(crate) fn record_sprites<S: GlyphSprite>(
+        &mut self,
+    ) -> SpriteRecorder<'_, S, FrameRecordId> {
+        let current = self.current;
+        let layer = self
+            .open_layers
+            .last_mut()
+            .filter(|(record_id, _)| *record_id == current)
+            .map(|(_, layer)| layer);
+        SpriteRecorder::new(&mut self.records[current].paint_operations, layer)
+    }
+
     pub(crate) fn insert_animated_sprite(
         &mut self,
         sprite: MonochromeSprite,
@@ -2335,6 +2349,7 @@ mod tests {
         use crate::{ContentMask, PaintCustom, point, px, size};
 
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(12.))).scale(1.);
+        let clip = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(12.))).scale(1.);
         let mut records = FrameRecords::default();
         let child = records.begin_prepaint();
         records.end_record();
@@ -2342,7 +2357,7 @@ mod tests {
         records.push_layer();
         records.insert_primitive(PaintCustom::backdrop_effect(
             std::rc::Rc::new(crate::test_effects::inversion([0., 0., 16., 12.], [64, 64])),
-            ContentMask { bounds },
+            ContentMask { bounds: clip },
         ));
         records.pop_layer();
         records.end_record();
@@ -2359,7 +2374,9 @@ mod tests {
             scene.finish();
             let custom = scene.customs.first().expect("the effect");
             assert_eq!(custom.content_mask.bounds, bounds);
-            assert_eq!(custom.effect().expect("an effect").clip.bounds, viewport);
+            let visible = clip.intersect(&viewport);
+            assert_eq!(custom.effect().expect("an effect").clip.bounds, visible);
+            assert_eq!(scene.composite_groups()[0].visible_bounds, visible);
         }
     }
 
