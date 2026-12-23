@@ -1641,13 +1641,11 @@ struct Underline {
 struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) underline_id: u32,
-    // What the fragment stage needs of the instance, so that it doesn't read the
-    // instance again for every pixel: where instances travel in a texture, that is a
-    // dozen texel fetches a pixel, the costliest thing a frame does on a mobile GPU.
-    @location(2) @interpolate(flat) bounds: vec4<f32>,
-    // The thickness, and the wave's thickness in device pixels.
-    @location(3) @interpolate(flat) thicknesses: vec2<f32>,
+    @location(1) @interpolate(flat) origin: vec2<f32>,
+    @location(2) @interpolate(flat) height: f32,
+    @location(3) @interpolate(flat) half_thickness: f32,
+    @location(4) @interpolate(flat) frequency: f32,
+    @location(5) @interpolate(flat) amplitude: f32,
 }
 
 @vertex
@@ -1658,36 +1656,34 @@ fn vs_underline(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     var out = UnderlineVarying();
     let clipped = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask);
     out.position = to_device_position_impl(clipped.position);
-    out.color = hsla_to_rgba(underline.color);
-    out.underline_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, underline.wavy == 0u);
-    out.bounds = vec4<f32>(underline.bounds.origin, underline.bounds.size);
-    out.thicknesses = vec2<f32>(underline.thickness, underline.wave_thickness);
+    let color = hsla_to_rgba(underline.color);
+    if (underline.wavy == 0u) {
+        out.color = blend_color(color, 1.0);
+    } else {
+        const WAVE_FREQUENCY: f32 = 2.0;
+        const WAVE_HEIGHT_RATIO: f32 = 0.8;
+        out.color = color;
+        out.origin = underline.bounds.origin;
+        out.height = underline.bounds.size.y;
+        out.half_thickness = underline.thickness * 0.5;
+        out.frequency = M_PI_F * WAVE_FREQUENCY * underline.wave_thickness / out.height;
+        out.amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / out.height;
+    }
     return out;
 }
 
 @fragment
 fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
-    const WAVE_FREQUENCY: f32 = 2.0;
-    const WAVE_HEIGHT_RATIO: f32 = 0.8;
-
-    var alpha = 1.0;
-    if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
-        let bounds = Bounds(input.bounds.xy, input.bounds.zw);
-        let half_thickness = input.thicknesses.x * 0.5;
-        let wave_thickness = input.thicknesses.y;
-
-        let st = (input.position.xy - bounds.origin) / bounds.size.y - vec2<f32>(0.0, 0.5);
-        let frequency = M_PI_F * WAVE_FREQUENCY * wave_thickness / bounds.size.y;
-        let amplitude = (wave_thickness * WAVE_HEIGHT_RATIO) / bounds.size.y;
-
-        let sine = sin(st.x * frequency) * amplitude;
-        let dSine = cos(st.x * frequency) * amplitude * frequency;
-        let distance = (st.y - sine) / sqrt(1.0 + dSine * dSine);
-        let distance_in_pixels = distance * bounds.size.y;
-        let distance_from_top_border = distance_in_pixels - half_thickness;
-        let distance_from_bottom_border = distance_in_pixels + half_thickness;
-        alpha = saturate(0.5 - max(-distance_from_bottom_border, distance_from_top_border));
+    if (input.height == 0.0) {
+        return input.color;
     }
+
+    let st = (input.position.xy - input.origin) / input.height - vec2<f32>(0.0, 0.5);
+    let sine = sin(st.x * input.frequency) * input.amplitude;
+    let dSine = cos(st.x * input.frequency) * input.amplitude * input.frequency;
+    let distance = (st.y - sine) / sqrt(1.0 + dSine * dSine);
+    let distance_in_pixels = distance * input.height;
+    let alpha = saturate(0.5 - (abs(distance_in_pixels) - input.half_thickness));
     return blend_color(input.color, alpha);
 }
 
