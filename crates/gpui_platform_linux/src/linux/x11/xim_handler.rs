@@ -1,58 +1,103 @@
 use std::{default::Default, ops::Range};
 
 use x11rb::protocol::{Event, xproto};
-use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyle};
+use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler};
 
 pub(crate) enum XimCallbackEvent {
     XimXEvent(x11rb::protocol::Event),
     XimPreeditEvent(xproto::Window, String, Option<Range<usize>>),
     XimCommitEvent(xproto::Window, String),
+    /// The server can make the next input context.
+    XimReadyEvent,
 }
 
 pub(crate) struct XimHandler {
     pub(super) im_id: u16,
-    pub(super) ic_id: u16,
     pub(super) connected: bool,
     pub(super) window: xproto::Window,
     pub(super) last_callback_event: Option<XimCallbackEvent>,
+    /// One for each window that has had the focus, by the server's id. The server remembers in it
+    /// whether the user has switched the input method on.
+    input_contexts: AHashMap<u16, InputContext>,
+    /// The window whose input context the server is making. The answer doesn't name it.
+    requested_window: Option<xproto::Window>,
+}
+
+struct InputContext {
+    window: xproto::Window,
+    /// The text that the user is composing in the window.
     preedit: String,
-    preedit_context: Option<(xproto::Window, u16)>,
 }
 
 impl XimHandler {
     pub(crate) fn new() -> Self {
         Self {
             im_id: Default::default(),
-            ic_id: Default::default(),
             connected: false,
             window: Default::default(),
             last_callback_event: None,
-            preedit: String::new(),
-            preedit_context: None,
+            input_contexts: AHashMap::default(),
+            requested_window: None,
         }
     }
 
-    /// Switches to a new input context and returns the one the server can destroy.
-    fn replace_input_context(&mut self, input_context_id: u16) -> Option<u16> {
-        self.clear_preedit();
-        let had_context = std::mem::replace(&mut self.connected, true);
-        let previous = std::mem::replace(&mut self.ic_id, input_context_id);
-        had_context.then_some(previous)
+    pub(super) fn input_context(&self, window: xproto::Window) -> Option<u16> {
+        let mut input_contexts = self.input_contexts.iter();
+        input_contexts.find_map(|(id, context)| (context.window == window).then_some(*id))
     }
 
+    /// Returns whether to ask the server now to make the input context of `self.window`.
+    pub(super) fn request_input_context(&mut self) -> bool {
+        if !self.connected || self.requested_window.is_some() {
+            return false;
+        }
+        self.requested_window = Some(self.window);
+        true
+    }
+
+    /// Returns the input context if its window has closed in the meantime.
+    fn add_input_context(&mut self, input_context_id: u16) -> Option<u16> {
+        match self.requested_window.take() {
+            None | Some(x11rb::NONE) => Some(input_context_id),
+            Some(window) => {
+                let preedit = String::new();
+                let input_context = InputContext { window, preedit };
+                self.input_contexts.insert(input_context_id, input_context);
+                None
+            }
+        }
+    }
+
+    /// Forgets a closed window and returns the input context the server can destroy.
+    pub(super) fn remove_window(&mut self, window: xproto::Window) -> Option<u16> {
+        if self.requested_window == Some(window) {
+            self.requested_window = Some(x11rb::NONE);
+        }
+        let input_context_id = self.input_context(window)?;
+        self.input_contexts.remove(&input_context_id);
+        Some(input_context_id)
+    }
+
+    /// Forgets the text that the user is composing in `self.window`.
     pub(super) fn clear_preedit(&mut self) {
-        self.preedit.clear();
-        self.preedit_context = None;
+        if let Some(input_context_id) = self.input_context(self.window) {
+            self.clear_preedit_for_ic(input_context_id);
+        }
     }
 
     fn clear_preedit_for_ic(&mut self, input_context_id: u16) {
-        if !self.connected
-            || self.ic_id == input_context_id
-            || self
-                .preedit_context
-                .is_some_and(|(_, ic_id)| ic_id == input_context_id)
-        {
-            self.clear_preedit();
+        if let Some(input_context) = self.input_contexts.get_mut(&input_context_id) {
+            input_context.preedit.clear();
+        }
+    }
+
+    fn apply_commit(&mut self, input_context_id: u16, text: &str) {
+        self.clear_preedit_for_ic(input_context_id);
+        if let Some(input_context) = self.input_contexts.get(&input_context_id) {
+            self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
+                input_context.window,
+                String::from(text),
+            ));
         }
     }
 
@@ -65,27 +110,25 @@ impl XimHandler {
         status: xim::PreeditDrawStatus,
         preedit_string: &str,
     ) {
-        let context = (self.window, input_context_id);
-        if self.preedit_context != Some(context) {
-            self.preedit.clear();
-            self.preedit_context = Some(context);
-        }
+        let Some(input_context) = self.input_contexts.get_mut(&input_context_id) else {
+            return;
+        };
+        let preedit = &mut input_context.preedit;
         let start_char = usize::try_from(chg_first).unwrap_or(0);
         let chg_len = usize::try_from(chg_len).unwrap_or(0);
-        let start_byte = char_byte_offset(&self.preedit, start_char);
-        let end_byte = start_byte + char_byte_offset(&self.preedit[start_byte..], chg_len);
+        let start_byte = char_byte_offset(preedit, start_char);
+        let end_byte = start_byte + char_byte_offset(&preedit[start_byte..], chg_len);
         if status.contains(xim::PreeditDrawStatus::NO_STRING) {
             if start_byte < end_byte {
-                self.preedit.replace_range(start_byte..end_byte, "");
+                preedit.replace_range(start_byte..end_byte, "");
             }
         } else {
-            self.preedit
-                .replace_range(start_byte..end_byte, preedit_string);
+            preedit.replace_range(start_byte..end_byte, preedit_string);
         }
-        let caret = preedit_caret(&self.preedit, caret);
+        let caret = preedit_caret(preedit, caret);
         self.last_callback_event = Some(XimCallbackEvent::XimPreeditEvent(
-            self.window,
-            self.preedit.clone(),
+            input_context.window,
+            preedit.clone(),
             caret,
         ));
     }
@@ -104,17 +147,13 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
 
     fn handle_get_im_values(
         &mut self,
-        client: &mut C,
-        input_method_id: u16,
+        _client: &mut C,
+        _input_method_id: u16,
         _attributes: AHashMap<AttributeName, Vec<u8>>,
     ) -> Result<(), ClientError> {
-        let ic_attributes = client
-            .build_ic_attributes()
-            .push(AttributeName::InputStyle, InputStyle::PREEDIT_CALLBACKS)
-            .push(AttributeName::ClientWindow, self.window)
-            .push(AttributeName::FocusWindow, self.window)
-            .build();
-        client.create_ic(input_method_id, ic_attributes)
+        self.connected = true;
+        self.last_callback_event = Some(XimCallbackEvent::XimReadyEvent);
+        Ok(())
     }
 
     fn handle_create_ic(
@@ -123,8 +162,9 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         input_method_id: u16,
         input_context_id: u16,
     ) -> Result<(), ClientError> {
-        if let Some(previous) = self.replace_input_context(input_context_id) {
-            client.destroy_ic(input_method_id, previous)?;
+        self.last_callback_event = Some(XimCallbackEvent::XimReadyEvent);
+        if let Some(unused) = self.add_input_context(input_context_id) {
+            client.destroy_ic(input_method_id, unused)?;
         }
         Ok(())
     }
@@ -133,14 +173,10 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
-        self.clear_preedit();
-        self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
-            self.window,
-            String::from(text),
-        ));
+        self.apply_commit(input_context_id, text);
         Ok(())
     }
 
@@ -166,21 +202,21 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
     }
 
     fn handle_close(&mut self, client: &mut C, _input_method_id: u16) -> Result<(), ClientError> {
-        self.clear_preedit();
+        self.input_contexts.clear();
         client.disconnect()
     }
 
     fn handle_disconnect(&mut self) {
-        self.clear_preedit();
+        self.input_contexts.clear();
     }
 
     fn handle_preedit_start(
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
-        self.clear_preedit();
+        self.clear_preedit_for_ic(input_context_id);
         Ok(())
     }
 
@@ -263,6 +299,15 @@ fn preedit_caret(text: &str, caret: i32) -> Option<Range<usize>> {
 mod tests {
     use super::*;
 
+    fn handler_for(input_contexts: &[(xproto::Window, u16)]) -> XimHandler {
+        let mut handler = XimHandler::new();
+        for &(window, input_context_id) in input_contexts {
+            handler.requested_window = Some(window);
+            assert_eq!(handler.add_input_context(input_context_id), None);
+        }
+        handler
+    }
+
     fn assert_preedit_event(
         handler: &mut XimHandler,
         expected_window: xproto::Window,
@@ -280,12 +325,47 @@ mod tests {
     }
 
     #[test]
-    fn a_new_input_context_releases_the_previous_one() {
+    fn each_window_keeps_its_input_context() {
         let mut handler = XimHandler::new();
-        assert_eq!(handler.replace_input_context(1), None);
-        assert_eq!(handler.replace_input_context(2), Some(1));
-        assert_eq!(handler.replace_input_context(3), Some(2));
-        assert_eq!(handler.ic_id, 3);
+        handler.window = 11;
+        // The server takes no requests before the end of the handshake.
+        assert!(!handler.request_input_context());
+        handler.connected = true;
+        assert!(handler.request_input_context());
+
+        // The focus moves on before the answer, which doesn't name the window.
+        handler.window = 22;
+        assert!(!handler.request_input_context());
+        assert_eq!(handler.add_input_context(1), None);
+        assert!(handler.request_input_context());
+        assert_eq!(handler.add_input_context(2), None);
+        assert_eq!(handler.input_context(11), Some(1));
+        assert_eq!(handler.input_context(22), Some(2));
+
+        assert_eq!(handler.remove_window(11), Some(1));
+        assert_eq!(handler.input_context(11), None);
+
+        // This window closes before the answer.
+        handler.window = 33;
+        assert!(handler.request_input_context());
+        assert_eq!(handler.remove_window(33), None);
+        assert_eq!(handler.add_input_context(3), Some(3));
+    }
+
+    #[test]
+    fn text_goes_to_the_window_of_its_input_context() {
+        let mut handler = handler_for(&[(11, 1), (22, 2)]);
+        // The input method ends the composition of the first window after the focus has moved.
+        handler.window = 22;
+        handler.apply_commit(1, "한");
+        assert!(matches!(
+            handler.last_callback_event.take(),
+            Some(XimCallbackEvent::XimCommitEvent(11, text)) if text == "한"
+        ));
+
+        handler.remove_window(11);
+        handler.apply_commit(1, "한");
+        assert!(handler.last_callback_event.is_none());
     }
 
     #[test]
@@ -298,8 +378,7 @@ mod tests {
 
     #[test]
     fn preedit_draw_preserves_caret_only_no_string_updates_and_utf16_caret() {
-        let mut handler = XimHandler::new();
-        handler.window = 42;
+        let mut handler = handler_for(&[(42, 1)]);
 
         handler.apply_preedit_draw(1, 3, 0, 0, xim::PreeditDrawStatus::empty(), "A😀界");
         assert_preedit_event(&mut handler, 42, "A😀界", Some(4..4));
@@ -310,8 +389,7 @@ mod tests {
 
     #[test]
     fn preedit_draw_applies_partial_replacement_and_deletion() {
-        let mut handler = XimHandler::new();
-        handler.window = 7;
+        let mut handler = handler_for(&[(7, 1)]);
 
         handler.apply_preedit_draw(1, 6, 0, 0, xim::PreeditDrawStatus::empty(), "abcdef");
         assert_preedit_event(&mut handler, 7, "abcdef", Some(6..6));
@@ -331,8 +409,7 @@ mod tests {
 
     #[test]
     fn preedit_draw_clamps_negative_and_out_of_range_indices() {
-        let mut handler = XimHandler::new();
-        handler.window = 9;
+        let mut handler = handler_for(&[(9, 1)]);
 
         handler.apply_preedit_draw(1, -1, -10, -2, xim::PreeditDrawStatus::empty(), "😀");
         assert_preedit_event(&mut handler, 9, "😀", None);
@@ -349,26 +426,34 @@ mod tests {
 
     #[test]
     fn preedit_draw_scopes_buffer_to_window_and_input_context() {
-        let mut handler = XimHandler::new();
-        handler.window = 11;
+        let mut handler = handler_for(&[(11, 7), (22, 8)]);
 
         handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::empty(), "abc");
         assert_preedit_event(&mut handler, 11, "abc", Some(3..3));
 
-        handler.window = 22;
-        handler.apply_preedit_draw(7, 2, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
+        handler.apply_preedit_draw(8, 2, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 22, "", Some(0..0));
 
-        handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::empty(), "old");
+        handler.apply_preedit_draw(8, 3, 0, 0, xim::PreeditDrawStatus::empty(), "old");
         assert_preedit_event(&mut handler, 22, "old", Some(3..3));
 
-        handler.apply_preedit_draw(8, 1, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
+        handler.apply_preedit_draw(7, 4, 3, 0, xim::PreeditDrawStatus::empty(), "d");
+        assert_preedit_event(&mut handler, 11, "abcd", Some(4..4));
+
+        // Nor do the last messages about a window that has lost the focus change another one's text.
+        handler.apply_commit(8, "old");
+        handler.apply_preedit_draw(8, 0, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 22, "", Some(0..0));
+        handler.apply_preedit_draw(7, 5, 4, 0, xim::PreeditDrawStatus::empty(), "e");
+        assert_preedit_event(&mut handler, 11, "abcde", Some(5..5));
+        handler.remove_window(22);
+        handler.apply_preedit_draw(7, 1, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
+        assert_preedit_event(&mut handler, 11, "abcde", Some(1..1));
     }
 
     #[test]
     fn preedit_buffer_clears_on_lifecycle_and_context_resets() {
-        let mut handler = XimHandler::new();
+        let mut handler = handler_for(&[(11, 7)]);
         handler.window = 11;
 
         handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::empty(), "abc");
@@ -377,28 +462,17 @@ mod tests {
         handler.apply_preedit_draw(7, 2, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 11, "", Some(0..0));
 
-        handler.apply_preedit_draw(1, 3, 0, 0, xim::PreeditDrawStatus::empty(), "old");
+        handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::empty(), "old");
         handler.clear_preedit();
-        handler.apply_preedit_draw(1, 3, 0, 0, xim::PreeditDrawStatus::empty(), "new");
+        handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::empty(), "new");
         assert_preedit_event(&mut handler, 11, "new", Some(3..3));
 
-        assert_eq!(handler.replace_input_context(1), None);
-        handler.apply_preedit_draw(1, 3, 0, 0, xim::PreeditDrawStatus::empty(), "ic1");
-        assert_eq!(handler.replace_input_context(2), Some(1));
-        handler.apply_preedit_draw(2, 3, 0, 0, xim::PreeditDrawStatus::empty(), "ic2");
-        assert_preedit_event(&mut handler, 11, "ic2", Some(3..3));
-
         handler.clear_preedit_for_ic(1);
-        handler.apply_preedit_draw(2, 3, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
-        assert_preedit_event(&mut handler, 11, "ic2", Some(3..3));
+        handler.apply_preedit_draw(7, 3, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
+        assert_preedit_event(&mut handler, 11, "new", Some(3..3));
 
-        handler.clear_preedit_for_ic(2);
-        handler.apply_preedit_draw(2, 0, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
-        assert_preedit_event(&mut handler, 11, "", Some(0..0));
-
-        handler.apply_preedit_draw(9, 3, 0, 0, xim::PreeditDrawStatus::empty(), "ic9");
-        handler.clear_preedit_for_ic(9);
-        handler.apply_preedit_draw(9, 0, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
+        handler.clear_preedit_for_ic(7);
+        handler.apply_preedit_draw(7, 0, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 11, "", Some(0..0));
     }
 }
