@@ -1417,7 +1417,7 @@ impl CosmicTextSystemState {
     }
 
     /// Builds a lazy fallback chain for a primary face: each fallback family's faces
-    /// are ordered by width, style and weight proximity, and promoted or loaded only
+    /// are ordered by width, style and weight, and promoted or loaded only
     /// when a character misses the primary font.
     fn build_user_fallback_chain(
         &mut self,
@@ -1438,8 +1438,9 @@ impl CosmicTextSystemState {
         let mut chain = Vec::new();
         for fallback_name in fallbacks.fallback_list() {
             let candidates = self.family_candidates(fallback_name);
-            let mut entries: SmallVec<[((u16, bool, u16), FamilyCandidate, SharedString); 4]> =
-                SmallVec::new();
+            let mut entries: SmallVec<
+                [((u16, bool, (u8, u16)), FamilyCandidate, SharedString); 4],
+            > = SmallVec::new();
             for candidate in candidates {
                 let Some(face) = self.face_for(candidate.database_id, candidate.from_system_db)
                 else {
@@ -1453,7 +1454,7 @@ impl CosmicTextSystemState {
                     (
                         face.stretch.to_number().abs_diff(stretch.to_number()),
                         face.style != style,
-                        candidate.weight.0.abs_diff(requested_weight.0),
+                        weight_rank(requested_weight.0, candidate.weight.0),
                     ),
                     candidate,
                     SharedString::from(family.0.clone()),
@@ -2901,7 +2902,6 @@ fn stretch_rank(stretch: Stretch) -> (bool, u16) {
 
 /// Where `weight` comes in the order CSS tries the weights of a family for `target`: the
 /// lowest rank wins. <https://www.w3.org/TR/css-fonts-4/#font-style-matching>
-#[cfg(not(feature = "font-kit"))]
 fn weight_rank(target: u16, weight: u16) -> (u8, u16) {
     let pass = match target {
         400..=500 if (target..=500).contains(&weight) => 0,
@@ -5741,6 +5741,55 @@ mod tests {
         let face = state.font_system.db().face(face_id).context("no face")?;
         assert_eq!(face.families[0].0, "GpuiTestColor");
         assert_eq!(face.stretch, Stretch::Normal);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_weights_are_tried_in_the_order_of_the_main_font() -> Result<()> {
+        const PRIMARY_FONT: &[u8] =
+            include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
+        const FALLBACK_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+
+        for (weights, requested, expected) in [
+            ([500, 700], 600., 700),
+            ([700, 500], 600., 700),
+            ([300, 500], 400., 500),
+            ([500, 300], 400., 500),
+            ([600, 400], 500., 400),
+        ] {
+            let family_font = |family: &'static str| Font {
+                weight: gpui::FontWeight(requested),
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["GpuiTestColor".into()])),
+                ..gpui::font(family)
+            };
+            let mut system_db = cosmic_text::fontdb::Database::new();
+            system_db.load_font_data(PRIMARY_FONT.to_vec());
+            for weight in weights {
+                system_db.load_font_data(with_weight(FALLBACK_FONT, weight)?);
+            }
+            let text_system = CosmicTextSystem::from_locale_and_system_db(
+                "en-US".to_string(),
+                system_db,
+                "GpuiTestFallback",
+            );
+            let weight_of = |family| -> Result<_> {
+                let font_id = text_system.font_id(&family_font(family))?;
+                let run = FontRun { len: 1, font_id };
+                let layout = text_system.layout_line("A", gpui::px(14.), &[run]);
+                let state = text_system.0.read();
+                let face_id = state.loaded_font(layout.runs[0].font_id).font.id();
+                let face = state.font_system.db().face(face_id).context("no face")?;
+                assert_eq!(face.families[0].0, "GpuiTestColor");
+                Ok(face.weight.0)
+            };
+            let as_fallback = weight_of("GpuiTestFallback")?;
+            let as_main_font = weight_of("GpuiTestColor")?;
+            assert_eq!(
+                (as_fallback, as_main_font),
+                (expected, expected),
+                "{requested} from {weights:?}"
+            );
+        }
         Ok(())
     }
 
