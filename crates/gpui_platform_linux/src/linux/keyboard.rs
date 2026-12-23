@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui::{
     KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper, SharedString,
 };
-use gpui_util::collections::FxHashMap;
+use gpui_util::collections::{FxHashMap, FxHashSet};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb;
 
@@ -160,6 +160,7 @@ impl LinuxKeyboardMapper {
             direct: ShiftedKeys,
             fallback: ShiftedKeys,
             symbols: Vec<String>,
+            digit_row_symbols: FxHashSet<String>,
         }
         // XKB includes the extra ISO key even on ANSI keyboards. Use its
         // unshifted symbol only if no other key types it on either level.
@@ -179,10 +180,7 @@ impl LinuxKeyboardMapper {
             let direct = text.key_char.as_ref() == Some(&text.key);
             let shifted_direct = shifted_text.key_char.as_ref() == Some(&shifted_text.key);
             let record = |keys: &mut Candidates, base: &str, shifted: &str| {
-                if Some(code) != iso
-                    && shift_is_part_of_key(&text.key)
-                    && (direct || base != shifted)
-                {
+                if Some(code) != iso && base != shifted && shift_is_part_of_key(&text.key) {
                     let map = if direct {
                         &mut keys.direct
                     } else {
@@ -191,7 +189,12 @@ impl LinuxKeyboardMapper {
                     map.entry(text.key.clone())
                         .or_insert_with(|| shifted.to_owned());
                 }
+                let digit_row = shifted.chars().any(|key| key.is_ascii_digit())
+                    || text.key.chars().any(|key| key.is_ascii_digit());
                 if shift_is_part_of_key(shifted) && (shifted_direct || base != shifted) {
+                    if digit_row {
+                        keys.digit_row_symbols.insert(shifted.to_owned());
+                    }
                     keys.symbols.push(shifted.to_owned());
                 }
             };
@@ -204,6 +207,7 @@ impl LinuxKeyboardMapper {
         });
 
         if let (Some(code), Some(key)) = (iso, iso_symbol)
+            && key != shifted(code).key
             && shift_is_part_of_key(&key)
         {
             keys.direct
@@ -216,12 +220,16 @@ impl LinuxKeyboardMapper {
         }
 
         // Prefer a key that types the symbol without Shift, then a US fallback
-        // such as German ö for ;. French digits only occur with Shift.
+        // such as German ö for ;. Number-row chords keep plain and shifted
+        // bindings distinct instead of making one of them unreachable.
         let finish = |mut keys: Candidates| {
             for (key, shifted) in keys.fallback {
                 keys.direct.entry(key).or_insert(shifted);
             }
             for key in keys.symbols {
+                if keys.digit_row_symbols.contains(&key) {
+                    continue;
+                }
                 keys.direct.entry(key.clone()).or_insert(key);
             }
             keys.direct
@@ -348,7 +356,6 @@ mod mapper_tests {
             // `ö` is reported as `;`.
             (&german, "ctrl-shift-;", "ctrl-:", "AC10"),
             (&french, "ctrl-shift-<", "ctrl->", "LSGT"),
-            (&french, "alt-shift-1", "alt-1", "AE01"),
             (&french, "alt-shift-;", "alt-.", "AB08"),
             (&french, "ctrl-shift-a", "ctrl-shift-a", "AD01"),
             (&russian, "alt-shift-1", "alt-!", "AE01"),
@@ -375,6 +382,31 @@ mod mapper_tests {
                 "{binding} on {name}: {typed:?}"
             );
         }
+    }
+
+    #[test]
+    fn digit_and_symbol_bindings_loaded_together_do_not_collide() {
+        let french = Keyboard::new("fr", "", 0);
+        let plain = french.load(parse("alt-1"));
+        let shifted = french.load(parse("alt-shift-1"));
+        assert_eq!(shifted.unparse(OperatingSystem::Linux), "alt-shift-1");
+        let typed = french.press("AE01", parse("alt-shift-1").modifiers, false);
+        assert!(typed.should_match(&plain));
+        assert!(
+            !typed.should_match(&shifted),
+            "alt-1 and alt-shift-1 both match {typed:?}"
+        );
+
+        let german = Keyboard::new("de", "", 0);
+        let plain = german.load(parse("ctrl-/"));
+        let shifted = german.load(parse("ctrl-shift-/"));
+        assert_eq!(shifted.unparse(OperatingSystem::Linux), "ctrl-shift-/");
+        let typed = german.press("AE07", parse("ctrl-shift-/").modifiers, false);
+        assert!(typed.should_match(&plain));
+        assert!(
+            !typed.should_match(&shifted),
+            "ctrl-/ and ctrl-shift-/ both match {typed:?}"
+        );
     }
 
     #[test]
