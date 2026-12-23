@@ -102,7 +102,7 @@ impl<'a> From<&'a str> for ArcCow<'a, [u8]> {
     }
 }
 
-impl<T: ?Sized + ToOwned> std::borrow::Borrow<T> for ArcCow<'_, T> {
+impl<T: ?Sized> std::borrow::Borrow<T> for ArcCow<'_, T> {
     fn borrow(&self) -> &T {
         match self {
             ArcCow::Borrowed(borrowed) => borrowed,
@@ -143,6 +143,27 @@ impl<T: ?Sized + Debug> Debug for ArcCow<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn hash_map_keys_can_be_borrowed_without_clone() {
+        #[derive(PartialEq, Eq, Hash)]
+        struct Key(u32);
+
+        let borrowed = Key(1);
+        let mut map = HashMap::from([
+            (ArcCow::from(&borrowed), "borrowed"),
+            (ArcCow::from(Arc::new(Key(2))), "owned"),
+        ]);
+
+        assert_eq!(map.get(&Key(1)), Some(&"borrowed"));
+        assert_eq!(map.get(&Key(2)), Some(&"owned"));
+        assert_eq!(map.get(&Key(3)), None);
+        assert_eq!(
+            map.insert(ArcCow::from(Arc::new(Key(1))), "updated"),
+            Some("borrowed")
+        );
+    }
 
     #[test]
     fn string_reference_converts_to_independent_owned_str() {
