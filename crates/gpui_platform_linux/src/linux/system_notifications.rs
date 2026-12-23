@@ -12,7 +12,7 @@ use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, Task,
 };
-use notify_rust::Hint;
+use notify_rust::{Hint, NotificationResponse};
 use parking_lot::Mutex;
 
 /// The XDG action key invoked when the user activates the notification body
@@ -32,8 +32,14 @@ struct TaggedPosts {
     /// The first post since this tag entry was created.
     first: u64,
     latest: u64,
-    /// The post on screen, and the server's id for it.
-    shown: Option<(u64, u32)>,
+    shown: Option<ShownPost>,
+}
+
+struct ShownPost {
+    post: u64,
+    id: u32,
+    /// Dropping this sender ends the wait without closing a replacement with the same id.
+    _stop: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -66,26 +72,27 @@ impl PostedNotifications {
 
     /// The id that a notification with this tag has to replace.
     fn shown_id(&self, tag: &SharedString) -> Option<u32> {
-        let (_, id) = self.by_tag.get(tag)?.shown?;
-        Some(id)
+        Some(self.by_tag.get(tag)?.shown.as_ref()?.id)
     }
 
-    /// Returns whether the app still wants the post, and didn't dismiss its tag meanwhile.
-    fn record(&mut self, tag: &SharedString, post: u64, id: u32) -> bool {
-        let Some(posts) = self.by_tag.get_mut(tag) else {
-            return false;
-        };
+    /// Keep the previous waiter until the server has accepted its replacement.
+    fn record(&mut self, tag: &SharedString, post: u64, id: u32) -> Option<oneshot::Receiver<()>> {
+        let posts = self.by_tag.get_mut(tag)?;
         if post < posts.first {
-            return false;
+            return None;
         }
-        posts.shown = Some((post, id));
-        true
+        let (stop, stopped) = oneshot::channel();
+        posts.shown = Some(ShownPost {
+            post,
+            id,
+            _stop: stop,
+        });
+        Some(stopped)
     }
 
     /// Forgets the tag, and returns the id of its notification if one is on screen.
     fn dismiss(&mut self, tag: &str) -> Option<u32> {
-        let (_, id) = self.by_tag.remove(tag)?.shown?;
-        Some(id)
+        Some(self.by_tag.remove(tag)?.shown?.id)
     }
 
     /// Returns whether the post was still on screen, and not replaced by a later one.
@@ -93,12 +100,12 @@ impl PostedNotifications {
         let Some(posts) = self.by_tag.get_mut(tag) else {
             return false;
         };
-        let was_shown = posts.shown.take_if(|(shown, _)| *shown == post).is_some();
+        let was_shown = posts.shown.take_if(|shown| shown.post == post).is_some();
         // Keep the tag while a later post is on its way to the server.
         if posts.latest == post {
-            match posts.shown {
+            match &posts.shown {
                 // This post failed, so the earlier one stays on screen.
-                Some((shown, _)) => posts.latest = shown,
+                Some(shown) => posts.latest = shown.post,
                 None => {
                     self.by_tag.remove(tag);
                 }
@@ -111,7 +118,7 @@ impl PostedNotifications {
 pub(crate) struct SystemNotificationState {
     posted: Arc<Mutex<PostedNotifications>>,
     /// Held while a post goes to the server, so that the next one knows its id.
-    posting: Arc<Mutex<()>>,
+    posting: Arc<futures::lock::Mutex<()>>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
     response_receiver: Option<mpsc::UnboundedReceiver<SystemNotificationResponse>>,
     callback: ResponseCallback,
@@ -150,8 +157,7 @@ impl SystemNotificationState {
         let posting = self.posting.clone();
         let posted = self.posted.clone();
         let post = posted.lock().begin(&tag);
-        // `show` connects to the session bus and `wait_for_action` blocks
-        // until the notification closes, so both run off the UI thread.
+        // Reading the server's capabilities can block on the session bus.
         executor
             .dedicated()
             .name("system-notification")
@@ -159,7 +165,7 @@ impl SystemNotificationState {
                 // Without an answer, `show` fails for the same reason and logs it.
                 let capabilities = notify_rust::get_capabilities().unwrap_or_default();
                 built.body = plain_body(&built.body, &capabilities);
-                let posting = posting.lock();
+                let posting = posting.lock().await;
                 {
                     let posted = posted.lock();
                     if !posted.is_latest(&tag, post) {
@@ -169,7 +175,7 @@ impl SystemNotificationState {
                         built.id(id);
                     }
                 }
-                let handle = match built.show() {
+                let handle = match built.show_async().await {
                     Ok(handle) => handle,
                     Err(error) => {
                         posted.lock().finish(&tag, post);
@@ -177,36 +183,30 @@ impl SystemNotificationState {
                         return;
                     }
                 };
-                let is_wanted = posted.lock().record(&tag, post, handle.id());
+                let stopped = posted.lock().record(&tag, post, handle.id());
                 drop(posting);
-                if !is_wanted {
+                let Some(stopped) = stopped else {
                     handle.close();
                     return;
-                }
-                handle.wait_for_action(|action| {
-                    // A replaced notification keeps its waiter, which hears the same id.
+                };
+                let action = handle.wait_for_action_async(|response| {
                     if !posted.lock().finish(&tag, post) {
                         return;
                     }
-                    let action_id = match action {
-                        // Sent by `notify-rust` when the notification closes
-                        // without being activated.
-                        "__closed" => return,
-                        transport_id => {
-                            let Some(action_id) = response_action_id(transport_id, &action_ids)
-                            else {
-                                log::warn!(
-                                    "system notification returned unknown action {transport_id:?}"
-                                );
-                                return;
-                            };
-                            action_id
-                        }
+                    let transport_id = match response {
+                        NotificationResponse::Default => DEFAULT_ACTION,
+                        NotificationResponse::Action(id) => id.as_str(),
+                        NotificationResponse::Closed(_) | NotificationResponse::Reply(_) => return,
+                    };
+                    let Some(action_id) = response_action_id(transport_id, &action_ids) else {
+                        log::warn!("system notification returned unknown action {transport_id:?}");
+                        return;
                     };
                     sender
                         .unbounded_send(SystemNotificationResponse { tag, action_id })
                         .ok();
                 });
+                futures::future::select(stopped, std::pin::pin!(action)).await;
             })
             .detach();
     }
@@ -346,13 +346,16 @@ mod tests {
         let first = posted.begin(&tag);
         assert!(posted.is_latest(&tag, first));
         assert_eq!(posted.shown_id(&tag), None);
-        posted.record(&tag, first, 7);
+        let mut first_wait = posted.record(&tag, first, 7).unwrap();
 
         let second = posted.begin(&tag);
         assert_eq!(posted.shown_id(&tag), Some(7));
-        posted.record(&tag, second, 7);
+        assert_eq!(first_wait.try_recv(), Ok(None));
+        let mut second_wait = posted.record(&tag, second, 7).unwrap();
+        assert!(first_wait.try_recv().is_err());
+        assert_eq!(second_wait.try_recv(), Ok(None));
 
-        // The first post still waits on the same id, and hears the click on the second.
+        // A click can race with the replacement.
         assert!(!posted.finish(&tag, first));
         assert!(posted.finish(&tag, second));
         assert_eq!(posted.shown_id(&tag), None);
@@ -371,7 +374,7 @@ mod tests {
 
         // The thread of the second post gets to the server first.
         assert!(posted.is_latest(&tag, second));
-        posted.record(&tag, second, 7);
+        assert!(posted.record(&tag, second, 7).is_some());
         assert!(!posted.is_latest(&tag, first));
         assert!(posted.is_latest(&other, unrelated));
 
@@ -445,19 +448,20 @@ mod tests {
         let tag = SharedString::from("chat");
 
         let shown = posted.begin(&tag);
-        assert!(posted.record(&tag, shown, 7));
+        let mut wait = posted.record(&tag, shown, 7).unwrap();
         let pending = posted.begin(&tag);
         assert_eq!(posted.dismiss(&tag), Some(7));
+        assert!(wait.try_recv().is_err());
         assert_eq!(posted.dismiss(&tag), None);
 
         // Neither the post on its way to the server nor the click on the earlier one counts.
         assert!(!posted.is_latest(&tag, pending));
-        assert!(!posted.record(&tag, pending, 7));
+        assert!(posted.record(&tag, pending, 7).is_none());
         assert!(!posted.finish(&tag, shown));
 
         let next = posted.begin(&tag);
         assert_eq!(posted.shown_id(&tag), None);
-        assert!(posted.record(&tag, next, 8));
+        assert!(posted.record(&tag, next, 8).is_some());
     }
 
     #[test]
@@ -473,7 +477,7 @@ mod tests {
         assert!(posted.is_latest(&tag, second));
 
         // The worker for `first` finishes showing after the tag was dismissed and reposted.
-        assert!(!posted.record(&tag, first, 7));
+        assert!(posted.record(&tag, first, 7).is_none());
         assert_eq!(posted.shown_id(&tag), None);
         assert!(!posted.finish(&tag, first));
 
@@ -487,9 +491,9 @@ mod tests {
         let third = posted.begin(&tag);
         assert_eq!(posted.dismiss(&tag), None);
         let fourth = posted.begin(&tag);
-        assert!(!posted.record(&tag, third, 8));
+        assert!(posted.record(&tag, third, 8).is_none());
         assert_eq!(posted.shown_id(&tag), None);
-        assert!(posted.record(&tag, fourth, 9));
+        assert!(posted.record(&tag, fourth, 9).is_some());
         assert_eq!(posted.shown_id(&tag), Some(9));
         assert!(!posted.finish(&tag, third));
         assert!(posted.finish(&tag, fourth));
@@ -505,18 +509,20 @@ mod tests {
         let second = posted.begin(&tag);
 
         // `first` finishes showing while `second` is queued without an intervening dismiss.
-        assert!(posted.record(&tag, first, 7));
+        let mut wait = posted.record(&tag, first, 7).unwrap();
         assert_eq!(posted.shown_id(&tag), Some(7));
 
         // If `second` fails, the non-dismissed `first` notification stays active.
         assert!(!posted.finish(&tag, second));
+        assert_eq!(wait.try_recv(), Ok(None));
         assert!(posted.is_latest(&tag, first));
         assert_eq!(posted.shown_id(&tag), Some(7));
 
         // A later repost replaces the live notification in place.
         let third = posted.begin(&tag);
         assert_eq!(posted.shown_id(&tag), Some(7));
-        assert!(posted.record(&tag, third, 7));
+        assert!(posted.record(&tag, third, 7).is_some());
+        assert!(wait.try_recv().is_err());
         assert!(!posted.finish(&tag, first));
         assert!(posted.finish(&tag, third));
         assert!(posted.by_tag.is_empty());
@@ -560,7 +566,11 @@ mod tests {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[derive(Debug, PartialEq)]
     enum ServerCall {
-        Notify { title: String, replaces: u32 },
+        Notify {
+            title: String,
+            replaces: u32,
+            sender: String,
+        },
         Close(u32),
     }
 
@@ -588,8 +598,13 @@ mod tests {
             _actions: Vec<String>,
             _hints: FxHashMap<String, ashpd::zbus::OwnedVariant>,
             _expire_timeout: i32,
+            #[zbus(header)] header: ashpd::zbus::message::Header<'_>,
         ) -> u32 {
-            let call = ServerCall::Notify { title, replaces };
+            let call = ServerCall::Notify {
+                title,
+                replaces,
+                sender: header.sender().expect("a bus names the sender").to_string(),
+            };
             self.calls.unbounded_send(call).ok();
             if replaces != 0 {
                 return replaces;
@@ -618,7 +633,7 @@ mod tests {
         let (calls, mut received) = mpsc::unbounded();
         let scenario = pin!(async {
             let server = Server { calls, last_id: 0 };
-            let _connection = ashpd::zbus::connection::Builder::session()
+            let connection = ashpd::zbus::connection::Builder::session()
                 .serve_at("/org/freedesktop/Notifications", server)
                 .name("org.freedesktop.Notifications")
                 .build()
@@ -632,24 +647,37 @@ mod tests {
                     actions: Vec::new(),
                 });
             };
-            let notify = |title: &str, replaces| {
-                Some(ServerCall::Notify {
-                    title: title.into(),
+            let notify = |call, expected: &str, id| {
+                let Some(ServerCall::Notify {
+                    title,
                     replaces,
-                })
+                    sender,
+                }) = call
+                else {
+                    panic!("expected Notify for {expected}, got {call:?}");
+                };
+                assert_eq!((title.as_str(), replaces), (expected, id));
+                sender
             };
 
             // The server may not have answered the post yet.
             show("Alice");
-            assert_eq!(received.next().await, notify("Alice", 0));
+            notify(received.next().await, "Alice", 0);
             platform.dismiss_system_notification("chat").await;
             assert_eq!(received.next().await, Some(ServerCall::Close(1)));
 
             // The second post waits for the id of the first one.
             show("Bob");
-            assert_eq!(received.next().await, notify("Bob", 0));
+            let bob = notify(received.next().await, "Bob", 0);
+            let bus = ashpd::zbus::fdo::DBusProxy::new(&connection).await.unwrap();
+            let mut disconnected = bus
+                .receive_name_owner_changed_with_args(&[(0, &bob), (2, "")])
+                .await
+                .unwrap();
             show("Carol");
-            assert_eq!(received.next().await, notify("Carol", 2));
+            notify(received.next().await, "Carol", 2);
+            // A replacement reuses the id. No close signal will retire the old waiter.
+            disconnected.next().await.expect("Bob's connection closed");
             platform.dismiss_system_notification("chat").await;
             assert_eq!(received.next().await, Some(ServerCall::Close(2)));
         });
