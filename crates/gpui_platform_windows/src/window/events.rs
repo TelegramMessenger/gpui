@@ -382,11 +382,18 @@ impl WindowsWindowInner {
             _ => None,
         };
 
+        let was_pressed = self
+            .state
+            .client_button_down
+            .replace(pressed_button.is_some());
+
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
         // repaints under the cursor (e.g. command palette opening). These are not
         // real mouse movements and should not move the editor cursor or clobber
-        // selections. After a leave, the first move can return to the same position.
+        // selections. A stationary move can still signal re-entry or tell GPUI
+        // that a button was released elsewhere after capture was lost.
         if was_hovered
+            && !was_pressed
             && pressed_button.is_none()
             && new_position == self.state.mouse_position.get()
         {
@@ -580,6 +587,7 @@ impl WindowsWindowInner {
         let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
+        self.state.client_button_down.set(true);
 
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
@@ -605,6 +613,7 @@ impl WindowsWindowInner {
             MK_LBUTTON.0 | MK_RBUTTON.0 | MK_MBUTTON.0 | MK_XBUTTON1.0 | MK_XBUTTON2.0,
         );
         let button_held = (MODIFIERKEYS_FLAGS(wparam.loword() as u32) & BUTTONS).0 != 0;
+        self.state.client_button_down.set(button_held);
 
         // Client presses take the capture too; keep it while another button is
         // down, or a drag would stop at the window's edge and miss its release,

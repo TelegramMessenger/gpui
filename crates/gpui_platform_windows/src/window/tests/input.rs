@@ -250,6 +250,46 @@ fn returning_to_the_same_position_delivers_one_mouse_move() -> anyhow::Result<()
 }
 
 #[test]
+fn a_stationary_move_can_end_a_cancelled_press() -> anyhow::Result<()> {
+    let events = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                match event {
+                    PlatformInput::MouseMove(e) if e.pressed_button.is_none() => {
+                        events.borrow_mut().push("move")
+                    }
+                    PlatformInput::MouseDown(_) => events.borrow_mut().push("down"),
+                    PlatformInput::MouseUp(_) => events.borrow_mut().push("up"),
+                    _ => {}
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        let position = Some(LPARAM(16 | (32 << 16)));
+        let held = Some(WPARAM(MK_LBUTTON.0 as usize));
+        // SAFETY: All messages target the live test window and carry only values.
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, position);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, held, position);
+            SendMessageW(hwnd, WM_CANCELMODE, None, None);
+            // The release went elsewhere. No leave or change in coordinates intervened.
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, position);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, position);
+            // An ordinary release still suppresses redundant moves.
+            SendMessageW(hwnd, WM_LBUTTONDOWN, held, position);
+            SendMessageW(hwnd, WM_LBUTTONUP, None, position);
+            SendMessageW(hwnd, WM_MOUSEMOVE, None, position);
+        }
+        events.take()
+    })?;
+    assert_eq!(events, ["move", "down", "move", "down", "up"]);
+    Ok(())
+}
+
+#[test]
 fn title_bar_tab_drag_holds_the_capture_until_release() -> anyhow::Result<()> {
     use gpui::{
         AppContext, Context, Empty, InteractiveElement, IntoElement, ParentElement, Render,

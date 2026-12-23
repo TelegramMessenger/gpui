@@ -207,6 +207,7 @@ struct WindowsWindowState {
     hwnd: HWND,
     a11y: A11yState,
     mouse_position: Cell<Point<Pixels>>,
+    client_button_down: Cell<bool>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
@@ -300,6 +301,7 @@ impl WindowsWindowState {
             direct_manipulation,
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
+            client_button_down: Cell::new(false),
             pending_external_drag: RefCell::new(None),
         })
     }
