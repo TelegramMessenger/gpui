@@ -546,12 +546,11 @@ impl<'a, T: 'static> Context<'a, T> {
         let focus_id = handle.id;
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.gained_focus(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
+                if !event.gained_focus(focus_id) {
+                    return view.is_upgradable();
+                }
+                view.update(cx, |view, cx| listener(view, window, cx))
+                    .is_ok()
             }));
         self.defer(|_| activate());
         subscription
@@ -570,12 +569,11 @@ impl<'a, T: 'static> Context<'a, T> {
         let focus_id = handle.id;
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.is_focus_in(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
+                if !event.is_focus_in(focus_id) {
+                    return view.is_upgradable();
+                }
+                view.update(cx, |view, cx| listener(view, window, cx))
+                    .is_ok()
             }));
         self.defer(|_| activate());
         subscription
@@ -593,12 +591,11 @@ impl<'a, T: 'static> Context<'a, T> {
         let focus_id = handle.id;
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if event.lost_focus(focus_id) {
-                        listener(view, window, cx)
-                    }
-                })
-                .is_ok()
+                if !event.lost_focus(focus_id) {
+                    return view.is_upgradable();
+                }
+                view.update(cx, |view, cx| listener(view, window, cx))
+                    .is_ok()
             }));
         self.defer(|_| activate());
         subscription
@@ -635,12 +632,11 @@ impl<'a, T: 'static> Context<'a, T> {
         let focus_id = handle.id;
         let (subscription, activate) =
             window.new_focus_listener(Box::new(move |event, window, cx| {
-                view.update(cx, |view, cx| {
-                    if let Some(event) = event.focus_out(focus_id, cx) {
-                        listener(view, event, window, cx)
-                    }
-                })
-                .is_ok()
+                let Some(event) = event.focus_out(focus_id, cx) else {
+                    return view.is_upgradable();
+                };
+                view.update(cx, |view, cx| listener(view, event, window, cx))
+                    .is_ok()
             }));
         self.defer(|_| activate());
         subscription
@@ -858,6 +854,9 @@ impl<T> BorrowMut<App> for Context<'_, T> {
         self.app
     }
 }
+
+#[cfg(test)]
+mod focus_tests;
 
 #[inline(never)]
 fn invoke_observer<T: 'static, W: 'static>(
