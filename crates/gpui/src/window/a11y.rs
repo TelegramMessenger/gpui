@@ -949,16 +949,14 @@ impl A11yNodeBuilder {
             focus,
         };
 
-        Self::repair_tree_update(update)
+        self.repair_tree_update(update)
     }
 
     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
     /// checks invariants that accesskit panics on, and tries to fix them.
-    fn repair_tree_update(mut update: TreeUpdate) -> TreeUpdate {
-        let node_ids: FxHashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
-
+    fn repair_tree_update(&self, mut update: TreeUpdate) -> TreeUpdate {
         // Focus must point to a node in the tree.
-        if !node_ids.contains(&update.focus) {
+        if !self.has_node(update.focus) {
             log::error!(
                 "a11y: Focused node {:?} is not in the tree ({} nodes). \
                  Falling back to root. This is a bug in the a11y tree builder.",
@@ -973,12 +971,12 @@ impl A11yNodeBuilder {
             let has_invalid_child = node
                 .children()
                 .iter()
-                .any(|child_id| !node_ids.contains(child_id));
+                .any(|child_id| !self.has_node(*child_id));
             if has_invalid_child {
                 let children = node.children();
                 let invalid_count = children
                     .iter()
-                    .filter(|child_id| !node_ids.contains(child_id))
+                    .filter(|child_id| !self.has_node(**child_id))
                     .count();
                 log::error!(
                     "a11y: Node {:?} references {} children not present in the tree. \
@@ -989,7 +987,7 @@ impl A11yNodeBuilder {
                 let valid: Vec<NodeId> = children
                     .iter()
                     .copied()
-                    .filter(|child_id| node_ids.contains(child_id))
+                    .filter(|child_id| self.has_node(*child_id))
                     .collect();
                 node.set_children(valid);
             }
@@ -1283,6 +1281,24 @@ mod tests {
 
         let update = a11y.end_frame(Default::default());
         assert_eq!(update.focus, a);
+    }
+
+    #[test]
+    fn repair_excludes_rolled_back_ids_from_focus_and_children() {
+        let mut a11y = new_a11y();
+        let kept = NodeId(1);
+        let removed = NodeId(2);
+        assert!(a11y.nodes.push_leaf(kept, test_node()));
+        let checkpoint = a11y.begin_transaction();
+        assert!(a11y.nodes.push_leaf(removed, test_node()));
+        a11y.rollback(checkpoint);
+        a11y.end_transaction();
+
+        a11y.nodes.set_focus(removed);
+        a11y.nodes.current_node_mut().unwrap().push_child(removed);
+        let update = a11y.nodes.finalize();
+        assert_eq!(update.focus, ROOT_NODE_ID);
+        assert_eq!(update.nodes.last().unwrap().1.children(), &[kept]);
     }
 
     #[test]
