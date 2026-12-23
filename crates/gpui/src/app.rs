@@ -590,6 +590,14 @@ pub enum QuitMode {
     Explicit,
 }
 
+fn quits_when_last_window_closed(mode: QuitMode) -> bool {
+    match mode {
+        QuitMode::Explicit => false,
+        QuitMode::LastWindowClosed => true,
+        QuitMode::Default => cfg!(not(target_os = "macos")),
+    }
+}
+
 /// The windows requested with [`App::open_window`] that have not opened yet.
 #[derive(Default)]
 struct PendingWindows {
@@ -2568,6 +2576,9 @@ impl App {
     /// By default, [`QuitMode::Default`] is used.
     pub fn set_quit_mode(&mut self, mode: QuitMode) {
         self.quit_mode = mode;
+        if !quits_when_last_window_closed(mode) {
+            self.pending_windows.quit_if_none_opens.set(false);
+        }
     }
 
     /// Sets whether the application participates in the system's foreground UI.
@@ -3715,13 +3726,7 @@ impl App {
 
                     cx.notify_window_closed(window_id);
 
-                    let quit_on_empty = match cx.quit_mode {
-                        QuitMode::Explicit => false,
-                        QuitMode::LastWindowClosed => true,
-                        QuitMode::Default => cfg!(not(target_os = "macos")),
-                    };
-
-                    if quit_on_empty && cx.windows.is_empty() {
+                    if quits_when_last_window_closed(cx.quit_mode) && cx.windows.is_empty() {
                         if cx.pending_windows.count.get() > 0 {
                             cx.pending_windows.quit_if_none_opens.set(true);
                         } else {
@@ -4656,32 +4661,47 @@ mod test {
         assert_eq!(settings.take(), [1]);
     }
 
+    fn close_last_window_with_pending_open(
+        cx: &mut TestAppContext,
+    ) -> crate::Task<anyhow::Result<crate::WindowHandle<Empty>>> {
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let first = cx.add_window(|_, _| Empty);
+        let pending = first
+            .update(cx, |_, window, cx| {
+                window.remove_window();
+                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
+            })
+            .unwrap();
+        assert!(cx.read(|cx| cx.pending_windows.quit_if_none_opens.get()));
+        assert_eq!(cx.platform().quit_requests.get(), 0);
+        pending
+    }
+
     #[gpui::test]
     fn closing_the_last_window_waits_for_a_pending_window(cx: &mut TestAppContext) {
-        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
-        let quit_requests = |cx: &TestAppContext| cx.platform().quit_requests.get();
-        let first = cx.add_window(|_, _| Empty);
-
-        let second = first
-            .update(cx, |_, window, cx| {
-                window.remove_window();
-                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
-            })
-            .unwrap();
+        let second = close_last_window_with_pending_open(cx);
         cx.run_until_parked();
-        assert_eq!(quit_requests(cx), 0);
+        assert_eq!(cx.platform().quit_requests.get(), 0);
         assert_eq!(cx.windows().len(), 1);
         drop(second);
+    }
 
-        let canceled = cx.windows()[0]
-            .update(cx, |_, window, cx| {
-                window.remove_window();
-                cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty))
-            })
-            .unwrap();
-        drop(canceled);
+    #[gpui::test]
+    fn canceling_pending_window_quits_after_last_window_closed(cx: &mut TestAppContext) {
+        let pending = close_last_window_with_pending_open(cx);
+        drop(pending);
         cx.run_until_parked();
-        assert_eq!(quit_requests(cx), 1);
+        assert_eq!(cx.platform().quit_requests.get(), 1);
+        assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    fn canceling_pending_window_respects_explicit_quit_mode(cx: &mut TestAppContext) {
+        let pending = close_last_window_with_pending_open(cx);
+        cx.update(|cx| cx.set_quit_mode(QuitMode::Explicit));
+        drop(pending);
+        cx.run_until_parked();
+        assert_eq!(cx.platform().quit_requests.get(), 0);
         assert_eq!(cx.windows().len(), 0);
     }
 
