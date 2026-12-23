@@ -1687,7 +1687,8 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        if self.is_blocked() {
+        // The pointer can still leave a blocked window, which has to end its hover.
+        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();

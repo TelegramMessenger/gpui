@@ -5190,6 +5190,43 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_leaves_a_window_blocked_by_a_dialog() {
+        let client = TestClient::connect();
+        let [window, dialog] = [client.open_window(), client.open_window()];
+        let exits = Rc::new(Cell::new(0));
+        window.on_input(Box::new({
+            let exits = exits.clone();
+            move |input| {
+                if let PlatformInput::MouseExited(_) = input {
+                    exits.set(exits.get() + 1);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+
+        window.0.add_child(dialog.0.surface().id(), true);
+        client.send(
+            &pointer,
+            wl_pointer::Event::Leave {
+                serial: 2,
+                surface: window.0.surface(),
+            },
+        );
+
+        assert_eq!(exits.get(), 1);
+    }
+
+    #[test]
     fn scrolling_without_an_axis_source_is_not_taken_for_a_wheel() {
         let client = TestClient::connect();
         let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
