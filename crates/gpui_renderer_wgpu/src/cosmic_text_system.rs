@@ -1795,14 +1795,14 @@ fn find_best_match(
         return Ok(0);
     }
 
-    let target_weight = font.weight.0;
+    let target_weight = cosmic_weight(font.weight).0;
     let target_italic = matches!(
         font.style,
         gpui::FontStyle::Italic | gpui::FontStyle::Oblique
     );
 
     let mut best_index = 0;
-    let mut best_score = u32::MAX;
+    let mut best_rank = None;
 
     for (index, font_id) in candidates.iter().enumerate() {
         let database_id = state.loaded_font(*font_id).font.id();
@@ -1816,18 +1816,33 @@ fn find_best_match(
             face_info.style,
             cosmic_text::Style::Italic | cosmic_text::Style::Oblique
         );
-        let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
         let weight = state.loaded_font(*font_id).weight;
-        let weight_diff = (weight.0 as i32 - target_weight as i32).unsigned_abs();
-        let score = style_penalty + weight_diff;
+        let rank = (
+            is_italic != target_italic,
+            weight_rank(target_weight, weight.0),
+        );
 
-        if score < best_score {
-            best_score = score;
+        if best_rank.is_none_or(|best_rank| rank < best_rank) {
+            best_rank = Some(rank);
             best_index = index;
         }
     }
 
     Ok(best_index)
+}
+
+/// Where `weight` comes in the order CSS tries the weights of a family for `target`: the
+/// lowest rank wins. <https://www.w3.org/TR/css-fonts-4/#font-style-matching>
+#[cfg(not(feature = "font-kit"))]
+fn weight_rank(target: u16, weight: u16) -> (u8, u16) {
+    let pass = match target {
+        400..=500 if (target..=500).contains(&weight) => 0,
+        400..=500 if weight < target => 1,
+        400..=500 => 2,
+        ..400 => u8::from(weight > target),
+        _ => u8::from(weight < target),
+    };
+    (pass, weight.abs_diff(target))
 }
 
 /// one contiguous slice of a `FontRun` that maps to a single slot. `slot` is
@@ -2783,6 +2798,48 @@ mod tests {
                 text_system.font_weight_and_style(font_id)?,
                 (gpui::FontWeight::NORMAL, gpui::FontStyle::Normal)
             );
+        }
+        Ok(())
+    }
+
+    /// `data` with the weight class of its `OS/2` table set to `weight`.
+    fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
+        let record = data
+            .windows(4)
+            .position(|tag| tag == b"OS/2")
+            .context("no OS/2 table")?;
+        let offset = data
+            .get(record + 8..record + 12)
+            .context("truncated font")?;
+        let offset = u32::from_be_bytes(offset.try_into()?) as usize;
+        let mut data = data.to_vec();
+        data.get_mut(offset + 4..offset + 6)
+            .context("truncated OS/2 table")?
+            .copy_from_slice(&weight.to_be_bytes());
+        Ok(data)
+    }
+
+    #[test]
+    fn missing_weights_are_matched_in_css_order() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+        text_system.add_fonts(vec![
+            Cow::Owned(with_weight(LILEX, 300)?),
+            Cow::Owned(with_weight(LILEX, 500)?),
+            Cow::Owned(with_weight(LILEX, 700)?),
+        ])?;
+        for (requested, expected) in [
+            (100., 300.),
+            (400., 500.),
+            (500., 500.),
+            (600., 700.),
+            (900., 700.),
+        ] {
+            let font_id = text_system.font_id(&Font {
+                weight: gpui::FontWeight(requested),
+                ..gpui::font("Lilex")
+            })?;
+            let (weight, _) = text_system.font_weight_and_style(font_id)?;
+            assert_eq!(weight, gpui::FontWeight(expected), "requested {requested}");
         }
         Ok(())
     }
