@@ -1545,8 +1545,12 @@ impl X11Client {
                         if let Some(compose_state) = state.compose_state.as_mut() {
                             compose_state.reset();
                         }
+                        // A popup gets the click, but not the keyboard focus.
+                        let focused_window = state.keyboard_focused_window.unwrap_or(event.event);
                         drop(state);
-                        window.handle_ime(ImeInput::CommitOnPointerPress(text));
+                        if let Some(window) = self.get_window(focused_window) {
+                            window.handle_ime(ImeInput::CommitOnPointerPress(text));
+                        }
                         state = self.0.borrow_mut();
                     }
                 }

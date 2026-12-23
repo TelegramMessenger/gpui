@@ -3,8 +3,8 @@
 use super::{open_window, press_keys};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    canvas, div, point, prelude::*, px,
+    App, AsyncApp, Bounds, Empty, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
+    WindowKind, WindowOptions, canvas, div, point, prelude::*, px,
 };
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
@@ -209,5 +209,29 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert!(status.success());
         assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
         assert!(cx.update(|cx| cx.is_cursor_visible()));
+
+        // A popup gets the click, but the accent is in the window with the keyboard focus.
+        let popup = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: false,
+            ..Default::default()
+        };
+        let popup = cx
+            .update(|cx| cx.open_window(popup, |_, cx| cx.new(|_| Empty)))
+            .await
+            .unwrap();
+        press_keys(handle, &["dead_acute"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        let id = super::x11_window(popup, cx);
+        let status = async_process::Command::new("xdotool")
+            .args(["mousemove", "--window", &id, "20", "20", "click", "1"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
+        popup
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }
