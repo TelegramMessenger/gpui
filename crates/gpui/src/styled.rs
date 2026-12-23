@@ -757,7 +757,8 @@ pub trait Styled: Sized {
         text_style.font_features = Some(features);
         text_style.font_weight = Some(weight);
         text_style.font_style = Some(style);
-        text_style.font_fallbacks = fallbacks;
+        // An unset refinement would keep the fallbacks of the parent's font.
+        text_style.font_fallbacks = Some(fallbacks.unwrap_or_default());
 
         self
     }
@@ -1028,6 +1029,30 @@ mod tests {
         });
 
         assert_eq!(underline_count(cx), 1);
+    }
+
+    #[gpui::test]
+    fn font_replaces_inherited_fallbacks(cx: &mut TestAppContext) {
+        use crate::{FontFallbacks, canvas, font};
+        use std::{cell::RefCell, rc::Rc};
+
+        let cx = cx.add_empty_window();
+        let mut parent_font = font("Parent");
+        parent_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["Fallback".into()]));
+        let child_font = font("Child");
+        let drawn_font = Rc::new(RefCell::new(None));
+
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let drawn_font = drawn_font.clone();
+            div()
+                .font(parent_font)
+                .child(div().font(child_font.clone()).child(canvas(
+                    move |_, window, _| *drawn_font.borrow_mut() = Some(window.text_style().font()),
+                    |_, _, _, _| {},
+                )))
+        });
+
+        assert_eq!(drawn_font.take(), Some(child_font));
     }
 
     #[gpui::test]
