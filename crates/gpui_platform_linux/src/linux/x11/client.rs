@@ -323,8 +323,11 @@ impl X11ClientStatePtr {
         if state.mouse_focused_window == Some(x_window) {
             state.mouse_focused_window = None;
         }
-        if state.keyboard_focused_window == Some(x_window) {
+        let had_focus = state.keyboard_focused_window == Some(x_window);
+        if had_focus {
             state.keyboard_focused_window = None;
+            // The next focused window must not continue the composition of this one.
+            state.reset_compose();
         }
         if state.cursor_hidden_window == Some(x_window) {
             state.cursor_hidden_window = None;
@@ -336,6 +339,9 @@ impl X11ClientStatePtr {
             .as_ref()
             .is_some_and(|drag| drag.target == x_window);
         drop(state);
+        if had_focus {
+            client.reset_ime();
+        }
         if cancel_drag {
             client.end_xdnd(false);
         }
@@ -1373,10 +1379,7 @@ impl X11Client {
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
                 state.keyboard_focused_window = None;
-                if let Some(compose_state) = state.compose_state.as_mut() {
-                    compose_state.reset();
-                }
-                state.pre_edit_text.take();
+                state.reset_compose();
                 state.restore_cursor_after_hide();
                 drop(state);
                 window.set_active(false);
@@ -2397,6 +2400,13 @@ impl X11ClientState {
                 .delete_property(window, self.atoms.XDND_DATA),
         )
         .log_err();
+    }
+
+    fn reset_compose(&mut self) {
+        if let Some(compose_state) = self.compose_state.as_mut() {
+            compose_state.reset();
+        }
+        self.pre_edit_text.take();
     }
 
     fn has_xim(&self) -> bool {

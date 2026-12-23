@@ -2426,11 +2426,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 state.modifiers = Modifiers::default();
                 state.restore_cursor_after_hide();
 
+                // Also when the window is closed, so that the next one doesn't continue its
+                // composition.
+                if let Some(ref mut compose) = state.compose_state {
+                    compose.reset();
+                }
+                state.pre_edit_text.take();
+
                 if let Some(window) = keyboard_focused_window {
-                    if let Some(ref mut compose) = state.compose_state {
-                        compose.reset();
-                    }
-                    state.pre_edit_text.take();
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                     window.set_focused(false);
@@ -4091,6 +4094,43 @@ mod tests {
             },
         );
         assert_eq!(client.state().modifiers, Modifiers::default());
+    }
+
+    #[test]
+    fn a_dead_key_is_dropped_when_its_window_closes() {
+        let client = TestClient::connect();
+        let backend = client.connection().backend().downgrade();
+        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        let context = new_xkb_context().expect("xkb context");
+        let table = xkb::compose::Table::new_from_buffer(
+            &context,
+            "<dead_acute> <e> : \"é\"\n",
+            "C",
+            xkb::compose::FORMAT_TEXT_V1,
+            xkb::compose::COMPILE_NO_FLAGS,
+        )
+        .expect("test compose table");
+        let mut compose = xkb::compose::State::new(&table, xkb::compose::STATE_NO_FLAGS);
+        compose.feed(xkb::Keysym::dead_acute);
+        {
+            let mut state = client.wayland.0.borrow_mut();
+            state.compose_state = Some(compose);
+            state.pre_edit_text = Some("´".to_owned());
+        }
+
+        // The client no longer knows the surface of a window it closed.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 1,
+                surface: wl_surface::WlSurface::inert(backend),
+            },
+        );
+
+        let state = client.state();
+        assert_eq!(state.pre_edit_text, None);
+        let compose = state.compose_state.as_ref().expect("compose state");
+        assert_eq!(compose.status(), xkb::compose::Status::Nothing);
     }
 
     #[test]
