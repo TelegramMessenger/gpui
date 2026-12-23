@@ -66,7 +66,6 @@ use std::{
     any::{Any, TypeId},
     borrow::Cow,
     cell::{Cell, RefCell},
-    cmp,
     fmt::{Debug, Display},
     hash::{Hash, Hasher},
     marker::PhantomData,
@@ -4781,11 +4780,6 @@ impl Window {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
                 if new_x >= window_bounds.left() {
                     tooltip_bounds.origin.x = new_x;
-                } else {
-                    tooltip_bounds.origin.x = cmp::max(
-                        window_bounds.left(),
-                        tooltip_bounds.origin.x - (tooltip_bounds.right() - window_bounds.right()),
-                    );
                 }
             }
 
@@ -4793,14 +4787,16 @@ impl Window {
                 let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
                 if new_y >= window_bounds.top() {
                     tooltip_bounds.origin.y = new_y;
-                } else {
-                    tooltip_bounds.origin.y = cmp::max(
-                        window_bounds.top(),
-                        tooltip_bounds.origin.y
-                            - (tooltip_bounds.bottom() - window_bounds.bottom()),
-                    );
                 }
             }
+
+            // The original pointer position can be outside the resized window even after
+            // flipping the tooltip. Prefer the top left if the tooltip exceeds the viewport.
+            let last_origin = window_bounds.bottom_right() - Point::from(tooltip_size);
+            tooltip_bounds.origin = tooltip_bounds
+                .origin
+                .min(&last_origin)
+                .max(&window_bounds.origin);
 
             // It's possible for an element to have an active tooltip while not being painted (e.g.
             // via the `visible_on_hover` method). Since mouse listeners are not active in this
@@ -16906,8 +16902,7 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn tooltip_stays_out_of_the_client_inset(cx: &mut TestAppContext) {
+    fn window_with_tooltip(cx: &mut TestAppContext) -> &mut crate::VisualTestContext {
         let (_, cx) = cx.add_window_view(|_, _| {
             FnView(Box::new(|_, _| {
                 div()
@@ -16926,6 +16921,65 @@ mod tests {
                     .into_any_element()
             }))
         });
+        cx
+    }
+
+    #[gpui::test]
+    fn tooltip_stays_inside_the_window_as_it_shrinks_and_grows(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
+        let large = size(px(1600.), px(1200.));
+        cx.simulate_resize(large);
+        cx.update(|window, _| window.set_client_inset(px(10.)));
+        cx.simulate_mouse_move(
+            point(px(1500.), px(1100.)),
+            None,
+            crate::Modifiers::default(),
+        );
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let original = cx.debug_bounds("tooltip").unwrap();
+        assert_eq!(original.origin, point(px(999.), px(699.)));
+
+        // Moving within the target keeps the tooltip at the position where it opened.
+        cx.simulate_mouse_move(point(px(100.), px(100.)), None, crate::Modifiers::default());
+        assert_eq!(cx.debug_bounds("tooltip"), Some(original));
+        for (viewport, expected) in [
+            (size(px(800.), px(600.)), point(px(290.), px(190.))),
+            (size(px(400.), px(300.)), point(px(10.), px(10.))),
+            (large, original.origin),
+        ] {
+            cx.simulate_resize(viewport);
+            assert_eq!(
+                cx.debug_bounds("tooltip"),
+                Some(Bounds::new(expected, original.size))
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn tooltip_respects_a_new_client_inset_at_the_top_left(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(3.), px(4.)), None, crate::Modifiers::default());
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(4.), px(5.))
+        );
+
+        cx.simulate_mouse_move(point(px(650.), px(500.)), None, crate::Modifiers::default());
+        cx.update(|window, _| window.set_client_inset(px(10.)));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(10.), px(10.))
+        );
+    }
+
+    #[gpui::test]
+    fn tooltip_stays_out_of_the_client_inset(cx: &mut TestAppContext) {
+        let cx = window_with_tooltip(cx);
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.update(|window, _| window.set_client_inset(px(10.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
@@ -16942,24 +16996,7 @@ mod tests {
 
     #[gpui::test]
     fn tooltip_that_fits_neither_side_stays_against_the_far_window_edges(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| {
-            FnView(Box::new(|_, _| {
-                div()
-                    .id("hover-target")
-                    .size_full()
-                    .tooltip(|_, cx| {
-                        fn_view(cx, |_, _| {
-                            div()
-                                .w(px(500.))
-                                .h(px(400.))
-                                .debug_selector(|| "tooltip".into())
-                                .into_any_element()
-                        })
-                        .into()
-                    })
-                    .into_any_element()
-            }))
-        });
+        let cx = window_with_tooltip(cx);
         cx.simulate_resize(size(px(800.), px(600.)));
         cx.simulate_mouse_move(point(px(400.), px(300.)), None, crate::Modifiers::default());
         cx.background_executor.advance_clock(Duration::from_secs(1));
