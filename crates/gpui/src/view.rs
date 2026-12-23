@@ -257,7 +257,7 @@ impl<T: Render> Entity<T> {
 pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
-    cached_style: Option<StyleRefinement>,
+    cached_style: Option<Box<StyleRefinement>>,
     #[cfg(feature = "profiler")]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
@@ -298,7 +298,7 @@ impl<V: View> ViewElement<V> {
     /// Reach this through [`Entity::cached`] or [`AnyView::cached`], which are
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
-        self.cached_style = Some(style);
+        self.cached_style = Some(Box::new(style));
         self
     }
 }
@@ -351,7 +351,7 @@ impl<V: View> Element for ViewElement<V> {
             let view = &mut self.view;
             let layout = request_layout_view(
                 entity_id,
-                self.cached_style.as_ref(),
+                self.cached_style.as_deref(),
                 window,
                 cx,
                 &mut |window, cx| render_view(view.take().unwrap(), window, cx),
