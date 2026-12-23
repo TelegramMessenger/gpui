@@ -1311,16 +1311,25 @@ impl DirectWriteState {
                         color_run.Base.baselineOriginY,
                     )?
                 };
-                let color = color_run.Base.runColor;
-                layers.push(ColorLayer {
-                    color: Rgba {
+                // A layer in the text color has no `runColor`, and color glyphs are
+                // rasterized without a text color.
+                let color = if u32::from(color_run.Base.paletteIndex) == DWRITE_NO_PALETTE_INDEX {
+                    Rgba {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }
+                } else {
+                    let color = color_run.Base.runColor;
+                    Rgba {
                         r: color.r,
                         g: color.g,
                         b: color.b,
                         a: color.a,
-                    },
-                    analysis,
-                });
+                    }
+                };
+                layers.push(ColorLayer { color, analysis });
             }
             Ok(layers)
         })

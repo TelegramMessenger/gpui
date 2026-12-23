@@ -2824,6 +2824,49 @@ fn color_glyphs_keep_their_color_at_antialiased_edges() -> Result<()> {
     Ok(())
 }
 
+/// A `COLR` layer with the palette index 0xFFFF takes the text color instead of a palette
+/// color. Color glyphs are rasterized without a text color, but the layer is still drawn.
+#[test]
+fn color_layers_in_the_text_color_are_drawn() -> Result<()> {
+    let mut data = COLOR_FONT.to_vec();
+    let record = data
+        .windows(4)
+        .position(|tag| tag == b"COLR")
+        .context("no COLR table")?;
+    let read_offset = |data: &[u8], at: usize| -> Result<usize> {
+        let bytes = data.get(at..at + 4).context("truncated font")?;
+        Ok(u32::from_be_bytes(bytes.try_into()?) as usize)
+    };
+    let colr = read_offset(&data, record + 8)?;
+    let layer = colr + read_offset(&data, colr + 8)?;
+    data.get_mut(layer + 2..layer + 4)
+        .context("no color layer")?
+        .copy_from_slice(&u16::MAX.to_be_bytes());
+
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Owned(data)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(16.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+    assert!(
+        pixels.chunks_exact(4).any(|pixel| pixel[3] > 127),
+        "the layer is drawn"
+    );
+    Ok(())
+}
+
 /// How a text system draws a color glyph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorGlyphDrawing {
