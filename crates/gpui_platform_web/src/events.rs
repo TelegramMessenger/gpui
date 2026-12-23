@@ -303,9 +303,10 @@ impl WebWindowInner {
                 this.state.borrow_mut().mouse_position = position;
                 this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
                 let completes_tap = match this.touch_tap_candidate.get() {
-                    Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
+                    Some((pointer_id, start_position)) if pointer_id == event.pointer_id() => {
                         this.touch_tap_candidate.set(None);
-                        true
+                        (position - start_position).magnitude()
+                            <= f64::from(GestureTuning::default().touch_slop)
                     }
                     _ => false,
                 };
