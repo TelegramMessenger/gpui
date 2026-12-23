@@ -1560,6 +1560,7 @@ impl App {
         }
 
         self.windows.clear();
+        self.drag = DragState::default();
         self.window_handles.clear();
         // Release listeners run during this flush and can update globals and entities.
         self.update(Self::flush_effects);
@@ -5189,6 +5190,20 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn shutdown_ends_the_drag_when_it_closes_all_windows(cx: &mut TestAppContext) {
+        let target = cx.add_empty_window();
+        target.simulate_event(crate::FileDropEvent::Entered {
+            position: crate::point(px(20.), px(20.)),
+            paths: crate::ExternalPaths::default(),
+        });
+        assert!(cx.read(App::has_active_drag));
+
+        cx.quit();
+
+        assert!(!cx.read(App::has_active_drag));
     }
 
     #[gpui::test]
