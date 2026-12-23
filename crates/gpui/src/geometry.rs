@@ -929,6 +929,10 @@ where
     /// assert_eq!(bounds1.intersects(&bounds3), false); // Non-overlapping bounds
     /// ```
     pub fn intersects(&self, other: &Bounds<T>) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+
         let my_lower_right = self.bottom_right();
         let their_lower_right = other.bottom_right();
 
@@ -4247,6 +4251,140 @@ mod tests {
 
         // Test Case 3: Bounds intersecting with themselves
         assert!(bounds1.intersects(&bounds1));
+    }
+
+    #[test]
+    fn test_bounds_intersects_empty_and_negative() {
+        let non_empty = Bounds::new(point(0, 0), size(10, 10));
+        let empty_cases = [
+            // Inside non_empty
+            Bounds::new(point(5, 5), size(0, 0)),
+            Bounds::new(point(5, 0), size(0, 10)),
+            Bounds::new(point(0, 5), size(10, 0)),
+            Bounds::new(point(5, 2), size(0, 6)),
+            Bounds::new(point(2, 5), size(6, 0)),
+            Bounds::new(point(5, 5), size(-2, -2)),
+            Bounds::new(point(5, 2), size(-2, 6)),
+            Bounds::new(point(2, 5), size(6, -2)),
+            // On the boundary of non_empty
+            Bounds::new(point(0, 0), size(0, 0)),
+            Bounds::new(point(0, 0), size(0, 10)),
+            Bounds::new(point(10, 0), size(0, 10)),
+            Bounds::new(point(0, 10), size(10, 0)),
+            Bounds::new(point(0, 0), size(-2, -2)),
+            Bounds::new(point(10, 10), size(-2, -2)),
+            // Outside non_empty
+            Bounds::new(point(20, 20), size(0, 0)),
+            Bounds::new(point(-5, -5), size(0, 10)),
+            Bounds::new(point(20, 20), size(-2, -2)),
+        ];
+
+        for empty in empty_cases {
+            assert!(empty.is_empty(), "{empty:?} should be empty");
+            assert!(
+                !non_empty.intersects(&empty),
+                "non_empty should not intersect {empty:?}"
+            );
+            assert!(
+                !empty.intersects(&non_empty),
+                "{empty:?} should not intersect non_empty"
+            );
+            assert!(
+                !empty.intersects(&empty),
+                "{empty:?} should not intersect itself"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bounds_intersects_matches_non_empty_intersect() {
+        let samples = [
+            Bounds::new(point(0, 0), size(10, 10)),
+            Bounds::new(point(5, 5), size(10, 10)),
+            Bounds::new(point(10, 0), size(10, 10)),
+            Bounds::new(point(0, 10), size(10, 10)),
+            Bounds::new(point(20, 20), size(5, 5)),
+            Bounds::new(point(2, 2), size(6, 6)),
+            Bounds::new(point(5, 5), size(0, 0)),
+            Bounds::new(point(5, 0), size(0, 10)),
+            Bounds::new(point(0, 5), size(10, 0)),
+            Bounds::new(point(5, 5), size(-2, -2)),
+            Bounds::new(point(5, 2), size(-2, 6)),
+            Bounds::new(point(2, 5), size(6, -2)),
+            Bounds::new(point(10, 10), size(-5, -5)),
+            Bounds::new(point(-5, -5), size(5, 5)),
+            Bounds::new(point(-5, -5), size(6, 6)),
+        ];
+
+        for a in samples {
+            for b in samples {
+                let expected = !a.intersect(&b).is_empty();
+                assert_eq!(a.intersects(&b), expected, "i32: {a:?} vs {b:?}");
+                assert_eq!(b.intersects(&a), expected, "i32 reverse: {b:?} vs {a:?}");
+
+                let af = a.map(|v| v as f32);
+                let bf = b.map(|v| v as f32);
+                assert_eq!(
+                    af.intersects(&bf),
+                    !af.intersect(&bf).is_empty(),
+                    "f32: {af:?} vs {bf:?}"
+                );
+
+                let ap = a.map(|v| px(v as f32));
+                let bp = b.map(|v| px(v as f32));
+                assert_eq!(
+                    ap.intersects(&bp),
+                    !ap.intersect(&bp).is_empty(),
+                    "Pixels: {ap:?} vs {bp:?}"
+                );
+
+                let asp = a.map(|v| ScaledPixels(v as f32));
+                let bsp = b.map(|v| ScaledPixels(v as f32));
+                assert_eq!(
+                    asp.intersects(&bsp),
+                    !asp.intersect(&bsp).is_empty(),
+                    "ScaledPixels: {asp:?} vs {bsp:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bounds_intersects_nan() {
+        let normal_f32 = Bounds::new(point(0.0_f32, 0.0), size(10.0, 10.0));
+        let nan_f32_cases = [
+            Bounds::new(point(f32::NAN, 5.0), size(2.0, 2.0)),
+            Bounds::new(point(5.0, f32::NAN), size(2.0, 2.0)),
+            Bounds::new(point(5.0, 5.0), size(f32::NAN, 2.0)),
+            Bounds::new(point(5.0, 5.0), size(2.0, f32::NAN)),
+            Bounds::new(point(5.0, 5.0), size(-f32::NAN, 2.0)),
+            Bounds::new(point(5.0, 5.0), size(f32::NAN, 0.0)),
+        ];
+
+        for nan_bounds in nan_f32_cases {
+            assert!(!normal_f32.intersects(&nan_bounds), "{nan_bounds:?}");
+            assert!(!nan_bounds.intersects(&normal_f32), "{nan_bounds:?}");
+            assert!(!nan_bounds.intersects(&nan_bounds), "{nan_bounds:?}");
+        }
+
+        // Pixels uses total ordering (canonical_float_cmp): negative NaN is below zero
+        // (empty), positive NaN is above +inf (non-empty).
+        let normal_px = Bounds::new(point(px(0.0), px(0.0)), size(px(10.0), px(10.0)));
+        let neg_nan_size_px = Bounds::new(point(px(5.0), px(5.0)), size(px(-f32::NAN), px(2.0)));
+        assert!(neg_nan_size_px.is_empty());
+        assert!(!normal_px.intersects(&neg_nan_size_px));
+        assert!(!neg_nan_size_px.intersects(&normal_px));
+
+        let nan_origin_px = Bounds::new(point(px(f32::NAN), px(5.0)), size(px(2.0), px(2.0)));
+        assert!(!normal_px.intersects(&nan_origin_px));
+        assert!(!nan_origin_px.intersects(&normal_px));
+
+        let pos_nan_size_px = Bounds::new(point(px(5.0), px(5.0)), size(px(f32::NAN), px(2.0)));
+        assert!(!pos_nan_size_px.is_empty());
+        assert_eq!(
+            normal_px.intersects(&pos_nan_size_px),
+            !normal_px.intersect(&pos_nan_size_px).is_empty()
+        );
     }
 
     #[test]

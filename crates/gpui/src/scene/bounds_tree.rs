@@ -204,9 +204,9 @@ struct PathStep {
 /// Bounds stored as encoded corners.
 ///
 /// Coordinates are encoded by [`encode_scaled_pixels`] so comparisons match
-/// `ScaledPixels`'s `Ord`. The corners are not reordered for
-/// negative sizes, so `intersects` agrees with [`Bounds::intersects`] for every
-/// input.
+/// `ScaledPixels`'s `Ord`. Empty bounds are skipped before insertion, and
+/// corners are not reordered, so `intersects` agrees with [`Bounds::intersects`]
+/// for every non-empty input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct NodeBounds {
     min_x: i32,
@@ -765,27 +765,36 @@ impl PaintOrderIndex {
 #[derive(Default)]
 pub(super) struct TargetReadIndex {
     tree: PageTree,
+    built: bool,
     search_stack: Vec<(usize, u8)>,
 }
 
 impl TargetReadIndex {
     pub(super) fn overlaps_before(&mut self, readers: &[PaintCustom], quad: &Quad) -> bool {
-        if readers
-            .first()
-            .is_none_or(|first| first.order >= quad.order)
+        if quad.bounds.is_empty()
+            || readers
+                .first()
+                .is_none_or(|first| first.order >= quad.order)
         {
             return false;
         }
 
         // PageTree ищет строго больший ключ. Инверсия порядка даёт строго более
         // раннее чтение даже при совпадающем порядке нескольких примитивов.
-        if self.tree.root.is_none() {
+        if !self.built {
+            self.built = true;
             let mut path = Vec::new();
             for custom in readers.iter().filter(|custom| custom.reads_target) {
-                let raw = NodeBounds::from_bounds(&custom.bounds);
+                if custom.bounds.is_empty() {
+                    continue;
+                }
                 let clipped = custom.bounds.intersect(&custom.content_mask.bounds);
+                if clipped.is_empty() {
+                    continue;
+                }
+                let raw = NodeBounds::from_bounds(&custom.bounds);
                 let mut bounds = NodeBounds::from_bounds(&clipped);
-                // Нужны оба пересечения даже при пустой маске или округлении угла.
+                // Ограничиваем правый и нижний край исходными границами на случай округления.
                 bounds.max_x = bounds.max_x.min(raw.max_x);
                 bounds.max_y = bounds.max_y.min(raw.max_y);
                 self.tree.insert(
@@ -1072,6 +1081,9 @@ impl BoundsTree {
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
+        if new_bounds.is_empty() {
+            return 1;
+        }
         if self.max_leaf.is_some() {
             self.insert_indexed(new_bounds, kind, max_shared_kind)
         } else {
@@ -2008,11 +2020,11 @@ mod tests {
         let mut tree = BoundsTree::default();
         let (quad, shadow) = (PrimitiveKind::Quad, PrimitiveKind::Shadow);
         assert_eq!(tree.insert(bounds(0.0, 0.0, 100.0, 100.0), quad, shadow), 1);
-        assert_eq!(tree.insert(bounds(10.0, 10.0, 0.0, 0.0), quad, shadow), 2);
-        assert_eq!(tree.insert(bounds(10.0, 10.0, 0.0, 10.0), quad, shadow), 2);
+        assert_eq!(tree.insert(bounds(10.0, 10.0, 0.0, 0.0), quad, shadow), 1);
+        assert_eq!(tree.insert(bounds(10.0, 10.0, 0.0, 10.0), quad, shadow), 1);
         assert_eq!(
             tree.insert(bounds(50.0, 50.0, -10.0, -10.0), quad, shadow),
-            2
+            1
         );
         assert_eq!(tree.insert(bounds(50.0, 50.0, 10.0, 10.0), quad, shadow), 2);
         assert_eq!(tree.insert(bounds(200.0, 200.0, 0.0, 0.0), quad, shadow), 1);
