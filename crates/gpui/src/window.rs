@@ -2429,6 +2429,13 @@ fn types_key_char(modifiers: Modifiers, os: OperatingSystem) -> bool {
     }
 }
 
+fn key_char_for_input(keystroke: &Keystroke, os: OperatingSystem) -> Option<&str> {
+    keystroke
+        .key_char
+        .as_deref()
+        .filter(|_| types_key_char(keystroke.modifiers, os))
+}
+
 pub(crate) struct ElementStateBox {
     pub(crate) inner: Box<dyn Any>,
     #[cfg(debug_assertions)]
@@ -8073,9 +8080,7 @@ impl Window {
             return true;
         }
 
-        keystroke
-            .key_char
-            .as_deref()
+        key_char_for_input(&keystroke, cx.platform_info().os)
             .is_some_and(|input| self.dispatch_key_char(input, cx))
     }
 
@@ -8829,8 +8834,8 @@ impl Window {
             }
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             keystroke = Some(key_down_event.keystroke.clone());
-            if key_down_event.keystroke.key_char.is_some()
-                && CursorHideMode::hides_on_typing(cx.cursor_hide_mode)
+            if CursorHideMode::hides_on_typing(cx.cursor_hide_mode)
+                && key_char_for_input(&key_down_event.keystroke, cx.platform_info().os).is_some()
             {
                 cx.platform.hide_cursor_until_mouse_moves();
             }
@@ -9359,9 +9364,7 @@ impl Window {
             context_stack,
             self,
         );
-        if let Some(input) = replay.keystroke.key_char.as_deref()
-            && types_key_char(replay.keystroke.modifiers, cx.platform_info().os)
-        {
+        if let Some(input) = key_char_for_input(&replay.keystroke, cx.platform_info().os) {
             self.dispatch_key_char(input, cx);
         }
     }

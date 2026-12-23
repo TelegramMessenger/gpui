@@ -3087,6 +3087,41 @@ mod tests {
     }
 
     #[crate::test]
+    fn dispatched_keystrokes_respect_platform_text_modifiers(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.set_cursor_hide_mode(crate::CursorHideMode::OnTyping);
+        });
+
+        for (os, source, expected) in [
+            (OperatingSystem::Linux, "alt-g->g", ""),
+            (OperatingSystem::Linux, "ctrl-alt-.->.", ""),
+            (OperatingSystem::FreeBsd, "super-g->g", ""),
+            (OperatingSystem::Windows, "alt-g->g", ""),
+            (OperatingSystem::Windows, "ctrl-alt-a->ą", "ą"),
+            (OperatingSystem::Mac, "alt-g->©", "©"),
+        ] {
+            cx.set_platform_info(PlatformInfo {
+                os,
+                target: PlatformTarget::Native,
+            });
+            cx.simulate_mouse_move(Point::default(), None, Modifiers::none());
+            let (handled, cursor_visible) = cx.update(|window, cx| {
+                let handled = window.dispatch_keystroke(Keystroke::parse(source).unwrap(), cx);
+                (handled, cx.is_cursor_visible())
+            });
+            let text = test.read_with(cx, |test, _| test.text.take());
+            assert_eq!(
+                (text.as_str(), handled, cursor_visible),
+                (expected, !expected.is_empty(), expected.is_empty()),
+                "{os:?} {source}"
+            );
+        }
+    }
+
+    #[crate::test]
     fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys(
