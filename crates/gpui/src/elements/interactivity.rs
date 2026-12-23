@@ -4586,6 +4586,11 @@ impl ScrollAnchor {
     }
     /// Request scroll to this item on the next frame.
     pub fn scroll_to(&self, window: &mut Window, _cx: &mut App) {
+        {
+            let mut state = self.handle.0.borrow_mut();
+            state.scroll_to_bottom = false;
+            state.active_item = None;
+        }
         let this = self.clone();
 
         window.on_next_frame(move |window, _| {
@@ -8299,6 +8304,53 @@ mod tests {
             draw(10);
             draw(12);
             assert_eq!(handle.offset().y, px(-20.));
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_anchor_replaces_a_pending_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let draw = |rows: usize, cx: &mut VisualTestContext| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let list = div()
+                    .id("list")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .children((0..rows).map(|ix| {
+                        div()
+                            .id(ix)
+                            .h(px(50.))
+                            .anchor_scroll((ix == 1).then(|| anchor.clone()))
+                    }));
+                ScrollView::wrap(list, cx)
+            });
+        };
+        draw(10, cx);
+
+        let requests: [fn(&ScrollHandle); 3] = [
+            |handle| handle.scroll_to_bottom(),
+            |handle| handle.scroll_to_item(7),
+            // The requested row does not exist yet.
+            |handle| handle.scroll_to_item(11),
+        ];
+        for request in requests {
+            request(&handle);
+            cx.update(|window, cx| {
+                anchor.scroll_to(window, cx);
+                window.simulate_next_frame(cx);
+            });
+            draw(10, cx);
+            draw(12, cx);
+            assert_eq!(handle.offset().y, px(-50.));
+
+            cx.update(|window, cx| anchor.scroll_to(window, cx));
+            request(&handle);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            draw(12, cx);
+            assert_ne!(handle.offset().y, px(-50.));
         }
     }
 
