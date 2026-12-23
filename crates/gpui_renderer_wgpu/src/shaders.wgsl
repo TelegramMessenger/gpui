@@ -826,15 +826,15 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                 // When corners aren't rounded, the dashes are separately laid
                 // out on each straight line, rather than around the whole
                 // perimeter. This way each line starts and ends with a dash.
+                // The side whose border the pixel is deeper in, so that a side without a
+                // border doesn't cut into the ends of its neighbors' dashes.
                 let is_horizontal =
-                        corner_center_to_point.x <
-                        corner_center_to_point.y;
+                        straight_border_inner_corner_to_point.x <
+                        straight_border_inner_corner_to_point.y;
 
                 // When applying dashed borders to just some, not all, the sides.
                 // The way we chose border widths above sometimes comes with a 0 width value.
                 // So we choose again to avoid division by zero.
-                // TODO: A better solution exists taking a look at the whole file.
-                // this does not fix single dashed borders at the corners
                 let dashed_border = vec2<f32>(
                         max(
                             quad.border_widths.bottom,
@@ -932,9 +932,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
                     }
                 } else {
                     // Straight borders
+                    // The side whose border the pixel is deeper in, so that a side without a
+                    // border doesn't cut into the ends of its neighbors' dashes.
                     let is_horizontal =
-                            corner_center_to_point.x <
-                            corner_center_to_point.y;
+                            straight_border_inner_corner_to_point.x <
+                            straight_border_inner_corner_to_point.y;
                     if (is_horizontal) {
                         if (center_to_point.y < 0.0) {
                             dash_velocity = dv_t;
