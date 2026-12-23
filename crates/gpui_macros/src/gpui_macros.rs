@@ -16,7 +16,7 @@ mod derive_inspector_reflection;
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Ident};
+use syn::{DeriveInput, Member};
 
 /// Registers a synchronous or async test with gpui_platform's native runner.
 /// The test may take a single `&mut AsyncApp` argument.
@@ -361,13 +361,17 @@ pub fn derive_inspector_reflection(_args: TokenStream, input: TokenStream) -> To
     derive_inspector_reflection::derive_inspector_reflection(_args, input)
 }
 
-pub(crate) fn get_simple_attribute_field(ast: &DeriveInput, name: &'static str) -> Option<Ident> {
+pub(crate) fn get_simple_attribute_field(ast: &DeriveInput, name: &'static str) -> Option<Member> {
     match &ast.data {
         syn::Data::Struct(data_struct) => data_struct
             .fields
             .iter()
-            .find(|field| field.attrs.iter().any(|attr| attr.path().is_ident(name)))
-            .map(|field| field.ident.clone().unwrap()),
+            .enumerate()
+            .find(|(_, field)| field.attrs.iter().any(|attr| attr.path().is_ident(name)))
+            .map(|(index, field)| match &field.ident {
+                Some(ident) => Member::Named(ident.clone()),
+                None => Member::Unnamed(syn::Index::from(index)),
+            }),
         syn::Data::Enum(_) => None,
         syn::Data::Union(_) => None,
     }
