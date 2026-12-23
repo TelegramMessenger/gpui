@@ -34,8 +34,8 @@ impl DamageRegion {
             return Self::default();
         }
         Self {
-            left: bounds.left().as_f32().floor() as i32 - 1,
-            top: bounds.top().as_f32().floor() as i32 - 1,
+            left: (bounds.left().as_f32().floor() as i32).saturating_sub(1),
+            top: (bounds.top().as_f32().floor() as i32).saturating_sub(1),
             right: (bounds.right().as_f32().ceil() as i32).saturating_add(1),
             bottom: (bounds.bottom().as_f32().ceil() as i32).saturating_add(1),
         }
@@ -73,7 +73,8 @@ impl DamageRegion {
 
     /// How many pixels a region covers that isn't empty and was clipped to the target.
     pub fn area(self) -> i64 {
-        i64::from(self.right - self.left) * i64::from(self.bottom - self.top)
+        (i64::from(self.right) - i64::from(self.left))
+            * (i64::from(self.bottom) - i64::from(self.top))
     }
 }
 
@@ -693,6 +694,38 @@ mod tests {
         }
         scene.finish();
         damage.advance(&scene, &AtlasChanges::default(), target, buffer_count)
+    }
+
+    #[test]
+    fn damage_survives_origins_below_i32_min() {
+        let bounds = Bounds::from_corners(
+            point(ScaledPixels(-3e9), ScaledPixels(-3e9)),
+            point(ScaledPixels(256.), ScaledPixels(256.)),
+        );
+        let quad = Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            ..Quad::default()
+        };
+        let target = FrameTarget {
+            width: 21,
+            height: 16,
+            ..TARGET
+        };
+        let mut damage = FrameDamage::default();
+        advance(&mut damage, &[], target, 1);
+        assert_eq!(
+            advance(&mut damage, &[quad], target, 1),
+            region(0, 0, 21, 16)
+        );
+    }
+
+    #[test]
+    fn area_handles_widths_above_i32_max() {
+        assert_eq!(
+            region(-10, 0, i32::MAX, 2).area(),
+            (i64::from(i32::MAX) + 10) * 2
+        );
     }
 
     #[test]
