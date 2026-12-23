@@ -1864,14 +1864,13 @@ impl FrameTimingCollector {
         let buffer_len = frames.timings.len() as u64;
         let buffer_start = frames.total_pushed.saturating_sub(buffer_len);
         let skip = self.cursor.saturating_sub(buffer_start) as usize;
-        let unseen = frames
-            .timings
-            .iter()
-            .skip(skip.min(frames.timings.len()))
-            .filter_map(|(thread, event)| {
-                self.thread.is_none_or(|id| id == *thread).then_some(*event)
-            })
-            .collect();
+        let entries = frames.timings.range(skip.min(frames.timings.len())..);
+        let unseen = match self.thread {
+            Some(id) => entries
+                .filter_map(|(thread, event)| (id == *thread).then_some(*event))
+                .collect(),
+            None => entries.map(|(_, event)| *event).collect(),
+        };
         self.cursor = frames.total_pushed;
         unseen
     }
