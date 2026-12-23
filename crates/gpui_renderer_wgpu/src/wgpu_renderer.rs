@@ -2409,18 +2409,22 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        let reads_frame = effects_on
+        let can_sample = effects_on
+            && frame_texture
+                .usage()
+                .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+            && !self.target_format.has_srgb_suffix();
+        let needs_snapshot = effects_on
             && effects.any(|placed| {
-                placed
-                    .effect
-                    .steps
-                    .iter()
-                    .any(gpui::EffectStep::reads_frame)
+                placed.effect.steps.iter().any(|step| {
+                    (!can_sample || step.target() == gpui::EffectTarget::Frame)
+                        && step.reads_frame()
+                })
             });
         self.effects.begin_frame(
             &self.resources.device,
             effects_on,
-            reads_frame.then_some(frame_texture),
+            needs_snapshot.then_some(frame_texture),
         );
         for scissor in scissors {
             self.encode_scene(
@@ -4573,11 +4577,14 @@ fn surface_usage(
     capabilities: &wgpu::SurfaceCapabilities,
     device_type: wgpu::DeviceType,
 ) -> wgpu::TextureUsages {
-    let mut copies = wgpu::TextureUsages::COPY_SRC;
-    if device_type == wgpu::DeviceType::Cpu {
-        copies |= wgpu::TextureUsages::COPY_DST;
+    let mut requested = wgpu::TextureUsages::COPY_SRC;
+    if capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+        requested |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
-    wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & copies)
+    if device_type == wgpu::DeviceType::Cpu {
+        requested |= wgpu::TextureUsages::COPY_DST;
+    }
+    wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & requested)
 }
 
 /// Adapts the configuration of a replaced surface to the `capabilities` of the new one.
@@ -5863,6 +5870,29 @@ mod tests {
                 view: Bgra8UnormSrgb,
             })
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn surface_sampling_requires_both_sampling_and_the_copy_fallback() {
+        use wgpu::TextureUsages as Usage;
+        for (offered, expected) in [
+            (Usage::TEXTURE_BINDING, Usage::empty()),
+            (Usage::COPY_SRC, Usage::COPY_SRC),
+            (
+                Usage::COPY_SRC | Usage::TEXTURE_BINDING,
+                Usage::COPY_SRC | Usage::TEXTURE_BINDING,
+            ),
+        ] {
+            let capabilities = wgpu::SurfaceCapabilities {
+                usages: Usage::RENDER_ATTACHMENT | offered,
+                ..Default::default()
+            };
+            assert_eq!(
+                super::surface_usage(&capabilities, wgpu::DeviceType::DiscreteGpu),
+                Usage::RENDER_ATTACHMENT | expected
+            );
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

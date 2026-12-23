@@ -100,11 +100,11 @@ impl Run<'_> {
         self.placed.effect.steps.get(self.next)
     }
 
-    fn sources<'a>(&'a self, snapshot: Option<&'a wgpu::Texture>) -> Sources<'a> {
+    fn sources<'a>(&'a self, frame_input: Option<&'a wgpu::TextureView>) -> Sources<'a> {
         Sources {
             pipeline: &self.pipelines[self.next],
             textures: &self.textures,
-            snapshot,
+            frame_input,
             image: None,
         }
     }
@@ -118,7 +118,7 @@ impl Run<'_> {
 struct Sources<'a> {
     pipeline: &'a Pipeline,
     textures: &'a [wgpu::Texture],
-    snapshot: Option<&'a wgpu::Texture>,
+    frame_input: Option<&'a wgpu::TextureView>,
     /// The image that the steps belong to.
     image: Option<&'a wgpu::Texture>,
 }
@@ -277,6 +277,8 @@ impl Effects {
         let first_page = self.page;
         self.run += 1;
         let snapshot = self.snapshot.clone();
+        let copied = snapshot.as_ref().map(|texture| self.view(texture, None));
+        let input = copied.as_ref().unwrap_or(frame.view);
         let mut runs = Vec::new();
         for placed in group {
             let effect = &placed.effect;
@@ -299,7 +301,7 @@ impl Effects {
                         textures,
                         pool_indices,
                         next: 0,
-                        stale: Some(effect.bounds),
+                        stale: snapshot.as_ref().map(|_| effect.bounds),
                     })
                 });
             match prepared {
@@ -313,12 +315,10 @@ impl Effects {
                 copy_stale_areas(encoder, frame.texture, snapshot, &mut runs);
             }
             if let Err(error) = self
-                .run_computes(device, encoder, snapshot.as_ref(), &mut runs)
+                .run_computes(device, encoder, input, &mut runs)
+                .and_then(|()| self.run_offscreen_draws(device, encoder, input, &mut runs))
                 .and_then(|()| {
-                    self.run_offscreen_draws(device, encoder, snapshot.as_ref(), &mut runs)
-                })
-                .and_then(|()| {
-                    self.run_frame_draws(device, encoder, frame, snapshot.as_ref(), &mut runs)
+                    self.run_frame_draws(device, encoder, frame, copied.as_ref(), &mut runs)
                 })
             {
                 result = Err(error);
@@ -583,7 +583,7 @@ impl Effects {
                     let sources = Sources {
                         pipeline,
                         textures: &allocated,
-                        snapshot: None,
+                        frame_input: None,
                         image: Some(&texture),
                     };
                     match step {
@@ -703,7 +703,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        snapshot: Option<&wgpu::Texture>,
+        input: &wgpu::TextureView,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -721,7 +721,7 @@ impl Effects {
         for run in runs {
             while is_ready(run) {
                 let Some(step) = run.step() else { break };
-                let sources = run.sources(snapshot);
+                let sources = run.sources(Some(input));
                 self.encode_compute(device, &mut pass, step, &sources)?;
                 run.next += 1;
             }
@@ -752,7 +752,7 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
-        snapshot: Option<&wgpu::Texture>,
+        input: &wgpu::TextureView,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         for run in runs {
@@ -761,7 +761,7 @@ impl Effects {
                 && step.target() != EffectTarget::Frame
                 && !run.waits_for_copy(step)
             {
-                let sources = run.sources(snapshot);
+                let sources = run.sources(Some(input));
                 self.draw_offscreen(device, encoder, step, &sources)?;
                 run.next += 1;
             }
@@ -813,7 +813,7 @@ impl Effects {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         frame: &Frame<'_>,
-        snapshot: Option<&wgpu::Texture>,
+        copied: Option<&wgpu::TextureView>,
         runs: &mut [Run<'_>],
     ) -> Result<()> {
         let is_ready = |run: &Run<'_>| {
@@ -842,9 +842,11 @@ impl Effects {
                     frame.texture.height(),
                 );
                 if let Some(scissor) = scissor {
-                    let sources = run.sources(snapshot);
+                    let sources = run.sources(copied);
                     self.encode_draw(device, &mut pass, step, scissor, &sources)?;
-                    run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+                    if copied.is_some() {
+                        run.stale = Some(run.stale.map_or(area, |stale| stale.union(&area)));
+                    }
                 }
                 run.next += 1;
             }
@@ -914,7 +916,9 @@ impl Effects {
             layout,
             entries: &entries,
         });
-        self.groups.insert(key, (group.clone(), self.frame));
+        if self.snapshot.is_some() || !step.reads_frame() {
+            self.groups.insert(key, (group.clone(), self.frame));
+        }
         Ok(group)
     }
 
@@ -984,7 +988,10 @@ impl Effects {
         };
         Ok(match binding {
             EffectBinding::Frame => Resource::Texture(
-                self.view(sources.snapshot.context("the frame isn't available")?, None),
+                sources
+                    .frame_input
+                    .context("the frame isn't available")?
+                    .clone(),
             ),
             EffectBinding::Texture(index) => Resource::Texture(self.view(texture(*index)?, None)),
             EffectBinding::TextureMip(index, mip) => {
@@ -1754,6 +1761,78 @@ mod tests {
         }
         effect.steps.push(draw);
         effect
+    }
+
+    #[test]
+    fn offscreen_reads_use_the_frame_and_do_not_retain_its_view() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut effect = inversion_chain(2);
+        let last = effect.steps.clone();
+        effect.steps.extend(last);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, effect, 64.);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == RED));
+        assert!(renderer.core.effects.snapshot.is_none());
+        let target = renderer.render_target.as_ref().unwrap();
+        assert!(
+            !renderer
+                .core
+                .effects
+                .views
+                .contains_key(&(target.texture.clone(), None))
+        );
+        for (_, resources) in renderer.core.effects.groups.keys() {
+            assert!(!resources.iter().any(
+                |resource| matches!(resource, Resource::Texture(view) if view == &target.view)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_reads_fall_back_to_copy_only_targets() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = rotation_scene(SIZE);
+        let direct = renderer.render_scene_to_image(&scene, size())?;
+        let target = renderer.render_target.as_ref().unwrap();
+        let texture = renderer
+            .core
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("copy_only_frame"),
+                size: target.texture.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target.texture.format(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        let view = texture.create_view(&Default::default());
+        renderer.render_target = Some(HeadlessRenderTarget { texture, view });
+        let copied = renderer.render_scene_to_image(&scene, size())?;
+        assert!(renderer.core.effects.snapshot.is_some());
+        assert_eq!(copied, direct);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_between_compute_and_in_place_reads_releases_the_snapshot() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        for _ in 0..2 {
+            let image = renderer.render_scene_to_image(&scene(gpui::red(), 48.), size())?;
+            assert_eq!(pixel(&image, 12, 12), CYAN);
+            assert!(renderer.core.effects.snapshot.is_some());
+            let image = renderer.render_scene_to_image(&rotation_scene(SIZE), size())?;
+            assert_eq!(pixel(&image, 12, 12), BLUE);
+            assert!(renderer.core.effects.snapshot.is_none());
+        }
+        Ok(())
     }
 
     #[test]
