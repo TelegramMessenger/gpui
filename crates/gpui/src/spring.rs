@@ -47,8 +47,9 @@ impl SpringConfig {
         let propagator = self.propagator(delta_time);
         let displacement = state.position - target;
 
+        let next_displacement = propagator[0][0] * displacement + propagator[0][1] * state.velocity;
         SpringState {
-            position: target + propagator[0][0] * displacement + propagator[0][1] * state.velocity,
+            position: target + next_displacement,
             velocity: propagator[1][0] * displacement + propagator[1][1] * state.velocity,
         }
     }
@@ -179,6 +180,11 @@ impl SpringConfig {
         }
 
         let velocity_threshold = epsilon * natural_frequency;
+        let position_is_settled = |bound: f32| {
+            bound <= epsilon
+                && (target + bound) - target <= epsilon
+                && target - (target - bound) <= epsilon
+        };
 
         if damping_ratio < 1.0 - CRITICAL_DAMPING_TOLERANCE {
             let decay = damping_ratio * natural_frequency;
@@ -190,7 +196,7 @@ impl SpringConfig {
             let velocity_envelope = velocity_cosine.hypot(velocity_sine);
 
             find_settle_time(
-                epsilon,
+                position_is_settled,
                 velocity_threshold,
                 0.0,
                 natural_frequency,
@@ -212,7 +218,7 @@ impl SpringConfig {
             let fast_coefficient = (slow_root * displacement - state.velocity) / denominator;
 
             find_settle_time(
-                epsilon,
+                position_is_settled,
                 velocity_threshold,
                 0.0,
                 natural_frequency,
@@ -239,10 +245,10 @@ impl SpringConfig {
                 * (-natural_frequency * position_peak_time).exp();
             let velocity_peak = (velocity_constant + velocity_linear * velocity_peak_time)
                 * (-natural_frequency * velocity_peak_time).exp();
-            let decay_start = if position_peak > epsilon {
-                position_peak_time
-            } else {
+            let decay_start = if position_is_settled(position_peak) {
                 0.0
+            } else {
+                position_peak_time
             }
             .max(if velocity_peak > velocity_threshold {
                 velocity_peak_time
@@ -251,7 +257,7 @@ impl SpringConfig {
             });
 
             find_settle_time(
-                epsilon,
+                position_is_settled,
                 velocity_threshold,
                 decay_start,
                 natural_frequency,
@@ -588,7 +594,7 @@ fn envelope_decay_start(constant: f32, linear: f32, decay: f32) -> f32 {
 }
 
 fn find_settle_time(
-    position_threshold: f32,
+    position_is_settled: impl Fn(f32) -> bool,
     velocity_threshold: f32,
     decay_start: f32,
     natural_frequency: f32,
@@ -596,7 +602,7 @@ fn find_settle_time(
 ) -> Duration {
     let is_below_threshold = |time| {
         let (position, velocity) = envelope(time);
-        position <= position_threshold && velocity <= velocity_threshold
+        position_is_settled(position) && velocity <= velocity_threshold
     };
 
     if is_below_threshold(decay_start) {
@@ -844,6 +850,25 @@ mod tests {
                     "{damping}: {duration:?} produced {state:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn settle_time_accounts_for_rounding_at_the_target() {
+        let config = SpringConfig::new(100.0, 20.0, 1.0);
+        let initial = SpringState::default();
+        let target = 200.0;
+        let epsilon = DEFAULT_SPRING_EPSILON;
+        let duration = config.settle_time(initial, target, epsilon);
+        assert_ne!(duration, Duration::MAX);
+
+        for extra_time in [0.0, 1.0 / 120.0, 1.0 / 60.0] {
+            let state = config.step(initial, target, duration.as_secs_f32() + extra_time);
+            assert!(
+                config.is_settled(state, target, epsilon),
+                "{duration:?} + {extra_time}s produced {state:?} (distance {})",
+                (state.position - target).abs(),
+            );
         }
     }
 
