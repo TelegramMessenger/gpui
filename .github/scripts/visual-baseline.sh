@@ -16,15 +16,15 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/visual-artifacts.sh"
 
 latest() {
-  local dir=$1 runs run conclusion
-  mkdir -p "$dir"
+  local dir=$1 runs run conclusion artifacts
   # Newest first, as "ID conclusion" lines. Runs still in progress, such as this one, have no
   # conclusion yet.
   runs=$(trusted_runs 50 | jq -r '.[] | "\(.id) \(.conclusion)"')
 
   while read -r run _; do
     [[ -z "$run" || "$run" == "$GITHUB_RUN_ID" ]] && continue
-    if [[ -n "$(live_artifacts "$run" '^visual-baseline$')" ]]; then
+    artifacts=$(live_artifacts "$run" '^visual-baseline$') || return
+    if [[ -n "$artifacts" ]]; then
       echo "Using the baseline from run $run."
       gh run download "$run" --repo "$GITHUB_REPOSITORY" --name visual-baseline --dir "$dir"
       return
@@ -33,7 +33,8 @@ latest() {
 
   while read -r run conclusion; do
     [[ -z "$run" || "$run" == "$GITHUB_RUN_ID" || "$conclusion" != success ]] && continue
-    if [[ -n "$(live_artifacts "$run" '^visual-scenes-')" ]]; then
+    artifacts=$(live_artifacts "$run" '^visual-scenes-') || return
+    if [[ -n "$artifacts" ]]; then
       echo "::notice::Every baseline has expired, so the images of run $run, which passed, become the baseline."
       gh run download "$run" --repo "$GITHUB_REPOSITORY" --pattern 'visual-scenes-*' --dir "$dir"
       return
@@ -44,10 +45,9 @@ latest() {
 }
 
 promote() {
-  local run=$1 dir=$2
+  local dir=$1 run=$2
   [[ "$run" =~ ^[0-9]+$ ]] || die "promote_run must be a run ID, not '$run'."
   is_trusted_run "$run" || die "Run $run is not a scheduled or manually started Visual run on main."
-  mkdir -p "$dir"
   gh run download "$run" --repo "$GITHUB_REPOSITORY" --pattern 'visual-scenes-*' --dir "$dir"
   local count
   count=$(find "$dir" -name manifest.json | wc -l)
@@ -55,8 +55,46 @@ promote() {
   echo "Promoting the images of run $run from $count platforms."
 }
 
+cleanup_baseline() {
+  if [[ -d "$stage/previous" && -d "$stage/download" ]]; then
+    mv -T -- "$stage/previous" "$dir" ||
+      die "Could not restore the previous baseline from $stage/previous."
+  fi
+  rm -rf -- "$stage"
+}
+
+replace_baseline() (
+  action=$1
+  dir=$(realpath -ms -- "$2")
+  shift 2
+
+  [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || die "Invalid baseline directory $dir."
+  dir=$(realpath -m -- "$dir")
+  case "$(pwd -P)/" in
+    "${dir%/}/"*) die "Invalid baseline directory $dir." ;;
+  esac
+  parent=$(dirname -- "$dir")
+  mkdir -p -- "$parent"
+  shopt -s dotglob nullglob
+  for entry in "$dir"/*; do
+    [[ "${entry##*/}" == visual-scenes-* && -d "$entry" && ! -L "$entry" ]] ||
+      die "Unexpected entry in baseline directory: $entry."
+  done
+  shopt -u dotglob nullglob
+
+  stage=$(mktemp -d -- "$parent/.visual-baseline.XXXXXXXX")
+  trap cleanup_baseline EXIT
+  trap 'exit 1' HUP INT TERM
+  mkdir -- "$stage/download"
+  "$action" "$stage/download" "$@"
+  if [[ -d "$dir" ]]; then
+    mv -T -- "$dir" "$stage/previous"
+  fi
+  mv -T -- "$stage/download" "$dir"
+)
+
 case "${1:-}" in
-  latest) latest "${2:?DIR is required}" ;;
-  promote) promote "${2:?RUN is required}" "${3:?DIR is required}" ;;
+  latest) replace_baseline latest "${2:?DIR is required}" ;;
+  promote) replace_baseline promote "${3:?DIR is required}" "${2:?RUN is required}" ;;
   *) die "usage: $0 latest DIR | promote RUN DIR" ;;
 esac
