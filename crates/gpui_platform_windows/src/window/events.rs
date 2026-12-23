@@ -1217,9 +1217,15 @@ impl WindowsWindowInner {
             return None;
         }
 
+        let scale_factor = self.state.scale_factor.get();
+        let mut client_point = screen;
+        // SAFETY: `handle` is the live window processing this message, and
+        // `client_point` is a writable POINT that outlives the call.
+        unsafe { ScreenToClient(handle, &mut client_point).ok().log_err() };
+        let position = logical_point(client_point.x as f32, client_point.y as f32, scale_factor);
         let callback = &self.state.callbacks.hit_test_window_control;
         let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
+            let area = hit_test(position);
             callback.set(Some(hit_test));
             area
         });

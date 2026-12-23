@@ -1,0 +1,1 @@
+gpui_platform_windows: Hit-test custom title-bar controls at the point Windows asks about instead of the last mouse position GPUI saw. Caption controls now answer each query at its own position, including input that has not moved the mouse onto the control first.
