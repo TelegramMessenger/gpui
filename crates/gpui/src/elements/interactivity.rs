@@ -4591,6 +4591,7 @@ impl ScrollHandle {
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
         let mut state = self.0.borrow_mut();
+        state.scroll_to_bottom = false;
         if state
             .active_item
             .is_some_and(|item| item.hidden_at.is_some())
@@ -7481,6 +7482,26 @@ mod tests {
             assert_eq!(inner.offset().y, px(-95.));
             assert_eq!(target.get(), inner.bounds().top());
         }
+    }
+
+    #[gpui::test]
+    fn set_offset_replaces_a_pending_scroll_to_bottom(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+
+        handle.scroll_to_bottom();
+        handle.set_offset(point(px(0.), px(-10.)));
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let list = div()
+                .id("list")
+                .size(px(100.))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().h(px(300.)));
+            ScrollView::wrap(list, cx)
+        });
+
+        assert_eq!(handle.offset().y, px(-10.));
     }
 
     #[gpui::test]
