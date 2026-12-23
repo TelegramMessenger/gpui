@@ -137,6 +137,7 @@ impl PipelineMask {
     const SUBPIXEL_SPRITES: Self = Self(1 << 8);
     const POLY_SPRITES: Self = Self(1 << 9);
     const OPAQUE_GRADIENTS: Self = Self(1 << 10);
+    const CLEAR_DEPTH: Self = Self(1 << 11);
 
     const MAIN_SHADERS: Self = Self(
         Self::QUADS.0
@@ -148,7 +149,8 @@ impl PipelineMask {
             | Self::MONO_SPRITES.0
             | Self::POLY_SPRITES.0,
     );
-    const CLEAR_SHADERS: Self = Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0);
+    const CLEAR_SHADERS: Self =
+        Self(Self::CLEAR_OPAQUE.0 | Self::CLEAR_TRANSPARENT.0 | Self::CLEAR_DEPTH.0);
 
     const fn is_empty(self) -> bool {
         self.0 == 0
@@ -209,6 +211,7 @@ struct WgpuPipelines {
     opaque_gradients: Option<wgpu::RenderPipeline>,
     clear_opaque: Option<wgpu::RenderPipeline>,
     clear_transparent: Option<wgpu::RenderPipeline>,
+    clear_depth: Option<wgpu::RenderPipeline>,
     shadows: Option<wgpu::RenderPipeline>,
     path_tiles: Option<wgpu::RenderPipeline>,
     underlines: Option<wgpu::RenderPipeline>,
@@ -1351,6 +1354,7 @@ impl WgpuPipelines {
             opaque_gradients: None,
             clear_opaque: None,
             clear_transparent: None,
+            clear_depth: None,
             shadows: None,
             path_tiles: None,
             underlines: None,
@@ -1736,12 +1740,16 @@ impl WgpuPipelines {
                 bind_group_layouts: &[],
                 immediate_size: 0,
             });
-            let clear_target = wgpu::ColorTargetState {
-                format: self.surface_format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            };
-            let make_clear = |label: &'static str, entry_point: &str| {
+            let make_clear = |label: &'static str, entry_point: &str, only_depth: bool| {
+                let clear_target = wgpu::ColorTargetState {
+                    format: self.surface_format,
+                    blend: None,
+                    write_mask: if only_depth {
+                        wgpu::ColorWrites::empty()
+                    } else {
+                        wgpu::ColorWrites::ALL
+                    },
+                };
                 shared.get_or_create(pipeline_key(label, &clear_target), || {
                     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
@@ -1764,8 +1772,12 @@ impl WgpuPipelines {
                         },
                         depth_stencil: Some(wgpu::DepthStencilState {
                             format: depth_format,
-                            depth_write_enabled: Some(false),
-                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            depth_write_enabled: Some(only_depth),
+                            depth_compare: Some(if only_depth {
+                                wgpu::CompareFunction::Always
+                            } else {
+                                wgpu::CompareFunction::GreaterEqual
+                            }),
                             stencil: wgpu::StencilState::default(),
                             bias: wgpu::DepthBiasState::default(),
                         }),
@@ -1776,14 +1788,22 @@ impl WgpuPipelines {
                 })
             };
             if missing.contains(PipelineMask::CLEAR_OPAQUE) {
-                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque"));
+                self.clear_opaque = Some(make_clear("clear_rect_opaque", "fs_clear_opaque", false));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_OPAQUE);
                 compiled_count += 1;
             }
             if missing.contains(PipelineMask::CLEAR_TRANSPARENT) {
-                self.clear_transparent =
-                    Some(make_clear("clear_rect_transparent", "fs_clear_transparent"));
+                self.clear_transparent = Some(make_clear(
+                    "clear_rect_transparent",
+                    "fs_clear_transparent",
+                    false,
+                ));
                 self.compiled = self.compiled.union(PipelineMask::CLEAR_TRANSPARENT);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::CLEAR_DEPTH) {
+                self.clear_depth = Some(make_clear("clear_rect_depth", "fs_clear_opaque", true));
+                self.compiled = self.compiled.union(PipelineMask::CLEAR_DEPTH);
                 compiled_count += 1;
             }
         }
@@ -2452,7 +2472,15 @@ impl WgpuRendererCore {
             effects_on,
             reads_frame.then_some(frame_texture),
         );
+        let small = self.keeps_depth() && is_small_update(&scissors, size);
         for (index, scissor) in scissors.into_iter().enumerate() {
+            let depth_clear = if small {
+                DepthClear::Region
+            } else if index == 0 {
+                DepthClear::Whole
+            } else {
+                DepthClear::Done
+            };
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -2465,7 +2493,7 @@ impl WgpuRendererCore {
                 clear_color,
                 effects_on,
                 scissor,
-                index == 0,
+                depth_clear,
                 &mut queries,
             )?;
         }
@@ -2497,7 +2525,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         effects_on: bool,
         scissor: Option<Scissor>,
-        starts_frame: bool,
+        depth_clear: DepthClear,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
@@ -2527,12 +2555,15 @@ impl WgpuRendererCore {
             damage_rect
         };
 
-        let needed_pipelines = self.resources.pipelines.needed_for_frame(
+        let mut needed_pipelines = self.resources.pipelines.needed_for_frame(
             scene,
             instance_bindings.path_tiles.tiles.bind_group.is_some(),
             scissor.is_some(),
             clear_color,
         );
+        if depth_clear == DepthClear::Region {
+            needed_pipelines = needed_pipelines.union(PipelineMask::CLEAR_DEPTH);
+        }
         let compiled_pipelines = self.resources.pipelines.ensure(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -2553,12 +2584,17 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let depth_ops = self.depth_operations(starts_frame);
+            let depth_ops = self.depth_operations(depth_clear);
             let mut pass = begin_scene_pass(
                 encoder, frame_view, depth_view, color_load, depth_ops, queries,
             );
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
+            }
+            if depth_clear == DepthClear::Region {
+                let pipeline = self.resources().pipelines.clear_depth.as_ref();
+                pass.set_pipeline(pipeline.expect("clear_depth pipeline compiled"));
+                pass.draw(0..4, 0..1);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             self.draw_opaque_quads(
@@ -2891,7 +2927,7 @@ impl WgpuRendererCore {
                                     &group,
                                 )?;
                             }
-                            let depth_ops = self.depth_operations(false);
+                            let depth_ops = self.depth_operations(DepthClear::Done);
                             pass = begin_scene_pass(
                                 encoder,
                                 frame_view,
@@ -3025,15 +3061,15 @@ impl WgpuRendererCore {
     }
 
     /// Whether the depth buffer outlives a pass. Without a GPU, the processor writes every pixel of
-    /// the window to clear it, so only the first pass of a frame does. The other passes draw above
+    /// the window to clear it, so a frame does that once at most. The passes after it draw above
     /// what is in the buffer by then, or in another region.
     fn keeps_depth(&self) -> bool {
         self.adapter_info.device_type == wgpu::DeviceType::Cpu
     }
 
-    fn depth_operations(&mut self, starts_frame: bool) -> wgpu::Operations<f32> {
+    fn depth_operations(&mut self, depth_clear: DepthClear) -> wgpu::Operations<f32> {
         let keeps_depth = self.keeps_depth();
-        let clears = starts_frame || !keeps_depth;
+        let clears = depth_clear == DepthClear::Whole || !keeps_depth;
         #[cfg(test)]
         {
             self.depth_clears += u64::from(clears);
@@ -7695,7 +7731,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                 .context("depth texture missing")?
                 .view
                 .clone();
-            let depth_ops = self.core.depth_operations(true);
+            let depth_ops = self.core.depth_operations(DepthClear::Whole);
 
             {
                 let mut encoder = self.core.resources().device.create_command_encoder(
@@ -8032,7 +8068,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         let compilations_before_damage = renderer.core.pipeline_compilations;
 
         // Partial damage compiles only clear_opaque (not clear_transparent).
-        let damage = Bounds::new(Point::default(), device_size(16, 16));
+        let damage = Bounds::new(Point::default(), device_size(32, 32));
         renderer.render_scene_damaged(&quad_scene, viewport, Some(damage))?;
         assert!(
             renderer
@@ -9071,6 +9107,28 @@ fn redraw_scissors(
         return smallvec![None];
     }
     scissors.into_iter().map(Some).collect()
+}
+
+/// How a pass gets rid of the depths of earlier frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepthClear {
+    /// It clears the whole buffer.
+    Whole,
+    /// It draws over the region that it redraws.
+    Region,
+    /// An earlier pass of the frame did it.
+    Done,
+}
+
+/// Whether drawing over the depth in `scissors` takes less than clearing the whole buffer.
+///
+/// Without a GPU, a pixel takes about seven times as long that way.
+fn is_small_update(scissors: &[Option<Scissor>], size: Size<DevicePixels>) -> bool {
+    let area = |width, height| u64::from(width) * u64::from(height);
+    let redrawn = scissors.iter().try_fold(0, |sum, scissor| {
+        scissor.map(|(_, _, width, height)| sum + area(width, height))
+    });
+    redrawn.is_some_and(|redrawn| redrawn * 7 < area(size.width.0 as u32, size.height.0 as u32))
 }
 
 fn clamp_wgpu_scissor(

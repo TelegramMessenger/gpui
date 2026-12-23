@@ -647,15 +647,15 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_clears_the_depth_once_without_a_gpu() -> Result<()> {
+    fn a_frame_clears_the_whole_depth_once_at_most_without_a_gpu() -> Result<()> {
         // The blue quads are above the red ones. They are removed and come back.
-        let make_scene = |inverted: bool, covered: bool| {
+        let make_scene = |side: f32, inverted: bool, covered: bool| {
             let mut primitives = vec![quad(bounds(0.0, 0.0, 64.0, 64.0), gpui::white())];
-            for corner in [4.0, 44.0] {
-                let place = bounds(corner, corner, 16.0, 16.0);
+            for corner in [4.0, 60.0 - side] {
+                let place = bounds(corner, corner, side, side);
                 primitives.push(quad(place, gpui::red()));
                 if inverted {
-                    let area = [corner, corner, 16.0, 16.0];
+                    let area = [corner, corner, side, side];
                     primitives.push(effect(test_effects::inversion(area, [64, 64]), place));
                 }
                 if covered {
@@ -664,23 +664,31 @@ mod tests {
             }
             scene(primitives)
         };
-        for (inverted, passes) in [(false, 2), (true, 4)] {
+        for (side, inverted, whole, passes) in [
+            (8.0, false, 0, 2),
+            (8.0, true, 0, 4),
+            (24.0, false, 1, 2),
+            (24.0, true, 1, 4),
+        ] {
             let mut images = Vec::new();
             for (device_type, clears) in [
-                (wgpu::DeviceType::Cpu, 1),
+                (wgpu::DeviceType::Cpu, whole),
                 (wgpu::DeviceType::DiscreteGpu, passes),
             ] {
                 let mut renderer = renderer(64, 64)?;
                 renderer.core.adapter_info.device_type = device_type;
-                keep_frame(&mut renderer, &make_scene(inverted, true))?;
+                keep_frame(&mut renderer, &make_scene(side, inverted, true))?;
+                assert!(renderer.core.resources.pipelines.clear_depth.is_none());
                 for covered in [false, true] {
                     let before = renderer.core.depth_clears;
                     images.push(redraw_changes(
                         &mut renderer,
-                        &make_scene(inverted, covered),
+                        &make_scene(side, inverted, covered),
                     )?);
                     assert_eq!(renderer.core.depth_clears - before, clears);
                 }
+                let draws_over_depth = renderer.core.resources.pipelines.clear_depth.is_some();
+                assert_eq!(draws_over_depth, clears == 0);
             }
             assert!(images[..2] == images[2..]);
         }
