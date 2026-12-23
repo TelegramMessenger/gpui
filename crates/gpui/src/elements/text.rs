@@ -1077,10 +1077,13 @@ impl TextMeasure {
                     runs,
                     truncate_from,
                 )
-            } else if let Some(unclipped) = window
-                .text_system()
-                .shape_text(text.clone(), font_size, runs, None, None)
-                .log_err()
+            } else if text_style
+                .line_clamp
+                .is_none_or(|max_lines| text.split('\n').nth(max_lines).is_none())
+                && let Some(unclipped) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, runs, None, None)
+                    .log_err()
                 && unclipped
                     .iter()
                     .all(|line| line.size(line_height).width <= truncate_width)
@@ -2237,6 +2240,26 @@ mod tests {
                 });
                 assert_eq!(layout.text(), expected, "clamp {max_lines}");
             }
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_cuts_hidden_hard_lines_that_fit_one_by_one(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        // At 20px a character is 12px wide. Each line fits, the two together don't.
+        for white_space in [WhiteSpace::Normal, WhiteSpace::Nowrap] {
+            let text = StyledText::new("abcd\nefghij");
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                let mut row = div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .text_ellipsis_middle()
+                    .line_clamp(1);
+                row.text_style().white_space = Some(white_space);
+                row.child(text)
+            });
+            assert_eq!(layout.text(), "abc…j", "{white_space:?}");
         }
     }
 
