@@ -5,8 +5,11 @@ use parking_lot::Mutex;
 use smallvec::SmallVec;
 use windows::{
     Win32::{
-        Foundation::{E_ACCESSDENIED, PROPERTYKEY},
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::PROPVARIANT},
+        Foundation::{E_ACCESSDENIED, PROPERTYKEY, RPC_E_CHANGED_MODE},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+            StructuredStorage::PROPVARIANT,
+        },
         UI::{
             Controls::INFOTIPSIZE,
             Shell::{
@@ -23,7 +26,7 @@ use windows::{
 use gpui::{Action, BackgroundExecutor, MenuItem, SharedString, Task};
 use gpui_util::ResultExt;
 
-use crate::platform::encode_arguments;
+use crate::{platform::encode_arguments, util::ComApartment};
 
 #[derive(Default)]
 pub(crate) struct JumpList {
@@ -125,6 +128,11 @@ fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
     dock_menus: &[SharedString],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
+    let _apartment = match ComApartment::new(COINIT_APARTMENTTHREADED) {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => None,
+        Err(error) => return Err(error.into()),
+    };
     let (list, removed) = create_destination_list()?;
     add_recent_folders(&list, recent_workspaces, removed.as_ref())?;
     add_dock_menu(&list, dock_menus)?;
@@ -296,8 +304,9 @@ mod tests {
     use parking_lot::Mutex;
     use smallvec::{SmallVec, smallvec};
     use windows::Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
         System::{
-            Com::COINIT_APARTMENTTHREADED,
+            Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED},
             Registry::{
                 HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, RegLoadAppKeyW, RegOverridePredefKey,
             },
@@ -342,6 +351,43 @@ mod tests {
     }
 
     #[test]
+    fn jump_list_initializes_com_on_fresh_thread() -> anyhow::Result<()> {
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        std::thread::spawn(|| -> anyhow::Result<()> {
+            update_jump_list(&[], &[])?;
+            update_jump_list(
+                &[smallvec![PathBuf::from(r"C:\App Data")]],
+                &[SharedString::from("New Window")],
+            )?;
+            let _mta = ComApartment::new(COINIT_MULTITHREADED)?;
+            Ok(())
+        })
+        .join()
+        .expect("jump list worker thread panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn jump_list_succeeds_with_existing_mta_apartment() -> anyhow::Result<()> {
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        std::thread::spawn(|| -> anyhow::Result<()> {
+            let _com = ComApartment::new(COINIT_MULTITHREADED)?;
+            update_jump_list(
+                &[smallvec![PathBuf::from(r"C:\App Data")]],
+                &[SharedString::from("New Window")],
+            )?;
+            let err = ComApartment::new(COINIT_APARTMENTTHREADED)
+                .err()
+                .expect("existing MTA apartment should remain initialized");
+            assert_eq!(err.code(), RPC_E_CHANGED_MODE);
+            Ok(())
+        })
+        .join()
+        .expect("jump list MTA thread panicked")?;
+        Ok(())
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods)]
     fn jump_list_is_committed_while_recent_items_are_off() -> anyhow::Result<()> {
         const HIVE_ENV: &str = "GPUI_JUMP_LIST_HIVE";
@@ -367,6 +413,7 @@ mod tests {
             return Ok(());
         }
 
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
         let directory = std::env::temp_dir().join(format!("gpui-jump-list-{}", std::process::id()));
         std::fs::create_dir_all(&directory)?;
         let output = gpui_util::new_std_command(std::env::current_exe()?)
