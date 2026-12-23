@@ -764,10 +764,20 @@ fn cursor_restore_listeners(
         handles.push(EventListenerHandle::add(
             target,
             event_name,
-            move |_event: JsValue| {
-                if !cursor_visible.replace(true) {
-                    set_body_cursor(&browser_window, last_cursor_css.get());
+            move |event: JsValue| {
+                if cursor_visible.get() {
+                    return;
                 }
+                if event_name == "pointermove"
+                    && event
+                        .unchecked_ref::<web_sys::PointerEvent>()
+                        .pointer_type()
+                        == "touch"
+                {
+                    return;
+                }
+                cursor_visible.set(true);
+                set_body_cursor(&browser_window, last_cursor_css.get());
             },
         ));
     };
