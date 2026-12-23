@@ -3,7 +3,7 @@ use anyhow::Result;
 use gpui::{
     Bounds, Corners, DevicePixels, Edges, FrameTarget, MAX_DAMAGE_REGIONS, Quad, Scene, Size,
 };
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 /// The last frame of a window that is drawn without a GPU.
 ///
@@ -125,9 +125,12 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
     let (x, y, width, height) = scissor;
     // Left, top, right and bottom edges.
     let region = [x as f32, y as f32, (x + width) as f32, (y + height) as f32];
-    let mut open: SmallVec<[[f32; 4]; MAX_UNCOVERED]> = smallvec![region];
+    let mut open = [[0.0f32; 4]; MAX_UNCOVERED];
+    open[0] = region;
+    let mut open_len = 1usize;
+    let mut rest = [[0.0f32; 4]; MAX_UNCOVERED];
     for quad in quads {
-        if open.is_empty() {
+        if open_len == 0 {
             break;
         }
         let is_opaque = quad
@@ -155,16 +158,20 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
             area.right().0.floor(),
             area.bottom().0.floor(),
         ];
-        if area[2] <= region[0]
+        if area[0] >= area[2]
+            || area[1] >= area[3]
+            || area[2] <= region[0]
             || area[3] <= region[1]
             || area[0] >= region[2]
             || area[1] >= region[3]
         {
             continue;
         }
-        let mut rest = SmallVec::<[[f32; 4]; MAX_UNCOVERED]>::new();
-        for part in &open {
-            let [left, top, right, bottom] = *part;
+        let mut rest_len = 0usize;
+        let mut changed = false;
+        let mut overflowed = false;
+        for &part in &open[..open_len] {
+            let [left, top, right, bottom] = part;
             let covered = [
                 left.max(area[0]),
                 top.max(area[1]),
@@ -172,27 +179,43 @@ pub(super) fn uncovered(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; 
                 bottom.min(area[3]),
             ];
             if covered[0] >= covered[2] || covered[1] >= covered[3] {
-                rest.push(*part);
+                if rest_len == MAX_UNCOVERED {
+                    overflowed = true;
+                    break;
+                }
+                rest[rest_len] = part;
+                rest_len += 1;
                 continue;
             }
+            changed = true;
             let around = [
                 [left, top, right, covered[1]],
                 [left, covered[3], right, bottom],
                 [left, covered[1], covered[0], covered[3]],
                 [covered[2], covered[1], right, covered[3]],
             ];
-            rest.extend(
-                around
-                    .into_iter()
-                    .filter(|[left, top, right, bottom]| left < right && top < bottom),
-            );
+            for piece in around {
+                if piece[0] < piece[2] && piece[1] < piece[3] {
+                    if rest_len == MAX_UNCOVERED {
+                        overflowed = true;
+                        break;
+                    }
+                    rest[rest_len] = piece;
+                    rest_len += 1;
+                }
+            }
+            if overflowed {
+                break;
+            }
         }
-        if rest.len() <= MAX_UNCOVERED {
-            open = rest;
+        if changed && !overflowed {
+            open[..rest_len].copy_from_slice(&rest[..rest_len]);
+            open_len = rest_len;
         }
     }
-    open.into_iter()
-        .map(|[left, top, right, bottom]| {
+    open[..open_len]
+        .iter()
+        .map(|&[left, top, right, bottom]| {
             (
                 left as u32,
                 top as u32,
@@ -809,5 +832,112 @@ mod tests {
         let (partial, full) = partial_and_full(&mut renderer, &red)?;
         assert!(partial == full);
         Ok(())
+    }
+
+    fn uncovered_reference(quads: &[Quad], scissor: Scissor) -> SmallVec<[Scissor; MAX_UNCOVERED]> {
+        let (x, y, width, height) = scissor;
+        let region = [x as f32, y as f32, (x + width) as f32, (y + height) as f32];
+        let mut open: SmallVec<[[f32; 4]; MAX_UNCOVERED]> = SmallVec::from_slice(&[region]);
+        for quad in quads {
+            if open.is_empty() {
+                break;
+            }
+            let is_opaque = quad
+                .background
+                .as_solid()
+                .is_some_and(|color| color.a >= 1.0)
+                && quad.corner_radii == Corners::default()
+                && quad.border_widths == Edges::default();
+            if !is_opaque {
+                continue;
+            }
+            if [&quad.bounds, &quad.content_mask.bounds]
+                .into_iter()
+                .any(|rect| {
+                    rect.is_empty() || !rect.right().0.is_finite() || !rect.bottom().0.is_finite()
+                })
+            {
+                continue;
+            }
+            let area = quad.bounds.intersect(&quad.content_mask.bounds);
+            let area = [
+                area.left().0.ceil(),
+                area.top().0.ceil(),
+                area.right().0.floor(),
+                area.bottom().0.floor(),
+            ];
+            if area[2] <= region[0]
+                || area[3] <= region[1]
+                || area[0] >= region[2]
+                || area[1] >= region[3]
+            {
+                continue;
+            }
+            let mut rest = SmallVec::<[[f32; 4]; MAX_UNCOVERED]>::new();
+            for part in &open {
+                let [left, top, right, bottom] = *part;
+                let covered = [
+                    left.max(area[0]),
+                    top.max(area[1]),
+                    right.min(area[2]),
+                    bottom.min(area[3]),
+                ];
+                if covered[0] >= covered[2] || covered[1] >= covered[3] {
+                    rest.push(*part);
+                    continue;
+                }
+                let around = [
+                    [left, top, right, covered[1]],
+                    [left, covered[3], right, bottom],
+                    [left, covered[1], covered[0], covered[3]],
+                    [covered[2], covered[1], right, covered[3]],
+                ];
+                rest.extend(
+                    around
+                        .into_iter()
+                        .filter(|[left, top, right, bottom]| left < right && top < bottom),
+                );
+            }
+            if rest.len() <= MAX_UNCOVERED {
+                open = rest;
+            }
+        }
+        open.into_iter()
+            .map(|[left, top, right, bottom]| {
+                (
+                    left as u32,
+                    top as u32,
+                    (right - left) as u32,
+                    (bottom - top) as u32,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uncovered_matches_reference_for_subpixel_and_overflow_layouts() {
+        let mut quads = Vec::new();
+        let mut state = 0x51a7_3c19u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as f32 / 65536.0
+        };
+        for i in 0..400 {
+            let b = if i % 5 == 0 {
+                bounds(10.2 + (i % 15) as f32 * 4.0, 10.2 + (i / 15) as f32 * 4.0, 0.7, 3.0)
+            } else {
+                bounds(next() * 190.0, next() * 190.0, 2.0 + next() * 20.0, 2.0 + next() * 20.0)
+            };
+            quads.push(Quad {
+                bounds: b,
+                content_mask: ContentMask { bounds: b },
+                background: gpui::white().into(),
+                ..Quad::default()
+            });
+        }
+        for len in [0, 1, 4, 16, 64, 200, 400] {
+            let scissor = (0, 0, 200, 200);
+            assert_eq!(uncovered(&quads[..len], scissor), uncovered_reference(&quads[..len], scissor));
+        }
     }
 }
