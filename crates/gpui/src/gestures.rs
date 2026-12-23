@@ -729,6 +729,7 @@ impl TouchGestureRecognizer {
                     let mut delta = event.position - touch.start_position;
                     if let Some(axis) = self.pan_axis(delta) {
                         lock_delta_to_axis(&mut delta, axis);
+                        self.last_tap = None;
                         recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                             touch.start_position,
                             delta,
@@ -1484,6 +1485,34 @@ mod tests {
             for gesture in
                 recognizer.handle_event_at(&touch_event(TouchId(id), phase, 100., y), time)
             {
+                if let RecognizedTouchGesture::Tap { down, .. } = gesture {
+                    click_counts.push(down.click_count);
+                }
+            }
+        }
+
+        assert_eq!(click_counts, [1, 1]);
+    }
+
+    #[test]
+    fn a_swipe_recognized_on_release_restarts_the_tap_count() {
+        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let now = Instant::now();
+        let mut click_counts = Vec::new();
+
+        // The swipe is so short that no movement is reported before its release.
+        for (id, phase, y, millis) in [
+            (1, TouchPhase::Started, 100., 0),
+            (1, TouchPhase::Ended, 100., 40),
+            (2, TouchPhase::Started, 100., 140),
+            (2, TouchPhase::Ended, 60., 160),
+            (3, TouchPhase::Started, 100., 260),
+            (3, TouchPhase::Ended, 100., 300),
+        ] {
+            for gesture in recognizer.handle_event_at(
+                &touch_event(TouchId(id), phase, 100., y),
+                now + Duration::from_millis(millis),
+            ) {
                 if let RecognizedTouchGesture::Tap { down, .. } = gesture {
                     click_counts.push(down.click_count);
                 }
