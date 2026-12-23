@@ -920,37 +920,31 @@ impl SystemWindowTabController {
             }
         }
 
-        // Tabs that were already grouped together keep the user's order among themselves;
-        // tabs joining them take the positions the platform reports.
-        let shared_tab_count = |group: &Vec<SystemWindowTab>| {
-            group
-                .iter()
-                .filter(|tab| platform_tab_ids.contains(&tab.id))
-                .count()
-        };
-        let existing_order: Vec<WindowId> = controller
+        // If stale groups overlap, give the closest match first choice as before.
+        let groups = controller
             .tab_groups
             .iter()
-            .max_by_key(|(group_id, group)| (shared_tab_count(group), Reverse(**group_id)))
-            .map(|(_, group)| {
-                group
+            .map(|(id, group)| {
+                let shared_ids: Vec<_> = group
                     .iter()
                     .map(|tab| tab.id)
                     .filter(|id| platform_tab_ids.contains(id))
-                    .collect()
+                    .unique()
+                    .collect();
+                (*id, shared_ids)
             })
-            .unwrap_or_default();
-        let mut existing_ids = existing_order.iter();
-        let ordered_ids: Vec<WindowId> = platform_tab_ids
-            .iter()
-            .map(|id| {
-                if existing_order.contains(id) {
-                    existing_ids.next().copied().unwrap_or(*id)
-                } else {
-                    *id
-                }
-            })
-            .collect();
+            .sorted_by_key(|(id, shared_ids)| (Reverse(shared_ids.len()), *id));
+        let mut ordered_ids = platform_tab_ids.clone();
+        let mut assigned = Vec::new();
+        for (_, mut shared_ids) in groups {
+            // Keep each group's dragged order in the slots macOS gave that group.
+            shared_ids.retain(|id| !assigned.contains(id));
+            let slots = ordered_ids.iter_mut().filter(|id| shared_ids.contains(id));
+            for (slot, id) in slots.zip(&shared_ids) {
+                *slot = *id;
+            }
+            assigned.extend(shared_ids);
+        }
         tabs.sort_by_key(|tab| ordered_ids.iter().position(|id| *id == tab.id));
 
         controller.tab_groups.retain(|_, group| {
@@ -4891,6 +4885,56 @@ mod test {
             .iter()
             .map(|tab| tab.id)
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn sync_tab_group_keeps_dragged_order_in_both_groups(cx: &mut TestAppContext) {
+        let tabs: Vec<_> = (0..4)
+            .map(|ix| {
+                let window = cx.add_window(|_, _| Empty);
+                SystemWindowTab::new(format!("tab {ix}").into(), window.into())
+            })
+            .collect();
+
+        cx.update(|cx| {
+            for pair in tabs.chunks_exact(2) {
+                SystemWindowTabController::sync_tab_group(cx, pair.to_vec());
+                SystemWindowTabController::update_tab_position(cx, pair[1].id, 0);
+            }
+
+            SystemWindowTabController::sync_tab_group(
+                cx,
+                [0, 2, 1, 3]
+                    .into_iter()
+                    .map(|ix| tabs[ix].clone())
+                    .collect(),
+            );
+            assert_eq!(
+                tab_ids(cx.global::<SystemWindowTabController>(), tabs[0].id),
+                vec![tabs[1].id, tabs[3].id, tabs[0].id, tabs[2].id]
+            );
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn sync_tab_group_counts_a_repeated_window_once(cx: &mut TestAppContext) {
+        let [a, c, d, x] = ["A", "C", "D", "X"]
+            .map(|title| SystemWindowTab::new(title.into(), cx.add_window(|_, _| Empty).into()));
+        cx.update(|cx| {
+            let groups = &mut cx.global_mut::<SystemWindowTabController>().tab_groups;
+            groups.insert(
+                0,
+                vec![a.clone(), a.clone(), c.clone(), d.clone(), x.clone()],
+            );
+
+            SystemWindowTabController::sync_tab_group(cx, vec![d.clone(), c.clone(), a.clone()]);
+
+            let controller = cx.global::<SystemWindowTabController>();
+            assert_eq!(tab_ids(controller, a.id), vec![a.id, c.id, d.id]);
+            assert_eq!(tab_ids(controller, x.id), vec![x.id]);
+        });
     }
 
     #[cfg(target_os = "macos")]
