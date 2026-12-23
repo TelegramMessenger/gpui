@@ -1235,14 +1235,22 @@ impl X11Client {
                     drop(state);
                     self.end_xdnd(false);
                 } else if event.type_ == atoms.XdndPosition && !drag.drop_received {
+                    // The pointer may be elsewhere by now, so use the position in the message.
+                    let root = state.xcb_connection.setup().roots[state.x_root_index].root;
+                    let (root_x, root_y) = ((arg2 >> 16) as i16, arg2 as i16);
                     let position = get_reply(
-                        || "Failed to query pointer position",
-                        state.xcb_connection.query_pointer(event.window),
+                        || "Failed to translate XDnD position",
+                        state.xcb_connection.translate_coordinates(
+                            root,
+                            event.window,
+                            root_x,
+                            root_y,
+                        ),
                     )
                     .map(|pos| {
                         Point::new(
-                            px(pos.win_x as f32 / state.scale_factor),
-                            px(pos.win_y as f32 / state.scale_factor),
+                            px(pos.dst_x as f32 / state.scale_factor),
+                            px(pos.dst_y as f32 / state.scale_factor),
                         )
                     })
                     .unwrap_or(drag.position);

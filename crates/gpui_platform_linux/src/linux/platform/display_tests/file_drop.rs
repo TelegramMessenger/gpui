@@ -22,7 +22,7 @@ struct DropTarget(mpsc::UnboundedSender<Vec<PathBuf>>);
 impl Render for DropTarget {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .size_full()
+            .size(px(96.))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
                 let _ = this.0.unbounded_send(paths.paths().to_vec());
             }))
@@ -33,9 +33,15 @@ pub(super) async fn check(cx: &mut AsyncApp) {
     let (drops, mut dropped) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |_| DropTarget(drops)).await;
     let id = x11_window(handle, cx);
-    // GPUI takes the drop position from the pointer.
+    // The pointer left the drop target after the source sent its last position.
+    let outside = handle
+        .update(cx, |_, window, _| {
+            super::device_point(point(px(200.), px(200.)), window.scale_factor())
+        })
+        .unwrap();
     let status = Command::new("xdotool")
-        .args(["mousemove", "--window", &id, "32", "32"])
+        .args(["mousemove", "--window", &id])
+        .args([outside.x.to_string(), outside.y.to_string()])
         .status()
         .await
         .unwrap();
@@ -93,12 +99,13 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
             .unwrap()
             .atom
     };
+    let root = connection.setup().roots[screen].root;
     let source = connection.generate_id().unwrap();
     connection
         .create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             source,
-            connection.setup().roots[screen].root,
+            root,
             0,
             0,
             1,
@@ -120,9 +127,18 @@ fn drag_and_drop(target: u32, uri_list: &[u8], transfer: Transfer) -> bool {
             .unwrap();
         connection.flush().unwrap();
     };
+    let position = connection
+        .translate_coordinates(target, root, 32, 32)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let position = (position.dst_x as u32) << 16 | position.dst_y as u32;
     let enter = || {
         send("XdndEnter", [source, 5 << 24, atom("text/uri-list"), 0, 0]);
-        send("XdndPosition", [source, 0, 0, 0, atom("XdndActionCopy")]);
+        send(
+            "XdndPosition",
+            [source, 0, position, 0, atom("XdndActionCopy")],
+        );
     };
     enter();
 
