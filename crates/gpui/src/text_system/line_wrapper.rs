@@ -487,8 +487,8 @@ impl LineWrapper {
         }
     }
 
-    /// Обрезает каждую строку из `lines`, ширина которой превышает `truncate_width`.
-    /// Последняя из них заканчивается в `text` на байте `line_end`.
+    /// Truncate each visible hard line ending at or before `line_end`.
+    /// With start truncation, the first visible line also replaces any hidden rows.
     pub(crate) fn truncate_hard_lines<'a>(
         &mut self,
         text: &str,
@@ -504,10 +504,21 @@ impl LineWrapper {
         let mut runs = Cow::Borrowed(runs);
         let mut cuts = SmallVec::new();
         // Go backwards so that the offsets of the earlier lines stay valid.
-        for line in lines.iter().rev() {
+        for (row, line) in lines.iter().enumerate().rev() {
             let line_start = line_end - line.text.len();
-            if line.width() > truncate_width
-                && let Some(removed) = self.truncation_range_in_fonts(
+            let removed = if row == 0 && line_start > 0 && truncate_from == TruncateFrom::Start {
+                let mut end = line_end;
+                let mut width = self.affix_width(truncation_affix, &mut fonts);
+                for (ix, grapheme) in line.text.grapheme_indices(true).rev() {
+                    width += self.grapheme_width_at(line_start + ix, grapheme, &mut fonts);
+                    if width >= truncate_width {
+                        break;
+                    }
+                    end = line_start + ix;
+                }
+                Some(0..end)
+            } else if line.width() > truncate_width {
+                self.truncation_range_in_fonts(
                     &line.text,
                     line_start,
                     truncate_width,
@@ -515,8 +526,11 @@ impl LineWrapper {
                     &mut fonts,
                     truncate_from,
                 )
-            {
-                let removed = line_start + removed.start..line_start + removed.end;
+                .map(|removed| line_start + removed.start..line_start + removed.end)
+            } else {
+                None
+            };
+            if let Some(removed) = removed {
                 cuts.push(removed.clone());
                 result.replace_range(removed.clone(), truncation_affix);
                 runs = Cow::Owned(truncate_runs(
@@ -975,7 +989,7 @@ fn width_for_char(
     }
 }
 
-fn truncate_runs(
+pub(crate) fn truncate_runs(
     runs: &[TextRun],
     removed: Range<usize>,
     affix: &str,

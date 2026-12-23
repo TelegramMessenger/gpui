@@ -783,10 +783,11 @@ impl TextMeasure {
 
         let (truncate_width, truncation_affix, truncate_from) =
             if let Some(text_overflow) = text_style.text_overflow.as_ref() {
-                let width = match (known_dimensions.width, text_style.line_clamp, hard_line_end) {
-                    // The clamp hides hard lines, so start and middle truncation cut the
-                    // text as a whole, within the combined width of the visible rows.
-                    (None, Some(rows), None) if text.split('\n').nth(rows).is_some() => {
+                let width = match (known_dimensions.width, text_style.line_clamp, text_overflow) {
+                    // Middle truncation uses the combined width of the visible rows.
+                    (None, Some(rows), TextOverflow::TruncateMiddle(_))
+                        if text.split('\n').nth(rows).is_some() =>
+                    {
                         available_width.map(|width| width * rows)
                     }
                     _ => width,
@@ -875,6 +876,36 @@ impl TextMeasure {
                 Cow::Borrowed(&[][..]),
                 SmallVec::new(),
             )
+        } else if text_style.white_space == WhiteSpace::Nowrap
+            && truncate_from == TruncateFrom::Start
+            && let Some(max_lines) = text_style.line_clamp
+            && let Some((last_hidden_break, _)) = text.rmatch_indices('\n').nth(max_lines - 1)
+        {
+            // Shape only the last rows, but keep the cuts in source coordinates for links.
+            let start = last_hidden_break + 1;
+            let visible_runs = crate::text_system::truncate_runs(runs, 0..start, "", truncate_from);
+            let lines = window
+                .text_system()
+                .shape_text(
+                    SharedString::new(&text[start..]),
+                    font_size,
+                    &visible_runs,
+                    None,
+                    None,
+                )
+                .log_err()
+                .unwrap_or_default();
+            cx.text_system()
+                .line_wrapper(text_style.font(), font_size)
+                .truncate_hard_lines(
+                    text,
+                    &lines,
+                    text.len(),
+                    truncate_width.unwrap_or(Pixels::MAX),
+                    truncation_affix,
+                    runs,
+                    truncate_from,
+                )
         } else if let Some(hard_line_end) = hard_line_end {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
@@ -2036,6 +2067,9 @@ mod tests {
             (&end, 3..6, "ab\ncdefghij\nk", "ab\ncde…\nk"),
             (&start, 3..6, "ab\ncdefghij\nk", "ab\n…hij\nk"),
             // The clamp hides a hard line.
+            (&start, 2..3, "a\nb\nc", "…b\nc"),
+            (&start, 1..2, "a\nb\nc", "…c"),
+            (&start, 2..3, "a\nbbbbbbbb\ncccccccc", "…bbb\n…ccc"),
             (&start, 2..3, "abcdefghijkl\nmnop\nqrst", "…nop\nqrst"),
         ] {
             for max_lines in clamps {
@@ -2899,6 +2933,35 @@ mod tests {
             cx.simulate_click(links.at(shown.len() - 1), Default::default());
             assert_eq!(*links.clicks.borrow(), [1], "{shown}");
         }
+    }
+
+    #[crate::test]
+    fn interactive_text_keeps_links_on_the_last_nowrap_lines(cx: &mut TestAppContext) {
+        let source = "αβγ\nfirst\nlong line ending in second";
+        let first = source.find("first").unwrap();
+        let second = source.find("second").unwrap();
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source,
+            ranges: vec![first..first + 5, second..source.len()],
+            overflow: Some(TextOverflow::TruncateStart("…".into())),
+            line_clamp: Some(2),
+            ..Default::default()
+        });
+        cx.simulate_resize(size(px(120.), px(100.)));
+        cx.run_until_parked();
+        let links = view.read_with(cx, |links, _| links.clone());
+        let shown = links.layout.text();
+        assert!(
+            shown.starts_with("…first\n…") && shown.ends_with("second"),
+            "{shown}"
+        );
+        for word in ["first", "second"] {
+            let position = links.at(shown.find(word).unwrap());
+            cx.simulate_mouse_move(position, None, Default::default());
+            assert_eq!(links.hovers.borrow().last(), Some(&source.find(word)));
+            cx.simulate_click(position, Default::default());
+        }
+        assert_eq!(*links.clicks.borrow(), [0, 1]);
     }
 
     #[crate::test]
