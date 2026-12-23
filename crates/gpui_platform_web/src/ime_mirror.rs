@@ -22,7 +22,8 @@ use std::rc::Rc;
 
 #[cfg(target_family = "wasm")]
 use gpui::{
-    Autocapitalize, Bounds, Pixels, Point, TextInputAction, TextInputConfiguration, px, size,
+    Autocapitalize, Bounds, Pixels, PlatformInputHandler, Point, TextInputAction,
+    TextInputConfiguration, px, size,
 };
 #[cfg(target_family = "wasm")]
 use wasm_bindgen::JsCast;
@@ -289,6 +290,30 @@ impl ImeMirror {
 
     pub(crate) fn stored_selection(&self) -> (u32, u32) {
         self.selection.get()
+    }
+
+    /// The app's text that a new composition replaces, if that is not the app's selection.
+    ///
+    /// An input method can compose over text that is already there: a software keyboard takes
+    /// the word at the caret, and a Japanese one converts committed text again. The browser
+    /// selects that text in the element before it reports the first update.
+    pub(crate) fn composition_target(
+        &self,
+        handler: &mut PlatformInputHandler,
+    ) -> Option<Range<usize>> {
+        let text = self.text.borrow();
+        let element_selection = (self.selection_start()?, self.element_selection_end()?);
+        if element_selection == self.selection.get() || *text != self.element.value() {
+            return None;
+        }
+        let app_selection = handler.selected_text_range(false)?.range;
+        app_range_of_element_selection(
+            &text,
+            element_selection.0 as usize..element_selection.1 as usize,
+            self.selection.get().0 as usize,
+            app_selection.start,
+            |range| handler.text_for_range(range, &mut None),
+        )
     }
 
     /// Adopts the element's current value and selection as the mirror
@@ -571,6 +596,29 @@ fn is_consistent(
     )
 }
 
+/// Where the text that is selected in the element is in the app.
+///
+/// `stored_start` and `app_start` are the start of the app's selection in the window and in the
+/// app. The app may have changed since the window was synced, so its text must be the same.
+fn app_range_of_element_selection(
+    stored_text: &str,
+    element_selection: Range<usize>,
+    stored_start: usize,
+    app_start: usize,
+    text_for_range: impl FnOnce(Range<usize>) -> Option<String>,
+) -> Option<Range<usize>> {
+    let window_start = app_start.checked_sub(stored_start)?;
+    let range = window_start + element_selection.start..window_start + element_selection.end;
+    let selected_text = stored_text
+        .encode_utf16()
+        .skip(element_selection.start)
+        .take(element_selection.len());
+    text_for_range(range.clone())?
+        .encode_utf16()
+        .eq(selected_text)
+        .then_some(range)
+}
+
 fn selection_within_window(
     stored_text: &str,
     window_start: usize,
@@ -695,6 +743,24 @@ fn verify_mirror_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_selected_in_the_element_is_found_in_the_app() {
+        // The window starts after the emoji, and the caret is at the end of "hello".
+        let document = "😀say hello";
+        let window = "say hello";
+        let find = |element_selection, app_start| {
+            app_range_of_element_selection(window, element_selection, 9, app_start, |range| {
+                let units: Vec<u16> = document.encode_utf16().collect();
+                String::from_utf16(units.get(range)?).ok()
+            })
+        };
+        assert_eq!(find(4..9, 11), Some(6..11));
+        assert_eq!(find(4..4, 11), Some(6..6));
+        // The app's caret moved, and the window doesn't show that yet.
+        assert_eq!(find(4..9, 10), None);
+        assert_eq!(find(4..9, 2), None);
+    }
 
     #[test]
     fn non_bmp_character_after_window_preserves_alignment_and_detects_non_eof() {

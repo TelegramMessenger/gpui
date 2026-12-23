@@ -882,7 +882,20 @@ impl WebWindowInner {
             // Composition text is delivered through the composition events;
             // the mirror is reconciled once on compositionend.
             if this.is_composing.get() || event.is_composing() {
-                return;
+                if event.input_type() == "insertCompositionText" {
+                    if let Some(text) = this.unconfirmed_composition.take() {
+                        this.with_input_handler(|handler| {
+                            handler.replace_and_mark_text_in_range(None, &text, None);
+                        });
+                        this.follow_ime_caret();
+                    }
+                    return;
+                }
+                // The app composes nothing while the input method has only taken over a word,
+                // so a deletion in it is imported like any other edit.
+                if this.unconfirmed_composition.borrow().is_none() {
+                    return;
+                }
             }
 
             let new_value = this.ime_mirror.value();
@@ -1172,13 +1185,26 @@ impl WebWindowInner {
             let event: web_sys::CompositionEvent = event.unchecked_into();
             let data = event.data().unwrap_or_default();
             this.is_composing.set(true);
-            this.with_input_handler(|handler| {
-                // Without marked text, an empty update would replace the selection,
-                // for example one made after a press ended the composition.
-                if !data.is_empty() || handler.marked_text_range().is_some() {
-                    handler.replace_and_mark_text_in_range(None, &data, None);
+            let is_unconfirmed = this.with_input_handler(|handler| {
+                let mut target = None;
+                if handler.marked_text_range().is_none() {
+                    target = this.ime_mirror.composition_target(handler);
+                    // Without a target, an empty update would replace the selection,
+                    // for example one made after a press ended the composition.
+                    if target.is_none() && data.is_empty() {
+                        return false;
+                    }
+                    // Android keyboards take over the word at the caret, for example after a
+                    // tap, before they change it. Only a change selects it in the element.
+                    if target.is_none() && this.ime_mirror.value().contains(&data) {
+                        return true;
+                    }
                 }
+                handler.replace_and_mark_text_in_range(target, &data, None);
+                false
             });
+            this.unconfirmed_composition
+                .replace((is_unconfirmed == Some(true)).then_some(data));
             this.follow_ime_caret();
         })
     }

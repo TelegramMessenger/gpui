@@ -152,6 +152,18 @@ try {
         await key("ArrowRight");
         return text;
     };
+    // Input methods start from the caret that GPUI mirrors.
+    const mirrorCaret = () => evaluate(`(async () => {
+        const input = document.querySelector("textarea");
+        while (input.selectionStart !== input.value.length) await new Promise(requestAnimationFrame);
+    })()`);
+    const compose = async (text, replacement = {}) => {
+        await mirrorCaret();
+        await call("Input.imeSetComposition", {
+            text, selectionStart: text.length, selectionEnd: text.length, ...replacement,
+        });
+        await insert(text);
+    };
     const rasterCount = text => evaluate(
         `canvasCalls.filter(call => call.type === "fillText" && call.text === ${JSON.stringify(text)}).length`,
     );
@@ -161,6 +173,26 @@ try {
     assert.equal(await evaluate("canvasCalls.length"), 0, "Bundled glyphs should not use Canvas");
     await replaceAll("Hello!");
     assert.equal(await readText(), "Hello!");
+    await compose("!");
+    assert.equal(await readText(), "Hello!!", "A repeated character should be composed");
+    // An Android keyboard takes over the word at the caret like this before it changes the word.
+    const takeOver = async (...events) => {
+        await mirrorCaret();
+        await evaluate(`
+            for (const [type, data] of ${JSON.stringify(events)}) {
+                document.querySelector("textarea").dispatchEvent(new CompositionEvent(type, { data, bubbles: true }));
+            }
+        `);
+    };
+    await takeOver(["compositionstart", ""], ["compositionupdate", "Hello"], ["compositionend", "Hello"]);
+    assert.equal(await readText(), "Hello!!", "A word that is only taken over should stay");
+    await takeOver(["compositionstart", ""], ["compositionupdate", "Hello!!"]);
+    await evaluate('document.execCommand("delete")');
+    await takeOver(["compositionend", "Hello!"]);
+    assert.equal(await readText(), "Hello!", "A deletion in a word that is only taken over should arrive");
+    await takeOver(["compositionstart", ""], ["compositionupdate", "Hello"]);
+    await compose("Help", { replacementStart: 0, replacementEnd: 5 });
+    assert.equal(await readText(), "Help!", "A composition should replace the word under it");
     await replaceAll("😀😀😀");
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Repeated emoji should share one atlas image");
