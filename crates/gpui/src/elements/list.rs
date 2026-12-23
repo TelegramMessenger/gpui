@@ -74,7 +74,7 @@ struct StateInner {
     overdraw: Pixels,
     reset: bool,
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
-    scrollbar_drag_start_height: Option<Pixels>,
+    scrollbar_drag_max_offset: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
@@ -364,7 +364,7 @@ impl ListState {
             overdraw,
             scroll_handler: None,
             reset: false,
-            scrollbar_drag_start_height: None,
+            scrollbar_drag_max_offset: None,
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
@@ -437,7 +437,7 @@ impl ListState {
         state.reset = true;
         state.measuring_behavior.reset();
         state.set_scroll_anchor(None);
-        state.scrollbar_drag_start_height = None;
+        state.scrollbar_drag_max_offset = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
         state.overdraw_text.get_mut().clear();
@@ -899,18 +899,17 @@ impl ListState {
 
     /// Call this method when the user starts dragging the scrollbar.
     ///
-    /// This will prevent the height reported to the scrollbar from changing during the drag
-    /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
+    /// Keep the scroll range fixed as the viewport resizes or more rows are measured.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
-        state.scrollbar_drag_start_height = Some(state.items.summary().height);
+        state.scrollbar_drag_max_offset = Some(state.max_scroll_offset());
     }
 
     /// Called when the user stops dragging the scrollbar.
     ///
     /// See `scrollbar_drag_started`.
     pub fn scrollbar_drag_ended(&self) {
-        self.0.borrow_mut().scrollbar_drag_start_height.take();
+        self.0.borrow_mut().scrollbar_drag_max_offset.take();
     }
 
     /// Returns `true` if the scrollbar is currently being dragged.
@@ -920,7 +919,7 @@ impl ListState {
     /// consumers that need to distinguish scrollbar drags from wheel/trackpad scrolls,
     /// e.g. to suppress auto-scroll behavior during manual positioning.
     pub fn is_scrollbar_dragging(&self) -> bool {
-        self.0.borrow().scrollbar_drag_start_height.is_some()
+        self.0.borrow().scrollbar_drag_max_offset.is_some()
     }
 
     /// Set the offset from the scrollbar
@@ -932,7 +931,7 @@ impl ListState {
     /// This value remains constant while dragging to prevent the scrollbar from moving away unexpectedly.
     pub fn max_offset_for_scrollbar(&self) -> Point<Pixels> {
         let state = self.0.borrow();
-        point(Pixels::ZERO, state.max_scroll_offset())
+        point(Pixels::ZERO, state.scrollbar_max_offset())
     }
 
     /// Returns the current scroll offset adjusted for the scrollbar.
@@ -943,11 +942,11 @@ impl ListState {
         let state = &self.0.borrow();
 
         if state.scroll_anchor.is_none() && state.alignment == ListAlignment::Bottom {
-            return Point::new(px(0.), -state.max_scroll_offset());
+            return Point::new(px(0.), -state.scrollbar_max_offset());
         }
 
         let offset = state.scroll_top(&state.logical_scroll_top());
-        Point::new(px(0.), -offset.clamp(px(0.), state.max_scroll_offset()))
+        Point::new(px(0.), -offset.clamp(px(0.), state.scrollbar_max_offset()))
     }
 
     /// Return the bounds of the viewport in pixels.
@@ -1041,10 +1040,12 @@ fn replace_item_range(
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
-        let height = self
-            .scrollbar_drag_start_height
-            .unwrap_or_else(|| self.items.summary().height);
-        self.scroll_extent(height, bounds.size.height)
+        self.scroll_extent(self.items.summary().height, bounds.size.height)
+    }
+
+    fn scrollbar_max_offset(&self) -> Pixels {
+        self.scrollbar_drag_max_offset
+            .unwrap_or_else(|| self.max_scroll_offset())
     }
 
     /// How far rows of `items_height` in total can scroll in a viewport. Rows that fit can add
@@ -1971,7 +1972,7 @@ impl StateInner {
             return;
         }
 
-        let scroll_max = self.max_scroll_offset();
+        let scroll_max = self.scrollbar_max_offset();
         let new_scroll_top = (-point.y).max(px(0.)).min(scroll_max);
 
         // If content grew during the drag, the frozen bottom is below the
@@ -4965,6 +4966,23 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 3);
         assert_eq!(offset.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn scrollbar_drag_keeps_its_range_across_resizes(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row = |_| div().h(px(50.)).into_any();
+        draw_list(&state, 200., row, cx);
+        state.scrollbar_drag_started();
+
+        for height in [100., 400.] {
+            draw_list(&state, height, row, cx);
+            assert_eq!(state.max_offset_for_scrollbar().y, px(300.));
+        }
+
+        state.scrollbar_drag_ended();
+        assert_eq!(state.max_offset_for_scrollbar().y, px(100.));
     }
 
     #[gpui::test]
