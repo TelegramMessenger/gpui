@@ -478,23 +478,30 @@ struct InstanceScratch {
 }
 
 impl InstanceScratch {
+    fn visible_quad_range(
+        quads: &[gpui::Quad],
+        visible: impl Fn(&gpui::Quad) -> bool,
+    ) -> Range<usize> {
+        let mut hits = quads.iter().enumerate().filter(|(_, quad)| visible(quad));
+        let Some((first, _)) = hits.next() else {
+            return 0..0;
+        };
+        let last = hits.next_back().map_or(first, |(index, _)| index);
+        first..last + 1
+    }
+
     fn prepare(&mut self, scene: &Scene, regions: &[DamageRect]) {
         self.active = true;
         self.quad_range = match regions {
-            [region] => {
-                let mut visible =
-                    scene.quads.iter().enumerate().filter(|(_, quad)| {
-                        region.intersects_clipped(quad.bounds, &quad.content_mask)
-                    });
-                match visible.next() {
-                    Some((first, _)) => {
-                        let last = visible.next_back().map_or(first, |(index, _)| index);
-                        first..last + 1
-                    }
-                    None => 0..0,
-                }
-            }
-            _ => 0..scene.quads.len(),
+            [] => 0..0,
+            [region] => Self::visible_quad_range(&scene.quads, |quad| {
+                region.intersects_clipped(quad.bounds, &quad.content_mask)
+            }),
+            _ => Self::visible_quad_range(&scene.quads, |quad| {
+                regions
+                    .iter()
+                    .any(|region| region.intersects_clipped(quad.bounds, &quad.content_mask))
+            }),
         };
         self.shadows
             .prepare(&scene.shadows, regions, |shadow, region| {
@@ -6479,7 +6486,11 @@ mod tests {
                 (&[Some((72, 4, 8, 8))], 3..4),
                 (&[Some((36, 4, 4, 8))], 0..0),
                 (&[Some((24, 4, 56, 8))], 1..4),
-                (&[Some((0, 4, 8, 8)), Some((72, 4, 8, 8))], 0..5),
+                (&[Some((0, 4, 8, 8)), Some((72, 4, 8, 8))], 0..4),
+                (&[Some((72, 4, 8, 8)), Some((24, 4, 8, 8))], 1..4),
+                (&[Some((36, 4, 4, 8)), Some((60, 4, 4, 8))], 0..0),
+                (&[], 0..0),
+                ([None].as_slice(), 0..5),
             ] {
                 let mut offset = 0;
                 let bindings =
@@ -6931,6 +6942,10 @@ mod tests {
 
             let make_scene = |left_color: u32, right_color: u32, with_backdrop: bool| {
                 let mut scene = Scene::default();
+                scene.insert_primitive(Quad {
+                    content_mask: middle_mask,
+                    ..test_quad(0., 0., 160., 96., gpui::red())
+                });
                 scene.insert_primitive(test_quad(0., 0., 160., 96., gpui::rgb(0x18222c).into()));
 
                 let shadow = |x, width, mask, color| Shadow {
@@ -7123,6 +7138,7 @@ mod tests {
             let scratch = &renderer.core.instance_scratch;
             assert!(scratch.active);
             assert!(!multi_bindings.single_scissor);
+            assert_eq!(multi_bindings.quad_range.start, 1);
             let slices = scratch.slices(&scene_a);
             assert_eq!(slices.shadows.len(), 2);
             assert_eq!(slices.underlines.len(), 2);
@@ -7138,15 +7154,13 @@ mod tests {
             let scratch = &renderer.core.instance_scratch;
             assert!(scratch.active);
             let slices = scratch.slices(&scene_a);
+            assert!(slices.quads.is_empty());
             assert!(slices.shadows.is_empty());
             assert!(slices.underlines.is_empty());
             assert!(slices.monochrome_sprites.is_empty());
             assert!(slices.subpixel_sprites.is_empty());
             assert!(slices.polychrome_sprites.is_empty());
-            assert_eq!(
-                Some(empty_offset),
-                renderer.core.advance_primitive_offset(0, &scene_a.quads)
-            );
+            assert_eq!(empty_offset, 0);
 
             let render_damaged = |renderer: &mut WgpuHeadlessRenderer,
                                   scene: &Scene,
