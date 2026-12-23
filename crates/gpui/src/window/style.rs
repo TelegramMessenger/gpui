@@ -1,6 +1,8 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
-use crate::{App, Bounds, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad};
+use crate::{
+    App, Bounds, Display, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad,
+};
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -20,6 +22,12 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        // A hidden element has no size, but the spread of its shadow would still show.
+        if self.display == Display::None {
+            continuation(window, cx);
+            return;
+        }
+
         // A nested `debug_below` must leave the global to the outermost one.
         #[cfg(debug_assertions)]
         let sets_debug_below = self.debug_below && !cx.has_global::<DebugBelow>();
@@ -101,7 +109,25 @@ impl Style {
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
-    use crate::{TestAppContext, div, point, prelude::*, px, size};
+    use crate::{BoxShadow, TestAppContext, div, point, prelude::*, px, red, size};
+
+    #[gpui::test]
+    fn hidden_element_paints_no_shadow(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (hidden, shadows) in [(false, 1), (true, 0)] {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let ring = BoxShadow::new(px(0.), px(0.), red()).spread_radius(px(2.));
+                div().size_full().child(
+                    div()
+                        .size(px(50.))
+                        .shadow(vec![ring])
+                        .when(hidden, |element| element.hidden()),
+                )
+            });
+            let painted = cx.update(|window, _| window.rendered_frame.scene.shadows.len());
+            assert_eq!(painted, shadows, "hidden: {hidden}");
+        }
+    }
 
     #[gpui::test]
     fn nested_debug_below_keeps_outlining_later_siblings(cx: &mut TestAppContext) {
