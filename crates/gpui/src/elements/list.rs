@@ -442,6 +442,12 @@ impl ListState {
         state.items = Self::unmeasured_items(count, size_hint);
         state.overdraw_text.get_mut().clear();
         state.focused_item.get_mut().containers.clear();
+        if state.follow_state.is_following()
+            && (state.alignment == ListAlignment::Top || size_hint.is_none())
+        {
+            drop(state);
+            self.scroll_to_end();
+        }
     }
 
     /// Remeasure all items while preserving proportional scroll position.
@@ -4726,6 +4732,21 @@ mod test {
         assert_eq!(offset.item_ix, 7);
         assert_eq!(offset.offset_in_item, px(40.));
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn disabling_tail_after_reset_keeps_the_new_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        state.set_follow_mode(FollowMode::Tail);
+        draw_painted_list(&state, [0.; 2], |_| 20., cx);
+
+        state.reset_with_uniform_height(15, px(20.));
+        state.set_follow_mode(FollowMode::Normal);
+
+        let rows = draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        assert_eq!(rows[0].0, 10);
+        assert!(!state.is_following_tail());
     }
 
     #[gpui::test]
