@@ -8255,13 +8255,31 @@ impl Window {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        let has_listener = self
+            .a11y
+            .action_listeners
+            .get(&request.target_node)
+            .is_some_and(|listeners| {
+                listeners
+                    .iter()
+                    .any(|(action, _)| *action == request.action)
+            });
+        // For a control that says whether it is expanded, UI Automation offers these instead
+        // of a click.
+        let requested_action = match request.action {
+            accesskit::Action::Expand | accesskit::Action::Collapse if !has_listener => {
+                accesskit::Action::Click
+            }
+            action => action,
+        };
+
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
             let extra_data = request.data.as_ref();
             let mut matched = false;
             for (action, listener) in &mut listeners {
-                if *action == request.action {
+                if *action == requested_action {
                     listener(extra_data, self, cx);
                     matched = true;
                 }
@@ -8275,7 +8293,7 @@ impl Window {
         }
 
         // Fall back to built-in action handling.
-        match request.action {
+        match requested_action {
             accesskit::Action::Click => {
                 let visible_bounds = self
                     .a11y
@@ -11517,6 +11535,86 @@ mod tests {
             });
             assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
             clicked.borrow_mut().clear();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_expand_and_collapse_click_a_node_without_its_own_listener(cx: &mut TestAppContext) {
+        struct DisclosureView {
+            events: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for DisclosureView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let disclosure = |name: &'static str| {
+                    div()
+                        .id(name)
+                        .role(accesskit::Role::Button)
+                        .aria_label(name)
+                        .aria_expanded(false)
+                        .size(px(20.))
+                };
+                let record = |event: &'static str| {
+                    let events = self.events.clone();
+                    move || events.borrow_mut().push(event)
+                };
+                let (clicked, click_action) = (record("clicked"), record("click action"));
+                let (expand_action, clicked_too) = (record("expand action"), record("clicked"));
+
+                div()
+                    .size_full()
+                    .child(disclosure("on_click").on_click(move |_, _, _| clicked()))
+                    .child(
+                        disclosure("click action")
+                            .on_a11y_action(accesskit::Action::Click, move |_, _, _| {
+                                click_action()
+                            }),
+                    )
+                    .child(
+                        disclosure("expand action")
+                            .on_click(move |_, _, _| clicked_too())
+                            .on_a11y_action(accesskit::Action::Expand, move |_, _, _| {
+                                expand_action()
+                            }),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| DisclosureView { events }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, action, expected) in [
+            ("on_click", accesskit::Action::Expand, "clicked"),
+            ("on_click", accesskit::Action::Collapse, "clicked"),
+            ("click action", accesskit::Action::Expand, "click action"),
+            ("expand action", accesskit::Action::Expand, "expand action"),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*events.borrow(), [expected], "{action:?} on {label:?}");
+            events.borrow_mut().clear();
         }
     }
 
