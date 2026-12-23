@@ -293,8 +293,12 @@ impl<'a, T: 'static> Context<'a, T> {
     ) where
         T: 'static,
     {
-        let view = self.entity();
-        window.on_next_frame(move |window, cx| view.update(cx, |view, cx| f(view, window, cx)));
+        let view = self.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            if let Some(view) = view.upgrade() {
+                view.update(cx, |view, cx| f(view, window, cx));
+            }
+        });
     }
 
     /// Schedules the given function to be run at the end of the current effect cycle, allowing entities
@@ -730,9 +734,11 @@ impl<'a, T: 'static> Context<'a, T> {
     where
         T: Focusable,
     {
-        let view = self.entity();
+        let view = self.weak_entity();
         window.defer(self, move |window, cx| {
-            view.read(cx).focus_handle(cx).focus(window, cx)
+            if let Some(view) = view.upgrade() {
+                view.read(cx).focus_handle(cx).focus(window, cx);
+            }
         })
     }
 }
@@ -948,7 +954,10 @@ fn invoke_listener<T: 'static>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{AppContext, EventEmitter, TestAppContext};
+    use crate::{
+        App, AppContext, Context, Empty, EventEmitter, FocusHandle, Focusable, TestAppContext,
+        Window,
+    };
     use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
@@ -973,5 +982,121 @@ mod tests {
         });
 
         assert_eq!(received.get(), Some(42));
+    }
+
+    #[gpui::test]
+    fn on_next_frame_does_not_retain_dropped_entity(cx: &mut TestAppContext) {
+        struct Ticker {
+            ticks: Rc<Cell<usize>>,
+        }
+
+        impl Ticker {
+            fn schedule_tick(&self, window: &mut Window, cx: &Context<Self>) {
+                cx.on_next_frame(window, |this, window, cx| {
+                    this.ticks.set(this.ticks.get() + 1);
+                    this.schedule_tick(window, cx);
+                });
+            }
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        let ticks = Rc::new(Cell::new(0));
+        let released = Rc::new(Cell::new(false));
+        let ticker = window
+            .update(cx, |_, window, cx| {
+                let ticks = ticks.clone();
+                let released = released.clone();
+                cx.new(|cx| {
+                    cx.on_release(move |_, _| released.set(true)).detach();
+                    let ticker = Ticker { ticks };
+                    ticker.schedule_tick(window, cx);
+                    ticker
+                })
+            })
+            .unwrap();
+        let weak = ticker.downgrade();
+
+        // While alive, the callback runs and reschedules itself for the next frame.
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(window.simulate_next_frame(cx), 1);
+            })
+            .unwrap();
+        assert_eq!(ticks.get(), 1);
+        assert!(!released.get());
+
+        // Dropping the last handle must release the entity immediately and stop the loop.
+        drop(ticker);
+        cx.update(|_| {});
+        assert!(released.get());
+        weak.assert_released();
+
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(window.simulate_next_frame(cx), 1);
+                assert_eq!(window.simulate_next_frame(cx), 0);
+            })
+            .unwrap();
+        assert_eq!(ticks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn focus_self_skips_dropped_entity_without_clearing_focus(cx: &mut TestAppContext) {
+        struct FocusableItem {
+            focus_handle: FocusHandle,
+        }
+
+        impl Focusable for FocusableItem {
+            fn focus_handle(&self, _cx: &App) -> FocusHandle {
+                self.focus_handle.clone()
+            }
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        let other = cx.update(|cx| cx.focus_handle());
+        let released = Rc::new(Cell::new(false));
+        let item = cx.update(|cx| {
+            let released = released.clone();
+            cx.new(|cx| {
+                cx.on_release(move |_, _| released.set(true)).detach();
+                FocusableItem {
+                    focus_handle: cx.focus_handle(),
+                }
+            })
+        });
+        let item_focus_id = item.read_with(cx, |item, _| item.focus_handle.id);
+        let weak = item.downgrade();
+
+        // When the entity stays alive, `focus_self` focuses it.
+        window
+            .update(cx, |_, window, cx| {
+                item.update(cx, |_, cx| cx.focus_self(window));
+            })
+            .unwrap();
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(
+                    window.focused(cx).map(|handle| handle.id),
+                    Some(item_focus_id)
+                );
+            })
+            .unwrap();
+
+        // When dropped before the deferred focus runs, `focus_self` must not steal and blur focus.
+        window
+            .update(cx, |_, window, cx| {
+                item.update(cx, |_, cx| cx.focus_self(window));
+                drop(item);
+                window.focus(&other, cx);
+            })
+            .unwrap();
+
+        assert!(released.get());
+        weak.assert_released();
+        window
+            .update(cx, |_, window, cx| {
+                assert_eq!(window.focused(cx), Some(other.clone()));
+            })
+            .unwrap();
     }
 }
