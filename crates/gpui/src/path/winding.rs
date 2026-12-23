@@ -198,6 +198,10 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
 // in f32 up to this extent. Keep the original rounding for those paths.
 const MAX_F32_EXTENT: f32 = u32::MAX as f32;
 
+// Limits the grid's memory and walking time when the estimate undercounts
+// empty cells, as when most curves crowd into a few cells of a large path.
+const MAX_GRID_CELLS: u16 = 4096;
+
 /// Picks the power-of-two cell size that minimizes the estimated time spent
 /// binning and shading. Smaller cells list each curve in more cells, which
 /// costs CPU time. Larger cells make the shader evaluate each listed curve at
@@ -230,16 +234,13 @@ where
     // Smaller cells save GPU time, but on realistic paths they measured
     // costing more CPU time than they saved, on both machines.
     const MIN_CELL_SIZE: f32 = 16.0;
-    // Limits the grid's memory and walking time when the estimate undercounts
-    // empty cells, as when most curves crowd into a few cells of a large path.
-    const MAX_GRID_CELLS: f32 = 4096.0;
 
     let grid_cells = |cell_size: f32| {
         ((size.x / cell_size).floor() + 1.0) * ((size.y / cell_size).floor() + 1.0)
     };
     let extent = size.x.fast_max(size.y);
     let mut cell_size = MIN_CELL_SIZE;
-    while grid_cells(cell_size) > MAX_GRID_CELLS {
+    while grid_cells(cell_size) > f32::from(MAX_GRID_CELLS) {
         cell_size *= 2.0;
     }
     let mut best = (T::from(f32::INFINITY), cell_size);
@@ -318,9 +319,16 @@ thread_local! {
 
 /// A curve's run of consecutive cells within a row.
 struct Span {
-    cell: usize,
-    count: usize,
-    key: u64,
+    // Both ends fit because MAX_GRID_CELLS bounds the entire grid.
+    cells: std::ops::Range<u16>,
+    // Store the full sort key without padding each span to u64 alignment.
+    key: [u8; 8],
+}
+
+impl Span {
+    fn key(&self) -> u64 {
+        u64::from_ne_bytes(self.key)
+    }
 }
 
 impl Binner {
@@ -395,7 +403,10 @@ impl Binner {
                 let last = grid.column_of(high + MARGIN);
                 let cell = row * grid.columns + first;
                 let count = last + 1 - first;
-                self.spans.push(Span { cell, count, key });
+                self.spans.push(Span {
+                    cells: cell as u16..(cell + count) as u16,
+                    key: key.to_ne_bytes(),
+                });
                 for listings in self
                     .cell_ends
                     .get_mut(cell..cell + count)
@@ -427,11 +438,11 @@ impl Binner {
         for span in &self.spans {
             for cursor in self
                 .cell_ends
-                .get_mut(span.cell..span.cell + span.count)
+                .get_mut(span.cells.start as usize..span.cells.end as usize)
                 .unwrap_or_default()
             {
                 if let Some(key) = self.keys.get_mut(*cursor) {
-                    *key = span.key;
+                    *key = span.key();
                 }
                 *cursor += 1;
             }
@@ -925,6 +936,40 @@ mod tests {
     use gpui_util::collections::FxHashMap;
 
     #[test]
+    fn compact_spans_reach_the_last_cell_of_the_largest_grid() {
+        let grid = Grid {
+            left: 0.0,
+            top: 0.0,
+            cell_size: 16.0,
+            columns: usize::from(MAX_GRID_CELLS),
+            rows: 1,
+        };
+        let mut binner = Binner::default();
+        let right = f32::from(MAX_GRID_CELLS) * grid.cell_size;
+        binner
+            .input
+            .push(PathCurve::line(point(1.0, 2.0), point(right - 1.0, 3.0)));
+        binner.input.push(PathCurve::line(
+            point(right - 10.0, 4.0),
+            point(right - 2.0, 5.0),
+        ));
+        let first = binner.input[0].key(0);
+        let last = binner.input[1].key(1);
+        for sorted in [true, false] {
+            if sorted {
+                binner.list_curves::<true>(&grid);
+            } else {
+                binner.list_curves::<false>(&grid);
+            }
+            assert_eq!(binner.spans.len(), 2);
+            assert_eq!(binner.keys.len(), grid.columns + 1);
+            assert!(binner.keys[..grid.columns].iter().all(|key| *key == first));
+            assert_eq!(binner.keys[grid.columns], last);
+        }
+        assert!(size_of::<Span>() <= 12, "span size: {}", size_of::<Span>());
+    }
+
+    #[test]
     fn presorted_spans_match_locally_sorted_cells() {
         let mut outline = Outline::default();
         // Повторяющиеся X принадлежат кривым с разным наклоном, поэтому
@@ -954,10 +999,15 @@ mod tests {
             local
                 .spans
                 .windows(2)
-                .all(|pair| pair[0].key <= pair[1].key)
+                .all(|pair| pair[0].key() <= pair[1].key())
         );
         assert_eq!(local.list_curves::<false>(&grid), span_count);
-        assert!(local.spans.windows(2).any(|pair| pair[0].key > pair[1].key));
+        assert!(
+            local
+                .spans
+                .windows(2)
+                .any(|pair| pair[0].key() > pair[1].key())
+        );
 
         for even_odd in [false, true] {
             let actual = bin(&curves, even_odd, 1.0);
