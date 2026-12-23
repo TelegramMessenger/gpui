@@ -163,6 +163,7 @@ pub trait AnimationExt {
             animator: Box::new(move |this, _, value| animator(this, value)),
             animations: smallvec::smallvec![animation],
             next_frame: NextFrame::default(),
+            pending_wake: None,
         }
     }
 
@@ -183,6 +184,7 @@ pub trait AnimationExt {
             animator: Box::new(animator),
             animations: animations.into(),
             next_frame: NextFrame::default(),
+            pending_wake: None,
         }
     }
 
@@ -235,6 +237,7 @@ pub struct AnimationElement<E> {
     animations: SmallVec<[Animation; 1]>,
     animator: Box<dyn Fn(E, usize, f32) -> E + 'static>,
     next_frame: NextFrame,
+    pending_wake: Option<(Instant, Task<()>)>,
 }
 
 /// A GPUI element driven by a stateful spring.
@@ -291,6 +294,9 @@ impl<E> AnimationElement<E> {
 struct AnimationState {
     start: Instant,
     animation_ix: usize,
+    /// When the next step or capped frame is due, preserved across layout-only passes
+    /// such as list measurement so a prepaint later in the same frame keeps the deadline.
+    wake_at: Option<Instant>,
     /// The re-render scheduled for the next step (see [`Animation::with_steps`])
     /// or capped frame (see [`Animation::with_max_fps`]), and when it is due.
     wake: Option<(Instant, Task<()>)>,
@@ -508,6 +514,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let state = state.get_or_insert_with(|| AnimationState {
                 start: now,
                 animation_ix: 0,
+                wake_at: None,
                 wake: None,
             });
             let last = self.animations.len() - 1;
@@ -526,25 +533,33 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
+            // Detach any armed wake timer so layout-only passes (such as a `.hidden()` parent
+            // or list measurement) drop it when `prepaint` does not run.
+            let pending_wake = state.wake.take();
             self.next_frame = match next {
                 NextFrame::Done if animation.oneshot && animation_ix < last => {
                     state.start = now;
                     state.animation_ix += 1;
-                    state.wake = None;
+                    state.wake_at = None;
                     NextFrame::Immediate
                 }
                 NextFrame::Done | NextFrame::Immediate => {
-                    state.wake = None;
+                    state.wake_at = None;
                     next
                 }
                 NextFrame::At(deadline) => {
-                    if animation.steps.is_some()
-                        && let Some((due, _)) = &state.wake
-                        && *due < deadline
-                    {
-                        state.wake = None;
+                    if animation.steps.is_some() {
+                        state.wake_at = None;
+                        self.pending_wake = pending_wake.filter(|(due, _)| *due >= deadline);
+                        NextFrame::At(deadline)
+                    } else {
+                        let effective = state
+                            .wake_at
+                            .filter(|due| now < *due && *due < deadline)
+                            .unwrap_or(deadline);
+                        self.pending_wake = pending_wake;
+                        NextFrame::At(effective)
                     }
-                    next
                 }
             };
 
@@ -561,6 +576,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let mut pending_wake = self.pending_wake.take();
         match self.next_frame {
             NextFrame::Done => {}
             NextFrame::Immediate => window.request_animation_frame(),
@@ -568,7 +584,9 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 global_id.unwrap(),
                 |state, window| {
                     if let Some(state) = state {
-                        render_at(&mut state.wake, deadline, window, cx);
+                        render_at(&mut pending_wake, deadline, window, cx);
+                        state.wake_at = pending_wake.as_ref().map(|(due, _)| *due);
+                        state.wake = pending_wake;
                     }
                 },
             ),
@@ -1701,5 +1719,168 @@ mod tests {
 
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_eq!(*rendered_deltas.borrow(), vec![0.0]);
+    }
+
+    #[gpui::test]
+    fn hidden_parent_cancels_pending_animation_wake(cx: &mut TestAppContext) {
+        struct View {
+            hidden: bool,
+            animation: Animation,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .when(self.hidden, |this| this.hidden())
+                    .child(div().with_animation("anim", self.animation.clone(), |this, _| this))
+            }
+        }
+
+        for (label, animation) in [
+            ("steps", one_second().repeat().with_steps(4)),
+            ("max_fps", one_second().repeat().with_max_fps(4.0)),
+        ] {
+            let renders = Rc::new(Cell::new(0));
+            let (view, cx) = cx.add_window_view(|_, _| View {
+                hidden: false,
+                animation: animation.clone(),
+                renders: renders.clone(),
+            });
+            cx.run_until_parked();
+
+            cx.executor().advance_clock(Duration::from_millis(50));
+            view.update(cx, |view, cx| {
+                view.hidden = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            renders.set(0);
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            assert_eq!(
+                renders.get(),
+                0,
+                "{label}: hidden parent must cancel pending wake"
+            );
+
+            view.update(cx, |view, cx| {
+                view.hidden = false;
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            renders.set(0);
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            assert!(
+                renders.get() > 0,
+                "{label}: unhiding parent must resume animation"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn scrolled_away_list_row_cancels_pending_animation_wake(cx: &mut TestAppContext) {
+        struct View {
+            scroll_handle: UniformListScrollHandle,
+            animation: Animation,
+            renders: Rc<Cell<usize>>,
+            last_delta: Rc<Cell<f32>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let animation = self.animation.clone();
+                let last_delta = self.last_delta.clone();
+                uniform_list("rows", 100, move |range, _, _| {
+                    range
+                        .map(|ix| {
+                            let animated = div().with_animation("anim", animation.clone(), {
+                                let last_delta = last_delta.clone();
+                                move |this, delta| {
+                                    last_delta.set(delta);
+                                    this
+                                }
+                            });
+                            div().h(px(10.)).children((ix == 0).then_some(animated))
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.scroll_handle)
+                .h(px(50.))
+            }
+        }
+
+        // Unrelated redraws while row 0 is visible must not push out its max_fps wake
+        // even though uniform_list lays out row 0 to measure it before prepainting it.
+        {
+            let renders = Rc::new(Cell::new(0));
+            let last_delta = Rc::new(Cell::new(0.0));
+            let scroll_handle = UniformListScrollHandle::new();
+            let (view, cx) = cx.add_window_view(|_, _| View {
+                scroll_handle: scroll_handle.clone(),
+                animation: one_second().repeat().with_max_fps(2.0),
+                renders: renders.clone(),
+                last_delta: last_delta.clone(),
+            });
+            cx.run_until_parked();
+
+            cx.executor().advance_clock(Duration::from_millis(200));
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert!((last_delta.get() - 0.2).abs() < 1e-3);
+
+            renders.set(0);
+            cx.executor().advance_clock(Duration::from_millis(300));
+            cx.run_until_parked();
+            assert_eq!(renders.get(), 1);
+            assert!((last_delta.get() - 0.5).abs() < 1e-3);
+        }
+
+        for (label, animation) in [
+            ("steps", one_second().repeat().with_steps(4)),
+            ("max_fps", one_second().repeat().with_max_fps(2.0)),
+        ] {
+            let renders = Rc::new(Cell::new(0));
+            let last_delta = Rc::new(Cell::new(0.0));
+            let scroll_handle = UniformListScrollHandle::new();
+            let (view, cx) = cx.add_window_view(|_, _| View {
+                scroll_handle: scroll_handle.clone(),
+                animation: animation.clone(),
+                renders: renders.clone(),
+                last_delta: last_delta.clone(),
+            });
+            cx.run_until_parked();
+
+            cx.executor().advance_clock(Duration::from_millis(50));
+            scroll_handle.scroll_to_item_strict(50, ScrollStrategy::Top);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            renders.set(0);
+            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+            assert_eq!(
+                renders.get(),
+                0,
+                "{label}: scrolled-away row must cancel pending wake"
+            );
+
+            scroll_handle.scroll_to_item_strict(0, ScrollStrategy::Top);
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            renders.set(0);
+            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.run_until_parked();
+            assert!(
+                renders.get() > 0,
+                "{label}: scrolling back to row 0 must resume animation"
+            );
+        }
     }
 }
