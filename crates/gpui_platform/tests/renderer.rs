@@ -749,6 +749,57 @@ fn scaled_premultiplied_sprites_keep_their_edge_color() -> Result<()> {
     Ok(())
 }
 
+// Painting takes a window, and `HeadlessAppContext` needs `test-support`, which dev-dependencies
+// leave off.
+#[cfg(feature = "test-support")]
+#[test]
+fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ParentElement as _,
+        Render, RenderImage, Styled as _, Window, div, img, px, size,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    struct Enlarged {
+        image: Arc<RenderImage>,
+    }
+
+    impl Render for Enlarged {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(gpui::black())
+                .child(img(self.image.clone()).size_full())
+        }
+    }
+
+    // The color of a transparent pixel is whatever the image editor left there.
+    let hidden_green = [0, 255, 0, 0];
+    let frame =
+        ImageFrame::from_bgra(2, 1, [RED, hidden_green].map(bgra).concat(), Duration::ZERO)?;
+    let image = Arc::new(RenderImage::from_frames([frame]));
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx.open_window(size(px(64.), px(32.)), |_, cx| {
+        cx.new(|_| Enlarged { image })
+    })?;
+    let screenshot = cx.capture_screenshot(window.into())?;
+
+    let right = screenshot.size().width.0 as usize - 1;
+    assert_pixel(&screenshot, 0, 0, RED);
+    assert_pixel(&screenshot, right, 0, BLACK);
+    let greenest = screenshot
+        .pixels()
+        .iter()
+        .map(|[_, green, _, _]| *green)
+        .max();
+    assert_eq!(greenest, Some(0), "the transparent pixel's green shows");
+    Ok(())
+}
+
 #[test]
 fn alpha_mode_leaves_the_corner_curve_alone() -> Result<()> {
     let mut renderer = headless_renderer()?;

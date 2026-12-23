@@ -447,7 +447,28 @@ fn shrink_to_fit(
     (shrunk, Cow::Owned(output))
 }
 
+/// Multiplies the colors of straight-alpha BGRA `pixels` by their alpha, borrowing opaque images.
+fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
+    // Folding over blocks instead of stopping at the first pixel lets the scan vectorize.
+    let is_opaque = pixels
+        .as_chunks::<4>()
+        .0
+        .chunks(64)
+        .all(|block| block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) == u8::MAX);
+    if is_opaque {
+        return pixels;
+    }
+    let mut pixels = pixels.into_owned();
+    for [color @ .., alpha] in pixels.as_chunks_mut::<4>().0 {
+        for channel in color {
+            *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
+        }
+    }
+    Cow::Owned(pixels)
+}
+
 impl Window {
+    /// The atlas tile to paint `image` from, in premultiplied BGRA.
     pub(super) fn image_tile_for_paint(
         &mut self,
         image: &Arc<RenderImage>,
@@ -470,7 +491,8 @@ impl Window {
                             .as_bytes(frame_index)
                             .expect("It's the caller's job to pass a valid frame index");
                         let size = image.size(frame_index);
-                        Ok(Some(shrink_to_fit(size, bytes, max_dimension)))
+                        let (size, bytes) = shrink_to_fit(size, bytes, max_dimension);
+                        Ok(Some((size, premultiply(bytes))))
                     })?;
                 let Some(tile) = tile else {
                     return Ok(None);
@@ -1598,9 +1620,41 @@ mod tests {
             // Transparent pixels lower the alpha, but don't tint the color.
             assert_eq!(
                 *atlas.last_pixels.borrow(),
-                [0, 0, 255, 128, 0, 255, 0, 255]
+                [0, 0, 128, 128, 0, 255, 0, 255]
             );
         });
+    }
+
+    #[gpui::test]
+    fn images_are_uploaded_and_drawn_with_premultiplied_alpha(cx: &mut TestAppContext) {
+        let pixels = [[200, 100, 50, 128], [255, 255, 255, 0]].concat();
+        let frame = crate::ImageFrame::from_bgra(2, 1, pixels, std::time::Duration::ZERO).unwrap();
+        let bitmap = Arc::new(RenderImage::from_frames([frame]));
+        let svg = cx.read(crate::App::svg_renderer).render_single_frame(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1" fill="#3264c8" fill-opacity=".5"/></svg>"##,
+            1.,
+        ).unwrap();
+        for (image, expected) in [
+            (bitmap, vec![100, 50, 25, 128, 0, 0, 0, 0]),
+            (svg, vec![100, 50, 25, 128]),
+        ] {
+            let bounds = Bounds::new(Point::default(), image.render_size(0));
+            let atlas = Rc::new(ImageUploadAtlas::default());
+            let window = cx.add_empty_window();
+            window.simulate_scale_factor_change(1.);
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                window.replace_root(cx, |_, _| CroppedSvg {
+                    image,
+                    clip: bounds,
+                    full: bounds,
+                });
+                window.draw(cx).clear(cx);
+                assert_eq!(*atlas.last_pixels.borrow(), expected);
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                assert_eq!(sprite, sprite.with_premultiplied_alpha());
+            });
+        }
     }
 
     #[derive(Default)]

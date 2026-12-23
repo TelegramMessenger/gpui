@@ -364,7 +364,7 @@ impl ParsedSvg {
         size(DevicePixels(width as i32), DevicePixels(height as i32))
     }
 
-    /// Rasterizes in straight BGRA for the image atlas.
+    /// Rasterizes in premultiplied BGRA for the image atlas.
     pub(crate) fn rasterize_for_paint(
         &self,
         requested_size: Size<DevicePixels>,
@@ -386,7 +386,9 @@ impl ParsedSvg {
         } else {
             pixmap.take()
         };
-        convert_to_bgra(&mut bytes);
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
         Ok((requested_size, bytes))
     }
 }
@@ -883,13 +885,9 @@ mod tests {
             .unwrap()
             .rasterize_for_paint(Size::new(DevicePixels(1), DevicePixels(1)))?;
 
-        // An even mix of red and blue at half alpha, in BGRA: not darkened by the
-        // transparent half.
-        assert!(
-            pixel[0].abs_diff(128) <= 1 && pixel[1] == 0 && pixel[2].abs_diff(128) <= 1,
-            "{pixel:?}"
-        );
-        assert_eq!(pixel[3], 128);
+        // An even mix of red and blue at half alpha, in premultiplied BGRA: not darkened
+        // by the transparent half.
+        assert_eq!(pixel, [64, 0, 64, 128]);
         Ok(())
     }
 
