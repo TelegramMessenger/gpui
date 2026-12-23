@@ -29,7 +29,7 @@ use crate::{
     app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
-    elements::{EnclosingGroup, GroupHitboxes},
+    elements::{EnclosingGroup, GroupHitboxes, OnHoverListener},
     key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
     prelude::*,
@@ -72,7 +72,7 @@ use std::{
     marker::PhantomData,
     mem,
     ops::{ControlFlow, Index, IndexMut, Range},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{Arc, atomic::AtomicBool},
     thread::AccessError,
     time::Duration,
@@ -2041,6 +2041,8 @@ pub struct Window {
     element_opacity: f32,
     /// Whether an element around the one being prepainted won't be painted.
     in_invisible_element: bool,
+    /// The `on_hover` listeners of hovered elements that this frame prepainted but didn't paint yet.
+    pub(crate) unpainted_hovers: SmallVec<[(Weak<Cell<bool>>, OnHoverListener); 1]>,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -3301,6 +3303,7 @@ impl Window {
             pending_drag_over_updates: FxHashSet::default(),
             element_opacity: 1.0,
             in_invisible_element: false,
+            unpainted_hovers: SmallVec::new(),
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4936,6 +4939,7 @@ impl Window {
         for listener in hover_listeners {
             listener(self, cx);
         }
+        self.end_unpainted_hovers(cx);
 
         let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
@@ -10300,6 +10304,21 @@ impl Window {
         }
     }
 
+    /// Ends the hover of elements that this frame prepainted but didn't paint. Something around
+    /// them is hidden, so they have no mouse listeners that could notice the pointer leaving them.
+    fn end_unpainted_hovers(&mut self, cx: &mut App) {
+        for (hovered, listener) in mem::take(&mut self.unpainted_hovers) {
+            self.defer(cx, move |window, cx| {
+                if hovered
+                    .upgrade()
+                    .is_some_and(|hovered| hovered.replace(false))
+                {
+                    listener(&false, window, cx);
+                }
+            });
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn draw_element_for_test<E: Element>(
         &mut self,
@@ -10341,6 +10360,7 @@ impl Window {
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);
 
         self.sweep_freed_records(prev_root);
+        self.end_unpainted_hovers(cx);
 
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();

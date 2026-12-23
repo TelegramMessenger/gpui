@@ -924,7 +924,7 @@ impl Interactivity {
             self.hover_listener.is_none(),
             "calling on_hover more than once on the same element is not supported"
         );
-        self.hover_listener = Some(Box::new(listener));
+        self.hover_listener = Some(Rc::new(listener));
     }
 
     /// Sets how [`Self::on_hover`] responds to key presses while the mouse is stationary.
@@ -2000,6 +2000,8 @@ pub trait StatefulInteractiveElement: InteractiveElement {
 
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
+pub(crate) type OnHoverListener = Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
+
 /// Controls how [`StatefulInteractiveElement::on_hover`] responds to key presses while the mouse
 /// is stationary.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -2159,7 +2161,7 @@ pub struct Interactivity {
     pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
     pub(crate) click_listeners: SmallVec<[ClickListener; 1]>,
     pub(crate) aux_click_listeners: SmallVec<[ClickListener; 1]>,
-    pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
+    pub(crate) hover_listener: Option<OnHoverListener>,
     pub(crate) hover_listener_mode: HoverListenerMode,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
@@ -2486,6 +2488,13 @@ impl Interactivity {
                         }
                         element_state.active_tooltip.take();
                     }
+                }
+                if let Some(listener) = this.hover_listener.as_ref()
+                    && let Some(hovered) = element_state.hover_listener_state.as_ref()
+                    && hovered.get()
+                {
+                    let hovered = Rc::downgrade(hovered);
+                    window.unpainted_hovers.push((hovered, listener.clone()));
                 }
             } else if global_id.is_some() {
                 this.active = Some(false);
@@ -3621,6 +3630,9 @@ impl Interactivity {
             .hover_listener_state
             .get_or_insert_with(Default::default)
             .clone();
+        window
+            .unpainted_hovers
+            .retain(|(hovered, _)| !std::ptr::eq(hovered.as_ptr(), Rc::as_ptr(&was_hovered)));
         let has_mouse_down = element_state
             .pending_mouse_down
             .get_or_insert_with(Default::default)
@@ -3629,7 +3641,6 @@ impl Interactivity {
             Visibility::Visible => true,
             Visibility::Hidden => false,
         };
-        let hover_listener = Rc::new(hover_listener);
         let hover_listener_state = was_hovered.clone();
         let update_hover = move |is_hovered: bool, window: &mut Window, cx: &mut App| {
             if is_hovered != hover_listener_state.get() && (hover_can_start || !is_hovered) {
@@ -7093,6 +7104,70 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*hover_transitions.borrow(), [true, false, true]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_ends_when_an_element_around_it_turns_invisible(cx: &mut TestAppContext) {
+        struct View {
+            shown_by_group: bool,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_transitions = self.hover_transitions.clone();
+                div().group("row").size(px(20.)).child(
+                    div()
+                        .size_full()
+                        .invisible()
+                        .when(self.shown_by_group, |toolbar| {
+                            toolbar.group_hover("row", |style| style.visible())
+                        })
+                        .child(
+                            div()
+                                .id("button")
+                                .size_full()
+                                .on_hover(move |hovered, _, _| {
+                                    hover_transitions.borrow_mut().push(*hovered)
+                                }),
+                        ),
+                )
+            }
+        }
+
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            shown_by_group: true,
+            hover_transitions: hover_transitions.clone(),
+        });
+        let inside = point(px(10.), px(10.));
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(hover_transitions.take(), [true]);
+        // A key press ends the hover of the group, which hides the toolbar.
+        cx.simulate_keystrokes("a");
+        assert_eq!(hover_transitions.take(), [false]);
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert_eq!(hover_transitions.take(), [true]);
+        for shown_by_group in [false, true] {
+            view.update(cx, |view, cx| {
+                view.shown_by_group = shown_by_group;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(hover_transitions.take(), [shown_by_group]);
+        }
+
+        // A test can also draw the view as an element, without a frame of the window.
+        for shown_by_group in [false, true] {
+            view.update(cx, |view, _| view.shown_by_group = shown_by_group);
+            cx.draw(Point::default(), size(px(20.), px(20.)), |_, _| {
+                view.clone().into_any_element()
+            });
+            assert_eq!(hover_transitions.take(), [shown_by_group]);
+            cx.update(|window, _| assert!(window.unpainted_hovers.is_empty()));
+        }
     }
 
     #[gpui::test]
