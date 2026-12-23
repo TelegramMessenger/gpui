@@ -26,7 +26,8 @@ use windows::{
             Controls::{
                 TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TD_ERROR_ICON,
                 TD_INFORMATION_ICON, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
-                TDF_SIZE_TO_CONTENT, TDN_BUTTON_CLICKED, TaskDialogIndirect,
+                TDF_POSITION_RELATIVE_TO_WINDOW, TDF_SIZE_TO_CONTENT, TDN_BUTTON_CLICKED,
+                TaskDialogIndirect,
             },
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
@@ -423,10 +424,16 @@ fn task_dialog(
         });
         labels.push(label);
     }
+    let mut flags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    // A minimized window is off screen, so its prompt stays in the center of the monitor.
+    // SAFETY: This only queries the window, and a null or closed one isn't minimized.
+    if !unsafe { IsIconic(owner) }.as_bool() {
+        flags |= TDF_POSITION_RELATIVE_TO_WINDOW;
+    }
     let mut config = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as _,
         hwndParent: owner,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT,
+        dwFlags: flags,
         pszWindowTitle: title,
         pszMainInstruction: PCWSTR::from_raw(message.as_ptr()),
         cButtons: buttons.len() as _,
@@ -875,6 +882,121 @@ mod tests {
         }
 
         assert_eq!(returned, [Some(0), Some(1), Some(2), Some(3)]);
+        Ok(())
+    }
+
+    #[test]
+    fn prompts_open_over_their_window() -> Result<()> {
+        use std::cell::Cell;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
+        };
+
+        thread_local! {
+            static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+            static SHOWN: Cell<Option<RECT>> = const { Cell::new(None) };
+        }
+
+        unsafe extern "system" fn measure_and_close(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: The enumerated window belongs to this thread.
+            unsafe {
+                if hwnd != OWNER.get() && IsWindowVisible(hwnd).as_bool() {
+                    let mut bounds = RECT::default();
+                    if GetWindowRect(hwnd, &mut bounds).is_ok() {
+                        SHOWN.set(Some(bounds));
+                    }
+                }
+                close_dialog(hwnd, lparam)
+            }
+        }
+
+        unsafe extern "system" fn measure_dialog(_: HWND, _: u32, _: usize, _: u32) {
+            // SAFETY: The callback only visits windows of the calling thread.
+            let _ = unsafe {
+                EnumThreadWindows(GetCurrentThreadId(), Some(measure_and_close), LPARAM(0))
+            };
+        }
+
+        let _serialized = crate::WindowsPlatform::lock_desktop_for_test();
+        let _desktop = crate::window::tests::private_desktop()?;
+        let _apartment = ComApartment::new(COINIT_APARTMENTTHREADED)?;
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as _,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` is writable and has its size set.
+        unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(HWND::default(), MONITOR_DEFAULTTOPRIMARY),
+                &mut monitor,
+            )
+            .ok()?
+        };
+        let work_area = monitor.rcWork;
+        let (width, height) = (
+            work_area.right - work_area.left,
+            work_area.bottom - work_area.top,
+        );
+        let (left, top) = (work_area.left + width / 4, work_area.top + height / 4);
+        // Away from the center of the work area, with room for the prompt around it.
+        // SAFETY: The window belongs to this thread and is destroyed below.
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Owner"),
+                WS_POPUP | WS_VISIBLE,
+                left,
+                top,
+                width / 6,
+                height / 6,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        OWNER.set(owner);
+        let prompt = || -> Result<(i32, i32)> {
+            // SAFETY: The timer runs on this thread, inside the dialog's modal loop.
+            let timer = unsafe { SetTimer(None, 0, 100, Some(measure_dialog)) };
+            let answer = task_dialog(
+                owner,
+                PromptLevel::Info,
+                "Save?",
+                None,
+                &[PromptButton::cancel("Cancel")],
+            );
+            // SAFETY: The timer was created above on this thread.
+            unsafe { KillTimer(None, timer)? };
+            anyhow::ensure!(answer? == Some(0));
+            let shown = SHOWN.take().context("the prompt was never shown")?;
+            Ok((
+                (shown.left + shown.right) / 2,
+                (shown.top + shown.bottom) / 2,
+            ))
+        };
+        let over_window = prompt();
+        // SAFETY: The window belongs to this thread.
+        let _ = unsafe { ShowWindow(owner, SW_SHOWMINNOACTIVE) };
+        let while_minimized = prompt();
+        // SAFETY: The window was created above on this thread.
+        unsafe { DestroyWindow(owner)? };
+
+        // Windows places a prompt slightly above the center.
+        let (x, y) = over_window?;
+        assert!(
+            (left..left + width / 6).contains(&x) && (top..top + height / 6).contains(&y),
+            "the prompt is centered at {:?}, outside its window",
+            (x, y),
+        );
+        let (x, y) = while_minimized?;
+        assert!(
+            (x - work_area.left - width / 2).abs() < width / 8
+                && (y - work_area.top - height / 2).abs() < height / 8,
+            "the prompt of a minimized window is centered at {:?}",
+            (x, y),
+        );
         Ok(())
     }
 }
