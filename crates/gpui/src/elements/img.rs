@@ -481,6 +481,13 @@ impl Element for Img {
                             {
                                 return request_intrinsic_image_layout(image_size, style, window);
                             }
+                            if style.aspect_ratio.is_none()
+                                && both_auto
+                                && has_percentage_limits(style)
+                            {
+                                let image_size = data.render_size(frame_index);
+                                return request_limited_image_layout(image_size, style, window);
+                            }
                             if style_modified {
                                 let mut layout_style = style.clone();
                                 layout_style.aspect_ratio = aspect_ratio;
@@ -712,6 +719,75 @@ impl InteractiveElement for Img {
 }
 
 impl StatefulInteractiveElement for Img {}
+
+/// Whether both sides have a maximum and at least one of them is only known during layout.
+/// Images with a percentage minimum are left out, since layout enlarges them by their ratio.
+fn has_percentage_limits(style: &Style) -> bool {
+    let is_percentage =
+        |side: Length| matches!(side, Length::Definite(DefiniteLength::Fraction(_)));
+    let (min, max) = (style.min_size, style.max_size);
+    max.width != Length::Auto
+        && max.height != Length::Auto
+        && (is_percentage(max.width) || is_percentage(max.height))
+        && !is_percentage(min.width)
+        && !is_percentage(min.height)
+}
+
+/// Lays out a loaded image with automatic sides and percentage limits. Layout limits each
+/// side on its own, so this measures the size at which the image fits both limits.
+fn request_limited_image_layout(
+    image_size: crate::Size<Pixels>,
+    style: &Style,
+    window: &mut Window,
+) -> LayoutId {
+    use crate::taffy::{LayoutRequest, LeafMeasurement};
+    use crate::util::{ceil_to_device_pixel, round_to_device_pixel};
+
+    let scale_factor = window.scale_factor();
+    let image_size =
+        image_size.map(|side| px(round_to_device_pixel(side.0, scale_factor) / scale_factor));
+    let min_size = style.min_size.map(|min| match min {
+        Length::Definite(DefiniteLength::Absolute(min)) => min.to_pixels(window.rem_size()),
+        Length::Definite(DefiniteLength::Fraction(_)) | Length::Auto => Pixels::ZERO,
+    });
+    let has_fixed_height = matches!(
+        style.max_size.height,
+        Length::Definite(DefiniteLength::Absolute(_))
+    );
+    // Measuring the image must not keep flex and grid items from shrinking it.
+    let mut layout_style = style.clone();
+    layout_style.min_size = min_size.map(Length::from);
+    window.request_keyed_measure(
+        LayoutRequest {
+            style: &layout_style,
+            is_replaced: true,
+            sides_follow_ratio: false,
+        },
+        (image_size, min_size, has_fixed_height),
+        // Taffy looks up a measured size without comparing the height of the parent.
+        |key, previous| key.2 && key == previous,
+        |&(image_size, min_size, _), _, available_space, _, window, _| {
+            let limits = available_space.map(|space| match space {
+                AvailableSpace::Definite(length) => length.into(),
+                AvailableSpace::MinContent | AvailableSpace::MaxContent => Length::Auto,
+            });
+            let size = fit_within(image_size, &limits, window.rem_size());
+            let scale = [(min_size.width, size.width), (min_size.height, size.height)]
+                .into_iter()
+                .filter(|(_, side)| *side > Pixels::ZERO)
+                .fold(1.0_f32, |scale, (min, side)| scale.max(min / side));
+            // Layout may measure one side after setting the other to this size. Rounding it up
+            // keeps it from limiting the image any further.
+            let scale_factor = window.scale_factor();
+            LeafMeasurement {
+                size: size.map(|side| {
+                    px(ceil_to_device_pixel(side.0 * scale, scale_factor) / scale_factor)
+                }),
+                first_baseline: None,
+            }
+        },
+    )
+}
 
 /// Shrinks `size`, keeping its ratio, until it fits the sides of `max_size` set as lengths.
 fn fit_within(
@@ -1342,6 +1418,135 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn image_of_automatic_size_fits_within_its_percentage_max_size(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = || {
+            img(ImageSource::Render(test_image_with_size(200, 100)))
+                .object_fit(ObjectFit::Fill)
+                .max_w_full()
+                .max_h_full()
+        };
+        let block = |width: f32, height: f32| div().w(px(width)).h(px(height));
+        for (case, parent, expected) in [
+            ("narrow", block(100., 300.).child(image()), (100., 50.)),
+            ("low", block(300., 40.).child(image()), (80., 40.)),
+            // Only the height of the parent differs from the frame before.
+            ("lower", block(300., 30.).child(image()), (60., 30.)),
+            (
+                "already fits",
+                block(300., 300.).child(image()),
+                (200., 100.),
+            ),
+            (
+                "flex row",
+                block(300., 40.).flex().child(image()),
+                (80., 40.),
+            ),
+            (
+                "flex row with room",
+                block(400., 300.).flex().child(image()),
+                (200., 100.),
+            ),
+            (
+                "flex column",
+                block(300., 40.).flex().flex_col().child(image()),
+                (80., 40.),
+            ),
+            (
+                "flat image in a flex column",
+                block(100., 300.).flex().flex_col().child(
+                    img(ImageSource::Render(test_image_with_size(500, 21)))
+                        .object_fit(ObjectFit::Fill)
+                        .max_w_full()
+                        .max_h_full(),
+                ),
+                (100., 4.5),
+            ),
+            (
+                "grid",
+                block(300., 40.).grid().grid_rows(1).child(image()),
+                (80., 40.),
+            ),
+            (
+                "absolute",
+                block(300., 40.).relative().child(image().absolute()),
+                (80., 40.),
+            ),
+            (
+                "automatic parent height",
+                div().w(px(100.)).child(image()),
+                (100., 50.),
+            ),
+            (
+                "pixel limit that doesn't bind",
+                block(300., 40.).child(image().max_w(px(150.))),
+                (80., 40.),
+            ),
+            (
+                "pixel limit that binds",
+                block(300., 40.).child(image().max_w(px(60.))),
+                (60., 30.),
+            ),
+            (
+                "padding",
+                block(300., 40.).child(image().p(px(10.))),
+                (80., 40.),
+            ),
+            (
+                "minimum",
+                block(300., 300.).child(image().min_h(px(125.))),
+                (250., 125.),
+            ),
+            (
+                "percentage minimum",
+                block(300., 300.).child(image().min_w_full()),
+                (300., 150.),
+            ),
+            (
+                "shrunk by a flex row",
+                block(100., 40.)
+                    .flex()
+                    .child(image())
+                    .child(div().w(px(60.)).flex_none()),
+                (40., 20.),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(400.), px(400.)), |_, _| {
+                parent.into_any_element()
+            });
+            window.update(|window, _| {
+                let [sprite] = window.rendered_frame.scene.polychrome_sprites.as_slice() else {
+                    panic!("{case}: expected one image");
+                };
+                assert_eq!(
+                    sprite.bounds.size,
+                    size(px(expected.0), px(expected.1)).scale(window.scale_factor()),
+                    "{case}"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn unreached_percentage_max_size_keeps_the_size_of_an_image(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.25);
+        let image =
+            || img(ImageSource::Render(test_image_with_size(201, 101))).object_fit(ObjectFit::Fill);
+        let sizes = [image(), image().max_w_full().max_h_full()].map(|element| {
+            window.draw(point(px(0.), px(0.)), size(px(400.), px(400.)), |_, _| {
+                div().size_full().child(element).into_any_element()
+            });
+            window.update(|window, _| {
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .bounds
+                    .size
+            })
+        });
+        assert_eq!(sizes[0], sizes[1]);
     }
 
     #[gpui::test]

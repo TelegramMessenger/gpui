@@ -13,7 +13,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
+    MaybeResolve as _, ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -736,7 +736,7 @@ impl TaffyLayoutEngine {
                                 .is_replaced()
                                 .then(|| replaced_element_insets(style, input.parent_size.width));
                             let available_space = if let Some(insets) = insets {
-                                replaced_element_space(&input, available_space, insets)
+                                replaced_element_space(&input, style, available_space, insets)
                             } else {
                                 available_space
                             };
@@ -1156,6 +1156,7 @@ impl From<LayoutId> for NodeId {
 
 fn replaced_element_space(
     input: &taffy::LayoutInput,
+    style: &taffy::style::Style,
     available: TaffySize<TaffyAvailableSpace>,
     insets: TaffySize<f32>,
 ) -> TaffySize<TaffyAvailableSpace> {
@@ -1173,7 +1174,7 @@ fn replaced_element_space(
             });
     }
 
-    available
+    let space = available
         .zip_map(insets, |space, inset| {
             space.map_definite_value(|d| d + inset)
         })
@@ -1183,7 +1184,33 @@ fn replaced_element_space(
             } else {
                 TaffyAvailableSpace::MaxContent
             }
-        })
+        });
+
+    // Until layout sets the length of an automatic side, only its maximum limits it.
+    let limits = input
+        .known_dimensions
+        .or(style.max_size.maybe_resolve(input.parent_size, |_, _| 0.))
+        .map(|limit| {
+            limit.map_or(
+                TaffyAvailableSpace::MaxContent,
+                TaffyAvailableSpace::Definite,
+            )
+        });
+    let automatic = style
+        .size
+        .map(|side| side == taffy::style::Dimension::max_content());
+    TaffySize {
+        width: if automatic.width {
+            limits.width
+        } else {
+            space.width
+        },
+        height: if automatic.height {
+            limits.height
+        } else {
+            space.height
+        },
+    }
 }
 
 // Процентные отступы по обеим осям вычисляются от ширины родителя.
