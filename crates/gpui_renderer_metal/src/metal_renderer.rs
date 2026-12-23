@@ -1218,11 +1218,12 @@ impl MetalRenderer {
                         &command_encoder,
                     ),
                 PrimitiveBatch::Customs(range) => {
-                    for run in scene.customs[range].chunk_by(|a, b| {
+                    let runs = scene.customs[range].chunk_by(|a, b| {
                         a.reads_target == b.reads_target
                             && a.order == b.order
                             && a.effect().is_some() == b.effect().is_some()
-                    }) {
+                    });
+                    for run in runs.flat_map(|run| effect::groups(run, custom::samples)) {
                         let mut blurred = Vec::new();
                         if run[0].reads_target {
                             command_encoder.endEncoding();
@@ -2890,6 +2891,10 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         texture2d<float> below [[texture(0)]], sampler s [[sampler(0)]]) {
     return below.sample(s, (in.position.xy - area.xy) / area.zw);
 }
+fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area [[buffer(6)]],
+        texture2d<float> below [[texture(0)]], sampler s [[sampler(0)]]) {
+    return float4(1. - below.sample(s, (in.position.xy - area.xy) / area.zw).rgb, 1.);
+}
 "#;
 
     fn solid(x: f32, y: f32, w: f32, h: f32, color: gpui::Hsla) -> gpui::Quad {
@@ -2908,8 +2913,18 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
     fn insert_backdrop(
         renderer: &mut MetalRenderer,
         scene: &mut Scene,
+        area: [f32; 4],
+        sigma: f32,
+    ) -> Result<()> {
+        insert_shaded_backdrop(renderer, scene, area, sigma, "backdrop_test_fragment")
+    }
+
+    fn insert_shaded_backdrop(
+        renderer: &mut MetalRenderer,
+        scene: &mut Scene,
         [x, y, w, h]: [f32; 4],
         sigma: f32,
+        fragment: &'static str,
     ) -> Result<()> {
         let bounds = Bounds {
             origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
@@ -2922,7 +2937,7 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
                 content_mask: ContentMask { bounds },
                 source: BACKDROP_SHADER,
                 vertex: "backdrop_test_vertex",
-                fragment: "backdrop_test_fragment",
+                fragment,
                 uniforms: &[0.],
                 vertices: &[],
                 vertex_count: 6,
@@ -3116,6 +3131,37 @@ fragment float4 backdrop_test_fragment(Out in [[stage_in]], constant float4 &are
         assert_eq!(at(50, 50), [255, 0, 0]);
         assert_eq!(at(170, 170), [0, 0, 255]);
         assert_eq!(at(10, 10), [0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_backdrop_directly_above_another_samples_it() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 200., 200., gpui::red()));
+        for area in [
+            [0., 0., 120., 120.],
+            [40., 40., 40., 40.],
+            [160., 160., 40., 40.],
+        ] {
+            insert_shaded_backdrop(&mut renderer, &mut scene, area, 2., "backdrop_test_invert")?;
+        }
+        scene.finish();
+
+        let groups = effect::groups(&scene.customs, custom::samples).map(<[_]>::len);
+        assert_eq!(groups.collect::<Vec<_>>(), [1, 2]);
+
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(200), DevicePixels(200)))?;
+        let bytes = image.as_bytes();
+        let at = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            [bytes[i + 2], bytes[i + 1], bytes[i]]
+        };
+        assert_eq!(at(20, 20), [0, 255, 255]);
+        assert_eq!(at(60, 60), [255, 0, 0]);
+        assert_eq!(at(180, 180), [0, 255, 255]);
+        assert_eq!(at(140, 140), [255, 0, 0]);
         Ok(())
     }
 

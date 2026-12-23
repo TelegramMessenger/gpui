@@ -165,20 +165,15 @@ impl Run<'_> {
     }
 }
 
-/// Splits effects that follow each other into groups in which no effect reads what another draws.
-fn groups<'a, 'b>(jobs: &'b [Job<'a>]) -> impl Iterator<Item = &'b [Job<'a>]> {
-    let mut rest = jobs;
+/// Splits items that follow each other into groups in which none reads what an earlier one draws.
+pub(super) fn groups<T>(items: &[T], reads: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &[T]> {
+    let mut rest = items;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
         let len = (1..rest.len())
-            .find(|&index| {
-                let bounds = &rest[index].effect.bounds;
-                rest[..index]
-                    .iter()
-                    .any(|other| other.effect.bounds.intersects(bounds))
-            })
+            .find(|&index| rest[..index].iter().any(|other| reads(&rest[index], other)))
             .unwrap_or(rest.len());
         let (group, tail) = rest.split_at(len);
         rest = tail;
@@ -413,7 +408,9 @@ impl Effects {
         self.run += 1;
         self.release_dead_images();
         let mut result = Ok(());
-        for group in groups(jobs) {
+        for group in groups(jobs, |job, other| {
+            job.effect.bounds.intersects(&other.effect.bounds)
+        }) {
             result = self.run_group(device, command_buffer, frame, group);
             // Metal keeps the order of accesses to a texture, so the next group can use them again.
             for pooled in &mut self.pool {

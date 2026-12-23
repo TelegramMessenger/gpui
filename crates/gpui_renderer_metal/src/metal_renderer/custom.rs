@@ -235,6 +235,16 @@ impl MetalRenderer {
     }
 }
 
+/// Whether `item` is a backdrop blur that samples pixels which the backdrop blur `other` draws.
+pub(super) fn samples(item: &PaintCustom, other: &PaintCustom) -> bool {
+    let drawn = other
+        .data
+        .downcast_ref::<Draw>()
+        .and_then(|draw| draw.backdrop.as_ref())
+        .map(|backdrop| backdrop.bounds.intersect(&backdrop.content_mask.bounds));
+    item.reads_target && drawn.is_some_and(|drawn| item.bounds.intersects(&drawn))
+}
+
 fn scissor(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
