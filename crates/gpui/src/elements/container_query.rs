@@ -11,8 +11,8 @@ use crate::{
 };
 
 /// Construct a container query element with the given render callback.
-/// The callback receives the size the element was assigned during layout and
-/// returns the contents to display within it.
+/// The callback receives the size the element was assigned during layout, less
+/// its border and padding, and returns the contents to display within it.
 ///
 /// By default the element fills its parent (equivalent to `.size_full()`);
 /// use the [`Styled`] methods to size it differently. Because the contents
@@ -92,15 +92,21 @@ impl Element for ContainerQuery {
             return None;
         }
         let render = self.render.take()?;
+        let insets = window.element_border() + window.element_padding();
+        let content_bounds = bounds.extend(insets.map(|inset| -*inset));
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
                     window.with_content_clip(clip, |window| {
-                        let mut child = render(bounds.size, window, cx);
-                        child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
-                        child.prepaint_at(bounds.origin, window, cx);
+                        let mut child = render(content_bounds.size, window, cx);
+                        child.layout_as_root(
+                            content_bounds.size.map(AvailableSpace::Definite),
+                            window,
+                            cx,
+                        );
+                        child.prepaint_at(content_bounds.origin, window, cx);
                         Some(child)
                     })
                 })
@@ -205,6 +211,28 @@ mod tests {
                 Bounds::new(point(2., 2.), size(171., 171.)).map(ScaledPixels)
             );
         });
+    }
+
+    #[gpui::test]
+    fn contents_fit_inside_the_border_and_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let queried_size = Rc::new(Cell::new(None));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            let queried_size = queried_size.clone();
+            container_query(move |size, _, _| {
+                queried_size.set(Some(size));
+                div().size_full().debug_selector(|| "contents".into())
+            })
+            .size(px(50.))
+            .border_2()
+            .px(px(4.))
+            .pt(px(10.))
+        });
+        assert_eq!(
+            cx.debug_bounds("contents"),
+            Some(Bounds::new(point(px(6.), px(12.)), size(px(38.), px(36.))))
+        );
+        assert_eq!(queried_size.get(), Some(size(px(38.), px(36.))));
     }
 
     #[gpui::test]
