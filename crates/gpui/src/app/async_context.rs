@@ -259,14 +259,12 @@ impl AsyncApp {
         &self,
         read: impl FnOnce(&G, &App) -> R,
     ) -> R {
-        let app = self.app();
-        let mut app = app.borrow_mut();
-        if !app.has_global::<G>() {
-            app.update(|cx| {
+        if !self.has_global::<G>() {
+            self.update(|cx| {
                 cx.default_global::<G>();
             });
         }
-        read(app.global(), &app)
+        self.read_global(read)
     }
 
     /// A convenience method for [`App::update_global`](BorrowAppContext::update_global)
@@ -567,6 +565,7 @@ mod tests {
     use super::*;
     use crate::{AppContext, Empty, IntoElement, TestAppContext};
 
+    #[derive(Default)]
     struct TestGlobal;
     impl Global for TestGlobal {}
 
@@ -587,6 +586,7 @@ mod tests {
         cx.read_entity(&entity, |_, _| {
             assert!(async_app.has_global::<TestGlobal>());
             async_app.read_global::<TestGlobal, _>(|_, _| ());
+            async_app.read_default_global::<TestGlobal, _>(|_, _| ());
             <AsyncApp as AppContext>::read_global::<TestGlobal, _>(&async_app, |_, _| ());
             assert!(
                 async_app
