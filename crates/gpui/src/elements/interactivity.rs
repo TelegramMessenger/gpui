@@ -4051,14 +4051,11 @@ impl Interactivity {
                 } else if !window.invalidator.is_paint()
                     && let Some(element_state) = element_state
                 {
-                    !window.last_input_was_touch()
-                        && !window.last_input_was_keyboard()
-                        && !window.pointer_left
-                        && element_state
-                            .hover_state
-                            .as_ref()
-                            .map(|state| state.get().group)
-                            .unwrap_or(false)
+                    element_state
+                        .hover_state
+                        .as_ref()
+                        .is_some_and(|state| state.get().group)
+                        && !window.hides_hover()
                 } else {
                     false
                 };
@@ -4068,14 +4065,11 @@ impl Interactivity {
                 conditions.hover = if let Some(hitbox) = hitbox {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
-                    !window.last_input_was_touch()
-                        && !window.last_input_was_keyboard()
-                        && !window.pointer_left
-                        && element_state
-                            .hover_state
-                            .as_ref()
-                            .map(|state| state.get().element)
-                            .unwrap_or(false)
+                    element_state
+                        .hover_state
+                        .as_ref()
+                        .is_some_and(|state| state.get().element)
+                        && !window.hides_hover()
                 } else {
                     false
                 };

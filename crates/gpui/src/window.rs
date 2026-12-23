@@ -651,12 +651,10 @@ impl HitboxId {
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
+            window.record_hover_reader();
             return true;
         }
-        if window.last_input_was_keyboard() {
-            return false;
-        }
-        self.hit_test(window)
+        self.hit_test(window) && window.last_input_modality != InputModality::Keyboard
     }
 
     /// Checks if the hitbox with this ID is currently hovered, regardless of the last
@@ -666,6 +664,7 @@ impl HitboxId {
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
+            window.record_hover_reader();
             return true;
         }
         self.hit_test(window)
@@ -690,11 +689,12 @@ impl HitboxId {
     }
 
     fn hit_test(self, window: &Window) -> bool {
-        if window.pointer_left {
+        let hit_test = &window.mouse_hit_test;
+        if !hit_test.contains(self, hit_test.hover_hitbox_count) {
             return false;
         }
-        let hit_test = &window.mouse_hit_test;
-        hit_test.contains(self, hit_test.hover_hitbox_count)
+        window.record_hover_reader();
+        !window.pointer_left
     }
 
     /// Checks if the hitbox with this ID contains the mouse and should handle scroll events.
@@ -2069,6 +2069,10 @@ pub struct Window {
     mouse_hit_test: HitTest,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
     pub(crate) pointer_left: bool,
+    /// Views whose last drawing depends on whether hover is hidden: something in them is under
+    /// the pointer or has captured it, or they asked for the last input or for the hover status
+    /// of the window.
+    hover_readers: RefCell<FxHashSet<EntityId>>,
     /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
     pressed_buttons: FxHashMap<MouseButton, u64>,
     button_press_sequence: u64,
@@ -3167,9 +3171,9 @@ impl Window {
             let mut cx = cx.to_async();
             move |active| {
                 handle
-                    .update(&mut cx, |_, window, _| {
+                    .update(&mut cx, |_, window, cx| {
                         window.hovered.set(active);
-                        window.refresh();
+                        window.refresh_hover_readers(cx);
                     })
                     .with_context(|| {
                         format!(
@@ -3323,6 +3327,7 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
+            hover_readers: RefCell::default(),
             pressed_buttons: FxHashMap::default(),
             button_press_sequence: 0,
             mouse_press_generation: 0,
@@ -3606,6 +3611,32 @@ impl Window {
             #[cfg(feature = "profiler")]
             || self.window_profiler.now(),
         );
+    }
+
+    /// Remembers that hiding or showing hover changes the view being drawn.
+    fn record_hover_reader(&self) {
+        if let Some(view) = self.rendered_entity_stack.last() {
+            self.hover_readers.borrow_mut().insert(*view);
+        }
+    }
+
+    /// Draws a frame after hover was hidden or shown in the whole window. Elements that a mouse
+    /// move reaches for the first time notify their views themselves.
+    fn refresh_hover_readers(&mut self, cx: &mut App) {
+        if cx.has_active_drag() {
+            self.refresh();
+            return;
+        }
+        for view in self.hover_readers.get_mut().drain() {
+            self.invalidator.invalidate_view_locally(view, cx);
+        }
+        self.mark_dirty();
+    }
+
+    /// Whether elements that were hovered at the last mouse move must not look hovered.
+    pub(crate) fn hides_hover(&self) -> bool {
+        self.record_hover_reader();
+        self.last_input_modality != InputModality::Mouse || self.pointer_left
     }
 
     /// Close this window.
@@ -4188,6 +4219,7 @@ impl Window {
     /// that currently owns the mouse cursor.
     /// On platforms without window hover tracking, this follows window activation.
     pub fn is_window_hovered(&self) -> bool {
+        self.record_hover_reader();
         if cfg!(any(
             target_os = "macos",
             target_os = "windows",
@@ -4810,6 +4842,7 @@ impl Window {
     /// Returns true if the last input event was keyboard-based (key press, tab navigation, etc.)
     /// This is used for focus-visible styling to show focus indicators only for keyboard navigation.
     pub fn last_input_was_keyboard(&self) -> bool {
+        self.record_hover_reader();
         self.last_input_modality == InputModality::Keyboard
     }
 
@@ -4852,6 +4885,15 @@ impl Window {
         self.can_use_subpixel_rendering = can_use_subpixel_rendering;
         self.drawn_text_rendering_mode = text_rendering_mode;
         self.invalidate_entities();
+        // Views that are drawn again record themselves again.
+        if self.refreshing {
+            self.hover_readers.get_mut().clear();
+        } else {
+            let dirty_views = &self.dirty_views;
+            self.hover_readers
+                .get_mut()
+                .retain(|view| !dirty_views.contains(view));
+        }
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(
@@ -8175,7 +8217,15 @@ impl Window {
             }
         };
         if self.last_input_modality != old_modality {
-            self.refresh();
+            let is_key_or_move = matches!(
+                event,
+                PlatformInput::KeyDown(_) | PlatformInput::MouseMove(_)
+            );
+            if is_key_or_move && old_modality != InputModality::Touch {
+                self.refresh_hover_readers(cx);
+            } else {
+                self.refresh();
+            }
         }
 
         cx.propagate();
@@ -8603,7 +8653,11 @@ impl Window {
             Some(FileDropEvent::Ended)
         );
         if !drag_ended && mem::take(&mut self.pointer_left) {
-            self.refresh();
+            if event.is::<MouseMoveEvent>() {
+                self.refresh_hover_readers(cx);
+            } else {
+                self.refresh();
+            }
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -8675,7 +8729,7 @@ impl Window {
         // Runs after the listeners, which check whether they were hovered.
         if event.is::<crate::MouseExitEvent>() {
             self.pointer_left = true;
-            self.refresh();
+            self.refresh_hover_readers(cx);
         }
 
         // Auto-release pointer capture on mouse up
@@ -8828,8 +8882,13 @@ impl Window {
                             modifiers: Modifiers::default(),
                         });
                         if self.last_input_modality != InputModality::Keyboard {
+                            let was_touch = self.last_input_modality == InputModality::Touch;
                             self.last_input_modality = InputModality::Keyboard;
-                            self.refresh();
+                            if was_touch {
+                                self.refresh();
+                            } else {
+                                self.refresh_hover_readers(cx);
+                            }
                         }
                     }
                 }
@@ -13921,6 +13980,198 @@ mod tests {
             assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
             assert_eq!(window.modifiers(), crate::Modifiers::shift());
         });
+    }
+
+    #[gpui::test]
+    fn hiding_hover_redraws_only_the_views_that_show_it(cx: &mut TestAppContext) {
+        struct Row {
+            has_id: bool,
+            renders: usize,
+        }
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let row = div()
+                    .size(px(40.))
+                    .hover(|style| style.w(px(80.)).bg(crate::red()));
+                // Only an element with an ID keeps the state that lets hover change its layout.
+                if self.has_id {
+                    row.id("row").into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            }
+        }
+
+        struct Field(FocusHandle);
+
+        impl Render for Field {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.0)
+                    .debug_selector(|| "field".into())
+                    .size(px(40.))
+                    .focus_visible(|style| style.w(px(80.)))
+            }
+        }
+
+        #[derive(Default)]
+        struct Status {
+            keyboard: bool,
+            hovered: bool,
+        }
+
+        impl Render for Status {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.keyboard = window.last_input_was_keyboard();
+                self.hovered = window.is_window_hovered();
+                div()
+            }
+        }
+
+        struct Root {
+            rows: [Entity<Row>; 2],
+            field: Entity<Field>,
+            status: Entity<Status>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = || crate::StyleRefinement::default().w(px(100.)).h(px(40.));
+                div()
+                    .size_full()
+                    .children(self.rows.iter().map(|row| row.clone().cached(style())))
+                    .child(self.field.clone().cached(style()))
+                    .child(self.status.clone().cached(style()))
+            }
+        }
+
+        for has_id in [false, true] {
+            let (root, cx) = cx.add_window_view(|window, cx| {
+                window.activate_window();
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Root {
+                    rows: [0; 2].map(|renders| cx.new(|_| Row { has_id, renders })),
+                    field: cx.new(|_| Field(focus)),
+                    status: cx.new(|_| Status::default()),
+                }
+            });
+            // Whether the rows and the field are highlighted, and what the status shows.
+            let shown = |cx: &mut crate::VisualTestContext| {
+                let field = cx.debug_bounds("field").unwrap().size.width == px(80.);
+                cx.update(|window, cx| {
+                    let scale = window.scale_factor();
+                    let width = px(if has_id { 80. } else { 40. }).scale(scale);
+                    let quads = &window.flatten_painted_scene().quads;
+                    let rows = [px(0.), px(40.)].map(|y| {
+                        quads.iter().any(|quad| {
+                            quad.bounds.origin.y == y.scale(scale)
+                                && quad.bounds.size.width == width
+                        })
+                    });
+                    let status = root.read(cx).status.read(cx);
+                    (rows, field, status.keyboard, status.hovered)
+                })
+            };
+            let set_window_hovered = |hovered, cx: &mut crate::VisualTestContext| {
+                let handle = cx.update(|window, _| window.window_handle());
+                let platform_window = cx.platform().expect_window(handle);
+                platform_window.simulate_hover_status_change(hovered);
+                cx.run_until_parked();
+            };
+            let other_renders = |cx: &mut crate::VisualTestContext| {
+                root.read_with(cx, |root, cx| root.rows[1].read(cx).renders)
+            };
+            let on_row = point(px(10.), px(10.));
+            let on_other_row = point(px(10.), px(50.));
+            let none = crate::Modifiers::none();
+
+            set_window_hovered(true, cx);
+            cx.simulate_mouse_move(on_other_row, None, none);
+            assert_eq!(shown(cx), ([false, true], false, false, true));
+            cx.simulate_mouse_move(on_row, None, none);
+            assert_eq!(shown(cx), ([true, false], false, false, true));
+            let renders = other_renders(cx);
+
+            for _ in 0..2 {
+                cx.simulate_keystrokes("left");
+                assert_eq!(shown(cx), ([false, false], true, true, true));
+                cx.simulate_mouse_move(on_row, None, none);
+                assert_eq!(shown(cx), ([true, false], false, false, true));
+
+                cx.simulate_modifiers_change(crate::Modifiers::shift());
+                cx.simulate_modifiers_change(none);
+                assert_eq!(shown(cx), ([false, false], true, true, true));
+                cx.simulate_mouse_move(on_row, None, none);
+                assert_eq!(shown(cx), ([true, false], false, false, true));
+
+                cx.simulate_event(crate::MouseExitEvent {
+                    position: on_row,
+                    ..Default::default()
+                });
+                assert_eq!(shown(cx), ([false, false], false, false, true));
+                set_window_hovered(false, cx);
+                assert_eq!(shown(cx), ([false, false], false, false, false));
+                set_window_hovered(true, cx);
+                cx.simulate_mouse_move(on_row, None, none);
+                assert_eq!(shown(cx), ([true, false], false, false, true));
+            }
+            assert_eq!(other_renders(cx), renders, "the other row was drawn again");
+
+            cx.simulate_keystrokes("left");
+            cx.simulate_mouse_move(on_other_row, None, none);
+            assert_eq!(shown(cx), ([false, true], false, false, true));
+        }
+    }
+
+    #[gpui::test]
+    fn key_press_hides_hover_that_was_drawn_during_a_pointer_capture(cx: &mut TestAppContext) {
+        #[derive(Clone, Default)]
+        struct Thumb {
+            dragged: Rc<Cell<bool>>,
+            painted_hovered: Rc<Cell<bool>>,
+        }
+
+        impl Render for Thumb {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let Self {
+                    dragged,
+                    painted_hovered,
+                } = self.clone();
+                canvas(
+                    move |bounds, window, _| {
+                        let hitbox = window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                        if dragged.get() {
+                            window.capture_pointer(hitbox.id);
+                        }
+                        hitbox
+                    },
+                    move |_, hitbox, window, _| painted_hovered.set(hitbox.is_hovered(window)),
+                )
+                .size_full()
+            }
+        }
+
+        struct Root(Entity<Thumb>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = crate::StyleRefinement::default().size(px(40.));
+                div().size_full().child(self.0.clone().cached(style))
+            }
+        }
+
+        let thumb = Thumb::default();
+        thumb.dragged.set(true);
+        let (_, cx) = cx.add_window_view(|_, cx| Root(cx.new(|_| thumb.clone())));
+        assert!(thumb.painted_hovered.get());
+
+        thumb.dragged.set(false);
+        cx.update(|window, _| window.release_pointer());
+        cx.simulate_keystrokes("left");
+        assert!(!thumb.painted_hovered.get());
     }
 
     struct FileDragView {

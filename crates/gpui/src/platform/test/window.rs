@@ -475,6 +475,15 @@ impl TestWindow {
     }
 
     #[cfg(test)]
+    pub(crate) fn simulate_hover_status_change(&self, hovered: bool) {
+        let callback = self.0.lock().hover_status_change_callback.take();
+        if let Some(mut callback) = callback {
+            callback(hovered);
+            self.0.lock().hover_status_change_callback = Some(callback);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn simulate_subpixel_rendering_support(&self, supported: bool) {
         self.0.lock().supports_subpixel_rendering = supported;
     }
