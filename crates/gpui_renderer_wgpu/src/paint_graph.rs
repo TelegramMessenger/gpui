@@ -76,6 +76,7 @@ pub(crate) fn render(
     let to_pixels = Transform::from_scale(scale, -scale);
     let mut painter = Painter {
         outlines,
+        builder: PathBuilder::new(),
         location,
         palette: palette
             .as_ref()
@@ -124,6 +125,7 @@ pub(crate) fn render(
 
 struct Painter<'a> {
     outlines: OutlineGlyphCollection<'a>,
+    builder: PathBuilder,
     location: LocationRef<'a>,
     palette: &'a [PaletteColor],
     /// Transforms from font units to pixels. The last one is in effect.
@@ -171,7 +173,7 @@ impl Painter<'_> {
     fn outline(&mut self, glyph_id: GlyphId) -> Option<Path> {
         // Skrifa follows the graph to its end, even if the glyph turned out to be too complex.
         self.work_left?;
-        let mut pen = PathPen(PathBuilder::new());
+        let mut pen = PathPen(std::mem::replace(&mut self.builder, PathBuilder::new()));
         let settings = DrawSettings::unhinted(Size::unscaled(), self.location);
         self.outlines
             .get(glyph_id)?
@@ -404,6 +406,7 @@ impl ColorPainter for Painter<'_> {
                 None => self.transform(),
             };
             self.paint(&outline, brush, transform);
+            self.builder = outline.clear();
         }
     }
 
