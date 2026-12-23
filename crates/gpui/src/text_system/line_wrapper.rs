@@ -294,32 +294,25 @@ impl LineWrapper {
                                 Self::MAX_INDENT.min(first.saturating_sub(previous_wrap_ix) as u32)
                             });
                         }
-                        let next_indent = match indent_adjustment {
-                            IndentAdjustment::NoIndent => 0,
-                            IndentAdjustment::SameIndent => base_indent
-                                .filter(|&indent| {
-                                    // Leave at least two columns for a full-width character.
-                                    width_for_grapheme(" ") * (indent + 2) as f32 <= wrap_width
-                                })
-                                .unwrap_or(0),
+                        let candidate = match indent_adjustment {
+                            IndentAdjustment::NoIndent => None,
+                            IndentAdjustment::SameIndent => base_indent,
                             IndentAdjustment::ExtraColumns(extra) => {
-                                if let Some(base_indent) = base_indent {
-                                    let candidate = base_indent.saturating_add(extra);
-                                    let space_width = width_for_grapheme(" ");
-                                    // Reserve room for the carried suffix, or at least
-                                    // two columns for a full-width character.
-                                    let headroom = (width - x).max(space_width * 2.0);
-                                    if space_width * candidate as f32 + headroom > wrap_width {
-                                        0
-                                    } else {
-                                        Self::MAX_INDENT.min(candidate)
-                                    }
-                                } else {
-                                    0
-                                }
+                                base_indent.map(|indent| indent.saturating_add(extra))
                             }
                         };
-                        let indent_width = width_for_grapheme(" ") * next_indent as f32;
+                        let space_width = width_for_grapheme(" ");
+                        let next_indent = candidate.map_or(0, |indent| {
+                            // Reserve room for the carried suffix, or at least
+                            // two columns for a full-width character.
+                            let headroom = (width - x).max(space_width * 2.0);
+                            if space_width * indent as f32 + headroom > wrap_width {
+                                0
+                            } else {
+                                Self::MAX_INDENT.min(indent)
+                            }
+                        });
+                        let indent_width = space_width * next_indent as f32;
                         // Keep measured positions local to a row: a long
                         // fractional-width line need not accumulate offsets.
                         width = (width - x) + indent_width;
@@ -2142,6 +2135,35 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected, "{indent} spaces");
         }
+    }
+
+    #[test]
+    fn same_indent_leaves_room_for_the_carried_suffix() {
+        let (mut wrapper, _) = fixed_width_system();
+        let mut wrap = |suffix: Vec<LineFragment>| {
+            let mut fragments = vec![
+                LineFragment::text("        a"),
+                LineFragment::element(px(30.), 1),
+            ];
+            fragments.extend(suffix);
+            wrapper
+                .wrap_line(&fragments, px(60.), IndentAdjustment::SameIndent)
+                .collect::<Vec<_>>()
+        };
+        let first = Boundary::new(9, 0);
+        let second = Boundary::new(11, 0);
+        assert_eq!(
+            [
+                wrap(vec![]),
+                wrap(vec![LineFragment::text(" abcde")]),
+                wrap(vec![
+                    LineFragment::text(" "),
+                    LineFragment::element(px(24.), 1),
+                    LineFragment::text("e"),
+                ]),
+            ],
+            [vec![first], vec![first, second], vec![first, second]]
+        );
     }
 
     #[test]
