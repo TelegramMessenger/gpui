@@ -1843,8 +1843,8 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-fn active_secondaries() -> Option<Rc<SecondaryMeasurements>> {
-    ACTIVE_SECONDARIES.with(|active| active.borrow().clone())
+fn take_active_secondaries() -> Option<Rc<SecondaryMeasurements>> {
+    ACTIVE_SECONDARIES.with(RefCell::take)
 }
 
 impl Measurement for BenchMeasurement {
@@ -1946,7 +1946,7 @@ impl MetricReport {
     /// does not expose it, and `iter_batched` with `BatchSize::PerIteration`
     /// ends the measurement once per iteration rather than once per sample.
     pub fn record_sample(&self, iterations: u64) {
-        let Some(secondaries) = active_secondaries() else {
+        let Some(secondaries) = take_active_secondaries() else {
             return;
         };
         let totals = secondaries.take_totals();
@@ -2001,7 +2001,7 @@ impl MetricReport {
     /// Discards secondary totals accumulated outside a measured interval,
     /// e.g. by Criterion iterating a different benchmark on this thread.
     pub fn discard_pending(&self) {
-        if let Some(secondaries) = active_secondaries() {
+        if let Some(secondaries) = take_active_secondaries() {
             secondaries.take_totals();
             secondaries.take_primary_total();
         }
@@ -2113,6 +2113,22 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator::new(std::alloc::System);
+
+    #[test]
+    fn recorded_sample_releases_secondary_after_measurement_and_report_drop() {
+        let counter = Arc::new(AtomicU64::new(0));
+        {
+            let measurement = BenchMeasurement::new(criterion::measurement::WallTime)
+                .with_secondary("ticks", FakeCounter::new(counter.clone()));
+            let report = MetricReport::new();
+            measurement.start();
+            counter.fetch_add(1, Ordering::Relaxed);
+            measurement.end(());
+            report.record_sample(1);
+            assert_eq!(report.values("ticks"), Some(vec![1.0]));
+        }
+        assert_eq!(Arc::strong_count(&counter), 1);
+    }
 
     #[test]
     fn report_median_uses_both_middle_samples_for_even_counts() {
