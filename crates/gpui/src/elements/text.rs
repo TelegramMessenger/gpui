@@ -1512,25 +1512,25 @@ pub struct InteractiveText {
 }
 
 struct InteractiveTextClickEvent {
-    mouse_down_index: usize,
+    press: InteractiveTextPress,
     mouse_up_index: usize,
 }
 
-#[derive(Clone, Copy)]
 struct InteractiveTextPress {
     index: usize,
     generation: Option<u64>,
+    ranges: Rc<[Range<usize>]>,
 }
 
 impl InteractiveTextPress {
-    fn is_current(self, window: &Window) -> bool {
+    fn is_current(&self, window: &Window) -> bool {
         self.generation == window.button_press_generation(MouseButton::Left)
     }
 }
 
 #[derive(Default)]
 struct InteractiveTextPointerState {
-    mouse_down: Cell<Option<InteractiveTextPress>>,
+    mouse_down: RefCell<Option<InteractiveTextPress>>,
     hovered_index: Cell<Option<usize>>,
 }
 
@@ -1575,7 +1575,10 @@ impl InteractiveText {
     ) -> Self {
         self.click_listener = Some(Box::new(move |ranges, event, window, cx| {
             for (range_ix, range) in ranges.iter().enumerate() {
-                if range.contains(&event.mouse_down_index) && range.contains(&event.mouse_up_index)
+                // A repaint can add a link under a held pointer or reorder the ranges.
+                if range.contains(&event.press.index)
+                    && range.contains(&event.mouse_up_index)
+                    && event.press.ranges.contains(range)
                 {
                     listener(range_ix, window, cx);
                 }
@@ -1696,6 +1699,11 @@ impl Element for InteractiveText {
                     .pointer
                     .get_or_insert_with(Rc::default)
                     .clone();
+                // Release the saved ranges even if the window missed the mouse-up.
+                pointer
+                    .mouse_down
+                    .borrow_mut()
+                    .take_if(|press| self.click_listener.is_none() || !press.is_current(window));
                 if let Some(click_listener) = self.click_listener.take() {
                     let clickable_ranges: Rc<[Range<usize>]> =
                         mem::take(&mut self.clickable_ranges).into();
@@ -1725,6 +1733,7 @@ impl Element for InteractiveText {
                         let hitbox = hitbox.clone();
                         let text_layout = text_layout.clone();
                         let pointer = pointer.clone();
+                        let ranges = clickable_ranges.clone();
                         move |event: &MouseDownEvent, phase, window, _| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
@@ -1732,9 +1741,10 @@ impl Element for InteractiveText {
                                 && let Some(index) =
                                     text_layout.source_index_for_position(event.position)
                             {
-                                pointer.mouse_down.set(Some(InteractiveTextPress {
+                                pointer.mouse_down.replace(Some(InteractiveTextPress {
                                     index,
                                     generation: window.button_press_generation(event.button),
+                                    ranges: ranges.clone(),
                                 }));
                                 window.refresh();
                             }
@@ -1754,18 +1764,16 @@ impl Element for InteractiveText {
                                 // Clear the press even if another handler stops propagation.
                                 DispatchPhase::Capture => {
                                     let press = pointer.mouse_down.take();
-                                    // A drop handler can consume the drag during bubbling.
-                                    captured_mouse_down = press
-                                        .filter(|press| {
-                                            press.is_current(window) && !cx.has_active_drag()
-                                        })
-                                        .map(|press| press.index);
                                     if press.is_some() {
                                         window.refresh();
                                     }
+                                    // A drop handler can consume the drag during bubbling.
+                                    captured_mouse_down = press.filter(|press| {
+                                        press.is_current(window) && !cx.has_active_drag()
+                                    });
                                 }
                                 DispatchPhase::Bubble => {
-                                    if let Some(mouse_down_index) = captured_mouse_down.take()
+                                    if let Some(press) = captured_mouse_down.take()
                                         && hitbox.is_hovered(window)
                                         && let Some(mouse_up_index) =
                                             text_layout.source_index_for_position(event.position)
@@ -1773,7 +1781,7 @@ impl Element for InteractiveText {
                                         click_listener(
                                             &clickable_ranges,
                                             InteractiveTextClickEvent {
-                                                mouse_down_index,
+                                                press,
                                                 mouse_up_index,
                                             },
                                             window,
@@ -1886,7 +1894,8 @@ impl Element for InteractiveText {
                         move |window: &Window| {
                             pointer
                                 .mouse_down
-                                .get()
+                                .borrow()
+                                .as_ref()
                                 .is_some_and(|press| press.is_current(window))
                         }
                     };
@@ -3809,6 +3818,38 @@ mod tests {
             window.dispatch_mouse_move(inside, cx);
             assert_eq!(*links.hovers.borrow(), [Some(3), None, Some(3)]);
         });
+    }
+
+    #[crate::test]
+    fn interactive_text_ignores_links_added_during_a_press(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source: "1 reply",
+            ranges: vec![0..1],
+            ..Default::default()
+        });
+        let clicks = view.read_with(cx, |links, _| links.clicks.clone());
+        let mut click_across_update = |index, source, ranges| {
+            let position = view.read_with(cx, |links, _| links.at(index));
+            cx.simulate_mouse_down(position, MouseButton::Left, Default::default());
+            view.update(cx, |links, cx| {
+                links.source = source;
+                links.ranges = ranges;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+            clicks.take()
+        };
+
+        // A link appears under a press that started on plain text.
+        assert!(click_across_update(2, "1 reply", vec![0..1, 2..7]).is_empty());
+        // The existing link still works when its label changes and another link overlaps it.
+        assert_eq!(click_across_update(0, "2 replies", vec![0..9, 0..1]), [1]);
+        // A fresh press can activate both overlapping ranges.
+        assert_eq!(
+            click_across_update(0, "2 replies", vec![0..9, 0..1]),
+            [0, 1]
+        );
     }
 
     #[crate::test]
