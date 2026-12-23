@@ -533,9 +533,11 @@ fn is_optional_field(f: &Field) -> bool {
         && typepath.qself.is_none()
     {
         let segments = &typepath.path.segments;
-        if segments.len() == 1 && segments.iter().any(|s| s.ident == "Option") {
-            return true;
-        }
+        return (segments.len() == 1 && segments[0].ident == "Option")
+            || (segments.len() == 3
+                && (segments[0].ident == "std" || segments[0].ident == "core")
+                && segments[1].ident == "option"
+                && segments[2].ident == "Option");
     }
     false
 }
