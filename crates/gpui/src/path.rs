@@ -2,10 +2,10 @@ mod winding;
 
 use anyhow::{Error, bail};
 use etagere::euclid::{Point2D, Vector2D};
-use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment, SvgArc};
+use lyon_path::geom::{Angle, CubicBezierSegment, QuadraticBezierSegment, Scalar};
 use lyon_path::math::{Vector, vector};
 use lyon_path::traits::SvgPathBuilder;
-use lyon_path::{ArcFlags, Event, Polygon};
+use lyon_path::{Event, Polygon};
 pub(crate) use winding::PathTiles;
 
 pub use lyon_path::math::Transform;
@@ -208,25 +208,113 @@ impl PathBuilder {
         sweep: bool,
         to: Point<Pixels>,
     ) {
-        let arc = SvgArc {
-            from: self.raw.current_position(),
-            to: to.into(),
-            radii: radii.into(),
-            x_rotation: Angle::degrees(x_rotation.into()),
-            flags: ArcFlags { large_arc, sweep },
-        };
-        if arc.is_straight_line() {
-            self.raw.line_to(arc.to);
+        let from = self.raw.current_position();
+        let to: lyon_path::math::Point = to.into();
+        let radii: Vector = radii.into();
+        let x_rotation: f32 = x_rotation.into();
+        if !from.x.is_finite()
+            || !from.y.is_finite()
+            || !to.x.is_finite()
+            || !to.y.is_finite()
+            || !radii.x.is_finite()
+            || !radii.y.is_finite()
+            || !x_rotation.is_finite()
+        {
+            // Poison the path via `transform` without tripping `lyon_path`'s
+            // debug `nan_check`, so `Outline` and `finite_point` reject it.
+            self.raw.line_to(lyon_path::math::point(0.0, 0.0));
+            self.translate(point(px(f32::NAN), px(f32::NAN)));
             return;
         }
+        let min_radius = <f32 as Scalar>::EPSILON;
+        if radii.x.abs() <= min_radius || radii.y.abs() <= min_radius || from == to {
+            self.raw.line_to(to);
+            return;
+        }
+        // SVG 1.1 F.6.5 endpoint-to-center conversion in f64 with exact atan2.
+        // `lyon_geom::Arc::from_svg_arc` computes in f32 and uses `euclid`'s
+        // `fast_atan2`, which drops near-full and flat large-radius arcs,
+        // overflows/underflows intermediate squares, and has a ~4e-4 rad
+        // discontinuity at 45 degrees.
+        let (mut rx, mut ry) = (f64::from(radii.x).abs(), f64::from(radii.y).abs());
+        let x_rot = f64::from(x_rotation).to_radians() % std::f64::consts::TAU;
+        let (sin_phi, cos_phi) = x_rot.sin_cos();
+        let hd_x = (f64::from(from.x) - f64::from(to.x)) * 0.5;
+        let hd_y = (f64::from(from.y) - f64::from(to.y)) * 0.5;
+        let hs_x = (f64::from(from.x) + f64::from(to.x)) * 0.5;
+        let hs_y = (f64::from(from.y) + f64::from(to.y)) * 0.5;
+        let rot_x = cos_phi * hd_x + sin_phi * hd_y;
+        let rot_y = -sin_phi * hd_x + cos_phi * hd_y;
+        let (mut ux, mut uy) = (rot_x / rx, rot_y / ry);
+        let mut rf = ux * ux + uy * uy;
+        if rf > 1.0 {
+            let scale = rf.sqrt();
+            rx *= scale;
+            ry *= scale;
+            ux /= scale;
+            uy /= scale;
+            rf = 1.0;
+        }
+        let one_minus_rf_sqrt = (1.0 - rf).max(0.0).sqrt();
+        let rf_sqrt = rf.sqrt();
         // Begins the path here if this is its first segment.
-        self.raw.line_to(arc.from);
+        self.raw.line_to(from);
+        let sagitta = (rx * uy).hypot(ry * ux) * (rf_sqrt / (1.0 + one_minus_rf_sqrt));
+        if !large_arc && sagitta <= 1e-4 {
+            self.raw.line_to(to);
+            return;
+        }
+        let half = rf_sqrt.atan2(one_minus_rf_sqrt);
+        let abs_sweep = if large_arc {
+            std::f64::consts::TAU - 2.0 * half
+        } else {
+            2.0 * half
+        };
+        let coe_mag = one_minus_rf_sqrt / rf_sqrt;
+        let coe = if large_arc == sweep {
+            -coe_mag
+        } else {
+            coe_mag
+        };
+        let tcx = coe * rx * uy;
+        let tcy = -coe * ry * ux;
+        let cx = cos_phi * tcx - sin_phi * tcy + hs_x;
+        let cy = sin_phi * tcx + cos_phi * tcy + hs_y;
+        let start_angle = (uy + coe * ux).atan2(ux - coe * uy);
+        let sweep_angle = if sweep { abs_sweep } else { -abs_sweep };
+        let ellipse = lyon_path::geom::Arc {
+            center: lyon_path::geom::point(cx, cy),
+            radii: lyon_path::geom::vector(rx, ry),
+            start_angle: Angle::radians(start_angle),
+            sweep_angle: Angle::radians(sweep_angle),
+            x_rotation: Angle::radians(x_rot),
+        };
+        let mut overflowed = false;
         // `WithSvg::arc_to` starts at the wrong angle when the radii differ.
-        arc.for_each_quadratic_bezier_with_t(&mut |curve, range| {
+        ellipse.for_each_quadratic_bezier_with_t(&mut |curve, range| {
+            if overflowed {
+                return;
+            }
             // Rounding can leave the last curve's end next to the requested point.
-            let to = if range.end == 1.0 { arc.to } else { curve.to };
-            self.raw.quadratic_bezier_to(curve.ctrl, to);
+            let ctrl = lyon_path::math::point(curve.ctrl.x as f32, curve.ctrl.y as f32);
+            let end = if range.end == 1.0 {
+                to
+            } else {
+                lyon_path::math::point(curve.to.x as f32, curve.to.y as f32)
+            };
+            if !ctrl.x.is_finite()
+                || !ctrl.y.is_finite()
+                || !end.x.is_finite()
+                || !end.y.is_finite()
+            {
+                overflowed = true;
+                return;
+            }
+            self.raw.quadratic_bezier_to(ctrl, end);
         });
+        if overflowed {
+            self.translate(point(px(f32::NAN), px(f32::NAN)));
+        }
     }
 
     /// Equivalent to `arc_to` in relative coordinates.
@@ -1051,6 +1139,243 @@ mod tests {
             &[px(f32::NAN), px(5.)][..],
         ] {
             assert_eq!(stroked_line(Some(invalid)), solid, "dash {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn arc_to_preserves_near_full_circles_and_large_radius_arcs() {
+        for (start, end, radius, sweep) in [
+            (
+                point(px(-60.), px(0.)),
+                point(px(-60.), px(1e-6)),
+                60.0_f32,
+                true,
+            ),
+            (
+                point(px(-60.), px(0.)),
+                point(px(-60.), px(1e-6)),
+                60.0_f32,
+                false,
+            ),
+            (
+                point(px(0.), px(0.)),
+                point(px(0.), px(1e-25)),
+                100.0_f32,
+                true,
+            ),
+        ] {
+            let mut builder = PathBuilder::fill();
+            builder.move_to(start);
+            builder.arc_to(point(px(radius), px(radius)), px(0.), true, sweep, end);
+            let points = outline_points(builder);
+            assert!(!points.is_empty(), "radius {radius}, sweep {sweep}");
+            let (min_x, max_x) = points
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p.x), hi.max(p.x))
+                });
+            let (min_y, max_y) = points
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p.y), hi.max(p.y))
+                });
+            let diameter = 2.0 * radius;
+            let tolerance = diameter * 0.01;
+            assert!(
+                (max_x - min_x - diameter).abs() < tolerance
+                    && (max_y - min_y - diameter).abs() < tolerance,
+                "radius {radius}, sweep {sweep}: got {}x{}",
+                max_x - min_x,
+                max_y - min_y
+            );
+        }
+
+        let mut diagonal = PathBuilder::stroke(px(4.));
+        diagonal.move_to(point(px(0.), px(0.)));
+        diagonal.arc_to(
+            point(px(1e9), px(1e9)),
+            px(0.),
+            false,
+            true,
+            point(px(100.), px(100.)),
+        );
+        let diagonal_points = outline_points(diagonal);
+        assert!(!diagonal_points.is_empty());
+        for p in &diagonal_points {
+            let off_diagonal = (p.x - p.y).abs() / std::f32::consts::SQRT_2;
+            assert!(
+                off_diagonal < 2.2,
+                "large-radius arc drifted off the diagonal at {p:?}"
+            );
+        }
+
+        for radius in [4e9_f32, 5e9_f32, 1e20_f32] {
+            let mut horizontal = PathBuilder::stroke(px(4.));
+            horizontal.move_to(point(px(0.), px(0.)));
+            horizontal.arc_to(
+                point(px(radius), px(radius)),
+                px(0.),
+                false,
+                true,
+                point(px(100.), px(0.)),
+            );
+            let points = outline_points(horizontal);
+            let (min_x, max_x) = points
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| {
+                    (lo.min(p.x), hi.max(p.x))
+                });
+            assert!(
+                min_x <= 0.1 && max_x >= 99.9,
+                "radius {radius}: expected [0, 100], got [{min_x}, {max_x}]"
+            );
+        }
+
+        let mut elongated = PathBuilder::fill();
+        elongated.move_to(point(px(0.), px(0.)));
+        elongated.arc_to(
+            point(px(2e8), px(1e15)),
+            px(0.),
+            false,
+            true,
+            point(px(100.), px(0.)),
+        );
+        let elongated_points = outline_points(elongated);
+        let max_sagitta = elongated_points
+            .iter()
+            .map(|p| p.y.abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_sagitta - 31.25).abs() < 0.25,
+            "elongated arc sagitta: expected ~31.25, got {max_sagitta}"
+        );
+
+        let mut degenerate = PathBuilder::stroke(px(4.));
+        degenerate.move_to(point(px(0.), px(0.)));
+        degenerate.arc_to(
+            point(px(1e-5), px(1e-5)),
+            px(0.),
+            false,
+            true,
+            point(px(100.), px(0.)),
+        );
+        let degenerate_points = outline_points(degenerate);
+        assert!(!degenerate_points.is_empty());
+        for p in &degenerate_points {
+            assert!(
+                p.y.abs() <= 2.2,
+                "tiny-radius arc should stay a straight line, got {p:?}"
+            );
+        }
+
+        let mut tiny_chord = PathBuilder::stroke(px(4.));
+        tiny_chord.move_to(point(px(0.), px(0.)));
+        tiny_chord.arc_to(
+            point(px(50.), px(50.)),
+            px(0.),
+            false,
+            true,
+            point(px(1e-25), px(0.)),
+        );
+        tiny_chord.line_to(point(px(20.), px(0.)));
+        assert!(!tiny_chord.outline().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn arc_to_rejects_non_finite_and_overflowing_inputs() {
+        let cases: [(&str, fn(PathBuilder) -> PathBuilder); 7] = [
+            ("to nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(20.), px(20.)),
+                    px(0.),
+                    false,
+                    true,
+                    point(px(f32::NAN), px(0.)),
+                );
+                b
+            }),
+            ("radii nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(f32::NAN), px(20.)),
+                    px(0.),
+                    false,
+                    true,
+                    point(px(20.), px(0.)),
+                );
+                b
+            }),
+            ("radii inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(f32::INFINITY), px(20.)),
+                    px(0.),
+                    false,
+                    true,
+                    point(px(20.), px(0.)),
+                );
+                b
+            }),
+            ("rotation nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(20.), px(20.)),
+                    px(f32::NAN),
+                    false,
+                    true,
+                    point(px(20.), px(0.)),
+                );
+                b
+            }),
+            ("rotation inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(20.), px(20.)),
+                    px(f32::INFINITY),
+                    false,
+                    true,
+                    point(px(20.), px(0.)),
+                );
+                b
+            }),
+            ("relative overflow", |mut b| {
+                b.move_to(point(px(f32::MAX), px(0.)));
+                b.relative_arc_to(
+                    point(px(20.), px(20.)),
+                    px(0.),
+                    false,
+                    true,
+                    point(px(f32::MAX), px(0.)),
+                );
+                b
+            }),
+            ("arc overflow", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.arc_to(
+                    point(px(100.), px(f32::MAX)),
+                    px(0.),
+                    true,
+                    true,
+                    point(px(100.), px(0.)),
+                );
+                b
+            }),
+        ];
+
+        for (label, build_path) in cases {
+            let Err(fill_err) = build_path(PathBuilder::fill()).build() else {
+                panic!("{label}: fill should fail");
+            };
+            let Err(stroke_err) = build_path(PathBuilder::stroke(px(2.))).build() else {
+                panic!("{label}: stroke should fail");
+            };
+            assert_eq!(
+                fill_err.to_string(),
+                "path has a non-finite point",
+                "{label}"
+            );
+            assert_eq!(stroke_err.to_string(), fill_err.to_string(), "{label}");
         }
     }
 }

@@ -1,0 +1,1 @@
+gpui: Compute `PathBuilder::arc_to` in `f64` with exact `atan2` so near-full and large-radius arcs render accurately without dropping segments or panicking, and return an error from `PathBuilder::build` for non-finite or overflowing arc inputs.
