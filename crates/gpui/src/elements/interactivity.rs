@@ -2222,7 +2222,12 @@ impl Interactivity {
             |inspector_state: &mut Option<DivInspectorState>, _window| {
                 if let Some(inspector_state) = inspector_state {
                     inspector_state.bounds = bounds;
-                    inspector_state.content_size = content_size;
+                    // The content of an element without children has no size.
+                    inspector_state.content_size = if content_size == Size::default() {
+                        bounds.size
+                    } else {
+                        content_size
+                    };
                 }
             },
         );

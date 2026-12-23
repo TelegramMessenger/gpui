@@ -17666,6 +17666,47 @@ mod inspector_tests {
     }
 
     #[gpui::test]
+    fn inspector_shows_the_content_size_of_an_element_without_children(cx: &mut TestAppContext) {
+        struct Boxes;
+
+        impl Render for Boxes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().size(px(40.)))
+                    .child(div().size(px(40.)).child(div().size(px(10.))))
+            }
+        }
+
+        let shown = Rc::new(std::cell::Cell::new(None));
+        cx.update(|cx| {
+            let shown = shown.clone();
+            cx.set_inspector_renderer(Box::new(|inspector, window, cx| {
+                div()
+                    .children(inspector.render_inspector_states(window, cx))
+                    .into_any_element()
+            }));
+            cx.register_inspector_element(move |_, _| {
+                let shown = shown.clone();
+                move |_, state: &DivInspectorState, _: &mut Window, _: &mut App| {
+                    shown.set(Some((state.bounds.size, state.content_size)));
+                    div()
+                }
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Boxes);
+
+        for (position, content_size) in [
+            (point(px(20.), px(20.)), size(px(40.), px(40.))),
+            (point(px(20.), px(60.)), size(px(10.), px(10.))),
+        ] {
+            cx.update(|window, cx| window.toggle_inspector(cx));
+            cx.simulate_click(position, Modifiers::none());
+            assert_eq!(shown.take(), Some((size(px(40.), px(40.)), content_size)));
+            cx.update(|window, cx| window.toggle_inspector(cx));
+        }
+    }
+
+    #[gpui::test]
     fn picking_an_element_removes_its_highlight(cx: &mut TestAppContext) {
         let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
             child: cx.new(|_| InspectorTestView::default()),
