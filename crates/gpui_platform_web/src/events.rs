@@ -555,6 +555,7 @@ impl WebWindowInner {
                     return;
                 };
                 this.state.borrow_mut().mouse_position = position;
+                this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
                 // Mirror the slop rule of gpui's tap recognizer: once the
                 // touch travels beyond it, its release must not affect the
                 // keyboard. Only gpui knows what the gesture truly resolved
