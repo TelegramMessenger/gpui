@@ -70,6 +70,7 @@ struct DirectXAtlasTexture {
     dedicated: bool,
     is_image: bool,
     allocator: AtlasAllocator,
+    image_grid: Option<(Size<DevicePixels>, etagere::Size)>,
     backing: AtlasBacking,
     live_atlas_keys: u32,
 }
@@ -351,6 +352,7 @@ impl DirectXAtlasTextures {
             "invalid atlas tile size: {size:?}"
         );
         let dedicated = is_dedicated_size(size);
+        let mut cell = None;
         if !dedicated {
             let textures = match texture_kind {
                 AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -364,19 +366,30 @@ impl DirectXAtlasTextures {
                 .filter(|texture| !texture.dedicated && texture.is_image == is_image)
             {
                 let Some(tile) = texture.allocate(size) else {
+                    if let Some((image_size, grid_cell)) = texture.image_grid
+                        && image_size == size
+                    {
+                        cell = Some(grid_cell);
+                    }
                     continue;
                 };
-                if tile.bounds.bottom() > texture.backing.size.height {
+                if tile.bounds.right() > texture.backing.size.width
+                    || tile.bounds.bottom() > texture.backing.size.height
+                {
+                    let page = texture.allocator.size();
                     texture
                         .backing
-                        .grow(&self.device, &self.device_context, texture_kind)
+                        .grow(&self.device, &self.device_context, texture_kind, page)
                         .inspect_err(|_| texture.deallocate(tile))?;
+                    if is_image {
+                        self.changes.add_texture(texture.id);
+                    }
                 }
                 return Ok(tile);
             }
         }
 
-        self.push_texture(size, texture_kind, dedicated, is_image)
+        self.push_texture(size, texture_kind, dedicated, is_image, cell)
     }
 
     fn packed_page_size(
@@ -418,6 +431,7 @@ impl DirectXAtlasTextures {
         kind: AtlasTextureKind,
         dedicated: bool,
         is_image: bool,
+        cell: Option<etagere::Size>,
     ) -> anyhow::Result<AtlasTile> {
         let size = if dedicated {
             min_size.min(&self.max_size)
@@ -434,6 +448,11 @@ impl DirectXAtlasTextures {
             && min_size.height <= INITIAL_GLYPH_ROWS
         {
             backing_size.height = INITIAL_GLYPH_ROWS;
+        } else if size == DEFAULT_ATLAS_SIZE
+            && let Some(cell) = cell
+        {
+            backing_size.width.0 -= size.width.0 % cell.width;
+            backing_size.height.0 -= size.height.0 % cell.height;
         }
         let texture_list = match kind {
             AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
@@ -453,6 +472,7 @@ impl DirectXAtlasTextures {
             dedicated,
             is_image,
             allocator: AtlasAllocator::new(device_size_to_etagere(size)),
+            image_grid: None,
             backing: AtlasBacking::new(&self.device, kind, backing_size)?,
             live_atlas_keys: 0,
         };
@@ -522,15 +542,18 @@ impl AtlasBacking {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         kind: AtlasTextureKind,
+        page: etagere::Size,
     ) -> anyhow::Result<()> {
-        let new = Self::new(device, kind, INITIAL_NON_IMAGE_ATLAS_SIZE)?;
-        // SAFETY: only the short first page can grow. Both textures have the same
-        // format and width and the old mip fits in the taller one at (0, 0).
+        let size = Size::new(DevicePixels(page.width), DevicePixels(page.height));
+        anyhow::ensure!(self.size.width <= size.width && self.size.height <= size.height);
+        let new = Self::new(device, kind, size)?;
+        // SAFETY: both textures have the same format and the old mip fits
+        // at (0, 0) in the full allocator page.
         unsafe {
             context.CopySubresourceRegion(&new.texture, 0, 0, 0, 0, &self.texture, 0, None);
         }
         // Recorded sprites use texel coordinates and shaders query the current view's
-        // dimensions. Copy before uploading the tile that crosses the old bottom.
+        // dimensions. Copy before uploading the tile that crosses the old edge.
         *self = new;
         Ok(())
     }
@@ -542,6 +565,16 @@ impl DirectXAtlasTexture {
             return None;
         }
         let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
+        if self.is_image && !self.dedicated {
+            if self.live_atlas_keys == 0 {
+                self.image_grid = Some((size, allocation.rectangle.size()));
+            } else if self
+                .image_grid
+                .is_some_and(|(image_size, _)| image_size != size)
+            {
+                self.image_grid = None;
+            }
+        }
         let tile = AtlasTile {
             texture_id: self.id,
             tile_id: allocation.id.into(),
@@ -979,6 +1012,48 @@ mod tests {
         );
         assert_eq!(reset_svg_tile.texture_id, next.texture_id);
         assert_eq!(atlas.texture_bytes(reset_svg_tile.texture_id), 512 * 512);
+    }
+
+    #[test]
+    fn repeated_thumbnail_pages_fit_padded_cells_and_keep_room_for_other_sizes() {
+        let grid = Size::new(DevicePixels(356), DevicePixels(356));
+        for other in [
+            Size::new(DevicePixels(300), DevicePixels(300)),
+            Size::new(DevicePixels(356), DevicePixels(180)),
+        ] {
+            let atlas = create_atlas();
+            let tiles = (0..8)
+                .map(|i| insert_tile(&atlas, make_image_key(i), grid))
+                .collect::<Vec<_>>();
+            let first = tiles[0].texture_id;
+            let second = tiles[4].texture_id;
+            assert_ne!(first, second);
+            assert_eq!(atlas.texture_bytes(first), 1024 * 1024 * 4);
+            for (original, tile) in tiles[..4].iter().zip(&tiles[4..]) {
+                assert_eq!(original.texture_id, first);
+                assert_eq!(tile.texture_id, second);
+                assert_eq!(original.bounds, tile.bounds);
+            }
+            assert_eq!(atlas.texture_bytes(second), 712 * 768 * 4);
+            let extra = insert_tile(&atlas, make_image_key(8), other);
+            assert_eq!(extra.texture_id, second);
+            assert_eq!(atlas.texture_bytes(second), 1024 * 1024 * 4);
+            for (i, tile) in tiles.iter().enumerate() {
+                let cached = atlas
+                    .get_or_insert_with(make_image_key(i), &mut || unreachable!())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(cached.texture_id, tile.texture_id);
+                assert_eq!(cached.bounds, tile.bounds);
+            }
+            for i in 0..=8 {
+                atlas.remove(&make_image_key(i));
+            }
+            assert_eq!(atlas.texture_bytes(first), 0);
+            assert_eq!(atlas.texture_bytes(second), 0);
+            let fresh = insert_tile(&atlas, make_image_key(9), grid);
+            assert_eq!(atlas.texture_bytes(fresh.texture_id), 1024 * 1024 * 4);
+        }
     }
 
     #[test]

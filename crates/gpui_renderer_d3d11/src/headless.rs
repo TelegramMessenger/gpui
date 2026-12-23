@@ -736,6 +736,59 @@ mod tests {
     }
 
     #[test]
+    fn growing_a_thumbnail_page_preserves_recorded_images() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?.renderer;
+        renderer.try_resize(device_size(64, 16))?;
+        let atlas = renderer.sprite_atlas();
+        let mut sprites = Vec::new();
+        for i in 0..8 {
+            let bytes = [30 * i as u8, 63, 180, 255].repeat(356 * 356);
+            let tile = atlas
+                .get_or_insert_with(image_key(i), &mut || {
+                    Ok(Some((device_size(356, 356), bytes.as_slice().into())))
+                })?
+                .context("missing thumbnail")?;
+            if i >= 4 {
+                let bounds = scaled_bounds((i - 4) as f32 * 16., 0., 16., 16.);
+                sprites.push(
+                    gpui::PolychromeSprite {
+                        order: 0,
+                        corner_curve: Default::default(),
+                        pad: 0,
+                        tile,
+                        grayscale: false.into(),
+                        opacity: 1.,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        corner_radii: Corners::default(),
+                    }
+                    .into(),
+                );
+            }
+        }
+        let recorded = scene(&sprites);
+        let id = recorded.polychrome_sprites[0].tile.texture_id;
+        assert_eq!(atlas.texture_bytes(id), 712 * 768 * 4);
+        let (before, full) = partial_and_full(&mut renderer, &recorded)?;
+        assert!(before == full);
+        for (i, pixel) in before.pixels().iter().enumerate() {
+            assert_eq!(*pixel, [30 * (4 + (i % 64) / 16) as u8, 63, 180, 255]);
+        }
+        let bytes = [0, 0, 255, 255].repeat(300 * 300);
+        let extra = atlas
+            .get_or_insert_with(image_key(8), &mut || {
+                Ok(Some((device_size(300, 300), bytes.as_slice().into())))
+            })?
+            .context("missing additional image")?;
+        assert_eq!(extra.texture_id, id);
+        assert_eq!(atlas.texture_bytes(id), 1024 * 1024 * 4);
+        let (after, full) = partial_and_full(&mut renderer, &recorded)?;
+        assert!(after == full);
+        assert!(before == after);
+        Ok(())
+    }
+
+    #[test]
     fn growing_the_glyph_atlas_preserves_recorded_sprites() -> Result<()> {
         use gpui::{FontId, GlyphId, PolychromeSprite, RenderGlyphParams};
 
