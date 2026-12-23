@@ -9937,6 +9937,25 @@ impl Window {
             accesskit::Action::Blur => {
                 self.blur(cx);
             }
+            accesskit::Action::SetValue => {
+                if let Some(accesskit::ActionData::NumericValue(target)) = request.data
+                    && let Some((step, count)) = self
+                        .a11y
+                        .numeric_ranges
+                        .get_mut(&request.target_node)
+                        .and_then(|range| range.step_toward(target))
+                {
+                    let request = accesskit::ActionRequest {
+                        action: step,
+                        target_tree: request.target_tree,
+                        target_node: request.target_node,
+                        data: None,
+                    };
+                    for _ in 0..count {
+                        self.handle_a11y_action(request.clone(), cx);
+                    }
+                }
+            }
             _ => {
                 log::debug!(
                     "Unhandled a11y action: {:?} on {:?}",
@@ -13756,6 +13775,111 @@ mod tests {
             assert_eq!(*events.borrow(), [expected], "{action:?} on {label:?}");
             events.borrow_mut().clear();
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_set_value_steps_a_node_that_only_increments_and_decrements(cx: &mut TestAppContext) {
+        struct SpinView {
+            stepped: Rc<Cell<f64>>,
+            unstepped: Rc<Cell<f64>>,
+            set: Rc<Cell<f64>>,
+        }
+
+        impl Render for SpinView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let spin = |name: &'static str, value: &Rc<Cell<f64>>, step: f64| {
+                    let (up, down) = (value.clone(), value.clone());
+                    div()
+                        .id(name)
+                        .role(accesskit::Role::SpinButton)
+                        .aria_label(name)
+                        .aria_numeric_value(value.get())
+                        .aria_min_numeric_value(0.)
+                        .aria_max_numeric_value(20.)
+                        .on_a11y_action(accesskit::Action::Increment, move |_, window, _| {
+                            up.set(up.get() + step);
+                            window.refresh();
+                        })
+                        .on_a11y_action(accesskit::Action::Decrement, move |_, window, _| {
+                            down.set(down.get() - step);
+                            window.refresh();
+                        })
+                };
+                let set = self.set.clone();
+
+                div()
+                    .child(spin("stepped", &self.stepped, 2.).aria_numeric_value_step(2.))
+                    .child(spin("unstepped", &self.unstepped, 1.))
+                    .child(
+                        spin("set", &self.set, 2.)
+                            .aria_numeric_value_step(2.)
+                            .on_a11y_action(accesskit::Action::SetValue, move |data, window, _| {
+                                if let Some(accesskit::ActionData::NumericValue(value)) = data {
+                                    set.set(*value);
+                                    window.refresh();
+                                }
+                            }),
+                    )
+            }
+        }
+
+        fn set_value(window: &mut Window, cx: &mut crate::App, label: &str, value: f64) {
+            let update = window.last_a11y_tree_update().unwrap();
+            let target_tree = update.tree_id;
+            let target_node = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .unwrap()
+                .0;
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::SetValue,
+                    target_tree,
+                    target_node,
+                    data: Some(accesskit::ActionData::NumericValue(value)),
+                },
+                cx,
+            );
+        }
+
+        let stepped = Rc::new(Cell::new(2.));
+        let unstepped = Rc::new(Cell::new(2.));
+        let set = Rc::new(Cell::new(2.));
+        let (_, cx) = cx.add_window_view({
+            let (stepped, unstepped, set) = (stepped.clone(), unstepped.clone(), set.clone());
+            move |_, _| SpinView {
+                stepped,
+                unstepped,
+                set,
+            }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, value, target, expected) in [
+            ("stepped", &stepped, 8., 8.),
+            ("stepped", &stepped, 3.9, 4.),
+            ("stepped", &stepped, 100., 20.),
+            ("stepped", &stepped, -100., 0.),
+            ("stepped", &stepped, f64::NAN, 0.),
+            ("unstepped", &unstepped, 8., 3.),
+            ("unstepped", &unstepped, 3., 3.),
+            ("set", &set, 7., 7.),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                set_value(window, cx, label, target);
+            });
+            assert_eq!(value.get(), expected, "{target} on {label:?}");
+        }
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            set_value(window, cx, "stepped", 10.);
+            set_value(window, cx, "stepped", 12.);
+        });
+        assert_eq!(stepped.get(), 12., "two requests before the next frame");
     }
 
     #[gpui::test]

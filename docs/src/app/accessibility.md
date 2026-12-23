@@ -90,6 +90,12 @@ does. Decrement subtracts one without letting the count go below zero.
 Call `cx.notify()` when the view changes so the next frame reports the new
 value.
 
+Windows and Linux assistive technology sets a new value instead of sending
+`Increment` or `Decrement`. If you don't register `AccessibleAction::SetValue`,
+GPUI calls your `Increment` or `Decrement` handler once per
+`.aria_numeric_value_step()` between the current value and the new one, or once
+if you don't set a step.
+
 A role doesn't add keyboard behavior or manage focus for you. Make interactive
 controls reachable by keyboard, provide visible focus, and make sure keyboard
 and assistive input perform the same operation as pointer input. The example

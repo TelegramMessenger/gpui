@@ -127,6 +127,54 @@ pub(crate) type A11yActionListener =
 const BUFFER_SHRINK_DIVISOR: usize = 4;
 const BUFFER_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_BUFFER_BYTES: usize = 16 * 1024;
+const MAX_VALUE_STEPS: f64 = 1000.0;
+
+pub(crate) struct NumericRange {
+    value: f64,
+    step: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl NumericRange {
+    fn new(node: &accesskit::Node) -> Option<Self> {
+        Some(Self {
+            value: node.numeric_value()?,
+            step: node.numeric_value_step().filter(|step| *step > 0.0),
+            min: node.min_numeric_value(),
+            max: node.max_numeric_value(),
+        })
+    }
+
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn step_toward(&mut self, target: f64) -> Option<(Action, usize)> {
+        if !target.is_finite() {
+            return None;
+        }
+        let target = target
+            .max(self.min.unwrap_or(f64::MIN))
+            .min(self.max.unwrap_or(f64::MAX));
+        let difference = target - self.value;
+        let steps = match self.step {
+            Some(step) => (difference / step).round(),
+            None if difference == 0.0 => 0.0,
+            None => difference.signum(),
+        }
+        .clamp(-MAX_VALUE_STEPS, MAX_VALUE_STEPS);
+        let action = if steps > 0.0 {
+            Action::Increment
+        } else if steps < 0.0 {
+            Action::Decrement
+        } else {
+            return None;
+        };
+        self.value = match self.step {
+            Some(step) => self.value + steps * step,
+            None => target,
+        };
+        Some((action, steps.abs() as usize))
+    }
+}
 
 #[derive(Debug, Default)]
 struct BufferRetention {
@@ -213,6 +261,7 @@ struct A11yRetention {
     node_bounds: BufferRetention,
     node_content_masks: BufferRetention,
     node_hitboxes: BufferRetention,
+    numeric_ranges: BufferRetention,
     action_listeners: BufferRetention,
 }
 
@@ -262,6 +311,7 @@ pub(crate) struct A11y {
     pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
     /// The hitbox of each node whose element has one.
     pub(crate) node_hitboxes: FxHashMap<NodeId, NodeHitbox>,
+    pub(crate) numeric_ranges: FxHashMap<NodeId, NumericRange>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     retention: A11yRetention,
     /// The window's title, used to label the root node so assistive
@@ -323,6 +373,7 @@ impl A11y {
             node_bounds: FxHashMap::default(),
             node_content_masks: FxHashMap::default(),
             node_hitboxes: FxHashMap::default(),
+            numeric_ranges: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
             retention: A11yRetention::default(),
             window_title,
@@ -555,6 +606,7 @@ impl A11y {
         let used_node_bounds = self.node_bounds.len();
         let used_content_masks = self.node_content_masks.len();
         let used_hitboxes = self.node_hitboxes.len();
+        let used_numeric_ranges = self.numeric_ranges.len();
         let used_listeners = self.action_listeners.len();
         let used_undo_log =
             std::mem::take(&mut self.retention.undo_log_peak).max(self.undo_log.len());
@@ -562,6 +614,7 @@ impl A11y {
         self.node_bounds.clear();
         self.node_content_masks.clear();
         self.node_hitboxes.clear();
+        self.numeric_ranges.clear();
         self.action_listeners.clear();
         shrink_map(
             &mut self.focus_ids,
@@ -582,6 +635,11 @@ impl A11y {
             &mut self.node_hitboxes,
             &mut self.retention.node_hitboxes,
             used_hitboxes,
+        );
+        shrink_map(
+            &mut self.numeric_ranges,
+            &mut self.retention.numeric_ranges,
+            used_numeric_ranges,
         );
         shrink_map(
             &mut self.action_listeners,
@@ -607,6 +665,12 @@ impl A11y {
             root_node.set_label(title.to_string());
         }
         let update = self.nodes.finalize();
+        self.numeric_ranges.extend(
+            update
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| Some((*id, NumericRange::new(node)?))),
+        );
         if self.capture_debug {
             self.debug.capture(
                 &update,
