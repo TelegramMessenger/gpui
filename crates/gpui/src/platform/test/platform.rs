@@ -38,6 +38,8 @@ pub struct TestPlatform {
     active_window: Cell<Option<AnyWindowHandle>>,
     pub(crate) menu_command_state:
         RefCell<Option<Box<dyn FnMut(&dyn crate::Action) -> Option<crate::MenuCommandState>>>>,
+    pub(crate) will_open_app_menu: RefCell<Option<Box<dyn FnMut()>>>,
+    pub(crate) app_menu_action: RefCell<Option<Box<dyn FnMut(&dyn crate::Action)>>>,
     displays: RefCell<Vec<TestDisplay>>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
@@ -240,6 +242,8 @@ impl TestPlatform {
             windows: Default::default(),
             active_window: Default::default(),
             menu_command_state: Default::default(),
+            will_open_app_menu: Default::default(),
+            app_menu_action: Default::default(),
             expect_restart: Default::default(),
             quit_requests: Cell::new(0),
             current_clipboard_item: Mutex::new(None),
@@ -620,6 +624,14 @@ impl Platform for TestPlatform {
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         *self.displays_changed_callback.borrow_mut() = Some(callback);
+    }
+
+    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn crate::Action)>) {
+        self.app_menu_action.replace(Some(callback));
+    }
+
+    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
+        self.will_open_app_menu.replace(Some(callback));
     }
 
     fn on_validate_app_menu_command(

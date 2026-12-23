@@ -276,7 +276,16 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         let cx = cx.to_async();
         move || {
             if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
+                match app.try_borrow_mut() {
+                    Ok(mut app) => app.update(|cx| cx.clear_pending_keystrokes()),
+                    Err(_) => cx
+                        .spawn(async move |cx| {
+                            if let Some(app) = cx.app.upgrade() {
+                                app.borrow_mut().update(|cx| cx.clear_pending_keystrokes());
+                            }
+                        })
+                        .detach(),
+                }
             }
         }
     }));
@@ -310,7 +319,19 @@ pub(crate) fn init_app_menus(platform: &dyn Platform, cx: &App) {
         let cx = cx.to_async();
         move |action| {
             if let Some(app) = cx.app.upgrade() {
-                app.borrow_mut().update(|cx| cx.dispatch_action(action));
+                match app.try_borrow_mut() {
+                    Ok(mut app) => app.update(|cx| cx.dispatch_action(action)),
+                    Err(_) => {
+                        let action = action.boxed_clone();
+                        cx.spawn(async move |cx| {
+                            if let Some(app) = cx.app.upgrade() {
+                                app.borrow_mut()
+                                    .update(|cx| cx.dispatch_action(action.as_ref()));
+                            }
+                        })
+                        .detach();
+                    }
+                }
             }
         }
     }));
@@ -405,6 +426,154 @@ mod tests {
         let app = cx.app.borrow_mut();
         assert!(validate(&Run).is_none());
         drop(app);
+    }
+
+    #[gpui::test]
+    fn will_open_app_menu_defers_while_app_is_borrowed(cx: &mut gpui::TestAppContext) {
+        use crate::{Context, FocusHandle, InteractiveElement, KeyBinding, Render, Window, div};
+        gpui::actions!(will_open_menu_tests, [Run]);
+
+        struct Pane(FocusHandle);
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                div().key_context("Root").track_focus(&self.0)
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("ctrl-k r", Run, Some("Root"))]);
+        });
+        let window = cx.add_window(|_, cx| Pane(cx.focus_handle()));
+        window
+            .update(cx, |pane, window, cx| {
+                window.activate_window();
+                pane.0.focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        assert!(
+            window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+        cx.platform()
+            .will_open_app_menu
+            .borrow_mut()
+            .as_mut()
+            .unwrap()();
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+
+        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        assert!(
+            window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+        {
+            let _app = cx.app.borrow();
+            cx.platform()
+                .will_open_app_menu
+                .borrow_mut()
+                .as_mut()
+                .unwrap()();
+        }
+        assert!(
+            window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+        cx.run_until_parked();
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+
+        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        assert!(
+            window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+        {
+            let _app = cx.app.borrow_mut();
+            cx.platform()
+                .will_open_app_menu
+                .borrow_mut()
+                .as_mut()
+                .unwrap()();
+        }
+        assert!(
+            window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+        cx.run_until_parked();
+        assert!(
+            !window
+                .update(cx, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        );
+    }
+
+    #[gpui::test]
+    fn app_menu_action_defers_while_app_is_borrowed(cx: &mut gpui::TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        use crate::{Context, FocusHandle, InteractiveElement, Render, Window, div};
+        gpui::actions!(menu_action_tests, [Run]);
+
+        struct Pane {
+            focus: FocusHandle,
+            runs: Rc<Cell<usize>>,
+        }
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui::IntoElement {
+                let runs = self.runs.clone();
+                div()
+                    .key_context("Root")
+                    .track_focus(&self.focus)
+                    .on_action(move |_: &Run, _, _| runs.set(runs.get() + 1))
+            }
+        }
+
+        let runs = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| Pane {
+            focus: cx.focus_handle(),
+            runs: runs.clone(),
+        });
+        window
+            .update(cx, |pane, window, cx| {
+                window.activate_window();
+                pane.focus.focus(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+        assert_eq!(runs.get(), 1);
+
+        {
+            let _app = cx.app.borrow();
+            cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+        }
+        assert_eq!(runs.get(), 1);
+        cx.run_until_parked();
+        assert_eq!(runs.get(), 2);
+
+        {
+            let _app = cx.app.borrow_mut();
+            cx.platform().app_menu_action.borrow_mut().as_mut().unwrap()(&Run);
+        }
+        assert_eq!(runs.get(), 2);
+        cx.run_until_parked();
+        assert_eq!(runs.get(), 3);
     }
 
     #[gpui::test]
