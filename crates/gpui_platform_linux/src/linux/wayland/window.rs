@@ -1907,9 +1907,17 @@ impl PlatformWindow for WaylandWindow {
                     .as_ref()
                     .map(|parent| parent.window_geometry())
                     .unwrap_or_default();
-                state
-                    .surface_state
-                    .reposition_popup(&state.globals, size, parent_geometry);
+                // The compositor places the popup without its shadow.
+                let geometry = inset_by_tiling(
+                    Bounds::new(Point::default(), size),
+                    state.inset(),
+                    state.tiling,
+                );
+                state.surface_state.reposition_popup(
+                    &state.globals,
+                    geometry.size,
+                    parent_geometry,
+                );
             }
             return;
         }

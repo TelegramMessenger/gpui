@@ -4329,6 +4329,53 @@ mod tests {
     }
 
     #[test]
+    fn a_resized_popup_gets_the_requested_size_with_its_shadow() {
+        use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_surface};
+
+        // Grants the size of the last positioner.
+        fn configure(client: &mut TestClient, popup: &WaylandWindow) {
+            let wm_base = client.state().globals.wm_base.id().protocol_id();
+            let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
+            let xdg_surface = xdg_surface.protocol_id();
+            let positioner = client
+                .last_request(wm_base, xdg_wm_base::REQ_CREATE_POSITIONER_OPCODE)
+                .expect("a positioner")[0];
+            let size = client
+                .last_request(positioner, xdg_positioner::REQ_SET_SIZE_OPCODE)
+                .expect("the positioner's size");
+            let xdg_popup = client
+                .last_request(xdg_surface, xdg_surface::REQ_GET_POPUP_OPCODE)
+                .expect("an xdg_popup")[0];
+            client.emit(
+                xdg_popup,
+                xdg_popup::EVT_CONFIGURE_OPCODE,
+                &[0, 0, size[0], size[1]],
+            );
+            client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+        }
+
+        let mut client = TestClient::connect();
+        let parent = client.open_window();
+        let options = gpui::popup::PopupOptions {
+            parent: parent.0.handle(),
+            anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+            anchor: Default::default(),
+            gravity: Default::default(),
+            constraint_adjustment: Default::default(),
+            offset: Default::default(),
+            grab: false,
+        };
+        let mut popup =
+            client.open_window_of_kind(WindowKind::AnchoredPopup(options), Some(&parent));
+        configure(&mut client, &popup);
+
+        popup.set_client_inset(px(10.));
+        popup.resize(size(px(200.), px(100.)));
+        configure(&mut client, &popup);
+        assert_eq!(popup.content_size(), size(px(200.), px(100.)));
+    }
+
+    #[test]
     fn only_a_toplevel_is_exported_to_the_portal() {
         // A menu open over a window, and one open over a layer-shell panel.
         let popup_parent = |window: &&str| match *window {
