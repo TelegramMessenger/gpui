@@ -80,9 +80,9 @@ function previewRange(range) {
   });
   const { notes, guide } = renderSections(fragments);
   const heading = `## ${base.slice(0, 12)}..${target.slice(0, 12)}`;
-  console.log(
-    [heading, notes, "# Migration Guide", guide].filter(Boolean).join("\n\n"),
-  );
+  const sections = [heading, notes];
+  if (guide) sections.push("# Migration Guide", guide);
+  console.log(sections.filter(Boolean).join("\n\n"));
 }
 
 function main([command, version, flag, date, ...extra]) {
