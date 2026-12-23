@@ -3738,7 +3738,10 @@ impl App {
 
                     cx.notify_window_closed(window_id);
 
-                    if quits_when_last_window_closed(cx.quit_mode) && cx.windows.is_empty() {
+                    if cx.closed_windows.is_empty()
+                        && quits_when_last_window_closed(cx.quit_mode)
+                        && cx.windows.is_empty()
+                    {
                         if cx.pending_windows.count.get() > 0 {
                             cx.pending_windows.quit_if_none_opens.set(true);
                         } else {
@@ -4832,6 +4835,46 @@ mod test {
             .unwrap();
 
         assert_eq!(*closed.borrow(), [first.window_id(), second.window_id()]);
+    }
+
+    #[gpui::test]
+    async fn nested_last_window_close_waits_for_a_replacement(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let open =
+            |cx: &mut App| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+        let first = cx.update(open).await.unwrap();
+        let second = cx.update(open).await.unwrap();
+        let replacement = Rc::new(RefCell::new(None));
+        let _subscription = cx.read(|cx| {
+            let replacement = replacement.clone();
+            cx.on_window_closed(move |cx, id| {
+                if id == first.window_id() {
+                    assert_eq!(cx.windows(), [second.into()]);
+                    second
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                } else if id == second.window_id() {
+                    assert!(cx.windows().is_empty());
+                    replacement.replace(Some(open(cx)));
+                }
+            })
+        });
+
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        let request = replacement
+            .take()
+            .expect("the last close requested a window");
+        assert_eq!(cx.platform().quit_requests.get(), 0);
+        let replacement = request.await.unwrap();
+        assert_eq!(cx.windows(), [replacement.into()]);
+
+        replacement
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert_eq!(cx.platform().quit_requests.get(), 1);
     }
 
     #[cfg(target_os = "macos")]
