@@ -491,6 +491,8 @@ struct PathData {
     /// Closed contours of monotone curves, in logical pixels.
     curves: Box<[PathCurve]>,
     even_odd: bool,
+    /// The top left and bottom right of `curves`.
+    extent: (Point<f32>, Point<f32>),
     // Буферами владеют только отрисованные кадры. Сам контур их не удерживает.
     last_tiles: Mutex<Option<PaintedTiles>>,
 }
@@ -507,6 +509,7 @@ impl Path {
     fn from_curves(curves: Vec<PathCurve>, fill_rule: FillRule) -> Self {
         Self {
             data: Arc::new(PathData {
+                extent: winding::extent(&curves),
                 curves: curves.into_boxed_slice(),
                 even_odd: matches!(fill_rule, FillRule::EvenOdd),
                 last_tiles: Mutex::new(None),
@@ -550,6 +553,9 @@ impl Path {
             }
         }
 
+        if let Some(tiles) = winding::clipped_away(self.data.extent, scale, mask) {
+            return Arc::new(tiles);
+        }
         let mut tiles = self.bin(scale);
         let total = tiles.tiles().len();
         tiles.retain_visible(mask);

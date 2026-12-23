@@ -149,6 +149,42 @@ fn visible(tile: &PathTile, mask: Bounds<ScaledPixels>) -> bool {
         && tile.bottom_right.y > mask.origin.y.0
 }
 
+/// The top left and bottom right of `curves`, inverted if there are none.
+pub(super) fn extent(curves: &[PathCurve]) -> (Point<f32>, Point<f32>) {
+    let mut min = point(f32::INFINITY, f32::INFINITY);
+    let mut max = point(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for curve in curves {
+        min.x = min.x.fast_min(curve.min_x());
+        max.x = max.x.fast_max(curve.max_x());
+        min.y = min.y.fast_min(curve.p0.y);
+        max.y = max.y.fast_max(curve.p1.y);
+    }
+    (min, max)
+}
+
+/// The tiles of a path that lies entirely outside `mask`: none, found without binning it.
+pub(super) fn clipped_away(
+    (min, max): (Point<f32>, Point<f32>),
+    scale: f32,
+    mask: Bounds<ScaledPixels>,
+) -> Option<PathTiles> {
+    let min = point(min.x * scale, min.y * scale);
+    let max = point(max.x * scale, max.y * scale);
+    // Painting reaches `MARGIN` past the curves. The extra pixel covers rounding.
+    let reach = MARGIN + 1.0;
+    let outside = max.x + reach <= mask.origin.x.0
+        || min.x - reach >= mask.right().0
+        || max.y + reach <= mask.origin.y.0
+        || min.y - reach >= mask.bottom().0;
+    // Empty and overflowing paths are left to `bin`.
+    let finite = (max.x - min.x).is_finite() && (max.y - min.y).is_finite();
+    let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
+    (outside && finite).then(|| PathTiles {
+        bounds: Bounds::from_corners(device(min), device(max)),
+        ..PathTiles::default()
+    })
+}
+
 pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles {
     debug_assert!(scale > 0.0 && scale.is_finite(), "invalid scale {scale}");
     if curves.is_empty() {
@@ -1216,6 +1252,43 @@ mod tests {
                     f32::from_bits(x),
                     f32::from_bits(y),
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn path_outside_the_mask_is_not_binned() {
+        let path = square(0., 0., 40., 40.);
+        let mask = Bounds {
+            origin: point(ScaledPixels(0.), ScaledPixels(100.)),
+            size: size(ScaledPixels(100.), ScaledPixels(100.)),
+        };
+        BINNER.with_borrow_mut(|binner| *binner = Binner::default());
+        let tiles = path.visible_tiles(2., mask);
+        assert!(tiles.tiles().is_empty() && tiles.curves().is_empty());
+        assert_eq!(BINNER.with_borrow(|binner| binner.input.capacity()), 0);
+        assert_eq!(tiles.bounds(), path.bin(2.).bounds());
+    }
+
+    #[test]
+    fn mask_near_a_path_edge_paints_as_after_binning() {
+        // Covers 20 to 100 device pixels on both axes.
+        let path = square(10., 10., 50., 50.);
+        for step in -16..=16 {
+            let gap = step as f32 * 0.25;
+            let (before, after) = (20. - 100. - gap, 100. + gap);
+            for (x, y) in [(before, 0.), (after, 0.), (0., before), (0., after)] {
+                let mask = Bounds {
+                    origin: point(ScaledPixels(x), ScaledPixels(y)),
+                    size: size(ScaledPixels(100.), ScaledPixels(100.)),
+                };
+                let painted = |tiles: &PathTiles| {
+                    let visible = tiles.painted_bounds().intersect(&mask);
+                    (!visible.is_empty()).then(|| (tiles.tiles().to_vec(), tiles.bounds()))
+                };
+                let mut binned = path.bin(2.);
+                binned.retain_visible(mask);
+                assert_eq!(painted(&path.visible_tiles(2., mask)), painted(&binned));
             }
         }
     }
