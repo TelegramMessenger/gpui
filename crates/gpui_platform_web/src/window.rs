@@ -846,6 +846,8 @@ impl PlatformWindow for WebWindow {
                 if let Some(inner) = inner.upgrade()
                     && !inner.ime_mirror.virtual_keyboard_enabled()
                     && inner.state.borrow().is_active
+                    && let Some(document) = inner.browser_window.document()
+                    && document.active_element() == document.body().map(Into::into)
                 {
                     inner.suppress_focus_status_events.set(true);
                     inner.ime_mirror.focus();
