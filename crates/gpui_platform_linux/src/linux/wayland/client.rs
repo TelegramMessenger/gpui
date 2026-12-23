@@ -506,6 +506,23 @@ pub(crate) struct WaylandClientState {
     ime_enabled: Option<bool>,
 }
 
+impl WaylandClientState {
+    /// Takes the distance scrolled in a pointer frame, once its events are in.
+    fn take_scroll_delta(&mut self, axis_source: Option<AxisSource>) -> Option<ScrollDelta> {
+        let discrete = self.discrete_scroll_delta.take();
+        // Steps without a source come from a wheel too. Not every wheel frame has steps, but
+        // when it does, they repeat the same distance.
+        let from_wheel = matches!(axis_source, None | Some(AxisSource::Wheel));
+        let continuous = self
+            .continuous_scroll_delta
+            .take()
+            .filter(|_| discrete.is_none() || !from_wheel);
+        continuous
+            .map(ScrollDelta::Pixels)
+            .or(discrete.map(ScrollDelta::Lines))
+    }
+}
+
 /// Follows `window` out of the popups it is in. Closing a popup closes its children, so a
 /// window opened while a menu has the keyboard belongs to the window below the menu.
 fn outside_popups<W>(mut window: W, popup_parent: impl Fn(&W) -> Option<W>) -> W {
@@ -2925,9 +2942,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 value,
                 ..
             } => {
-                if state.axis_source == Some(AxisSource::Wheel) {
-                    return;
-                }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -3028,32 +3042,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     });
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let discrete = state.discrete_scroll_delta.take();
-                    // Steps without a source come from a wheel too, and repeat the same distance.
-                    let continuous = state
-                        .continuous_scroll_delta
-                        .take()
-                        .filter(|_| axis_source.is_some() || discrete.is_none());
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::Scroll(ScrollEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            });
-                            drop(state);
-                            window.handle_input(input);
-                        } else {
-                            drop(state);
-                        }
-                    } else if let Some(discrete) = discrete
+                    if let Some(delta) = state.take_scroll_delta(axis_source)
                         && let Some(window) = state.mouse_focused_window.clone()
                     {
                         let input = PlatformInput::Scroll(ScrollEvent {
                             position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
+                            delta,
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
@@ -3987,11 +3981,51 @@ mod tests {
                 axis_source: WEnum::Value(AxisSource::Wheel),
             },
         );
-        client.send(&pointer, axis());
-        assert!(client.state().continuous_scroll_delta.is_none());
         client.send(&pointer, wl_pointer::Event::Frame);
-        client.send(&pointer, axis());
-        assert!(client.state().continuous_scroll_delta.is_some());
+        assert!(client.state().axis_source.is_none());
+    }
+
+    #[test]
+    fn wheels_scroll_by_their_steps_or_else_by_the_distance() {
+        let source = |source| wl_pointer::Event::AxisSource {
+            axis_source: WEnum::Value(source),
+        };
+        let vertical = WEnum::Value(wl_pointer::Axis::VerticalScroll);
+        let distance = || wl_pointer::Event::Axis {
+            time: 0,
+            axis: vertical,
+            value: 15.0,
+        };
+        let step = || wl_pointer::Event::AxisValue120 {
+            axis: vertical,
+            value120: 120,
+        };
+        let pixels = Some(ScrollDelta::Pixels(point(px(0.0), px(-45.0))));
+        let lines = Some(ScrollDelta::Lines(point(0.0, -SCROLL_LINES)));
+
+        for (events, expected) in [
+            (vec![source(AxisSource::Wheel), distance()], pixels),
+            (vec![distance(), source(AxisSource::Wheel)], pixels),
+            (vec![source(AxisSource::Wheel), step(), distance()], lines),
+            (vec![distance(), step(), source(AxisSource::Wheel)], lines),
+            (vec![step(), distance()], lines),
+            (vec![source(AxisSource::Finger), distance()], pixels),
+        ] {
+            let client = TestClient::connect();
+            let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+            let description = format!("{events:?}");
+            for event in events {
+                client.send(&pointer, event);
+            }
+            let mut state = client.wayland.0.borrow_mut();
+            let axis_source = state.axis_source.take();
+            let delta = state.take_scroll_delta(axis_source);
+            assert_eq!(
+                format!("{delta:?}"),
+                format!("{expected:?}"),
+                "{description}"
+            );
+        }
     }
 
     #[test]
