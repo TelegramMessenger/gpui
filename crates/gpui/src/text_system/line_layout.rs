@@ -2330,33 +2330,40 @@ impl<'a> PlacedRow<'a> {
         let start_x = self.start_x.0;
         let x_val = x.0;
         let fast_float = origin_x.is_finite() && start_x.is_finite() && x_val.is_finite();
-        for (glyphs, position_order) in self.row.run_slices().rev() {
-            match (position_order, fast_float) {
+        let mut runs = self.row.run_slices().rev().peekable();
+        while let Some((glyphs, position_order)) = runs.next() {
+            let hit = match (position_order, fast_float) {
                 (GlyphPositionOrder::NonDecreasing, true)
                     if glyphs.len() >= BINARY_SEARCH_THRESHOLD =>
                 {
                     let pos = partition_point_branchless(glyphs, |glyph| {
                         origin_x + (glyph.position.x.0 - start_x) <= x_val
                     });
-                    if pos > 0 {
-                        return glyphs[pos - 1].index;
-                    }
+                    glyphs[..pos].last()
                 }
-                (GlyphPositionOrder::NonDecreasing, true) => {
-                    for glyph in glyphs.iter().rev() {
-                        if origin_x + (glyph.position.x.0 - start_x) <= x_val {
-                            return glyph.index;
-                        }
-                    }
-                }
-                (GlyphPositionOrder::NonDecreasing, false) | (GlyphPositionOrder::Unordered, _) => {
-                    for glyph in glyphs.iter().rev() {
-                        if self.glyph_x(glyph) <= x {
-                            return glyph.index;
-                        }
-                    }
-                }
+                (GlyphPositionOrder::NonDecreasing, true) => glyphs
+                    .iter()
+                    .rev()
+                    .find(|glyph| origin_x + (glyph.position.x.0 - start_x) <= x_val),
+                // A combining mark can extend to the left of its letter. Only the
+                // first glyph of a cluster determines where its hit area begins.
+                _ => glyphs
+                    .chunk_by(|a, b| a.index == b.index)
+                    .rev()
+                    .map(|cluster| &cluster[0])
+                    .find(|glyph| self.glyph_x(glyph) <= x),
+            };
+            let Some(glyph) = hit else { continue };
+            // A font change can put the start of this cluster in the preceding run.
+            if glyph.index == glyphs[0].index
+                && runs
+                    .peek()
+                    .and_then(|(previous, _)| previous.last())
+                    .is_some_and(|last| last.index == glyph.index)
+            {
+                continue;
             }
+            return glyph.index;
         }
         self.row
             .start
@@ -6097,6 +6104,40 @@ mod tests {
                 .origin;
             assert_eq!(caret.x, px(20.));
             assert_eq!(placed.closest_index_for_position(caret), Ok(2));
+        }
+    }
+
+    #[test]
+    fn hit_testing_uses_the_letter_edge_when_a_mark_overhangs() {
+        for (text, [left, marked, right]) in [("aj\u{322}c", [0, 1, 4]), ("ما\u{64e}ن", [6, 2, 0])]
+        {
+            let glyphs = [
+                glyph_at(0., left),
+                glyph_at(10., marked),
+                glyph_at(8., marked),
+                glyph_at(20., right),
+            ];
+            for split in 1..=glyphs.len() {
+                let mut line = make_layout(glyphs[..split].to_vec());
+                line.runs.push(ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(glyphs[split..].to_vec()),
+                });
+                line.len = text.len();
+                line.width = px(30.);
+                let placed = PlacedLine::new(&line, &[], px(16.), TextAlign::Right, px(50.));
+                for (x, expected) in [(9., left), (10., marked), (20., right)] {
+                    assert_eq!(
+                        line.index_for_x(px(x)),
+                        Some(expected),
+                        "{text:?} at {x}, split {split}"
+                    );
+                    assert_eq!(
+                        placed.index_for_position(point(px(20. + x), px(1.))),
+                        Ok(expected)
+                    );
+                }
+            }
         }
     }
 
