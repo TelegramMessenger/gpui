@@ -481,6 +481,10 @@ impl WebWindowInner {
                     })
                 },
             );
+            // Text that the input method changed has its place only after it was drawn.
+            if this.is_composing.get() {
+                this.follow_ime_caret();
+            }
         });
 
         let js_func: js_sys::Function =

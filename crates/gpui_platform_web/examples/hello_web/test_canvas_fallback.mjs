@@ -170,6 +170,16 @@ try {
     await delay(200);
     assert.equal(await rasterCount("😀"), 1, "Caret movement should not rerasterize emoji");
 
+    // The browser shows candidates at the hidden input, so it has to stay at the caret of the app.
+    const inputWhileComposing = async text => {
+        await call("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+        await delay(200);
+        return evaluate('document.querySelector("textarea").getBoundingClientRect().left');
+    };
+    const [shortText, longText] = [await inputWhileComposing("n"), await inputWhileComposing("nihao")];
+    assert.ok(shortText < longText, `The hidden input should follow composed text: ${shortText}, ${longText}`);
+    await insert("nihao");
+
     await replaceAll("🕸🕸🕸");
     await delay(200);
     assert.equal(await rasterCount("🕸"), 1, "Repeated text-default emoji should share one atlas image");
