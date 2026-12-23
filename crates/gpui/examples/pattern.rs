@@ -9,16 +9,22 @@ use gpui::{
 };
 use gpui_platform::application;
 
+const WIDE_SAMPLE_WIDTH: f32 = 256.0;
+
 struct PatternExample;
 
 impl Render for PatternExample {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let samples = div()
             .flex()
             .flex_col()
             .gap_3()
             .bg(rgb(0xffffff))
-            .size(px(600.0))
+            .w_full()
+            .min_w(px(WIDE_SAMPLE_WIDTH + 2.0))
+            .min_h_full()
+            .flex_none()
+            .py_4()
             .justify_center()
             .items_center()
             .shadow_lg()
@@ -58,24 +64,25 @@ impl Render for PatternExample {
                     .flex_col()
                     .border_1()
                     .border_color(gpui::blue())
+                    .max_w_full()
                     .bg(gpui::green().opacity(0.16))
                     .child("Elements the same height should align")
-                    .child(div().w(px(256.0)).h(px(56.0)).bg(pattern_slash(
+                    .child(div().w(px(WIDE_SAMPLE_WIDTH)).h(px(56.0)).bg(pattern_slash(
                         gpui::red(),
                         56.0 / 6.0,
                         56.0 / 6.0,
                     )))
-                    .child(div().w(px(256.0)).h(px(56.0)).bg(pattern_slash(
+                    .child(div().w(px(WIDE_SAMPLE_WIDTH)).h(px(56.0)).bg(pattern_slash(
                         gpui::green(),
                         56.0 / 6.0,
                         56.0 / 6.0,
                     )))
-                    .child(div().w(px(256.0)).h(px(56.0)).bg(pattern_slash(
+                    .child(div().w(px(WIDE_SAMPLE_WIDTH)).h(px(56.0)).bg(pattern_slash(
                         gpui::blue(),
                         56.0 / 6.0,
                         56.0 / 6.0,
                     )))
-                    .child(div().w(px(256.0)).h(px(26.0)).bg(pattern_slash(
+                    .child(div().w(px(WIDE_SAMPLE_WIDTH)).h(px(26.0)).bg(pattern_slash(
                         gpui::yellow(),
                         56.0 / 6.0,
                         56.0 / 6.0,
@@ -100,7 +107,15 @@ impl Render for PatternExample {
                         linear_color_stop(gpui::red(), 0.),
                         linear_color_stop(gpui::blue(), 1.),
                     )),
-            )
+            );
+
+        div()
+            .id("pattern-samples")
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_scroll()
+            .child(samples)
     }
 }
 
