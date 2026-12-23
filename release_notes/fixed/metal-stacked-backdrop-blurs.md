@@ -1,2 +1,2 @@
-gpui_renderer_metal: Blur what an earlier backdrop draws when another
-backdrop is painted directly above it.
+gpui_renderer_metal: Blur the backdrops painted before a backdrop too when
+nothing overlapping is painted between them.

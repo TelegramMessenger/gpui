@@ -1223,7 +1223,7 @@ impl MetalRenderer {
                             && a.order == b.order
                             && a.effect().is_some() == b.effect().is_some()
                     });
-                    for run in runs.flat_map(|run| effect::groups(run, custom::samples)) {
+                    for run in runs.flat_map(custom::groups) {
                         let mut blurred = Vec::new();
                         if run[0].reads_target {
                             command_encoder.endEncoding();
@@ -3146,9 +3146,10 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         ] {
             insert_shaded_backdrop(&mut renderer, &mut scene, area, 2., "backdrop_test_invert")?;
         }
+        scene.insert_primitive(solid(50., 50., 10., 10., gpui::green()));
         scene.finish();
 
-        let groups = effect::groups(&scene.customs, custom::samples).map(<[_]>::len);
+        let groups = custom::groups(&scene.customs).map(<[_]>::len);
         assert_eq!(groups.collect::<Vec<_>>(), [1, 2]);
 
         let image =
@@ -3159,9 +3160,11 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             [bytes[i + 2], bytes[i + 1], bytes[i]]
         };
         assert_eq!(at(20, 20), [0, 255, 255]);
-        assert_eq!(at(60, 60), [255, 0, 0]);
+        assert_eq!(at(70, 70), [255, 0, 0]);
         assert_eq!(at(180, 180), [0, 255, 255]);
         assert_eq!(at(140, 140), [255, 0, 0]);
+        assert_eq!(at(55, 55), [0, 128, 0]);
+        assert_eq!(at(61, 55), [255, 0, 0]);
         Ok(())
     }
 
