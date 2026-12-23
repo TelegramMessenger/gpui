@@ -955,6 +955,11 @@ impl Platform for LinuxPlatform {
     }
 
     fn open_with_system(&self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let local = path.is_relative().then(|| Path::new(".").join(path));
+        let path = local.as_deref().unwrap_or(path);
         let path = path.to_owned();
         let environment = self.connection.borrow().graphical_environment();
         self.foreground_executor()
@@ -2185,11 +2190,11 @@ mod tests {
     /// with a private bus and its own `xdg-open`.
     #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
-    fn revealing_a_path_falls_back_to_opening_its_folder() -> Result<()> {
+    fn xdg_open_receives_local_files_and_revealed_folders() -> Result<()> {
         use std::{fs, os::unix::fs::PermissionsExt as _};
 
         if let Some(opened) = env::var_os(OPENED_ENV) {
-            check_revealed_folders(Path::new(&opened));
+            check_opened_paths(Path::new(&opened));
             return Ok(());
         }
 
@@ -2211,7 +2216,7 @@ mod tests {
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, module)| module);
-        let test_name = format!("{module}::revealing_a_path_falls_back_to_opening_its_folder");
+        let test_name = format!("{module}::xdg_open_receives_local_files_and_revealed_folders");
         #[allow(
             clippy::disallowed_methods,
             reason = "the test thread has nothing else to do while the children run"
@@ -2287,7 +2292,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
     )]
-    fn check_revealed_folders(opened: &Path) {
+    fn check_opened_paths(opened: &Path) {
         use futures::future::{Either, select};
         use std::pin::pin;
 
@@ -2295,6 +2300,19 @@ mod tests {
         let executor = platform.foreground_executor().background_executor();
         let directory = opened.parent().expect("a file in a directory");
         let scenario = pin!(async {
+            let read_xdg_open_argument =
+                |file: PathBuf| executor.spawn_blocking(move || std::fs::read_to_string(file));
+            for (path, expected) in [
+                ("-report.pdf", "./-report.pdf"),
+                ("notes:today.txt", "./notes:today.txt"),
+                ("/tmp/report.pdf", "/tmp/report.pdf"),
+            ] {
+                platform.open_with_system(Path::new(path));
+                let argument = read_xdg_open_argument(opened.to_owned())
+                    .await
+                    .expect("read what xdg-open got");
+                assert_eq!(argument, expected);
+            }
             let _portal = ashpd::zbus::connection::Builder::session()
                 .serve_at("/org/freedesktop/portal/desktop", RefusingPortal)
                 .name("org.freedesktop.portal.Desktop")
@@ -2309,8 +2327,7 @@ mod tests {
                     GraphicalEnvironment::detect(),
                 );
                 let opened = opened.to_owned();
-                let folder = executor
-                    .spawn_blocking(move || std::fs::read_to_string(opened))
+                let folder = read_xdg_open_argument(opened)
                     .await
                     .expect("read what xdg-open got");
                 assert_eq!(Path::new(&folder), directory, "{name}");
