@@ -2442,10 +2442,12 @@ fn apply_background_appearance(
 
     current.set(next);
     match next {
-        Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
+        // Mica is drawn by DWM, so an accent left from `Transparent` or `Blurred` is removed.
+        Opaque | MicaBackdrop | MicaAltBackdrop => {
+            set_window_composition_attribute(hwnd, build_number, None, 0)
+        }
         Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
         Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
-        MicaBackdrop | MicaAltBackdrop => {}
     }
     Ok(())
 }
