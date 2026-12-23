@@ -1376,6 +1376,21 @@ mod tests {
     }
 
     #[test]
+    fn test_bindings_for_action_keeps_binding_that_a_negated_null_does_not_reach() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("tab", ActionAlpha {}, Some("Pane > !Editor")),
+            KeyBinding::new("tab", NoAction {}, Some("!Editor")),
+        ]);
+
+        let contexts = ["Editor", "Pane", "Toolbar"].map(|name| KeyContext::parse(name).unwrap());
+        let (dispatched, _) =
+            keymap.bindings_for_input(&[Keystroke::parse("tab").unwrap()], &contexts);
+        assert_eq!(dispatched.len(), 1);
+        assert_eq!(keymap.bindings_for_action(&ActionAlpha {}).count(), 1);
+    }
+
+    #[test]
     fn test_unbind_accepts_a_deprecated_action_name() {
         #[derive(Clone, Debug, Default, PartialEq, Action)]
         #[action(namespace = test_only, deprecated_aliases = ["test_only::OldName"])]

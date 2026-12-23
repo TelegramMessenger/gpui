@@ -478,7 +478,11 @@ impl KeyBindingContextPredicate {
         }
 
         match other {
-            KeyBindingContextPredicate::Descendant(_, child) => self.is_superset(child),
+            KeyBindingContextPredicate::Descendant(_, child) => {
+                // The child only sees the contexts below its parent, but a negation in
+                // `self` also sees the ones above it.
+                !self.can_match_in_narrower_scope() && self.is_superset(child)
+            }
             KeyBindingContextPredicate::And(left, right) => {
                 self.is_superset(left) || self.is_superset(right)
             }
@@ -850,6 +854,8 @@ mod tests {
 
         assert_is_superset("editor", "something > editor", true);
         assert_is_superset("editor", "editor > menu", false);
+        assert_is_superset("!editor", "workspace > !editor", false);
+        assert_is_superset("!editor", "workspace && !editor", true);
 
         assert_is_superset("foo || bar || baz", "bar", true);
         assert_is_superset("foo || bar || baz", "quux", false);
