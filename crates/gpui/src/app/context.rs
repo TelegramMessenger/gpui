@@ -394,14 +394,17 @@ impl<'a, T: 'static> Context<'a, T> {
         T2: 'static,
     {
         let observer = self.weak_entity();
-        self.app
-            .observe_release_in(observed, window, move |observed, window, cx| {
-                observer
-                    .update(cx, |observer, cx| {
-                        on_release(observer, observed, window, cx)
-                    })
-                    .ok();
-            })
+        let window_id = window.handle.id;
+        self.app.observe_release(observed, move |observed, cx| {
+            let Some(observer) = observer.upgrade() else {
+                return;
+            };
+            cx.with_window_until_closed(window_id, observer.entity_id(), |window, cx| {
+                observer.update(cx, |observer, cx| {
+                    on_release(observer, observed, window, cx)
+                });
+            });
+        })
     }
 
     /// Register a callback to be invoked when the window is resized.
@@ -678,24 +681,23 @@ impl<'a, T: 'static> Context<'a, T> {
         window: &Window,
         mut f: impl FnMut(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) -> Subscription {
-        let window_handle = window.handle;
+        let window_id = window.handle.id;
         let view = self.weak_entity();
         self.new_global_observer(
             TypeId::of::<G>(),
             Box::new(move |cx| {
                 // If the entity has been dropped, remove this observer.
-                if view.upgrade().is_none() {
+                let Some(view) = view.upgrade() else {
                     return false;
-                }
-                // If the window is unavailable (e.g. temporarily taken during a
-                // nested update, or already closed), skip this notification but
-                // keep the observer alive so it can fire on future changes.
-                let Ok(entity_alive) = window_handle.update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| f(view, window, cx)).is_ok()
-                }) else {
-                    return true;
                 };
-                entity_alive
+                // If no window is available (e.g. temporarily taken during a
+                // nested update, or closed while no other window has the entity),
+                // skip this notification but keep the observer alive so it can
+                // fire on future changes.
+                cx.with_window_until_closed(window_id, view.entity_id(), |window, cx| {
+                    view.update(cx, |view, cx| f(view, window, cx));
+                });
+                true
             }),
         )
     }

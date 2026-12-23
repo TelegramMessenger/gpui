@@ -2747,6 +2747,21 @@ impl App {
             .ok()
     }
 
+    /// Runs `f` in `window`, or in the entity's current window once `window` has closed.
+    pub(crate) fn with_window_until_closed<R>(
+        &mut self,
+        window: WindowId,
+        entity_id: EntityId,
+        f: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> Option<R> {
+        if self.windows.contains_key(window) {
+            self.update_window_id(window, |_, window, cx| f(window, cx))
+                .ok()
+        } else {
+            self.with_window(entity_id, f)
+        }
+    }
+
     fn ensure_window(&mut self, entity_id: EntityId, window: WindowId) {
         self.current_window_by_entity
             .entry(entity_id)
@@ -4601,6 +4616,54 @@ mod test {
         assert_eq!(
             shared.read_with(cx, |windows, _| windows.clone()),
             [first.into()]
+        );
+    }
+
+    #[gpui::test]
+    fn global_and_release_callbacks_follow_their_entity_after_its_window_closes(
+        cx: &mut TestAppContext,
+    ) {
+        struct Setting;
+        impl crate::Global for Setting {}
+
+        struct Panel(Vec<(&'static str, crate::AnyWindowHandle)>);
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                Empty
+            }
+        }
+
+        let first = cx.add_window(|_, _| Empty);
+        let panel = cx.new(|_| Panel(Vec::new()));
+        let item = cx.new(|_| ());
+        let _subscriptions = first
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |_, cx| {
+                    [
+                        cx.observe_global_in::<Setting>(window, |panel, window, _| {
+                            panel.0.push(("observe_global_in", window.window_handle()));
+                        }),
+                        cx.observe_release_in(&item, window, |panel, _, window, _| {
+                            panel.0.push(("observe_release_in", window.window_handle()));
+                        }),
+                    ]
+                })
+            })
+            .unwrap();
+        let second = cx
+            .update(|cx| cx.open_window_sync(WindowOptions::default(), |_, _| panel.clone()))
+            .unwrap();
+        first
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        cx.update(|cx| cx.set_global(Setting));
+        drop(item);
+        cx.update(|_| ());
+
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.0.clone()),
+            ["observe_global_in", "observe_release_in"].map(|name| (name, second.into()))
         );
     }
 
