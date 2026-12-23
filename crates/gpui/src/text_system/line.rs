@@ -2,6 +2,7 @@ use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
     RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
     WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    util::round_to_device_pixel,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -629,10 +630,15 @@ fn paint_line(
                         if let Some((start, underline_style, underline_range)) = finished_underline
                         {
                             let start = decoration_start(start, glyph_x, layout.font_size);
+                            let width = if current_underline.is_some() {
+                                abutting_width(start, glyph_x, window.scale_factor())
+                            } else {
+                                glyph_x - start
+                            };
                             paint_underline(
                                 underline_range,
                                 point(start, underline_y),
-                                glyph_x - start,
+                                width,
                                 &underline_style,
                                 window,
                             );
@@ -640,9 +646,14 @@ fn paint_line(
 
                         if let Some((start, strikethrough_style)) = finished_strikethrough {
                             let start = decoration_start(start, glyph_x, layout.font_size);
+                            let width = if current_strikethrough.is_some() {
+                                abutting_width(start, glyph_x, window.scale_factor())
+                            } else {
+                                glyph_x - start
+                            };
                             strikethroughs.push((
                                 point(start, strikethrough_y),
-                                glyph_x - start,
+                                width,
                                 strikethrough_style,
                             ));
                         }
@@ -730,6 +741,19 @@ fn decoration_start(start: Pixels, end: Pixels, font_size: Pixels) -> Pixels {
         start - font_size.half()
     } else {
         start
+    }
+}
+
+/// A stroke covers its rounded width from its rounded start, which can end a device pixel
+/// away from where the next stroke starts. Returns the width that ends there.
+fn abutting_width(start: Pixels, end: Pixels, scale_factor: f32) -> Pixels {
+    let width = end - start;
+    let left = round_to_device_pixel(start.0, scale_factor);
+    let right = round_to_device_pixel(end.0, scale_factor);
+    if right <= left || left + round_to_device_pixel(width.0, scale_factor) == right {
+        width
+    } else {
+        px((right - left) / scale_factor)
     }
 }
 
@@ -1193,6 +1217,52 @@ mod tests {
                 .map(|i| origin.y + height * i + offset)
                 .collect();
             assert_eq!(observed, expected);
+        });
+    }
+
+    #[gpui::test]
+    fn neighboring_decorations_meet_on_one_device_pixel(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let decorated = |color: Hsla| DecorationRun {
+                len: 1,
+                color,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
+                strikethrough: Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    ..Default::default()
+                }),
+            };
+            let line = underline_test_line(
+                "ab",
+                &[decorated(black()), decorated(crate::red())],
+                false,
+                window,
+            );
+            let line = with_glyph_advance(line, px(8.4));
+            window.clear_painted_scene();
+            line.paint(
+                point(px(0.4), px(10.)),
+                px(20.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .unwrap();
+            let strokes = &window.flatten_painted_scene().underlines;
+            assert_eq!(strokes.len(), 4);
+            for stroke in strokes {
+                let neighbor = strokes.iter().any(|other| {
+                    other.bounds.origin.y == stroke.bounds.origin.y
+                        && (other.bounds.right() == stroke.bounds.left()
+                            || other.bounds.left() == stroke.bounds.right())
+                });
+                assert!(neighbor, "a seam at {}x", window.scale_factor());
+            }
         });
     }
 
