@@ -2168,7 +2168,7 @@ impl App {
         let events = display_events(&self.displays, &current);
         self.displays = current;
         for event in &events {
-            let DisplayEvent::Changed { id, .. } = *event else {
+            let (DisplayEvent::Changed { id, .. } | DisplayEvent::Added(id)) = *event else {
                 continue;
             };
             for handle in self.windows() {

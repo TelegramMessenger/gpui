@@ -3970,6 +3970,10 @@ impl Window {
             && !cx.knows_display(display_id)
         {
             cx.displays_changed();
+            if cx.knows_display(display_id) {
+                // The Added event already notified windows on this display.
+                return;
+            }
         }
         handle
             .update(cx, |_, window, cx| window.notify_display_observers(cx))
@@ -11603,13 +11607,23 @@ mod tests {
                 DisplayEvent::Removed(DisplayId(1)),
             ]
         );
+        // A move can reach the window before the new display can be enumerated.
+        test_window.simulate_move_to_display(DisplayId(3));
+        assert_eq!(window_notifications.take(), [(Some(DisplayId(3)), None)]);
+        cx.simulate_display_added(DisplayId(3), Some(sixty_hertz));
+        assert_eq!(
+            window_notifications.take(),
+            [(Some(DisplayId(3)), Some(sixty_hertz))]
+        );
         window
             .update(cx, |tracker, _, _| {
                 assert_eq!(
                     tracker.refresh_intervals,
                     [
                         Some(one_hundred_twenty_hertz),
-                        Some(one_hundred_forty_four_hertz)
+                        Some(one_hundred_forty_four_hertz),
+                        None,
+                        Some(sixty_hertz)
                     ]
                 );
             })
