@@ -4139,6 +4139,64 @@ impl WrapPlan {
         }
     }
 
+    /// The plan of `line`, whose text and glyphs are those of the line of this plan up to the byte
+    /// offset `end`, right behind a space. `None` if it has to be made from scratch.
+    ///
+    /// In text that passes `is_simple_ltr`, the segmenters start over at each break and never look
+    /// beyond the next space. So the breaks before `end` stay the same, and behind the last of them
+    /// the text is planned like a line of its own.
+    fn continued_by(&self, line: &LineLayout, text: &str, end: usize) -> Option<Self> {
+        let old = self.bitsets();
+        let (old_preferred, old_continuation) = old.slices();
+        let kept: usize = line
+            .runs
+            .iter()
+            .map(|run| run.glyphs.partition_point(|glyph| glyph.index < end))
+            .sum();
+        let last = (0..kept)
+            .rev()
+            .find(|&ix| old_preferred[ix / 64] >> (ix % 64) & 1 != 0)?;
+
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        let count = glyphs.clone().count();
+        if count <= 64 {
+            return None;
+        }
+        let glyphs = glyphs.skip(last);
+        let start = glyphs.clone().next()?.index;
+        let new = LineLayout::ordered_wrap_plan(
+            &text[start..],
+            count - last,
+            glyphs.map(|glyph| glyph.index - start),
+        );
+        let new = new.bitsets();
+        let (new_preferred, new_continuation) = new.slices();
+
+        let word_count = count.div_ceil(64);
+        let has_continuation = old_continuation.is_some() || new_continuation.is_some();
+        let mut words = vec![0; word_count << usize::from(has_continuation)];
+        let (preferred, continuation) = words.split_at_mut(word_count);
+        for (words, old, new) in [
+            (preferred, Some(old_preferred), Some(new_preferred)),
+            (continuation, old_continuation, new_continuation),
+        ] {
+            if let Some(old) = old {
+                words[..=last / 64].copy_from_slice(&old[..=last / 64]);
+                words[last / 64] &= u64::MAX >> (63 - last % 64);
+            }
+            if let Some(new) = new {
+                for ix in 1..count - last {
+                    let bit = new[ix / 64] >> (ix % 64) & 1;
+                    words[(last + ix) / 64] |= bit << ((last + ix) % 64);
+                }
+            }
+        }
+        Some(Self::Heap(Box::new(HeapWrapPlan {
+            words: words.into_boxed_slice(),
+            has_continuation,
+        })))
+    }
+
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
         match self {
@@ -4714,12 +4772,14 @@ impl LineLayoutCache {
         }
         let text = SharedString::from(text);
         let can_grow = force_width.is_none() && text.len() >= MIN_KEPT_TEXT && is_simple_ltr(&text);
-        let mut layout = can_grow
+        let (mut layout, plan) = can_grow
             .then(|| self.continue_line(state, &text, font_size, runs))
             .flatten()
             .unwrap_or_else(|| {
-                self.platform_text_system
-                    .layout_line(&text, font_size, runs)
+                let layout = self
+                    .platform_text_system
+                    .layout_line(&text, font_size, runs);
+                (layout, None)
             });
 
         if let Some(force_width) = force_width {
@@ -4743,7 +4803,7 @@ impl LineLayoutCache {
         let bytes = line_bytes(&key, &layout);
         let line = CachedLine {
             layout: Arc::new(layout),
-            plan: Default::default(),
+            plan: plan.map(Into::into).unwrap_or_default(),
         };
         if !state.reserve(bytes, self.byte_budget) {
             return f(&line, &key, false);
@@ -4760,13 +4820,14 @@ impl LineLayoutCache {
     }
 
     /// Lays out a new version of a line that starts like a recent one, shaping only its end.
+    /// The same goes for the wrap plan, if the recent line has one.
     fn continue_line(
         &self,
         state: &mut LineLayoutCacheState,
         text: &str,
         font_size: Pixels,
         runs: &[FontRun],
-    ) -> Option<LineLayout> {
+    ) -> Option<(LineLayout, Option<WrapPlan>)> {
         let word_start = |end: usize| {
             let space = text.as_bytes()[..end].iter().rposition(|&b| b == b' ')?;
             Some(space + 1)
@@ -4793,7 +4854,7 @@ impl LineLayoutCache {
             false
         });
         let (key, tail_start, join) = found?;
-        let line = &state.lines.entries.get(&key)?.layout;
+        let line = state.lines.entries.get(&key)?;
 
         let mut skipped = tail_start;
         let mut starts_at_odd_run = false;
@@ -4817,7 +4878,10 @@ impl LineLayoutCache {
         let tail =
             self.platform_text_system
                 .layout_line(&text[tail_start..], font_size, &tail_runs);
-        line.continued_by(&tail, tail_start, join)
+        let layout = line.layout.continued_by(&tail, tail_start, join)?;
+        let plan = line.plan.get();
+        let plan = plan.and_then(|plan| plan.continued_by(&layout, text, join));
+        Some((layout, plan))
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
@@ -5347,10 +5411,16 @@ mod tests {
                 len: text.len(),
                 font_id: FontId(1),
             }];
+            let line = cache.layout_line(text.clone(), px(14.), &runs, None);
+            let has_plan =
+                cache.state.borrow().lines.entries.values().any(|cached| {
+                    Arc::ptr_eq(&cached.layout, &line) && cached.plan.get().is_some()
+                });
             cache.layout_wrapped_line(text.clone(), px(14.), &runs, Some(px(300.)), None);
             cache.finish_frame();
             let shaped = system.shaped_bytes.load(Ordering::Relaxed) - shaped_before;
             assert!(step == 0 || shaped < 256, "{shaped} of {}", text.len());
+            assert_eq!(has_plan, step > 0);
             text.push_str("and more ");
         }
     }
@@ -5436,6 +5506,121 @@ mod tests {
                 }
                 cache.finish_frame();
             }
+        }
+    }
+
+    #[test]
+    fn edited_lines_are_wrapped_like_new_ones() {
+        const WORDS: [&str; 22] = [
+            "",
+            "The",
+            "office",
+            "(see",
+            "[",
+            "“ok”",
+            "« oui",
+            "»",
+            "!",
+            "—",
+            "-",
+            "e\u{301}te\u{301}",
+            "\u{301}mark",
+            "\u{301}",
+            "\u{a0}joined",
+            "co\u{ad}op",
+            "a-b",
+            "and/or",
+            "1,234.5",
+            "$",
+            "100%",
+            "теперь",
+        ];
+        let system = Arc::new(ContextualTextSystem::default());
+        let bits = |plan: &WrapPlan| {
+            let bitsets = plan.bitsets();
+            let (preferred, continuation) = bitsets.slices();
+            let continuation = continuation.map(<[u64]>::to_vec);
+            let continuation = continuation.unwrap_or_else(|| vec![0; preferred.len()]);
+            (preferred.to_vec(), continuation)
+        };
+        // Returns whether the line continues the plan of an earlier one.
+        let check = |cache: &LineLayoutCache, text: &str, width: Pixels| {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id: FontId(1),
+            }];
+            let line = cache.layout_line(text, px(13.), &runs, None);
+            let expected = line.wrap_plan(text);
+            let state = cache.state.borrow();
+            let mut cached = state.lines.entries.values();
+            let cached = cached.find(|cached| Arc::ptr_eq(&cached.layout, &line));
+            let continued = cached.unwrap().plan.get().map(|plan| {
+                assert_eq!(bits(plan), bits(&expected), "{text:?}");
+            });
+            drop(state);
+            let wrapped = cache.layout_wrapped_line(text, px(13.), &runs, Some(width), None);
+            let boundaries = line.wrap(&expected, width, None);
+            assert_eq!(wrapped.wrap_boundaries, boundaries, "{text:?}");
+            cache.finish_frame();
+            continued.is_some()
+        };
+
+        let words = "The office ".repeat(20);
+        let marks = "\u{301}".repeat(30);
+        let letters = "a".repeat(70);
+        let first_word = format!("{:150}\u{301}{:47}{letters}", "", "");
+        let quoted = format!("{words}”{marks}");
+        for (old, new, continues) in [
+            // There is no break before the first word, even if a mark stands on a space.
+            (first_word.clone(), first_word + "b", false),
+            // A quote with a letter behind its marks opens the next word, and else ends this one.
+            (quoted.clone() + "b", quoted.clone(), true),
+            (quoted.clone(), quoted + "b", true),
+        ] {
+            let cache = LineLayoutCache::new(system.clone(), Arc::default());
+            assert!(!check(&cache, &old, px(300.)));
+            assert_eq!(check(&cache, &new, px(300.)), continues, "{new:?}");
+        }
+
+        let mut seed = 1u32;
+        let mut random = |end: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) as usize % end
+        };
+        let gap = format!("{:120}", "gap");
+        let choices = [&WORDS[..], &[&gap, &letters, &marks]].concat();
+        let mut continued = 0;
+        for start in 0..40 {
+            let cache = LineLayoutCache::new(system.clone(), Arc::default());
+            let mut words = match start % 4 {
+                0 => vec![""; 150],
+                _ => vec!["The office"; 20],
+            };
+            for _ in 0..60 {
+                match random(8) {
+                    0 => {
+                        let ix = random(words.len());
+                        words[ix] = choices[random(choices.len())];
+                    }
+                    1 => words.truncate(words.len() - random(4)),
+                    _ => words.push(choices[random(choices.len())]),
+                }
+                let width = px(20. + random(300) as f32);
+                continued += usize::from(check(&cache, &words.join(" "), width));
+            }
+        }
+        assert!(continued > 1000, "{continued}");
+
+        // Up to 64 glyphs fit inline, so their plan is made from scratch.
+        let runs = [FontRun {
+            len: words.len(),
+            font_id: FontId(1),
+        }];
+        let mut line = system.layout_line(&words, px(13.), &runs);
+        let plan = line.wrap_plan(&words);
+        for (count, continues) in [(65, true), (64, false)] {
+            line.runs[0].glyphs.glyphs.truncate(count);
+            assert_eq!(plan.continued_by(&line, &words, 48).is_some(), continues);
         }
     }
 
