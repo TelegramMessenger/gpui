@@ -491,6 +491,8 @@ pub(crate) struct WaylandClientState {
     ime_pending: PendingIme,
     ime_commits: u32,
     ime_session: u32,
+    /// The surface with the text input focus, which moves after the keyboard focus.
+    ime_surface: Option<ObjectId>,
     ime_surrounding: Option<(String, usize, usize)>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
@@ -1478,6 +1480,7 @@ impl WaylandConnection {
             ime_pending: PendingIme::default(),
             ime_commits: 0,
             ime_session: 0,
+            ime_surface: None,
             ime_surrounding: None,
             composing: false,
             last_ime_cursor_rectangle: None,
@@ -2441,6 +2444,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     state.ime_pending = PendingIme::default();
                     state.ime_commits = 0;
                     state.ime_session = 0;
+                    state.ime_surface = None;
                     state.composing = false;
                 }
 
@@ -2854,7 +2858,8 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.ime_surface = Some(surface.id());
                 let window = state.keyboard_focused_window.clone();
                 drop(state);
                 if window.is_none_or(|window| window.accepts_ime()) {
@@ -2864,6 +2869,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 }
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                state.ime_surface = None;
                 drop(state);
                 this.disable_ime();
             }
@@ -2897,7 +2903,21 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     .preedit
                     .as_ref()
                     .is_some_and(|(text, _)| !text.is_empty());
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let focused = state.keyboard_focused_window.clone();
+                if let Some(surface) = state.ime_surface.clone()
+                    && focused
+                        .as_ref()
+                        .is_none_or(|window| window.surface().id() != surface)
+                {
+                    // GNOME commits a composition after the keyboard has left its window.
+                    let window = get_window(&mut state, &surface);
+                    drop(state);
+                    if let (Some(window), Some(text)) = (window, pending.commit) {
+                        window.handle_ime(ImeInput::InsertText(text));
+                    }
+                    return;
+                }
+                let Some(window) = focused else {
                     return;
                 };
                 let caps_lock = state.capslock.on;
@@ -6333,6 +6353,90 @@ mod tests {
                 "{committed:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn composed_text_stays_in_its_window(cx: &mut TestAppContext) {
+        let client = TestClient::connect();
+        let mut open_field = || {
+            let mut window = client.open_window();
+            let text = Rc::new(RefCell::new(String::new()));
+            let handler = cx
+                .add_window(|_, _| Empty)
+                .update(cx, |_, window, cx| {
+                    let field = InsertedText(text.clone());
+                    PlatformInputHandler::new(window.to_async(cx), Box::new(field))
+                })
+                .expect("a text field");
+            window.set_input_handler(handler);
+            (window, text)
+        };
+        let (first, first_text) = open_field();
+        let (second, second_text) = open_field();
+        let surfaces = [first.0.surface(), second.0.surface()];
+
+        let backend = client.connection().backend().downgrade();
+        let keyboard = client.enable_keyboard();
+        let text_input = zwp_text_input_v3::ZwpTextInputV3::inert(backend);
+        let focus_keyboard = |window: Option<usize>| {
+            for surface in surfaces.clone() {
+                client.send(&keyboard, wl_keyboard::Event::Leave { serial: 1, surface });
+            }
+            if let Some(window) = window {
+                client.send(
+                    &keyboard,
+                    wl_keyboard::Event::Enter {
+                        serial: 1,
+                        surface: surfaces[window].clone(),
+                        keys: Vec::new(),
+                    },
+                );
+            }
+        };
+        let focus_text_input = |window: usize| {
+            for surface in surfaces.clone() {
+                client.send(&text_input, zwp_text_input_v3::Event::Leave { surface });
+            }
+            let surface = surfaces[window].clone();
+            client.send(&text_input, zwp_text_input_v3::Event::Enter { surface });
+        };
+        let input = |preedit: Option<&str>, commit: Option<&str>| {
+            for event in [
+                zwp_text_input_v3::Event::PreeditString {
+                    text: preedit.map(str::to_owned),
+                    cursor_begin: 0,
+                    cursor_end: 0,
+                },
+                zwp_text_input_v3::Event::CommitString {
+                    text: commit.map(str::to_owned),
+                },
+                zwp_text_input_v3::Event::Done { serial: 0 },
+            ] {
+                client.send(&text_input, event);
+            }
+            [first_text.take(), second_text.take()]
+        };
+
+        focus_keyboard(Some(0));
+        focus_text_input(0);
+        assert_eq!(input(Some("글"), Some("한")), ["한", ""]);
+
+        // The app's other window gets the keyboard, and then another app.
+        focus_keyboard(Some(1));
+        assert_eq!(input(None, None), ["", ""]);
+        assert_eq!(input(None, Some("글")), ["글", ""]);
+        focus_text_input(1);
+        assert_eq!(input(Some("a"), Some("안")), ["", "안"]);
+        focus_keyboard(None);
+        assert_eq!(input(None, Some("a")), ["", "a"]);
+
+        // The window closes before its text comes.
+        focus_keyboard(Some(0));
+        focus_text_input(0);
+        assert_eq!(input(Some("글"), None), ["", ""]);
+        drop(first);
+        focus_keyboard(Some(1));
+        assert_eq!(input(None, Some("글")), ["", ""]);
     }
 
     #[derive(Default)]
