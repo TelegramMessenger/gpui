@@ -76,6 +76,8 @@ impl Keymap {
 
     /// Add more bindings to the keymap.
     pub fn add_bindings<T: IntoIterator<Item = KeyBinding>>(&mut self, bindings: T) {
+        let bindings = bindings.into_iter();
+        self.bindings.reserve(bindings.size_hint().0);
         for binding in bindings {
             let ix = self.bindings.len();
             let action_id = binding.action().as_any().type_id();
