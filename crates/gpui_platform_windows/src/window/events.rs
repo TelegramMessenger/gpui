@@ -1013,6 +1013,19 @@ impl WindowsWindowInner {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
                 }
+                // The releases of held keys go to the window that has the focus now.
+                if !activated
+                    && this.is_registered()
+                    && !this.is_active()
+                    && current_modifiers() != Modifiers::default()
+                    && let Some(mut func) = this.state.callbacks.input.take()
+                {
+                    func(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers: Modifiers::default(),
+                        capslock: current_capslock(),
+                    }));
+                    this.state.callbacks.input.set(Some(func));
+                }
             })
             .detach();
 

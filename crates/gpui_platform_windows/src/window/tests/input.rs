@@ -117,6 +117,46 @@ fn handled_side_button_messages_return_true() -> anyhow::Result<()> {
 }
 
 #[test]
+fn held_modifiers_are_released_when_the_window_loses_focus() -> anyhow::Result<()> {
+    use gpui::Modifiers;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, SetKeyboardState, VK_CONTROL,
+    };
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let (held, released) = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let mut saved = [0; 256];
+            // SAFETY: Both arrays have 256 entries. Only this thread's input state changes.
+            unsafe {
+                GetKeyboardState(&mut saved).unwrap();
+                let mut control = saved;
+                control[VK_CONTROL.0 as usize] |= 0x80;
+                SetKeyboardState(&control).unwrap();
+            }
+            inner.handle_keydown_msg(WPARAM(VK_CONTROL.0.into()), LPARAM(1));
+            let held = cx.update(|window, _| window.modifiers()).unwrap();
+            let inactive = Some(WPARAM(WA_INACTIVE as usize));
+            // SAFETY: The message targets the live test window and carries only integers.
+            unsafe { SendMessageW(hwnd, WM_ACTIVATE, inactive, Some(LPARAM(0))) };
+            // The window reports activation changes from a foreground task.
+            cx.spawn(async |_| {}).await;
+            let released = cx.update(|window, _| window.modifiers()).unwrap();
+            // SAFETY: The array has 256 entries.
+            unsafe { SetKeyboardState(&saved).unwrap() };
+            (held, released)
+        },
+    )?;
+    assert_eq!(held, Modifiers::control());
+    assert_eq!(released, Modifiers::none());
+    Ok(())
+}
+
+#[test]
 fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
     let back = (XBUTTON1 as usize) << 16;
     let (left, right, x1) = (

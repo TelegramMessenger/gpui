@@ -730,6 +730,11 @@ impl WindowsWindowInner {
                 .is_some_and(|window| std::ptr::eq(window.as_ref(), self))
     }
 
+    fn is_active(&self) -> bool {
+        // SAFETY: GetActiveWindow only queries the calling UI thread.
+        self.hwnd == unsafe { GetActiveWindow() }
+    }
+
     fn is_popup(&self) -> bool {
         WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_TOOLWINDOW)
     }
@@ -1343,7 +1348,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_active(&self) -> bool {
-        self.inner.hwnd == unsafe { GetActiveWindow() }
+        self.inner.is_active()
     }
 
     fn visibility(&self) -> WindowVisibility {
