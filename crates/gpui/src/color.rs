@@ -230,110 +230,54 @@ impl TryFrom<&'_ str> for Rgba {
     type Error = anyhow::Error;
 
     fn try_from(value: &'_ str) -> Result<Self, Self::Error> {
-        const RGB: usize = "rgb".len();
-        const RGBA: usize = "rgba".len();
-        const RRGGBB: usize = "rrggbb".len();
-        const RRGGBBAA: usize = "rrggbbaa".len();
-
         const EXPECTED_FORMATS: &str = "Expected #rgb, #rgba, #rrggbb, or #rrggbbaa";
-        const INVALID_UNICODE: &str = "invalid unicode characters in color";
+        const DIGIT: [u8; 256] = {
+            let mut digits = [0xff; 256];
+            let mut i = 0;
+            while i < digits.len() {
+                if let Some(n) = (i as u8 as char).to_digit(16) {
+                    digits[i] = n as u8;
+                }
+                i += 1;
+            }
+            digits
+        };
 
-        let Some(("", hex)) = value.trim().split_once('#') else {
+        let Some(hex) = value.trim().strip_prefix('#') else {
             bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}");
         };
-        // `from_str_radix` also accepts a sign before the digits.
-        if hex.contains('+') {
-            bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}");
-        }
 
-        let (r, g, b, a) = match hex.len() {
-            RGB | RGBA => {
-                let r = u8::from_str_radix(
-                    hex.get(0..1).with_context(|| {
-                        format!("{INVALID_UNICODE}: r component of #rgb/#rgba for value: '{value}'")
-                    })?,
-                    16,
-                )?;
-                let g = u8::from_str_radix(
-                    hex.get(1..2).with_context(|| {
-                        format!("{INVALID_UNICODE}: g component of #rgb/#rgba for value: '{value}'")
-                    })?,
-                    16,
-                )?;
-                let b = u8::from_str_radix(
-                    hex.get(2..3).with_context(|| {
-                        format!("{INVALID_UNICODE}: b component of #rgb/#rgba for value: '{value}'")
-                    })?,
-                    16,
-                )?;
-                let a = if hex.len() == RGBA {
-                    u8::from_str_radix(
-                        hex.get(3..4).with_context(|| {
-                            format!("{INVALID_UNICODE}: a component of #rgba for value: '{value}'")
-                        })?,
-                        16,
-                    )?
-                } else {
-                    0xf
-                };
-
-                /// Duplicates a given hex digit.
-                /// E.g., `0xf` -> `0xff`.
-                const fn duplicate(value: u8) -> u8 {
-                    (value << 4) | value
-                }
-
-                (duplicate(r), duplicate(g), duplicate(b), duplicate(a))
-            }
-            RRGGBB | RRGGBBAA => {
-                let r = u8::from_str_radix(
-                    hex.get(0..2).with_context(|| {
-                        format!(
-                            "{}: r component of #rrggbb/#rrggbbaa for value: '{}'",
-                            INVALID_UNICODE, value
-                        )
-                    })?,
-                    16,
-                )?;
-                let g = u8::from_str_radix(
-                    hex.get(2..4).with_context(|| {
-                        format!(
-                            "{INVALID_UNICODE}: g component of #rrggbb/#rrggbbaa for value: '{value}'"
-                        )
-                    })?,
-                    16,
-                )?;
-                let b = u8::from_str_radix(
-                    hex.get(4..6).with_context(|| {
-                        format!(
-                            "{INVALID_UNICODE}: b component of #rrggbb/#rrggbbaa for value: '{value}'"
-                        )
-                    })?,
-                    16,
-                )?;
-                let a = if hex.len() == RRGGBBAA {
-                    u8::from_str_radix(
-                        hex.get(6..8).with_context(|| {
-                            format!(
-                                "{INVALID_UNICODE}: a component of #rrggbbaa for value: '{value}'"
-                            )
-                        })?,
-                        16,
-                    )?
-                } else {
-                    0xff
-                };
-                (r, g, b, a)
-            }
+        let single = |d: u8| [DIGIT[d as usize]; 2];
+        let pair = |hi: u8, lo: u8| [DIGIT[hi as usize], DIGIT[lo as usize]];
+        let digits = match *hex.as_bytes() {
+            [r, g, b] => [single(r), single(g), single(b), [15; 2]],
+            [r, g, b, a] => [single(r), single(g), single(b), single(a)],
+            [r, rr, g, gg, b, bb] => [pair(r, rr), pair(g, gg), pair(b, bb), [15; 2]],
+            [r, rr, g, gg, b, bb, a, aa] => [pair(r, rr), pair(g, gg), pair(b, bb), pair(a, aa)],
             _ => bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}"),
         };
-
-        Ok(Rgba {
-            r: r as f32 / 255.,
-            g: g as f32 / 255.,
-            b: b as f32 / 255.,
-            a: a as f32 / 255.,
-        })
+        if let Some(i) = digits.iter().position(|[hi, lo]| hi | lo > 15) {
+            if hex.contains('+') {
+                bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}");
+            }
+            let width = if hex.len() <= 4 { 1 } else { 2 };
+            let start = i * width;
+            let component = hex.get(start..start + width).with_context(|| {
+                let name = ["r", "g", "b", "a"][i];
+                let format = match (width, i) {
+                    (1, 3) => "#rgba",
+                    (1, _) => "#rgb/#rgba",
+                    (_, 3) => "#rrggbbaa",
+                    _ => "#rrggbb/#rrggbbaa",
+                };
+                format!("invalid unicode characters in color: {name} component of {format} for value: '{value}'")
+            })?;
+            // Preserve the original ParseIntError for a non-hex component.
+            u8::from_str_radix(component, 16)?;
+        }
+        Ok(rgba(u32::from_be_bytes(
+            digits.map(|[hi, lo]| hi << 4 | lo),
+        )))
     }
 }
 
