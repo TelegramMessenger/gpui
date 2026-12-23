@@ -14,14 +14,20 @@
 //! Keeping the element and its write path private to this module makes that
 //! discipline a compile-time guarantee rather than a convention.
 
+#[cfg(target_family = "wasm")]
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
+#[cfg(target_family = "wasm")]
 use std::rc::Rc;
 
+#[cfg(target_family = "wasm")]
 use gpui::{
     Autocapitalize, Bounds, Pixels, Point, TextInputAction, TextInputConfiguration, px, size,
 };
+#[cfg(target_family = "wasm")]
 use wasm_bindgen::JsCast;
 
+#[cfg(target_family = "wasm")]
 use crate::window::WebWindowInner;
 
 /// UTF-16 code units of document text mirrored on each side of the
@@ -39,6 +45,7 @@ use crate::window::WebWindowInner;
 /// the main thread between frames. An IME that would read further than the
 /// window simply sees text truncated at the window's edge — the same thing
 /// it sees near the start of any short field — so oversizing buys nothing.
+#[cfg(target_family = "wasm")]
 const CONTEXT_CHARS: usize = 512;
 
 /// The element is left alone until the selection gets this close to the
@@ -47,6 +54,7 @@ const CONTEXT_CHARS: usize = 512;
 /// single gesture (a long word plus autocorrect lookback); beyond that,
 /// recentering lazily is strictly better, because every recenter is an
 /// element write and therefore an IME restart.
+#[cfg(target_family = "wasm")]
 const MIN_EDGE_CHARS: usize = 64;
 
 /// The hidden `<textarea>` IMEs edit, plus the bookkeeping that relates it
@@ -55,6 +63,7 @@ const MIN_EDGE_CHARS: usize = 64;
 /// The element and every value/selection write on it are private to this
 /// module; other code interacts through read accessors, focus and
 /// virtual-keyboard control, and [`ImeMirror::schedule_sync`].
+#[cfg(target_family = "wasm")]
 pub(crate) struct ImeMirror {
     element: web_sys::HtmlTextAreaElement,
     /// The mirror text most recently synced to (or observed in) the hidden
@@ -85,6 +94,7 @@ pub(crate) struct ImeMirror {
     selection_import_rejected: Cell<bool>,
 }
 
+#[cfg(target_family = "wasm")]
 impl ImeMirror {
     pub(crate) fn new(
         document: &web_sys::Document,
@@ -481,6 +491,7 @@ impl ImeMirror {
 /// document before use, so a stale hint (remote edit, any drift) fails
 /// verification and falls through to a full window rebuild rather than
 /// mispositioning the selection.
+#[cfg(target_family = "wasm")]
 fn move_selection_within_window(
     window: &WebWindowInner,
     app_selection: &std::ops::Range<usize>,
@@ -489,75 +500,34 @@ fn move_selection_within_window(
 ) -> bool {
     let mirror = &window.ime_mirror;
     let stored_text = mirror.text.borrow().clone();
-    let stored_length = stored_text.encode_utf16().count();
-    if stored_length == 0 || mirror.element.value() != stored_text {
+    if stored_text.is_empty() || mirror.element.value() != stored_text {
         return false;
     }
-    let window_start = mirror.window_hint.get();
-
-    // The new selection must sit inside the window with enough context
-    // on both sides — except where the window is pinned to a boundary (of
-    // the document or of the editable range), where less context is all
-    // the context there is. This is the common case: a chat thread's
-    // caret usually sits at the end of the document, where the window has
-    // no right margin at all.
-    // A window that leaks outside the editable range mirrors text the IME
-    // must not reach, however consistent it is.
-    if let Some(range) = editable_range
-        && (window_start < range.start || window_start + stored_length > range.end)
-    {
-        return false;
-    }
-    let left_boundary = editable_range.map_or(0, |range| range.start);
-    let Some(selection_start) = app_selection.start.checked_sub(window_start) else {
+    let Some((selection_start, selection_end)) = selection_within_window(
+        &stored_text,
+        mirror.window_hint.get(),
+        app_selection,
+        editable_range,
+        min_edge,
+        |range, adjusted| {
+            window
+                .with_input_handler(|handler| handler.text_for_range(range, adjusted))
+                .flatten()
+        },
+    ) else {
         return false;
     };
-    let selection_end = selection_start + (app_selection.end - app_selection.start);
-    if selection_end > stored_length {
-        return false;
-    }
-    if selection_start < min_edge && window_start > left_boundary {
-        return false;
-    }
-
-    // Verify the hint: the stored window text must still equal the
-    // document at this alignment. Asking for one unit extra also
-    // determines whether the window reaches the document's end, which
-    // excuses a missing right margin, as does reaching the editable
-    // range's end.
-    let mut adjusted = None;
-    let document_text = window
-        .with_input_handler(|handler| {
-            handler.text_for_range(
-                window_start..window_start + stored_length + 1,
-                &mut adjusted,
-            )
-        })
-        .flatten()
-        .unwrap_or_default();
-    let document_text_length = document_text.encode_utf16().count();
-    let window_at_right_boundary = document_text_length == stored_length
-        || editable_range.is_some_and(|range| window_start + stored_length >= range.end);
-    if selection_end + min_edge > stored_length && !window_at_right_boundary {
-        return false;
-    }
-    if !document_text.starts_with(stored_text.as_str()) || document_text_length > stored_length + 1
-    {
-        return false;
-    }
 
     mirror
         .element
-        .set_selection_range(selection_start as u32, selection_end as u32)
+        .set_selection_range(selection_start, selection_end)
         .ok();
     let actual_start = mirror.element.selection_start().ok().flatten();
     let actual_end = mirror.element.selection_end().ok().flatten();
-    if actual_start != Some(selection_start as u32) || actual_end != Some(selection_end as u32) {
+    if actual_start != Some(selection_start) || actual_end != Some(selection_end) {
         return false;
     }
-    mirror
-        .selection
-        .set((selection_start as u32, selection_end as u32));
+    mirror.selection.set((selection_start, selection_end));
     true
 }
 
@@ -565,6 +535,7 @@ fn move_selection_within_window(
 /// an accurate mirror of the document around the app selection with
 /// enough context on both sides. When this holds, a sync must not touch
 /// the element (see [`sync`] on why writes are harmful).
+#[cfg(target_family = "wasm")]
 fn is_consistent(
     window: &WebWindowInner,
     app_selection: &std::ops::Range<usize>,
@@ -573,78 +544,539 @@ fn is_consistent(
 ) -> bool {
     let mirror = &window.ime_mirror;
     let (element_selection_start, element_selection_end) = mirror.selection.get();
-    let element_selection_start = element_selection_start as usize;
-    let element_selection_end = element_selection_end as usize;
     let stored_text = mirror.text.borrow().clone();
-    let stored_length = stored_text.encode_utf16().count();
-
-    if stored_length == 0 {
+    if stored_text.is_empty() || mirror.element.value() != stored_text {
         return false;
     }
     // The element's real selection must match what we believe it is.
-    if mirror.element.selection_start().ok().flatten() != Some(element_selection_start as u32)
-        || mirror.element.selection_end().ok().flatten() != Some(element_selection_end as u32)
+    if mirror.element.selection_start().ok().flatten() != Some(element_selection_start)
+        || mirror.element.selection_end().ok().flatten() != Some(element_selection_end)
     {
         return false;
     }
-    // Enough context on both sides of the selection, unless the window
-    // is pinned to a boundary of the document or of the editable range
-    // (start of window at the left boundary, or window end at the right
-    // boundary — the document's approximated by the stored window being
-    // shorter than requested on that side).
-    let app_window_start = match app_selection.start.checked_sub(element_selection_start) {
-        Some(start) => start,
-        None => return false,
+    window_is_consistent(
+        &stored_text,
+        (
+            element_selection_start as usize,
+            element_selection_end as usize,
+        ),
+        app_selection,
+        editable_range,
+        min_edge,
+        |range, adjusted| {
+            window
+                .with_input_handler(|handler| handler.text_for_range(range, adjusted))
+                .flatten()
+        },
+    )
+}
+
+fn selection_within_window(
+    stored_text: &str,
+    window_start: usize,
+    app_selection: &Range<usize>,
+    editable_range: Option<&Range<usize>>,
+    min_edge: usize,
+    text_for_range: impl FnMut(Range<usize>, &mut Option<Range<usize>>) -> Option<String>,
+) -> Option<(u32, u32)> {
+    let selection_start = app_selection.start.checked_sub(window_start)?;
+    let selection_end = app_selection.end.checked_sub(window_start)?;
+    if selection_end < selection_start {
+        return None;
+    }
+    let selection = (
+        u32::try_from(selection_start).ok()?,
+        u32::try_from(selection_end).ok()?,
+    );
+    verify_mirror_window(
+        stored_text,
+        window_start,
+        selection_start..selection_end,
+        editable_range,
+        min_edge,
+        text_for_range,
+    )
+    .then_some(selection)
+}
+
+fn window_is_consistent(
+    stored_text: &str,
+    element_selection: (usize, usize),
+    app_selection: &Range<usize>,
+    editable_range: Option<&Range<usize>>,
+    min_edge: usize,
+    text_for_range: impl FnMut(Range<usize>, &mut Option<Range<usize>>) -> Option<String>,
+) -> bool {
+    let (selection_start, selection_end) = element_selection;
+    if selection_end < selection_start {
+        return false;
+    }
+    let Some(app_window_start) = app_selection.start.checked_sub(selection_start) else {
+        return false;
+    };
+    if app_selection.end.checked_sub(app_window_start) != Some(selection_end) {
+        return false;
+    }
+    verify_mirror_window(
+        stored_text,
+        app_window_start,
+        selection_start..selection_end,
+        editable_range,
+        min_edge,
+        text_for_range,
+    )
+}
+
+fn verify_mirror_window(
+    stored_text: &str,
+    window_start: usize,
+    element_selection: Range<usize>,
+    editable_range: Option<&Range<usize>>,
+    min_edge: usize,
+    mut text_for_range: impl FnMut(Range<usize>, &mut Option<Range<usize>>) -> Option<String>,
+) -> bool {
+    let stored_length = stored_text.encode_utf16().count();
+    if stored_length == 0 || element_selection.end > stored_length {
+        return false;
+    }
+    let Some(window_end) = window_start.checked_add(stored_length) else {
+        return false;
     };
     // A window that leaks outside the editable range mirrors text the IME
     // must not reach, however consistent it is.
     if let Some(range) = editable_range
-        && (app_window_start < range.start || app_window_start + stored_length > range.end)
+        && (window_start < range.start || window_end > range.end)
     {
         return false;
     }
     let left_boundary = editable_range.map_or(0, |range| range.start);
-    let has_left_context = element_selection_start >= min_edge || app_window_start <= left_boundary;
-    let right_context = stored_length.saturating_sub(element_selection_end);
-    if !has_left_context || right_context < min_edge {
-        let window_end = app_window_start + stored_length;
-        let at_right_boundary = if let Some(range) = editable_range {
-            window_end >= range.end
+    if element_selection.start < min_edge && window_start > left_boundary {
+        return false;
+    }
+
+    let right_context = stored_length - element_selection.end;
+    let check_document_end = if right_context < min_edge {
+        if let Some(range) = editable_range {
+            if window_end < range.end {
+                return false;
+            }
+            false
         } else {
-            // Verify the window genuinely reaches the end of the document
-            // by asking for one unit past the stored window.
-            let mut adjusted = None;
-            window
-                .with_input_handler(|handler| {
-                    handler.text_for_range(window_end..window_end + 1, &mut adjusted)
-                })
-                .flatten()
-                .unwrap_or_default()
-                .is_empty()
-        };
-        if !has_left_context || !at_right_boundary {
-            return false;
+            true
         }
-    }
-    // The stored window must still equal the document at this alignment
-    // (a remote edit inside the window invalidates it), and the element
-    // must still hold exactly the stored text.
+    } else {
+        false
+    };
+
+    // Probe two UTF-16 code units past `window_end` when verifying the end of
+    // the document so a trailing non-BMP scalar (a two-unit surrogate pair)
+    // is included whether the handler rounds partial ranges upward or downward.
+    let query_end = if check_document_end {
+        let Some(probe_end) = window_end.checked_add(2) else {
+            return false;
+        };
+        probe_end
+    } else {
+        window_end
+    };
+
     let mut adjusted = None;
-    let document_text = window
-        .with_input_handler(|handler| {
-            handler.text_for_range(
-                app_window_start..app_window_start + stored_length,
-                &mut adjusted,
-            )
-        })
-        .flatten()
-        .unwrap_or_default();
-    if document_text != stored_text {
+    let Some(document_text) = text_for_range(window_start..query_end, &mut adjusted) else {
+        return false;
+    };
+    if let Some(actual) = adjusted
+        && actual != (window_start..window_end)
+    {
         return false;
     }
-    if mirror.element.value() != stored_text {
-        return false;
+    document_text == stored_text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_bmp_character_after_window_preserves_alignment_and_detects_non_eof() {
+        let stored = "a".repeat(128);
+        let with_emoji = format!("{stored}😀");
+
+        let ceil_handler = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+            Range { start: 0, end: 128 } => {
+                *adjusted = Some(0..128);
+                Some(stored.clone())
+            }
+            Range { start: 0, end: 129 } | Range { start: 0, end: 130 } => {
+                *adjusted = Some(0..130);
+                Some(with_emoji.clone())
+            }
+            Range {
+                start: 128,
+                end: 129,
+            } => {
+                *adjusted = Some(128..130);
+                Some("😀".to_string())
+            }
+            other => panic!("unexpected range query: {other:?}"),
+        };
+
+        assert_eq!(
+            selection_within_window(&stored, 0, &(64..64), None, 64, ceil_handler),
+            Some((64, 64))
+        );
+        assert_eq!(
+            selection_within_window(&stored, 0, &(0..0), None, 64, ceil_handler),
+            Some((0, 0))
+        );
+        assert!(window_is_consistent(
+            &stored,
+            (64, 64),
+            &(64..64),
+            None,
+            64,
+            ceil_handler,
+        ));
+
+        // Pinned to editable_range end right before a non-BMP character.
+        assert_eq!(
+            selection_within_window(&stored, 0, &(128..128), Some(&(0..128)), 64, ceil_handler),
+            Some((128, 128))
+        );
+        assert!(window_is_consistent(
+            &stored,
+            (128, 128),
+            &(128..128),
+            Some(&(0..128)),
+            64,
+            ceil_handler,
+        ));
+
+        // Caret near right edge with non-BMP char following: not at document end.
+        assert_eq!(
+            selection_within_window(&stored, 0, &(100..100), None, 64, ceil_handler),
+            None
+        );
+        assert!(!window_is_consistent(
+            &stored,
+            (100, 100),
+            &(100..100),
+            None,
+            64,
+            ceil_handler,
+        ));
+
+        // A handler that rounds partial surrogate boundaries downward shrinks a
+        // +1 probe (0..129 or 128..129) back to 128, while +2 (0..130) includes
+        // the full non-BMP scalar.
+        let floor_handler = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+            Range { start: 0, end: 128 } | Range { start: 0, end: 129 } => {
+                *adjusted = Some(0..128);
+                Some(stored.clone())
+            }
+            Range {
+                start: 128,
+                end: 129,
+            } => {
+                *adjusted = Some(128..128);
+                Some(String::new())
+            }
+            Range { start: 0, end: 130 } => {
+                *adjusted = Some(0..130);
+                Some(with_emoji.clone())
+            }
+            other => panic!("unexpected range query: {other:?}"),
+        };
+
+        assert_eq!(
+            selection_within_window(&stored, 0, &(100..100), None, 64, floor_handler),
+            None
+        );
+        assert!(!window_is_consistent(
+            &stored,
+            (100, 100),
+            &(100..100),
+            None,
+            64,
+            floor_handler,
+        ));
     }
-    // The element selection corresponds to the app selection end too?
-    app_selection.end.checked_sub(app_window_start) == Some(element_selection_end)
+
+    #[test]
+    fn shifted_adjusted_range_inside_surrogate_pair_is_rejected() {
+        let pad = "a".repeat(64);
+        let stored = format!("{pad}x{pad}😀");
+
+        // In document "😀{stored}" (len 133), element caret is after 'x' (65)
+        // and app caret is before 'x' (66), so inferred window start is 1
+        // (inside leading emoji) and window end is 132 (inside trailing emoji).
+        // Rounding upward shifts 1..132 (or 1..133) to 2..133 and returns text
+        // identical to `stored`.
+        let shifted_mid = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+            Range { start: 1, end: 132 } | Range { start: 1, end: 133 } => {
+                *adjusted = Some(2..133);
+                Some(stored.clone())
+            }
+            other => panic!("unexpected range query: {other:?}"),
+        };
+
+        assert!(!window_is_consistent(
+            &stored,
+            (65, 65),
+            &(66..66),
+            None,
+            64,
+            shifted_mid,
+        ));
+        assert_eq!(
+            selection_within_window(&stored, 1, &(66..66), None, 64, shifted_mid),
+            None
+        );
+
+        // Same forward shift with right_context < min_edge where `window_end`
+        // (130) splits the trailing surrogate pair in "😀{stored_near_end}".
+        let stored_near_end = format!("{}😀", "a".repeat(127));
+        let shifted_near_end =
+            |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+                Range { start: 1, end: 130 }
+                | Range { start: 1, end: 131 }
+                | Range { start: 1, end: 132 } => {
+                    *adjusted = Some(2..131);
+                    Some(stored_near_end.clone())
+                }
+                Range {
+                    start: 130,
+                    end: 131,
+                } => {
+                    *adjusted = Some(131..131);
+                    Some(String::new())
+                }
+                other => panic!("unexpected range query: {other:?}"),
+            };
+
+        assert!(!window_is_consistent(
+            &stored_near_end,
+            (127, 127),
+            &(128..128),
+            None,
+            64,
+            shifted_near_end,
+        ));
+        assert_eq!(
+            selection_within_window(&stored_near_end, 1, &(128..128), None, 64, shifted_near_end),
+            None
+        );
+
+        // Outward-expanding handler: window_start = 1 inside leading emoji of
+        // `stored_enclosing` (len 66) expands backward to 0..66 and returns
+        // identical text.
+        let stored_enclosing = format!("😀{}", "a".repeat(64));
+        let shifted_backward =
+            |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+                Range { start: 1, end: 67 }
+                | Range { start: 1, end: 68 }
+                | Range { start: 1, end: 69 } => {
+                    *adjusted = Some(0..66);
+                    Some(stored_enclosing.clone())
+                }
+                Range { start: 67, end: 68 } => {
+                    *adjusted = Some(66..66);
+                    Some(String::new())
+                }
+                other => panic!("unexpected range query: {other:?}"),
+            };
+
+        assert!(!window_is_consistent(
+            &stored_enclosing,
+            (65, 65),
+            &(66..66),
+            None,
+            64,
+            shifted_backward,
+        ));
+        assert_eq!(
+            selection_within_window(&stored_enclosing, 1, &(66..66), None, 64, shifted_backward),
+            None
+        );
+    }
+
+    #[test]
+    fn bmp_windows_document_end_and_missing_handler_behave_correctly() {
+        let stored = "a".repeat(128);
+        let with_bmp = format!("{stored}b");
+
+        let bmp_handler = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+            Range { start: 0, end: 128 } => {
+                *adjusted = Some(0..128);
+                Some(stored.clone())
+            }
+            Range { start: 0, end: 129 } | Range { start: 0, end: 130 } => {
+                *adjusted = Some(0..129);
+                Some(with_bmp.clone())
+            }
+            Range {
+                start: 128,
+                end: 129,
+            } => {
+                *adjusted = Some(128..129);
+                Some("b".to_string())
+            }
+            other => panic!("unexpected range query: {other:?}"),
+        };
+
+        // Interior BMP window with enough context.
+        assert_eq!(
+            selection_within_window(&stored, 0, &(64..64), None, 64, bmp_handler),
+            Some((64, 64))
+        );
+        assert!(window_is_consistent(
+            &stored,
+            (64, 64),
+            &(64..64),
+            None,
+            64,
+            bmp_handler,
+        ));
+
+        // Near right edge with BMP character after window: must recalculate.
+        assert_eq!(
+            selection_within_window(&stored, 0, &(100..100), None, 64, bmp_handler),
+            None
+        );
+        assert!(!window_is_consistent(
+            &stored,
+            (100, 100),
+            &(100..100),
+            None,
+            64,
+            bmp_handler,
+        ));
+
+        // At document end ("hello") with adjusted = Some and adjusted = None.
+        let eof_with_adjusted =
+            |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+                Range { start: 0, end: 5 }
+                | Range { start: 0, end: 6 }
+                | Range { start: 0, end: 7 } => {
+                    *adjusted = Some(0..5);
+                    Some("hello".to_string())
+                }
+                Range { start: 5, end: 6 } => {
+                    *adjusted = Some(5..5);
+                    Some(String::new())
+                }
+                other => panic!("unexpected range query: {other:?}"),
+            };
+        let eof_without_adjusted =
+            |range: Range<usize>, _adjusted: &mut Option<Range<usize>>| match range {
+                Range { start: 0, end: 5 }
+                | Range { start: 0, end: 6 }
+                | Range { start: 0, end: 7 } => Some("hello".to_string()),
+                Range { start: 5, end: 6 } => Some(String::new()),
+                other => panic!("unexpected range query: {other:?}"),
+            };
+
+        assert_eq!(
+            selection_within_window("hello", 0, &(5..5), None, 64, eof_with_adjusted),
+            Some((5, 5))
+        );
+        assert!(window_is_consistent(
+            "hello",
+            (5, 5),
+            &(5..5),
+            None,
+            64,
+            eof_with_adjusted,
+        ));
+        assert_eq!(
+            selection_within_window("hello", 0, &(5..5), None, 64, eof_without_adjusted),
+            Some((5, 5))
+        );
+        assert!(window_is_consistent(
+            "hello",
+            (5, 5),
+            &(5..5),
+            None,
+            64,
+            eof_without_adjusted,
+        ));
+
+        // Document end terminating with a non-BMP character ("hello😀", len 7).
+        let emoji_eof = |range: Range<usize>, adjusted: &mut Option<Range<usize>>| match range {
+            Range { start: 0, end: 7 }
+            | Range { start: 0, end: 8 }
+            | Range { start: 0, end: 9 } => {
+                *adjusted = Some(0..7);
+                Some("hello😀".to_string())
+            }
+            Range { start: 7, end: 8 } => {
+                *adjusted = Some(7..7);
+                Some(String::new())
+            }
+            other => panic!("unexpected range query: {other:?}"),
+        };
+
+        assert_eq!(
+            selection_within_window("hello😀", 0, &(7..7), None, 64, emoji_eof),
+            Some((7, 7))
+        );
+        assert!(window_is_consistent(
+            "hello😀",
+            (7, 7),
+            &(7..7),
+            None,
+            64,
+            emoji_eof,
+        ));
+
+        // Empty stored text, empty document, and handler returning None.
+        assert_eq!(
+            selection_within_window("", 0, &(0..0), None, 64, |_, _| unreachable!()),
+            None
+        );
+        assert!(!window_is_consistent(
+            "",
+            (0, 0),
+            &(0..0),
+            None,
+            64,
+            |_, _| unreachable!(),
+        ));
+        let empty_document = |_: Range<usize>, adjusted: &mut Option<Range<usize>>| {
+            *adjusted = Some(0..0);
+            Some(String::new())
+        };
+        assert_eq!(
+            selection_within_window("hello", 0, &(5..5), None, 64, empty_document),
+            None
+        );
+        assert!(!window_is_consistent(
+            "hello",
+            (5, 5),
+            &(5..5),
+            None,
+            64,
+            empty_document,
+        ));
+        assert_eq!(
+            selection_within_window("hello", 0, &(5..5), None, 64, |_, _| None),
+            None
+        );
+        assert!(!window_is_consistent(
+            "hello",
+            (5, 5),
+            &(5..5),
+            None,
+            64,
+            |_, _| None,
+        ));
+        // Probe returning None must not be treated as document end.
+        assert!(!window_is_consistent(
+            "hello",
+            (5, 5),
+            &(5..5),
+            None,
+            64,
+            |range, _| (range == (0..5)).then(|| "hello".to_string()),
+        ));
+    }
 }
