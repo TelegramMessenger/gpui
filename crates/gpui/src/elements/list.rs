@@ -1843,6 +1843,20 @@ impl Element for List {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
+        if style.display == Display::None {
+            // A hidden list has no size to lay out rows in. Keep the scroll position and
+            // the measured heights for when it is shown again.
+            let layout = ListLayout {
+                scroll_top: state.logical_scroll_top(),
+                item_layouts: VecDeque::new(),
+            };
+            return ListPrepaintState {
+                hitbox,
+                layout,
+                content_clip: None,
+            };
+        }
+
         // Список всегда ограничивает область отрисовки строк, в том числе при overflow: visible.
         style.overflow.y = Overflow::Scroll;
         let content_clip = window
@@ -5241,6 +5255,49 @@ mod test {
         let scroll_top = state.logical_scroll_top();
         assert_eq!(scroll_top.item_ix, 1);
         assert_eq!(scroll_top.offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_hidden_list_keeps_its_position(cx: &mut TestAppContext) {
+        struct HiddenList {
+            state: ListState,
+            hidden: bool,
+        }
+        impl Render for HiddenList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let list = list(self.state.clone(), |_, _, _| {
+                    div().w_full().aspect_ratio(2.).into_any()
+                })
+                .size_full();
+                if self.hidden { list.hidden() } else { list }
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            let state = ListState::new(20, alignment, px(0.));
+            let draw = |hidden, cx: &mut VisualTestContext| {
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                    let state = state.clone();
+                    cx.new(|_| HiddenList { state, hidden }).into_any_element()
+                });
+                (state.logical_scroll_top(), state.max_offset_for_scrollbar())
+            };
+            draw(false, cx);
+            state.scroll_to(list_offset(3, 20.));
+            let shown = draw(false, cx);
+            assert_eq!(shown.0, list_offset(3, 20.));
+            for _ in 0..2 {
+                draw(true, cx);
+            }
+            assert_eq!(draw(false, cx), shown);
+
+            draw(true, cx);
+            state.scroll_to_reveal_item(5);
+            draw(true, cx);
+            draw(false, cx);
+            assert_eq!(state.bounds_for_item(5).unwrap().bottom(), px(100.));
+        }
     }
 
     #[gpui::test]
