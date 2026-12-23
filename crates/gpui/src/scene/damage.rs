@@ -429,11 +429,7 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
     }
 
     let mut pairs = matches(before, after);
-    let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
-        pairs.as_slice()
-    } else {
-        longest_increasing(&mut pairs)
-    };
+    let kept = longest_increasing(&mut pairs);
     emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
     emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
 }
@@ -483,6 +479,22 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
 
 /// The longest subsequence of `pairs` whose first indices increase.
 fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
+    let Some(boundary) = pairs.windows(2).position(|pair| pair[0].0 > pair[1].0) else {
+        return pairs;
+    };
+    let split = boundary + 1;
+    // A rotation has two increasing runs. Every index in the first is greater
+    // than every index in the second, so a subsequence can use only one run.
+    // On a tie the smaller tails in the second run win, just as below.
+    if pairs[pairs.len() - 1].0 < pairs[0].0 && pairs[split..].is_sorted_by_key(|&(old, _)| old) {
+        let (first, second) = pairs.split_at(split);
+        return if first.len() > second.len() {
+            first
+        } else {
+            second
+        };
+    }
+
     // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
     let mut tails: Vec<usize> = Vec::new();
     let mut previous = Vec::with_capacity(pairs.len());
@@ -888,6 +900,25 @@ mod tests {
         let mut changed = Vec::new();
         changed_primitives(&before, &after, |area| changed.push(area.left));
         assert_eq!(changed, [2, 3, 5, 7, 2, 8]);
+    }
+
+    #[test]
+    fn moving_a_block_damages_the_shorter_side_of_the_rotation() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = [1, 2, 3, 4, 5, 6].map(painted);
+        let changed = |keys: [u64; 6]| {
+            let mut changed = Vec::new();
+            changed_primitives(&before, &keys.map(painted), |area| changed.push(area.left));
+            changed
+        };
+        assert_eq!(changed([3, 4, 5, 6, 1, 2]), [1, 2, 1, 2]);
+        assert_eq!(changed([5, 6, 1, 2, 3, 4]), [5, 6, 5, 6]);
+        assert_eq!(changed([4, 5, 6, 1, 2, 3]), [4, 5, 6, 4, 5, 6]);
+        assert_eq!(changed([2, 3, 5, 1, 4, 6]), [1, 5, 5, 1]);
+        assert_eq!(changed([2, 4, 3, 1, 5, 6]), [1, 4, 4, 1]);
     }
 
     #[test]
