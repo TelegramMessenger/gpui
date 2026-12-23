@@ -484,23 +484,31 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
 /// The longest subsequence of `pairs` whose first indices increase.
 fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
     // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
-    let mut tails: Vec<usize> = Vec::new();
-    let mut previous = Vec::with_capacity(pairs.len());
-    for (index, pair) in pairs.iter().enumerate() {
-        let length = tails.partition_point(|&tail| pairs[tail].0 < pair.0);
-        previous.push(if length == 0 {
-            usize::MAX
+    let mut tails: Vec<(usize, usize)> = Vec::new();
+    let mut previous = vec![usize::MAX; pairs.len()];
+    for (index, (&(old, _), prev)) in pairs.iter().zip(&mut previous).enumerate() {
+        if let Some(first) = tails.first_mut()
+            && old < first.0
+        {
+            *first = (old, index);
+            continue;
+        }
+        let length = if tails.last().is_some_and(|&(last, _)| old > last) {
+            tails.len()
         } else {
-            tails[length - 1]
-        });
+            tails.partition_point(|&(value, _)| value < old)
+        };
+        if length > 0 {
+            *prev = tails[length - 1].1;
+        }
         if length == tails.len() {
-            tails.push(index);
+            tails.push((old, index));
         } else {
-            tails[length] = index;
+            tails[length] = (old, index);
         }
     }
     let mut start = pairs.len();
-    let mut index = tails.last().copied().unwrap_or(usize::MAX);
+    let mut index = tails.last().map_or(usize::MAX, |tail| tail.1);
     while index != usize::MAX {
         start -= 1;
         pairs[start] = pairs[index];
@@ -1115,6 +1123,12 @@ mod tests {
             let image = test_effects::green_image();
             assert!(!advance(over(&image, 32.0)).is_empty(), "replaced");
         }
+    }
+
+    #[test]
+    fn increasing_runs_can_replace_tails_before_extending_them() {
+        let mut pairs = [(3, 0), (5, 1), (1, 2), (4, 3), (0, 4), (6, 5), (2, 6)];
+        assert_eq!(longest_increasing(&mut pairs), [(1, 2), (4, 3), (6, 5)]);
     }
 
     #[test]
