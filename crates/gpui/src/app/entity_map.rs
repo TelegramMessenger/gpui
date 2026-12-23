@@ -332,7 +332,6 @@ impl EntityMap {
         changes
     }
 
-    #[cfg(test)]
     pub(super) fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
         self.accessed_entities
             .get_mut()
