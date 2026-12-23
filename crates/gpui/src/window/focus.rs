@@ -10,7 +10,7 @@ pub(crate) struct FocusGeneration(u64);
 impl FocusGeneration {
     pub(super) const INITIAL: Self = Self(0);
 
-    fn advance(&mut self) {
+    pub(super) fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
     }
 }

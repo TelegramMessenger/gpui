@@ -7618,6 +7618,40 @@ mod tests {
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
+    /// The release of a key goes to the window that is active by then, so a press that another
+    /// window took over must not click when a later release arrives.
+    #[test]
+    fn keyboard_activation_does_not_leak_when_the_window_is_reactivated() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+        let activate = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        // Enter pressed on "a", then a dialog opens and gets its release...
+        activate(&mut cx);
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+        let dialog = cx.add_window(|_, _| crate::Empty).into();
+        cx.update_window(dialog, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        key_up(&mut cx, dialog, "enter");
+
+        // ...and the next Enter press closes the dialog, which leaves its release to "a".
+        key_down(&mut cx, dialog, "enter");
+        cx.update_window(dialog, |_, window, _| window.remove_window())
+            .unwrap();
+        activate(&mut cx);
+        key_up(&mut cx, window, "enter");
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+
+        key_down(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+        assert_eq!(*clicks.borrow(), ["a"]);
+    }
+
     /// A non-activation key *released* during the press must cancel the pending
     /// activation. For the sequence escape-down, space-down, escape-up,
     /// space-up the space forms a clean down/up pair, but the intervening

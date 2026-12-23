@@ -1443,8 +1443,8 @@ pub struct Window {
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
-    /// Incremented every time focus moves. Used to invalidate a
-    /// pending keyboard activation state when focus changes.
+    /// Incremented every time focus moves or the window is deactivated. Used
+    /// to invalidate a pending keyboard activation state when focus changes.
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
@@ -2430,6 +2430,10 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            // The release of a key that is down goes to another window.
+                            window.focus_generation.advance();
+                        }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
