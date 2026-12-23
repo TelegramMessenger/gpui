@@ -1068,6 +1068,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn root_sprites_survive_atlas_eviction(cx: &mut TestAppContext) {
+        use crate::TextRenderingMode::{Grayscale, Subpixel};
+
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let window = cx.add_window(|_, _| {
+            PaintTestView(Rc::new(|window| {
+                window
+                    .paint_glyph(
+                        point(px(4.), px(12.)),
+                        FontId(1),
+                        GlyphId(1),
+                        px(12.),
+                        crate::black(),
+                    )
+                    .unwrap();
+                window
+                    .paint_emoji(point(px(32.), px(12.)), FontId(1), GlyphId(2), px(12.))
+                    .unwrap();
+            }))
+        });
+        cx.platform()
+            .expect_window(window.into())
+            .simulate_subpixel_rendering_support(true);
+        cx.update_window(window.into(), |_, window, cx| {
+            for mode in [Grayscale, Subpixel] {
+                cx.set_text_rendering_mode(mode);
+                window.glyph_cache.added_tile_bytes = super::MIN_SPRITE_EVICTION_BYTES + 1;
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                let glyph = if mode == Subpixel {
+                    scene.subpixel_sprites[0].tile
+                } else {
+                    scene.monochrome_sprites[0].tile
+                };
+                for tile in [glyph, scene.polychrome_sprites[0].tile] {
+                    assert!(window.sprite_atlas.texture_bytes(tile.texture_id) > 0);
+                }
+            }
+        })
+        .unwrap();
+        cx.quit();
+    }
+
+    #[gpui::test]
     fn sprites_of_past_sizes_leave_the_atlas(cx: &mut TestAppContext) {
         let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
         let mut test_cx = TestAppContext::build_with_text_system(
