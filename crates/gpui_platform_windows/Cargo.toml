@@ -39,6 +39,7 @@ futures.workspace = true
 gpui.workspace = true
 gpui_renderer_d3d11 = { workspace = true, optional = true }
 gpui_util.workspace = true
+hashlink.workspace = true
 itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true

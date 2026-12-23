@@ -2478,6 +2478,7 @@ dependencies = [
  "gpui_renderer_d3d11",
  "gpui_scheduler",
  "gpui_util",
+ "hashlink",
  "image",
  "itertools 0.14.0",
  "log",

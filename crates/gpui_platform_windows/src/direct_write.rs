@@ -11,11 +11,12 @@ use std::{
 use anyhow::{Context, Result};
 use gpui_util::{
     ResultExt,
-    collections::{FxHashMap, FxHashSet},
+    collections::{FxBuildHasher, FxHashMap, FxHashSet},
     defer,
     font_data_cache::FontDataCache,
     maybe,
 };
+use hashlink::LruCache;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
@@ -79,11 +80,15 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
     })
 }
 
+const TYPOGRAPHY_CACHE_CAPACITY: usize = 64;
+
+type TypographyCache = LruCache<FontFeatures, IDWriteTypography, FxBuildHasher>;
+
 struct FontInfo {
     font_family_h: HSTRING,
     font_face: IDWriteFontFace3,
     face_info: FontFaceInfo,
-    features: IDWriteTypography,
+    features: FontFeatures,
     fallback_families: Option<FontFallbacks>,
     fallbacks: Option<IDWriteFontFallback>,
     font_collection: IDWriteFontCollection1,
@@ -137,6 +142,7 @@ struct DirectWriteState {
     font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
+    typography: TypographyCache,
     /// Segoe UI Emoji, looked up on first use. It has no `FontId` here: that would replace the id
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
@@ -198,6 +204,7 @@ impl DirectWriteTextSystem {
                 font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
+                typography: LruCache::with_hasher(TYPOGRAPHY_CACHE_CAPACITY, FxBuildHasher),
                 emoji_font: OnceLock::new(),
                 measured: Mutex::new(None),
                 tab_intervals_em: FxHashMap::default(),
@@ -432,14 +439,12 @@ impl DirectWriteState {
             (names, font_collection)
         };
         let font_family_h = HSTRING::from(get_name(names, &components.locale).log_err()?);
-        let features = Self::generate_font_features(&components.factory, &FontFeatures::default())
-            .log_err()?;
         Some(self.cache_font_info(
             FontInfo {
                 font_family_h,
                 face_info: font_face_info(&font_face),
                 font_face,
-                features,
+                features: FontFeatures::default(),
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
@@ -460,8 +465,6 @@ impl DirectWriteState {
         // SAFETY: `font_face` is a live COM object.
         let names = unsafe { font_face.GetFamilyNames() }.log_err()?;
         let font_family_h = HSTRING::from(get_name(names, &components.locale).log_err()?);
-        let features = Self::generate_font_features(&components.factory, &FontFeatures::default())
-            .log_err()?;
         // SAFETY: The collection and `font_face` are live COM objects.
         let is_custom = unsafe {
             self.custom_font_collection
@@ -478,7 +481,7 @@ impl DirectWriteState {
                 font_family_h,
                 face_info: font_face_info(font_face),
                 font_face: font_face.clone(),
-                features,
+                features: FontFeatures::default(),
                 fallback_families: None,
                 fallbacks: None,
                 font_collection,
@@ -680,6 +683,19 @@ impl DirectWriteState {
         }
     }
 
+    fn typography_for(
+        cache: &mut TypographyCache,
+        factory: &IDWriteFactory5,
+        features: &FontFeatures,
+    ) -> Result<IDWriteTypography> {
+        if let Some(typography) = cache.get(features) {
+            return Ok(typography.clone());
+        }
+        let typography = Self::generate_font_features(factory, features)?;
+        cache.insert(features.clone(), typography.clone());
+        Ok(typography)
+    }
+
     fn generate_font_features(
         factory: &IDWriteFactory5,
         font_features: &FontFeatures,
@@ -729,8 +745,6 @@ impl DirectWriteState {
             let res = maybe!({
                 let font_face_ref = unsafe { font.GetFontFaceReference(index).log_err()? };
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
-                let direct_write_features =
-                    Self::generate_font_features(factory, features).log_err()?;
                 let fallback_families = fallbacks.clone();
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
                     Self::generate_font_fallbacks(
@@ -746,7 +760,7 @@ impl DirectWriteState {
                     font_family_h: font_family_h.clone(),
                     face_info: font_face_info(&font_face),
                     font_face,
-                    features: direct_write_features,
+                    features: features.clone(),
                     fallback_families,
                     fallbacks,
                     font_collection: collection.clone(),
@@ -931,7 +945,12 @@ impl DirectWriteState {
                         current_text_utf16_length
                     },
                 };
-                layout.SetTypography(&base_font.features, text_range)?;
+                let typography = Self::typography_for(
+                    &mut self.typography,
+                    &components.factory,
+                    &base_font.features,
+                )?;
+                layout.SetTypography(&typography, text_range)?;
                 utf16_offset += current_text_utf16_length;
 
                 requested_fonts.push((text_range.length, first_run.font_id));
@@ -992,7 +1011,12 @@ impl DirectWriteState {
                     if weight != base_weight {
                         text_layout.SetFontWeight(weight, text_range)?;
                     }
-                    text_layout.SetTypography(&font_info.features, text_range)?;
+                    let typography = Self::typography_for(
+                        &mut self.typography,
+                        &components.factory,
+                        &font_info.features,
+                    )?;
+                    text_layout.SetTypography(&typography, text_range)?;
                 }
                 break_ligatures = !break_ligatures;
             }
@@ -3203,6 +3227,52 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(actual, ids.map(single));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn old_font_ids_recreate_typography_after_many_font_selections() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        fonts.add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../gpui/test_fonts/GpuiTestFeatures.ttf"
+        ))])?;
+        let ss01 = gpui::FontFeatureTag::expect_valid(*b"ss01");
+        let cv01 = gpui::FontFeatureTag::expect_valid(*b"cv01");
+        let featured = Font {
+            features: gpui::FontFeatures::new([(ss01, 1)]),
+            ..gpui::font("GpuiTestFeatures")
+        };
+        let featured_id = fonts.font_id(&featured)?;
+        let plain_id = fonts.font_id(&gpui::font("GpuiTestFeatures"))?;
+        let glyph = |font_id| {
+            let line = fonts.layout_line("k", px(16.), &[FontRun { font_id, len: 1 }]);
+            line.runs[0].glyphs[0].id
+        };
+        let featured_glyph = glyph(featured_id);
+        assert_ne!(featured_glyph, glyph(plain_id));
+
+        for variant in 1..=super::TYPOGRAPHY_CACHE_CAPACITY * 2 {
+            let selected = fonts.font_id(&Font {
+                features: gpui::FontFeatures::new([(cv01, variant as u32)]),
+                ..gpui::font("GpuiTestFeatures")
+            })?;
+            assert_eq!(glyph(selected), glyph(plain_id));
+        }
+
+        {
+            let state = fonts.state.read();
+            assert_eq!(state.typography.len(), super::TYPOGRAPHY_CACHE_CAPACITY);
+            assert!(!state.typography.contains_key(&featured.features));
+        }
+        assert_eq!(fonts.font_id(&featured)?, featured_id);
+        assert_eq!(glyph(featured_id), featured_glyph);
+        assert!(
+            fonts
+                .state
+                .read()
+                .typography
+                .contains_key(&featured.features)
+        );
         Ok(())
     }
 
