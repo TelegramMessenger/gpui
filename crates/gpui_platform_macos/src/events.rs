@@ -367,15 +367,21 @@ pub(super) fn parse_keystroke(native_event: &NSEvent) -> Keystroke {
     #[allow(non_upper_case_globals)]
     let key = match first_char {
         Some(SPACE_KEY) => {
-            key_char = Some(" ".to_string());
+            if !control && !command && !function {
+                key_char = Some(" ".to_string());
+            }
             "space".to_string()
         }
         Some(TAB_KEY) => {
-            key_char = Some("\t".to_string());
+            if !control && !command && !function {
+                key_char = Some("\t".to_string());
+            }
             "tab".to_string()
         }
         Some(ENTER_KEY) | Some(NUMPAD_ENTER_KEY) => {
-            key_char = Some("\n".to_string());
+            if !control && !command && !function {
+                key_char = Some("\n".to_string());
+            }
             "enter".to_string()
         }
         Some(BACKSPACE_KEY) => "backspace".to_string(),
@@ -748,6 +754,36 @@ mod tests {
         assert_eq!(stroke.key, expected_key);
         assert_eq!(stroke.key_char, None);
         assert!(stroke.modifiers.function);
+    }
+
+    #[test]
+    fn modified_whitespace_keys_have_no_key_char() {
+        use NSEventModifierFlags as Flags;
+
+        for (flags, code, text, ignoring, key) in [
+            (Flags::Command, 36, "\r", "\r", "enter"),
+            (Flags::Control, 49, " ", " ", "space"),
+            (Flags::Control, 48, "\t", "\t", "tab"),
+            (Flags::Function, 49, " ", " ", "space"),
+        ] {
+            let stroke = parse_keystroke(&key_event(code, flags, text, ignoring));
+            assert_eq!(stroke.key, key);
+            assert_eq!(stroke.key_char, None);
+            assert_eq!(stroke.modifiers.control, flags.contains(Flags::Control));
+            assert_eq!(stroke.modifiers.platform, flags.contains(Flags::Command));
+            assert_eq!(stroke.modifiers.function, flags.contains(Flags::Function));
+        }
+
+        for (flags, code, text, key_char, key) in [
+            (Flags::empty(), 49, " ", " ", "space"),
+            (Flags::empty(), 48, "\t", "\t", "tab"),
+            (Flags::empty(), 36, "\r", "\n", "enter"),
+            (Flags::Shift, 36, "\r", "\n", "enter"),
+        ] {
+            let stroke = parse_keystroke(&key_event(code, flags, text, text));
+            assert_eq!(stroke.key, key);
+            assert_eq!(stroke.key_char.as_deref(), Some(key_char));
+        }
     }
 
     #[test]
