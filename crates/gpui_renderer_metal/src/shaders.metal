@@ -38,8 +38,6 @@ float dash_alpha(float t, float period, float length, float dash_velocity,
                  float antialias_threshold);
 float quarter_ellipse_sdf(float2 point, float2 radii);
 float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_radii);
-float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
-               Corners_ScaledPixels corner_radii, CornerCurve corner_curve);
 float continuous_corner_sdf(float2 corner_to_point, float2 half_size, float2 radii);
 float quad_sdf_impl(float2 center_to_point, float corner_radius);
 float quad_coverage(float2 point, Bounds_ScaledPixels bounds,
@@ -619,11 +617,9 @@ fragment float4 shadow_fragment(ShadowFragmentInput input [[stage_in]],
 
   if (shadow.inset != 0u) {
     // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
-    // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
     alpha = 1. - alpha;
-    float element_distance =
-        quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii, shadow.corner_curve);
-    alpha *= saturate(0.5 - element_distance);
+    alpha *= quad_coverage(input.position.xy, shadow.bounds, shadow.corner_radii,
+                           shadow.corner_curve);
   }
 
   return input.color * float4(1., 1., 1., alpha);
@@ -1194,22 +1190,6 @@ float pick_corner_radius(float2 center_to_point, Corners_ScaledPixels corner_rad
       return corner_radii.bottom_right;
     }
   }
-}
-
-// Signed distance of the point to the quad's border - positive outside the
-// border, and negative inside.
-float quad_sdf(float2 point, Bounds_ScaledPixels bounds,
-               Corners_ScaledPixels corner_radii, CornerCurve corner_curve) {
-    float2 half_size = float2(bounds.size.width, bounds.size.height) / 2.0;
-    float2 center = float2(bounds.origin.x, bounds.origin.y) + half_size;
-    float2 center_to_point = point - center;
-    float corner_radius = pick_corner_radius(center_to_point, corner_radii);
-    float2 corner_to_point = fabs(center_to_point) - half_size;
-    if (corner_curve == CornerCurve_Continuous && corner_radius > 0.0) {
-        return continuous_corner_sdf(corner_to_point, half_size, float2(corner_radius));
-    }
-    float2 corner_center_to_point = corner_to_point + corner_radius;
-    return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
 float quad_coverage(float2 point, Bounds_ScaledPixels bounds,

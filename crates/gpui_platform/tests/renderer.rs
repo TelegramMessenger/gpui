@@ -469,6 +469,52 @@ fn continuous_corners_shape_images_and_shadows() -> Result<()> {
 }
 
 #[test]
+fn inset_shadows_clip_to_the_same_outer_corners_as_quads() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let side = 64i32;
+    let hole = Bounds {
+        origin: Point::new(ScaledPixels(24.), ScaledPixels(24.)),
+        size: Size::new(ScaledPixels(16.), ScaledPixels(16.)),
+    };
+    for corner_curve in [CornerCurve::Circular, CornerCurve::Continuous] {
+        for radius in [20., 21.] {
+            let mut quad = solid_quad(0., 0., side as f32, side as f32, gpui::white());
+            quad.corner_curve = corner_curve;
+            quad.corner_radii = Corners::all(ScaledPixels(radius));
+            let bounds = quad.bounds;
+            let corner_radii = quad.corner_radii;
+            let content_mask = quad.content_mask;
+            let quad_image = render_on_black_with(renderer.as_mut(), quad, side)?;
+
+            for blur_radius in [0., 2.] {
+                let shadow = Shadow {
+                    order: 0,
+                    blur_radius: ScaledPixels(blur_radius),
+                    bounds,
+                    corner_radii,
+                    content_mask,
+                    color: gpui::white(),
+                    shape_bounds: hole,
+                    shape_corner_radii: Corners::default(),
+                    inset: true.into(),
+                    corner_curve,
+                    pad: 0,
+                };
+                let shadow_image = render_on_black_with(renderer.as_mut(), shadow, side)?;
+                for y in 0..side as usize {
+                    for x in 0..side as usize {
+                        if x < 12 || x >= 52 || y < 12 || y >= 52 {
+                            assert_pixel(&shadow_image, x, y, rgba_pixel(&quad_image, x, y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn each_continuous_corner_has_its_own_radius() -> Result<()> {
     let image = render_on_black(
         Quad {
