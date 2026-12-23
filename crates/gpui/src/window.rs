@@ -528,6 +528,7 @@ impl<M: Focusable + EventEmitter<DismissEvent> + Render> ManagedView for M {}
 pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
+type FrameCallbacks = SmallVec<[FrameCallback; 4]>;
 
 pub(crate) enum AnyMouseListener {
     Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
@@ -2057,7 +2058,7 @@ pub struct Window {
     next_native_view_id: NativeViewId,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
-    pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    pub(crate) next_frame_callbacks: Rc<RefCell<FrameCallbacks>>,
     dirty_views: FxHashSet<EntityId>,
     dirty_views_retention: BufferRetention,
     processed_view_notifications: usize,
@@ -2606,7 +2607,7 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
-        let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
+        let next_frame_callbacks: Rc<RefCell<FrameCallbacks>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -2917,8 +2918,8 @@ impl Window {
                     return;
                 }
 
-                let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
+                if has_next_frame_callbacks {
+                    let pending_next_frame_callbacks = next_frame_callbacks.take();
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
@@ -13021,6 +13022,30 @@ mod tests {
             test_window.frame_wake_count() > baseline || callback_ran.get(),
             "a frame request with pending next-frame callbacks must either run them or re-arm the frame source"
         );
+    }
+
+    #[gpui::test]
+    fn next_frame_callback_queue_preserves_order_across_frames(cx: &mut TestAppContext) {
+        let handle = cx.add_window(|_, _| EmptyView);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        handle
+            .update(cx, |_, window, cx| {
+                for index in 0..6 {
+                    let calls = calls.clone();
+                    window.on_next_frame(move |window, _| {
+                        calls.borrow_mut().push(index);
+                        if index == 0 {
+                            window.on_next_frame(move |_, _| calls.borrow_mut().push(6));
+                        }
+                    });
+                }
+                assert_eq!(window.simulate_next_frame(cx), 6);
+                assert_eq!(calls.borrow().as_slice(), [0, 1, 2, 3, 4, 5]);
+                assert_eq!(window.simulate_next_frame(cx), 1);
+                assert_eq!(calls.borrow().as_slice(), [0, 1, 2, 3, 4, 5, 6]);
+                assert_eq!(window.simulate_next_frame(cx), 0);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
