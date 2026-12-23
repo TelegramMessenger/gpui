@@ -241,6 +241,10 @@ impl TryFrom<&'_ str> for Rgba {
         let Some(("", hex)) = value.trim().split_once('#') else {
             bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}");
         };
+        // `from_str_radix` also accepts a sign before the digits.
+        if hex.contains('+') {
+            bail!("invalid RGBA hex color: '{value}'. {EXPECTED_FORMATS}");
+        }
 
         let (r, g, b, a) = match hex.len() {
             RGB | RGBA => {
@@ -1162,6 +1166,20 @@ mod tests {
                 a: 0.25,
             };
             assert_eq!(Hsla::from(color), hsla(0.0, 0.0, channel, color.a));
+        }
+    }
+
+    #[test]
+    fn hex_colors_accept_only_hex_digits() {
+        for text in [
+            "#+1+2+3",
+            "#+1+2+3+4",
+            "#ff+1ff",
+            "#+0+",
+            "#ff 1ff",
+            "#gg0000",
+        ] {
+            assert!(Rgba::try_from(text).is_err(), "{text}");
         }
     }
 
