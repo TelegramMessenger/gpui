@@ -23,7 +23,7 @@ use std::{
     collections::hash_map::Entry,
     os::fd::{AsRawFd, RawFd},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
@@ -88,7 +88,7 @@ x11rb::atom_manager! {
         // Text in ISO Latin-1 encoding
         // See: https://tronche.com/gui/x/icccm/sec-2.html#s-2.6.2
         STRING,
-        // Text in unknown encoding
+        // The owner chooses the encoding and reports it as the property type.
         // See: https://tronche.com/gui/x/icccm/sec-2.html#s-2.6.2
         TEXT,
         TEXT_MIME_UNKNOWN: b"text/plain",
@@ -188,13 +188,49 @@ impl XContext {
 
 #[derive(Default)]
 struct Selection {
-    data: RwLock<Option<Vec<Arc<ClipboardData>>>>,
+    data: RwLock<Option<Arc<SelectionData>>>,
     /// X server time of the last ownership change. Also guards the condition variable.
     acquired_at: Mutex<Option<Timestamp>>,
     /// A condvar that is notified when the contents of this clipboard are changed.
     ///
     /// This is associated with `Self::acquired_at`.
     data_changed: Condvar,
+}
+
+struct SelectionData {
+    entries: Vec<Arc<ClipboardData>>,
+    // TARGETS and subsequent STRING requests share the same conversion, including
+    // when several readers are receiving the selection in chunks.
+    latin1: OnceLock<Option<Arc<ClipboardData>>>,
+}
+
+impl SelectionData {
+    fn get(&self, format: Atom) -> Option<&Arc<ClipboardData>> {
+        self.entries.iter().find(|entry| entry.format == format)
+    }
+
+    fn latin1(&self, atoms: &Atoms) -> Option<&Arc<ClipboardData>> {
+        self.latin1
+            .get_or_init(|| {
+                let data = self.get(atoms.UTF8_STRING)?;
+                let text = std::str::from_utf8(&data.bytes).ok()?;
+                // ICCCM 2.7.1 permits the Latin-1 graphic characters, tab and newline.
+                if !text
+                    .chars()
+                    .all(|c| matches!(c, '\t' | '\n' | ' '..='~' | '\u{a0}'..='\u{ff}'))
+                {
+                    return None;
+                }
+                if text.is_ascii() {
+                    return Some(Arc::clone(data));
+                }
+                Some(Arc::new(ClipboardData {
+                    bytes: text.chars().map(|c| c as u8).collect(),
+                    format: atoms.STRING,
+                }))
+            })
+            .as_ref()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -468,7 +504,10 @@ impl Inner {
         // Just setting the data, and the `serve_requests` will take care of the rest.
         let selection = self.selection_of(selection);
         let mut data_guard = selection.data.write();
-        *data_guard = Some(data);
+        *data_guard = Some(Arc::new(SelectionData {
+            entries: data,
+            latin1: OnceLock::new(),
+        }));
 
         // Lock the mutex to both ensure that no wakers of `data_changed` can wake us between
         // dropping the `data_guard` and calling `wait[_for]` and that we don't we wake other
@@ -504,7 +543,7 @@ impl Inner {
             let data = self.selection_of(selection).data.read();
             let ClipboardData { bytes, format } = data
                 .as_ref()
-                .and_then(|entries| entries.first())
+                .and_then(|data| data.entries.first())
                 .map(Arc::as_ref)
                 .cloned()
                 .ok_or(Error::ContentNotAvailable)?;
@@ -878,7 +917,7 @@ impl Inner {
     fn convert(
         &self,
         selection: ClipboardKind,
-        event: SelectionRequestEvent,
+        mut event: SelectionRequestEvent,
         transfers: &mut IncrTransfers,
     ) -> Result<bool> {
         if transfers
@@ -898,19 +937,23 @@ impl Inner {
                 "Handling TARGETS, dst property is {}",
                 self.atom_name(event.property)
             );
-            let mut targets = Vec::with_capacity(10);
+            let mut targets = Vec::with_capacity(11);
             targets.push(self.atoms.TARGETS);
             targets.push(self.atoms.MULTIPLE);
             targets.push(self.atoms.SAVE_TARGETS);
             if self.selection_of(selection).acquired_at.lock().is_some() {
                 targets.push(self.atoms.TIMESTAMP);
             }
-            let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                for data in data_list {
+            let selection_data = self.selection_of(selection).data.read().clone();
+            if let Some(selection_data) = selection_data {
+                for data in &selection_data.entries {
                     targets.push(data.format);
                     if data.format == self.atoms.UTF8_STRING {
                         targets.extend(text_aliases);
+                        targets.push(self.atoms.TEXT);
+                        if selection_data.latin1(&self.atoms).is_some() {
+                            targets.push(self.atoms.STRING);
+                        }
                     }
                 }
             }
@@ -944,19 +987,22 @@ impl Inner {
             return Ok(true);
         }
 
-        let format = if text_aliases.contains(&event.target) {
-            self.atoms.UTF8_STRING
-        } else {
-            event.target
+        // TEXT is a target, never a property type. Keep the original target in
+        // SelectionNotify and use the actual encoding for both direct and INCR replies.
+        if event.target == self.atoms.TEXT {
+            event.target = self.atoms.UTF8_STRING;
+        }
+        let Some(selection_data) = self.selection_of(selection).data.read().clone() else {
+            return Ok(false);
         };
-        let Some(data) = self
-            .selection_of(selection)
-            .data
-            .read()
-            .as_ref()
-            .and_then(|entries| entries.iter().find(|data| data.format == format))
-            .cloned()
-        else {
+        let data = if event.target == self.atoms.STRING {
+            selection_data.latin1(&self.atoms)
+        } else if text_aliases.contains(&event.target) {
+            selection_data.get(self.atoms.UTF8_STRING)
+        } else {
+            selection_data.get(event.target)
+        };
+        let Some(data) = data.cloned() else {
             return Ok(false);
         };
         let conn = &self.server.conn;

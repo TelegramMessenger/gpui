@@ -681,6 +681,8 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
     };
     let multiple = atom("MULTIPLE");
     let text = atom("UTF8_STRING");
+    let any_text = atom("TEXT");
+    let string = atom("STRING");
     let image = atom("image/png");
     let timestamp = atom("TIMESTAMP");
     let targets = atom("TARGETS");
@@ -747,18 +749,44 @@ async fn check_selection_requests(cx: &mut AsyncApp) {
     let converted = read(multiple).value32().unwrap().collect::<Vec<_>>();
     pairs[0] = x11rb::NONE;
     assert_eq!(converted, pairs);
-    assert!(
-        read(targets)
-            .value32()
-            .unwrap()
-            .any(|target| target == timestamp)
-    );
+    let offered = read(targets).value32().unwrap().collect::<Vec<_>>();
+    assert!(offered.contains(&timestamp));
+    assert!(offered.contains(&any_text));
+    assert!(!offered.contains(&string));
     let reply = read(timestamp);
     assert_eq!(reply.type_, u32::from(AtomEnum::INTEGER));
     assert_eq!(
         reply.value32().unwrap().collect::<Vec<_>>(),
         [acquired_at.get().unwrap()]
     );
+
+    // TEXT names the requested conversion. The property type names the encoding.
+    assert_eq!(request(any_text, x11rb::NONE), any_text);
+    let reply = read(any_text);
+    assert_eq!(reply.type_, text);
+    assert_eq!(reply.value, TEXT.as_bytes());
+    assert_eq!(request(string, string), x11rb::NONE);
+
+    let latin1 = "café\t£\n";
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(latin1.into())));
+    assert_eq!(request(targets, targets), targets);
+    assert!(
+        read(targets)
+            .value32()
+            .unwrap()
+            .any(|target| target == string)
+    );
+    assert_eq!(request(string, x11rb::NONE), string);
+    let reply = read(string);
+    assert_eq!(reply.type_, string);
+    assert_eq!(reply.value, b"caf\xe9\t\xa3\n");
+    assert_eq!(paste("X11", "UTF8_STRING").await, latin1.as_bytes());
+
+    // STRING excludes control characters other than tab and newline.
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("a\0b".into())));
+    assert_eq!(request(string, string), x11rb::NONE);
+    assert_eq!(request(any_text, any_text), any_text);
+    assert_eq!(read(any_text).value, b"a\0b");
 
     // Leave a manager's INCR request pending. A second client must still be able
     // to paste the entire selection, even when it won't fit in one X11 request.
