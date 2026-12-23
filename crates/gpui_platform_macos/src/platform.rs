@@ -963,28 +963,11 @@ impl Platform for MacPlatform {
                                 .filter(|url| url.isFileURL())
                                 .and_then(|url| url.to_file_path())
                                 .map(|mut path| {
-                                    let Some(filename) = path.file_name() else {
-                                        return path;
-                                    };
-                                    let chunks = filename
-                                        .as_bytes()
-                                        .split(|&b| b == b'.')
-                                        .collect::<Vec<_>>();
-
-                                    // https://github.com/zed-industries/zed/issues/16969
-                                    // Workaround a bug in macOS Sequoia that adds an extra file-extension
-                                    // sometimes. e.g. `a.sql` becomes `a.sql.s` or `a.txtx` becomes `a.txtx.txt`
-                                    //
-                                    // This is conditional on OS version because I'd like to get rid of it, so that
-                                    // you can manually create a file called `a.sql.s`. That said it seems better
-                                    // to break that use-case than breaking `a.sql`.
-                                    if let &[_, second, third] = chunks.as_slice()
-                                        && second.starts_with(third)
+                                    if has_added_extension(&path)
                                         && Self::os_version() >= Version::new(15, 0, 0)
                                     {
                                         path.set_extension("");
                                     }
-
                                     path
                                 })
                         } else {
@@ -1341,6 +1324,26 @@ fn mac_platform_ivar(object: &AnyObject) -> &Ivar {
         "platform ivar has an unexpected type encoding"
     );
     ivar
+}
+
+// https://github.com/zed-industries/zed/issues/16969
+// Workaround a bug in macOS Sequoia that adds an extra file-extension
+// sometimes. e.g. `a.sql` becomes `a.sql.s` or `a.txtx` becomes `a.txtx.txt`
+//
+// This is conditional on OS version because I'd like to get rid of it, so that
+// you can manually create a file called `a.sql.s`. That said it seems better
+// to break that use-case than breaking `a.sql`.
+fn has_added_extension(path: &Path) -> bool {
+    let Some(filename) = path.file_name() else {
+        return false;
+    };
+    let chunks = filename
+        .as_bytes()
+        .split(|&b| b == b'.')
+        .collect::<Vec<_>>();
+    // macOS adds extensions of known file types. A number isn't one, so `v1.0.0` was typed.
+    matches!(chunks.as_slice(), &[_, second, third]
+        if second.starts_with(third) && !third.iter().all(u8::is_ascii_digit))
 }
 
 extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -1819,5 +1822,26 @@ mod menu_action_tests {
             equivalent("fn-f"),
             (String::new(), NSEventModifierFlags::empty())
         );
+    }
+}
+
+#[cfg(test)]
+mod save_panel_tests {
+    use super::has_added_extension;
+    use std::path::Path;
+
+    #[test]
+    fn only_extensions_added_by_macos_are_removed() {
+        for (name, expected) in [
+            ("a.sql.s", true),
+            ("a.txtx.txt", true),
+            ("a.sql", false),
+            ("a.tar.gz", false),
+            ("v1.0.0", false),
+            ("notes 1.12.1", false),
+        ] {
+            let path = Path::new("/tmp").join(name);
+            assert_eq!(has_added_extension(&path), expected, "{name}");
+        }
     }
 }
