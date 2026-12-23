@@ -2710,10 +2710,8 @@ impl Interactivity {
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 // Запоминаем позицию после ограничения по размеру содержимого.
                 // Само ограничение не должно отменять отложенную прокрутку.
-                if scroll_handle_state.active_item_hidden
-                    && let Some(item) = scroll_handle_state.active_item.as_mut()
-                {
-                    item.hidden_at = Some(*scroll_offset);
+                if let Some(item) = scroll_handle_state.active_item.as_mut() {
+                    item.waiting_at = Some(*scroll_offset);
                 }
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
@@ -4791,7 +4789,7 @@ impl ScrollHandleState {
 struct ScrollActiveItem {
     index: usize,
     strategy: ScrollStrategy,
-    hidden_at: Option<Point<PrecisePixels>>,
+    waiting_at: Option<Point<PrecisePixels>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4904,7 +4902,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
-            hidden_at: None,
+            waiting_at: None,
         });
     }
 
@@ -4916,7 +4914,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
-            hidden_at: None,
+            waiting_at: None,
         });
     }
 
@@ -4929,9 +4927,9 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
-        // Пока цель была скрыта, пользователь или приложение могли прокрутить список.
+        // Пока цели не было или она была скрыта, пользователь или приложение могли прокрутить список.
         if active_item
-            .hidden_at
+            .waiting_at
             .is_some_and(|offset| offset != *state.offset.borrow())
         {
             state.active_item = None;
@@ -8126,6 +8124,41 @@ mod tests {
             ScrollView::wrap(column, cx)
         });
         assert_eq!(handle.max_offset().y, px(50.));
+    }
+
+    #[gpui::test]
+    fn scrolling_away_drops_a_request_for_a_missing_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let draw = |rows: usize, cx: &mut VisualTestContext| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let list = div()
+                    .id("list")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .children((0..rows).map(|_| div().h(px(50.))));
+                ScrollView::wrap(list, cx)
+            });
+        };
+        draw(10, cx);
+
+        handle.scroll_to_item(10);
+        draw(10, cx);
+        draw(11, cx);
+        assert_eq!(handle.offset().y, px(-450.));
+
+        handle.scroll_to_item(11);
+        draw(11, cx);
+        cx.simulate_event(ScrollEvent {
+            position: point(px(50.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(200.))),
+            ..Default::default()
+        });
+        draw(11, cx);
+        assert_eq!(handle.offset().y, px(-250.));
+        draw(12, cx);
+        assert_eq!(handle.offset().y, px(-250.));
     }
 
     #[gpui::test]
