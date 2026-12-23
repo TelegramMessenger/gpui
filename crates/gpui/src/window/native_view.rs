@@ -248,11 +248,13 @@ impl Element for NativeViewElement {
 impl Window {
     /// Tells the platform which native view, if any, the focused handle belongs to.
     pub(super) fn sync_native_view_focus(&mut self) {
-        let had_native_views = !self.native_views.is_empty();
-        self.native_views.retain(|view| view.strong_count() > 0);
-        if !had_native_views {
-            return;
+        if !self.native_views.is_empty() {
+            self.set_platform_focused_native_view();
         }
+    }
+
+    fn set_platform_focused_native_view(&mut self) {
+        self.native_views.retain(|view| view.strong_count() > 0);
         let focused = self
             .focus
             .and_then(|focus| self.native_view_for_focus(focus));
@@ -359,8 +361,13 @@ impl Window {
             .filter_map(Weak::upgrade)
             .find(|view| view.id == id);
         if let Some(view) = view {
+            let previous_focus = self.focus;
             self.focus(&view.focus_handle, cx);
+            if self.focus != previous_focus {
+                return;
+            }
         }
+        self.set_platform_focused_native_view();
     }
 }
 
@@ -465,6 +472,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!(platform_window.focused_native_view(), Some(id));
+    }
+
+    #[gpui::test]
+    fn platform_focus_syncs_when_disabled_or_view_dropped(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let platform_window = window.platform_window();
+
+        let (first, first_id, second, second_id) = window.update(|window, cx| {
+            let first = new_native_view(window, cx);
+            let first_id = first.0.id;
+            let second = new_native_view(window, cx);
+            let second_id = second.0.id;
+            (first, first_id, second, second_id)
+        });
+
+        platform_window.simulate_native_view_focused(first_id);
+        window.update(|window, cx| {
+            assert!(first.focus_handle(cx).is_focused(window));
+        });
+        assert_eq!(platform_window.focused_native_view(), Some(first_id));
+
+        drop(second);
+        platform_window.simulate_native_view_focused(second_id);
+        window.update(|window, cx| {
+            assert!(first.focus_handle(cx).is_focused(window));
+        });
+        assert_eq!(platform_window.focused_native_view(), Some(first_id));
+
+        drop(first);
+        platform_window.simulate_native_view_focused(first_id);
+        window.update(|window, _| {
+            assert!(window.native_views.is_empty());
+        });
+        assert_eq!(platform_window.focused_native_view(), None);
+
+        platform_window.simulate_native_view_focused(first_id);
+        assert_eq!(platform_window.focused_native_view(), None);
+
+        let (third, third_id) = window.update(|window, cx| {
+            let third = new_native_view(window, cx);
+            let third_id = third.0.id;
+            window.focus(&third.focus_handle(cx), cx);
+            window.disable_focus(cx);
+            (third, third_id)
+        });
+        assert_eq!(platform_window.focused_native_view(), None);
+
+        platform_window.simulate_native_view_focused(third_id);
+        window.update(|window, cx| {
+            assert!(window.focused(cx).is_none());
+            assert!(!third.focus_handle(cx).is_focused(window));
+        });
+        assert_eq!(platform_window.focused_native_view(), None);
     }
 
     #[gpui::test]
