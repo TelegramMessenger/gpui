@@ -32,6 +32,8 @@ pub(super) struct GroupTargetPool {
     free: Vec<GroupTarget>,
     last_frame: Vec<GroupTargetFrame>,
     hold_retirement: bool,
+    #[cfg(test)]
+    max_free_at_allocation: usize,
 }
 
 impl GroupTargetPool {
@@ -43,6 +45,8 @@ impl GroupTargetPool {
             free: Vec::new(),
             last_frame: Vec::new(),
             hold_retirement: false,
+            #[cfg(test)]
+            max_free_at_allocation: 0,
         }
     }
 
@@ -59,6 +63,7 @@ impl GroupTargetPool {
         }
         self.last_frame.clear();
         let max_texture_size = MAX_TEXTURE_SIZE.width.0 as u32;
+        let mut pending = Vec::new();
         for group in groups {
             if group.hidden {
                 continue;
@@ -67,22 +72,31 @@ impl GroupTargetPool {
             else {
                 continue;
             };
-            let target = if let Some(index) = self.free.iter().position(|target| {
-                target.texture.width() == width as usize
-                    && target.texture.height() == height as usize
-            }) {
-                self.free.swap_remove(index)
-            } else {
-                self.create_target(device, width, height)?
+            let target = self
+                .free
+                .iter()
+                .position(|target| {
+                    target.texture.width() == width as usize
+                        && target.texture.height() == height as usize
+                })
+                .map(|index| self.free.swap_remove(index));
+            pending.push((width, height, target));
+        }
+
+        // Drop unused textures before allocating any replacements.
+        self.free.clear();
+        for (width, height, target) in pending {
+            let target = match target {
+                Some(target) => target,
+                None => self.create_target(device, width, height)?,
             };
             self.last_frame.push(GroupTargetFrame {
                 id: target.id,
-                width: target.texture.width() as u32,
-                height: target.texture.height() as u32,
+                width,
+                height,
             });
             self.live.push(target);
         }
-        self.free.clear();
         Ok(())
     }
 
@@ -150,6 +164,10 @@ impl GroupTargetPool {
         width: u32,
         height: u32,
     ) -> anyhow::Result<GroupTarget> {
+        #[cfg(test)]
+        {
+            self.max_free_at_allocation = self.max_free_at_allocation.max(self.free.len());
+        }
         let descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and limited to the largest texture Metal supports.
         unsafe {
@@ -190,12 +208,68 @@ pub(super) fn group_target_extent(
 mod tests {
     use super::*;
     use gpui::{point, size};
+    use objc2_metal::MTLCreateSystemDefaultDevice;
 
     fn bounds(width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
             size: size(ScaledPixels(width), ScaledPixels(height)),
         }
+    }
+
+    fn group(width: f32, height: f32) -> CompositeGroup {
+        let bounds = bounds(width, height);
+        CompositeGroup {
+            clip: None,
+            opacity: 1.,
+            content_bounds: bounds,
+            visible_bounds: bounds,
+            hidden: false,
+            depth: 1,
+            parent: None,
+        }
+    }
+
+    #[test]
+    fn mixed_resize_keeps_group_order_and_reuses_matching_target() -> anyhow::Result<()> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let mut pool = GroupTargetPool::new();
+        let same = group(12., 16.);
+        pool.prepare(&device, &[group(8., 8.), same.clone()])?;
+        let first = pool.last_frame()[0];
+        let second = pool.last_frame()[1];
+        pool.prepare(&device, &[group(9., 8.), same])?;
+
+        assert_eq!(pool.live.len(), 2);
+        assert_ne!(pool.live[0].id, first.id);
+        assert_eq!(pool.live[1].id, second.id);
+        assert_eq!(
+            pool.last_frame(),
+            &[
+                GroupTargetFrame {
+                    id: pool.live[0].id,
+                    width: 9,
+                    height: 8,
+                },
+                second,
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resize_drops_unused_targets_before_allocation() -> anyhow::Result<()> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let mut pool = GroupTargetPool::new();
+        pool.prepare(&device, &[group(8., 8.), group(16., 16.)])?;
+        pool.release_unsubmitted();
+        pool.prepare(&device, &[group(9., 8.), group(17., 16.)])?;
+        assert_eq!(pool.max_free_at_allocation, 0);
+        Ok(())
     }
 
     #[test]
