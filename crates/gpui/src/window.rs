@@ -7610,7 +7610,8 @@ impl Window {
 
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
-            RecognizedTouchGesture::Scroll(scroll_wheel) => {
+            RecognizedTouchGesture::Scroll(mut scroll_wheel) => {
+                scroll_wheel.modifiers = self.modifiers;
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
@@ -13996,6 +13997,55 @@ mod tests {
             dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
         }
         assert_eq!(*clicks.borrow(), [Modifiers::shift(), Modifiers::default()]);
+    }
+
+    #[gpui::test]
+    fn pan_carries_the_held_modifiers(cx: &mut TestAppContext) {
+        use crate::{Modifiers, ScrollEvent};
+
+        struct PanTarget {
+            scrolls: Rc<RefCell<Vec<Modifiers>>>,
+        }
+
+        impl Render for PanTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let scrolls = self.scrolls.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, _, _| {
+                            if phase == DispatchPhase::Bubble {
+                                scrolls.borrow_mut().push(event.modifiers);
+                            }
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let scrolls = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let scrolls = scrolls.clone();
+            move |_, _| PanTarget { scrolls }
+        });
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    crate::ModifiersChangedEvent {
+                        modifiers: Modifiers::shift(),
+                        capslock: crate::Capslock::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 40.);
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 40.);
+
+        assert_eq!(*scrolls.borrow(), [Modifiers::shift(); 2]);
     }
 
     #[gpui::test]
