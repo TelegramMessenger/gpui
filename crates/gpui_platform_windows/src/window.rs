@@ -42,7 +42,8 @@ use crate::display::{
 use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::keyboard::{current_capslock, current_modifiers};
 use crate::messages::{
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
+    WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_START_WINDOW_DRAG,
 };
 use crate::platform::WindowsPlatformInner;
 use crate::system_settings::WindowsSystemSettings;
@@ -640,6 +641,19 @@ impl WindowsWindowInner {
                 WM_GPUI_START_WINDOW_DRAG,
                 WPARAM(self.resources.validation_number),
                 LPARAM(hit as isize),
+            )
+        }
+        .log_err();
+    }
+
+    fn request_forced_draw(&self) {
+        // SAFETY: Post only the window token. The draw must not run inside the current GPUI update.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_FORCE_UPDATE_WINDOW,
+                WPARAM(self.resources.validation_number),
+                LPARAM(0),
             )
         }
         .log_err();
@@ -1383,6 +1397,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, next: WindowBackgroundAppearance) {
+        let previous = self.state.background_appearance.get();
         apply_background_appearance(
             self.inner.hwnd,
             self.inner.resources.windows_build_number,
@@ -1390,6 +1405,10 @@ impl PlatformWindow for WindowsWindow {
             next,
         )
         .log_err();
+        // The window shows a frame drawn over the previous background.
+        if self.state.background_appearance.get() != previous {
+            self.inner.request_forced_draw();
+        }
     }
 
     fn minimize(&self) {
