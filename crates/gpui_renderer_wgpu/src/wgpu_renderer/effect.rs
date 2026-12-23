@@ -320,8 +320,16 @@ impl Effects {
             // A frame that failed may not have returned its textures.
             pooled.in_use = false;
         }
-        self.images
-            .retain(|_, image| image.owner.strong_count() > 0);
+        self.images.retain(|_, image| {
+            if has_effects {
+                image.owner.strong_count() > 0
+            } else {
+                image
+                    .owner
+                    .upgrade()
+                    .is_some_and(|owner| !matches!(owner.contents, EffectContents::Kept))
+            }
+        });
         if !has_effects {
             self.trim(None);
         }
@@ -1675,6 +1683,46 @@ mod tests {
             assert_eq!(pixel(&image, 16, 32), GREEN);
             assert_eq!(pixel(&image, 48, 32), inverted);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn removing_backdrop_effects_releases_kept_attachments() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let kept = test_effects::kept_image(SIZE);
+        let green = test_effects::green_image();
+        let kept_key = Rc::as_ptr(&kept);
+        let green_key = Rc::as_ptr(&green);
+        let mut plain = Scene::default();
+        plain.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        plain.finish();
+        let mut active = Scene::default();
+        active.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut active, test_effects::keep(kept.clone()), 64.);
+        paint(
+            &mut active,
+            test_effects::image_over(green, [0., 0., 32., 64.], SIZE),
+            64.,
+        );
+        paint(
+            &mut active,
+            test_effects::image_over(kept, [32., 0., 32., 64.], SIZE),
+            64.,
+        );
+        active.finish();
+
+        let before = renderer.render_scene_to_image(&active, size())?;
+        assert!(renderer.core.effects.images.contains_key(&kept_key));
+        let green_texture = renderer.core.effects.images[&green_key].texture.clone();
+        assert_eq!(pixel(&before, 16, 32), GREEN);
+        assert_eq!(pixel(&before, 48, 32), CYAN);
+
+        let without_effects = renderer.render_scene_to_image(&plain, size())?;
+        assert!(without_effects.pixels().iter().all(|&pixel| pixel == RED));
+        assert_eq!(renderer.render_scene_to_image(&active, size())?, before);
+        renderer.render_scene(&plain, size())?;
+        assert!(renderer.core.effects.images[&green_key].texture == green_texture);
+        assert!(!renderer.core.effects.images.contains_key(&kept_key));
         Ok(())
     }
 
