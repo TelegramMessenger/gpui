@@ -12,6 +12,7 @@ use resvg::tiny_skia::Pixmap;
 use smallvec::SmallVec;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
+    io::Write as _,
     path::Path,
     sync::{
         Arc, LazyLock,
@@ -69,6 +70,7 @@ pub(crate) enum SvgContent<'a> {
 }
 
 impl SvgContent<'_> {
+    #[inline]
     pub(crate) fn atlas_path(self) -> SharedString {
         // Keep ordinary asset paths allocation-free, but escape the namespace
         // reserved for generated keys even when the asset name is itself a key.
@@ -77,16 +79,24 @@ impl SvgContent<'_> {
                 format!("__embedded_svg__{path}").into()
             }
             Self::Embedded(path) => path.clone(),
-            Self::Bytes(data) => {
-                let mut hasher = DefaultHasher::new();
-                data.hash(&mut hasher);
-                format!("__binary_svg__{}", hasher.finish()).into()
-            }
+            Self::Bytes(data) => Self::binary_atlas_path(data),
             Self::Parsed {
                 atlas_path,
                 document: _,
             } => atlas_path.clone(),
         }
+    }
+
+    #[inline(never)]
+    fn binary_atlas_path(data: &[u8]) -> SharedString {
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        const PREFIX: &str = "__binary_svg__";
+        let mut key = [0; PREFIX.len() + 20];
+        let mut rest = &mut key[..];
+        write!(rest, "{PREFIX}{}", hasher.finish()).unwrap();
+        let unused = rest.len();
+        SharedString::from(std::str::from_utf8(&key[..key.len() - unused]).unwrap())
     }
 }
 
