@@ -227,7 +227,9 @@ async fn check_held_key(
     xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
     assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
     // The server repeats a key that stays down.
-    assert_eq!(events.next().await, Some(Event::Down("f8".into(), true)));
+    for _ in 0..20 {
+        assert_eq!(events.next().await, Some(Event::Down("f8".into(), true)));
+    }
 
     // Release it while nothing has the focus, so the window misses the release.
     let (connection, _) = x11rb::connect(None).unwrap();
