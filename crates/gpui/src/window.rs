@@ -7590,12 +7590,7 @@ impl Window {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
-                let update_count_before = self.invalidator.update_count();
                 self.dispatch_mouse_event(&scroll_wheel, cx);
-                if scroll_wheel.touch_phase == crate::TouchPhase::Moved {
-                    let moved = self.invalidator.update_count() > update_count_before;
-                    self.touch_gestures.set_momentum_moves_content(moved);
-                }
             }
             RecognizedTouchGesture::Tap { mut down, mut up } => {
                 self.mouse_position = up.position;
@@ -7670,13 +7665,40 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            if let Some(gesture) = window.touch_gestures.tick_momentum() {
-                window.dispatch_recognized_touch_gesture(gesture, cx);
-            }
+            window.tick_touch_momentum(Instant::now(), cx);
             if window.touch_gestures.has_momentum() {
                 window.schedule_touch_momentum_tick();
             }
         });
+    }
+
+    /// Steps the fling to `now` and dispatches the step as a scroll. A fling
+    /// whose steps move nothing ends after a few of them, see
+    /// [`TouchGestureRecognizer::end_idle_momentum`].
+    fn tick_touch_momentum(&mut self, now: Instant, cx: &mut App) {
+        let Some(gesture) = self.touch_gestures.tick_momentum_at(now) else {
+            return;
+        };
+        let told_before = self.touch_momentum_changes(cx);
+        self.dispatch_recognized_touch_gesture(gesture, cx);
+        let moved = self.touch_momentum_changes(cx) != told_before;
+        if let Some(ended) = self.touch_gestures.end_idle_momentum(moved) {
+            self.dispatch_recognized_touch_gesture(ended, cx);
+        }
+    }
+
+    /// What tells that a momentum step changed something, as three counts:
+    /// the window's invalidations, the frames it asked for and the changes the
+    /// app was told of ([`App::changes_told`]). A step that moved content
+    /// notifies its view or asks for a frame, and a scroll that moves nothing
+    /// does neither. Each count only grows during a step, so a difference
+    /// between two readings means something was told of a change.
+    fn touch_momentum_changes(&self, cx: &App) -> [u64; 3] {
+        [
+            self.invalidator.update_count() as u64,
+            self.next_frame_callbacks.borrow().len() as u64,
+            cx.changes_told(),
+        ]
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
@@ -15158,6 +15180,175 @@ mod tests {
             assert!(!window.has_pending_keystrokes());
             assert_eq!(view.read(cx).action_count, 1);
         });
+    }
+
+    /// A page with a scroller of 40 rows of 50 px in 400 px: a list, or a div
+    /// holding the same rows. Each row counts its clicks.
+    enum FlingScroller {
+        List(crate::ListState),
+        Div(crate::ScrollHandle),
+    }
+
+    struct FlingPage {
+        scroller: FlingScroller,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for FlingPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            let row = move |ix: usize| {
+                let clicks = clicks.clone();
+                div()
+                    .id(("row", ix))
+                    .w(px(200.))
+                    .h(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            };
+            match &self.scroller {
+                FlingScroller::List(state) => {
+                    crate::list(state.clone(), move |ix, _, _| row(ix).into_any_element())
+                        .w(px(200.))
+                        .h(px(400.))
+                        .into_any_element()
+                }
+                FlingScroller::Div(handle) => div()
+                    .id("scroller")
+                    .overflow_y_scroll()
+                    .track_scroll(handle)
+                    .w(px(200.))
+                    .h(px(400.))
+                    .children((0..40).map(row))
+                    .into_any_element(),
+            }
+        }
+    }
+
+    fn fling_window(
+        cx: &mut TestAppContext,
+        list: bool,
+    ) -> (crate::WindowHandle<FlingPage>, Rc<Cell<usize>>) {
+        let clicks = Rc::new(Cell::new(0));
+        let scroller = if list {
+            FlingScroller::List(
+                crate::ListState::new(40, crate::ListAlignment::Top, px(100.))
+                    .with_uniform_item_height(px(50.)),
+            )
+        } else {
+            FlingScroller::Div(crate::ScrollHandle::new())
+        };
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| FlingPage { scroller, clicks }
+        });
+        (window, clicks)
+    }
+
+    /// One event of the test's finger at `y` on the page, sampled `age_ms` ago.
+    fn fling_touch(
+        window: crate::WindowHandle<FlingPage>,
+        cx: &mut TestAppContext,
+        phase: TouchPhase,
+        y: f32,
+        age_ms: u64,
+    ) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position: point(px(100.), px(y)),
+                    predicted_position: None,
+                    force: None,
+                    timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+    }
+
+    /// A hard flick of about 2000 px/s, 100 px down or up the page, which leaves
+    /// its momentum running.
+    fn fling_flick(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, up: bool) {
+        let ys = if up {
+            [300., 267., 234., 201., 200.]
+        } else {
+            [100., 133., 166., 199., 200.]
+        };
+        fling_touch(window, cx, TouchPhase::Started, ys[0], 80);
+        fling_touch(window, cx, TouchPhase::Moved, ys[1], 64);
+        fling_touch(window, cx, TouchPhase::Moved, ys[2], 48);
+        fling_touch(window, cx, TouchPhase::Moved, ys[3], 32);
+        fling_touch(window, cx, TouchPhase::Ended, ys[4], 16);
+        assert!(has_fling(window, cx), "the flick leaves a fling running");
+    }
+
+    fn has_fling(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext) -> bool {
+        window
+            .update(cx, |_, window, _| window.touch_gestures.has_momentum())
+            .unwrap()
+    }
+
+    /// Steps the fling's curve to its `n`th 16 ms frame, as the frame loop does.
+    fn fling_frame(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, n: u32) {
+        cx.update_window(window.into(), |_, window, cx| {
+            let (started, _) = window.touch_gestures.momentum_curve().expect("a fling");
+            window.tick_touch_momentum(started + Duration::from_millis(16) * n, cx);
+        })
+        .unwrap();
+    }
+
+    /// A touch down and up at `y` on the page, without movement.
+    fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
+        fling_touch(window, cx, TouchPhase::Started, y, 0);
+        fling_touch(window, cx, TouchPhase::Ended, y, 0);
+    }
+
+    /// A fling towards the end the content is already at moves nothing, so it
+    /// ends after three of its steps, and a tap after it is a tap, not a catch.
+    /// A fling whose steps move the content keeps its whole curve.
+    #[gpui::test]
+    fn a_fling_into_the_end_it_is_at_ends_and_the_next_tap_clicks(cx: &mut TestAppContext) {
+        for list in [true, false] {
+            let name = if list { "list" } else { "div" };
+
+            // Down the page, towards the top it is at.
+            let (window, clicks) = fling_window(cx, list);
+            fling_flick(window, cx, false);
+            fling_frame(window, cx, 1);
+            fling_frame(window, cx, 2);
+            assert!(
+                has_fling(window, cx),
+                "{name}: two steps that move nothing do not end it"
+            );
+            fling_frame(window, cx, 3);
+            assert!(
+                !has_fling(window, cx),
+                "{name}: three steps that move nothing end it"
+            );
+            fling_tap(window, cx, 25.);
+            assert_eq!(clicks.get(), 1, "{name}: a tap after the fling stopped");
+
+            // Up the page: every step moves the content, so the fling runs on,
+            // and a touch on it catches it rather than clicking.
+            let (window, clicks) = fling_window(cx, list);
+            fling_flick(window, cx, true);
+            for n in 1..=10 {
+                fling_frame(window, cx, n);
+            }
+            assert!(
+                has_fling(window, cx),
+                "{name}: steps that move content keep the fling"
+            );
+            fling_tap(window, cx, 25.);
+            assert_eq!(
+                clicks.get(),
+                0,
+                "{name}: a touch on a running fling catches it"
+            );
+        }
     }
 
     fn dispatch_touch<T: 'static>(
