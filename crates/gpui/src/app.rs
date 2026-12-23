@@ -3214,9 +3214,12 @@ impl App {
     where
         T: 'static,
     {
-        let window_handle = window.handle;
+        let entity_id = handle.entity_id();
+        let window_id = window.handle.id;
         self.observe_release(handle, move |entity, cx| {
-            let _ = window_handle.update(cx, |_, window, cx| on_release(entity, window, cx));
+            cx.with_window_until_closed(window_id, entity_id, |window, cx| {
+                on_release(entity, window, cx)
+            });
         })
     }
 
@@ -5068,6 +5071,29 @@ mod test {
             .unwrap();
         first
             .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+
+        drop(item);
+        cx.update(|_| ());
+
+        assert_eq!(*released_in.borrow(), [second.into()]);
+    }
+
+    #[gpui::test]
+    fn app_observe_release_in_follows_its_entity_after_the_window_closes(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let item = second.update(cx, |_, _, cx| cx.new(|_| ())).unwrap();
+        let released_in = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        first
+            .update(cx, |_, window, cx| {
+                let released_in = released_in.clone();
+                App::observe_release_in(cx, &item, window, move |_, window, _| {
+                    released_in.borrow_mut().push(window.window_handle());
+                })
+                .detach();
+                window.remove_window();
+            })
             .unwrap();
 
         drop(item);
