@@ -8285,8 +8285,11 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y
-            .add_action_listener(node_id, action, Box::new(listener));
+        // Only an active frame clears the listeners.
+        if self.a11y.is_active() {
+            self.a11y
+                .add_action_listener(node_id, action, Box::new(listener));
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -11652,6 +11655,45 @@ mod tests {
             assert_eq!(*events.borrow(), [expected], "{action:?} on {label:?}");
             events.borrow_mut().clear();
         }
+    }
+
+    #[gpui::test]
+    fn a11y_listeners_are_not_kept_while_accessibility_is_inactive(cx: &mut TestAppContext) {
+        struct CustomControlView {
+            captured: Rc<()>,
+        }
+
+        impl Render for CustomControlView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let captured = self.captured.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_a11y_action(
+                            accesskit::NodeId(1),
+                            accesskit::Action::Increment,
+                            move |_, _, _| drop(captured.clone()),
+                        );
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        let captured = Rc::new(());
+        let (_, cx) = cx.add_window_view({
+            let captured = captured.clone();
+            move |_, _| CustomControlView { captured }
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        // Only this test and the view hold the value.
+        assert_eq!(Rc::strong_count(&captured), 2);
     }
 
     #[cfg(not(target_family = "wasm"))]
