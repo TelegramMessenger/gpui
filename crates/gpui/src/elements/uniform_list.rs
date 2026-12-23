@@ -506,7 +506,11 @@ impl Element for UniformList {
                         let item_top = item_height * item_index;
                         let item_bottom = item_top + item_height;
                         let scroll_top = -scroll_offset.y;
-                        let offset_pixels = item_height * offset;
+                        // A resize can leave fewer rows than the requested gap.
+                        let offset_pixels = (item_height * offset).clamp(
+                            PrecisePixels::ZERO,
+                            (list_height - item_height).max(PrecisePixels::ZERO),
+                        );
 
                         let (top, bottom) = match strategy {
                             ScrollStrategy::Bottom => {
@@ -1112,6 +1116,7 @@ mod test {
     ) -> usize {
         use ScrollStrategy::{Bottom, Center, Nearest, Top};
 
+        let offset = offset.min(4);
         let slots = match strategy {
             Bottom => 0..5 - offset,
             Top | Center | Nearest => offset..5,
@@ -1143,7 +1148,14 @@ mod test {
                 let index_at = |i| if flipped { 14 - i } else { i };
                 let base = handle.0.borrow().base_handle.clone();
                 for strategy in [Top, Center, Bottom, Nearest] {
-                    for (strict, offset) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+                    for (strict, offset) in [
+                        (false, 0),
+                        (true, 0),
+                        (false, 2),
+                        (true, 2),
+                        (false, 6),
+                        (true, 6),
+                    ] {
                         for target in 0..15 {
                             let index = index_at(target);
                             base.set_offset(point(px(0.), -(row * 5)));
