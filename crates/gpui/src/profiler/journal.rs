@@ -1753,7 +1753,7 @@ impl IntervalSealer {
             dropped_events: std::mem::take(&mut self.dropped_events),
             journal_discontinuous: std::mem::take(&mut self.journal_discontinuous),
         };
-        self.previous_seal = ended;
+        self.previous_seal = self.previous_seal.max(ended);
         snapshot
     }
 }
@@ -2729,6 +2729,77 @@ mod tests {
     }
 
     #[test]
+    fn earlier_presented_boundary_does_not_rewind_previous_seal() {
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let window_id = WindowId::from(1);
+        let mut sealer = IntervalSealer::new(at(10));
+
+        let early_snapshots = sealer.push_entries([ForegroundJournalEntry::Boundary(
+            IntervalBoundary::Presented(PresentedFrame {
+                frame: frame_timing(window_id, at(6), at(7)),
+                presentation: PresentTiming {
+                    window_id,
+                    present_start: at(7),
+                    present_end: at(8),
+                    animation_interval: None,
+                },
+            }),
+        )]);
+        assert_eq!(early_snapshots.len(), 1);
+        assert_eq!(early_snapshots[0].interval_start, at(10));
+        assert_eq!(early_snapshots[0].interval_end(), at(8));
+        assert_eq!(early_snapshots[0].occupancy(), Duration::ZERO);
+
+        let snapshots = sealer.push_entries([
+            input_entry(at(6), at(15)),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(15) }),
+        ]);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].interval_start, at(10));
+        assert_eq!(snapshots[0].interval_end(), at(15));
+        assert_eq!(snapshots[0].occupancy(), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn earlier_discontinuous_idle_boundary_does_not_rewind_previous_seal() {
+        let origin = Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let mut sealer = IntervalSealer::new(at(10));
+
+        let early_snapshots = sealer.push_entries([
+            ForegroundJournalEntry::Discontinuity { lost: 1 },
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(8) }),
+        ]);
+        assert_eq!(early_snapshots.len(), 1);
+        assert_eq!(early_snapshots[0].interval_start, at(10));
+        assert_eq!(early_snapshots[0].interval_end(), at(8));
+        assert_eq!(early_snapshots[0].dropped_events, 1);
+        assert!(early_snapshots[0].journal_discontinuous);
+
+        let snapshots = sealer.push_entries([
+            input_entry(at(6), at(15)),
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(15) }),
+        ]);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].interval_start, at(10));
+        assert_eq!(snapshots[0].interval_end(), at(15));
+        assert_eq!(snapshots[0].occupancy(), Duration::from_millis(5));
+
+        let mut loss_only_sealer = IntervalSealer::new(at(10));
+        let loss_only = loss_only_sealer.push_entries([
+            ForegroundJournalEntry::Discontinuity { lost: 1 },
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(8) }),
+            ForegroundJournalEntry::Discontinuity { lost: 1 },
+            ForegroundJournalEntry::Boundary(IntervalBoundary::Idle { ended_at: at(15) }),
+        ]);
+        assert_eq!(loss_only.len(), 2);
+        assert_eq!(loss_only[0].interval_start, at(10));
+        assert_eq!(loss_only[1].interval_start, at(10));
+        assert_eq!(loss_only[1].interval_end(), at(15));
+    }
+
+    #[test]
     fn interval_event_cap_counts_overflowing_events() {
         let start = Instant::now();
         let mut sealer = IntervalSealer::new(start);
@@ -3202,7 +3273,7 @@ mod tests {
                             dropped_events: std::mem::take(&mut dropped_events),
                             journal_discontinuous: std::mem::take(&mut journal_discontinuous),
                         });
-                        previous_seal = interval_end;
+                        previous_seal = previous_seal.max(interval_end);
                     }
                 }
                 ForegroundJournalEntry::FrameState(_)
