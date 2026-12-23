@@ -214,13 +214,13 @@ impl EventSource for XDPEventSource {
     where
         F: FnMut(Self::Event, &mut Self::Metadata) -> Self::Ret,
     {
-        self.channel.process_events(readiness, token, |evt, _| {
+        let action = self.channel.process_events(readiness, token, |evt, _| {
             if let calloop::channel::Event::Msg(msg) = evt {
                 (callback)(msg, &mut ())
             }
         })?;
 
-        Ok(PostAction::Continue)
+        Ok(action)
     }
 
     fn register(
@@ -353,6 +353,33 @@ mod tests {
     };
     use ashpd::zbus::{Connection, OwnedVariant, Variant, fdo};
     use std::{collections::BTreeMap, time::Duration};
+
+    #[test]
+    fn removes_source_when_portal_listener_stops() {
+        let mut event_loop = calloop::EventLoop::<Vec<Event>>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let (sender, channel) = calloop::channel::channel();
+        let source = XDPEventSource {
+            channel,
+            _listener: gpui::Task::ready(()),
+        };
+        let token = handle
+            .insert_source(source, |event, _, events| events.push(event))
+            .unwrap();
+
+        let mut events = Vec::new();
+        sender.send(Event::CursorSize(24)).unwrap();
+        event_loop.dispatch(Duration::ZERO, &mut events).unwrap();
+        assert!(matches!(events.as_slice(), [Event::CursorSize(24)]));
+        handle.update(&token).unwrap();
+
+        drop(sender);
+        event_loop.dispatch(Duration::ZERO, &mut events).unwrap();
+        assert!(matches!(
+            handle.update(&token),
+            Err(calloop::Error::InvalidToken)
+        ));
+    }
 
     #[test]
     fn cursor_size_ignores_non_positive_updates() {
