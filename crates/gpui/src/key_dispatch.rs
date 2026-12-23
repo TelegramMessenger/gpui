@@ -587,14 +587,22 @@ impl DispatchTree {
 
     fn compact_free_tail(&mut self, target_nodes: usize) {
         if !self.free_nodes.is_empty() {
+            let tail_start = self.nodes.len() - self.free_nodes.len();
+            // При уникальных индексах минимум в tail_start означает, что весь хвост свободен.
+            let contiguous_tail = self.free_nodes.peek() == Some(&Reverse(tail_start));
             let mut free = std::mem::take(&mut self.free_nodes).into_vec();
-            free.sort_unstable_by_key(|Reverse(index)| *index);
-            while let Some(&Reverse(last)) = free.last() {
-                if last + 1 == self.nodes.len() {
-                    free.pop();
-                    self.nodes.pop();
-                } else {
-                    break;
+            if contiguous_tail {
+                self.nodes.truncate(tail_start);
+                free.clear();
+            } else {
+                free.sort_unstable_by_key(|Reverse(index)| *index);
+                while let Some(&Reverse(last)) = free.last() {
+                    if last + 1 == self.nodes.len() {
+                        free.pop();
+                        self.nodes.pop();
+                    } else {
+                        break;
+                    }
                 }
             }
             let free_min_capacity =
@@ -4041,6 +4049,31 @@ mod tests {
         assert!(tree.nodes.capacity() <= 16);
         assert!(tree.free_nodes.is_empty());
         let _ = tree.snapshot_live_nodes(&[root]);
+    }
+
+    #[test]
+    fn dispatch_tree_truncates_a_shuffled_free_tail_and_reuses_low_holes_in_order() {
+        let mut tree = test_dispatch_tree(Vec::new());
+        let nodes: Vec<_> = (0..32)
+            .map(|_| {
+                let id = tree.push_node();
+                tree.pop_node();
+                id
+            })
+            .collect();
+
+        tree.free_nodes([nodes[31], nodes[29], nodes[30]]);
+        tree.compact_free_tail(0);
+        assert_eq!(tree.nodes.len(), 29);
+        assert!(tree.free_nodes.is_empty());
+
+        tree.free_nodes([nodes[28], nodes[7], nodes[2], nodes[10], nodes[27]]);
+        tree.compact_free_tail(0);
+        assert_eq!(tree.nodes.len(), 27);
+        for index in [2, 7, 10, 27] {
+            assert_eq!(tree.push_node().0, index);
+            tree.pop_node();
+        }
     }
 
     #[test]
