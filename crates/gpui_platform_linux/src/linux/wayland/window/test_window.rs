@@ -236,3 +236,38 @@ fn close_callback_can_register_window_callbacks() {
     assert_eq!(close_calls.get(), 1);
     assert!(!window.0.handle_toplevel_event(xdg_toplevel::Event::Close));
 }
+
+#[test]
+fn a_zero_dimension_of_a_configure_leaves_only_that_one_to_the_window() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    window.set_client_inset(px(10.));
+    let configure = |serial, width, height, states: &[xdg_toplevel::State]| {
+        window
+            .0
+            .handle_toplevel_event(xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states: states
+                    .iter()
+                    .flat_map(|state| (*state as u32).to_ne_bytes())
+                    .collect(),
+            });
+        window
+            .0
+            .handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        window.bounds().size
+    };
+
+    // A tiling compositor gives a new window its height and asks for a width.
+    assert_eq!(configure(1, 0, 1000, &[]), size(px(800.), px(1020.)));
+    assert_eq!(configure(2, 500, 0, &[]), size(px(520.), px(1020.)));
+
+    let maximized = [xdg_toplevel::State::Maximized];
+    assert_eq!(
+        configure(3, 1920, 1080, &maximized),
+        size(px(1920.), px(1080.))
+    );
+    assert_eq!(configure(4, 0, 700, &[]), size(px(520.), px(720.)));
+    assert_eq!(configure(5, 0, 0, &[]), size(px(520.), px(720.)));
+}

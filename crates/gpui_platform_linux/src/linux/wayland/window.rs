@@ -100,6 +100,7 @@ impl rwh::HasDisplayHandle for RawWindow {
 
 #[derive(Debug)]
 struct InProgressConfigure {
+    /// The compositor leaves a zero dimension of a windowed toplevel to the window.
     size: Option<Size<Pixels>>,
     fullscreen: bool,
     maximized: bool,
@@ -2752,7 +2753,7 @@ impl ResizeEdgeWaylandExt for ResizeEdge {
 impl InProgressConfigure {
     fn toplevel(width: i32, height: i32, states: &[u8]) -> Self {
         let mut configure = Self {
-            size: (width != 0 && height != 0).then(|| size(px(width as f32), px(height as f32))),
+            size: (width != 0 || height != 0).then(|| size(px(width as f32), px(height as f32))),
             fullscreen: false,
             maximized: false,
             resizing: false,
@@ -2774,6 +2775,7 @@ impl InProgressConfigure {
         }
         if configure.fullscreen || configure.maximized {
             configure.tiling = Tiling::tiled();
+            configure.size = configure.size.filter(|_| width != 0 && height != 0);
         }
         configure
     }
@@ -2787,10 +2789,11 @@ impl InProgressConfigure {
         was_fullscreen: bool,
         saved: Size<Pixels>,
     ) -> Option<Size<Pixels>> {
-        // Fall back to the saved outer size only when the compositor gave no complete geometry.
-        let Some(mut outer) = self.size else {
+        // Fall back to the saved outer size only where the compositor gave no geometry.
+        let Some(geometry) = self.size else {
             return (was_maximized || was_fullscreen).then_some(saved);
         };
+        let mut outer = geometry;
         if !self.tiling.top {
             outer.height += inset;
         }
@@ -2802,6 +2805,12 @@ impl InProgressConfigure {
         }
         if !self.tiling.right {
             outer.width += inset;
+        }
+        if geometry.width == Pixels::ZERO {
+            outer.width = saved.width;
+        }
+        if geometry.height == Pixels::ZERO {
+            outer.height = saved.height;
         }
         Some(outer)
     }
