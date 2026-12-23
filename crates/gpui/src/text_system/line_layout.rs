@@ -352,7 +352,11 @@ impl std::ops::Deref for ShapedGlyphs {
 impl FromIterator<ShapedGlyph> for ShapedGlyphs {
     fn from_iter<T: IntoIterator<Item = ShapedGlyph>>(iter: T) -> Self {
         let iter = iter.into_iter();
-        let mut result = Self::with_capacity(iter.size_hint().0);
+        let (lower, upper) = iter.size_hint();
+        if upper == Some(lower) {
+            return Self::from_vec(iter.collect());
+        }
+        let mut result = Self::with_capacity(lower);
         for glyph in iter {
             result.push(glyph);
         }
