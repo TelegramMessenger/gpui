@@ -849,8 +849,8 @@ impl TextMeasure {
                             .is_some_and(|width| width <= truncate_width)
                     })
                 });
-            if let Some((text, runs)) = fitting {
-                (text, Cow::Owned(runs), SmallVec::new())
+            let (text, runs, mut cuts) = if let Some((text, runs)) = fitting {
+                (text, runs, SmallVec::new())
             } else {
                 let (text, runs) = line_wrapper.truncate_at_hard_break(
                     text,
@@ -860,7 +860,30 @@ impl TextMeasure {
                     runs,
                 );
                 let removed = text.len() - truncation_affix.len()..source.len();
-                (text, Cow::Owned(runs), SmallVec::from_buf([removed]))
+                (text, runs, SmallVec::from_buf([removed]))
+            };
+            // The lines above the last visible one are cut on their own, as without a clamp.
+            if let Some(truncate_width) = truncate_width
+                && let Some(last_break) = source[..hard_line_end].rfind('\n')
+                && let Some(lines) = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .log_err()
+            {
+                let rows_above = source[..hard_line_end].matches('\n').count();
+                let (text, runs, cuts_above) = line_wrapper.truncate_hard_lines(
+                    &text,
+                    &lines[..rows_above],
+                    last_break,
+                    truncate_width,
+                    truncation_affix,
+                    &runs,
+                    truncate_from,
+                );
+                cuts.extend(cuts_above);
+                (text, Cow::Owned(runs.into_owned()), cuts)
+            } else {
+                (text, Cow::Owned(runs), cuts)
             }
         } else if truncate_width.is_some()
             && let Some(max_lines) = text_style.line_clamp
@@ -912,6 +935,7 @@ impl TextMeasure {
                 line_wrapper.truncate_hard_lines(
                     text,
                     &lines,
+                    text.len(),
                     truncate_width,
                     truncation_affix,
                     runs,
@@ -1807,7 +1831,8 @@ mod tests {
             ("a\nb", 2, 160., "a\nb"),
             ("a\nb\nc", 2, 160., "a\nb…"),
             ("a\n\nc", 2, 160., "a\n…"),
-            ("long first row\nbbbb\nc", 2, 25., "long first row\nb…"),
+            ("long first row\nbbbb\nc", 2, 25., "l…\nb…"),
+            ("long first row\nb\n\n", 2, 25., "l…\nb"),
             ("a\nbbbb\nc", 2, 13., "a\n…"),
             ("a\n", 1, 160., "a"),
             ("a\nb\r\n \n", 2, 160., "a\nb"),
@@ -2840,6 +2865,15 @@ mod tests {
                 Some(7),
             ),
             ("x\nabcdef", false, None, 50., "é.", "x\nabcé.", Some(5)),
+            (
+                "βbcdefghi\nxyzβwvu\nz",
+                false,
+                Some(2),
+                60.,
+                "...",
+                "βbc...\nxyz...",
+                Some(14),
+            ),
         ] {
             let (view, cx) = cx.add_window_view(|_, _| LinkView {
                 source,

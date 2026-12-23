@@ -488,10 +488,12 @@ impl LineWrapper {
     }
 
     /// Обрезает каждую строку из `lines`, ширина которой превышает `truncate_width`.
+    /// Последняя из них заканчивается в `text` на байте `line_end`.
     pub(crate) fn truncate_hard_lines<'a>(
         &mut self,
         text: &str,
         lines: &[WrappedLine],
+        mut line_end: usize,
         truncate_width: Pixels,
         truncation_affix: &str,
         runs: &'a [TextRun],
@@ -501,7 +503,6 @@ impl LineWrapper {
         let mut fonts = self.run_fonts(runs);
         let mut runs = Cow::Borrowed(runs);
         let mut cuts = SmallVec::new();
-        let mut line_end = text.len();
         // Go backwards so that the offsets of the earlier lines stay valid.
         for line in lines.iter().rev() {
             let line_start = line_end - line.text.len();
