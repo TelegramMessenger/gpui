@@ -172,6 +172,7 @@ impl PipelineMask {
     }
 }
 
+#[derive(Clone)]
 struct WgpuPipelines {
     quads: Option<wgpu::RenderPipeline>,
     opaque_quads: Option<wgpu::RenderPipeline>,
@@ -326,7 +327,7 @@ enum InstanceData {
 struct WgpuResources {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
-    pipelines: WgpuPipelines,
+    pipelines: Rc<WgpuPipelines>,
     bind_group_layouts: WgpuBindGroupLayouts,
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
@@ -335,6 +336,45 @@ struct WgpuResources {
     instance_data: InstanceData,
     // Keep only the last binding for each of the six non-path instance arrays.
     instance_bind_groups: FxHashMap<&'static str, (u64, u64, wgpu::BindGroup)>,
+}
+
+impl WgpuResources {
+    fn ensure_pipelines(&mut self, needed: PipelineMask) -> u64 {
+        if self.pipelines.compiled.contains(needed) {
+            return 0;
+        }
+        thread_local! {
+            static LAST: RefCell<(std::sync::Weak<wgpu::Device>, std::rc::Weak<WgpuPipelines>)> =
+                const { RefCell::new((std::sync::Weak::new(), std::rc::Weak::new())) };
+        }
+        let device = Arc::downgrade(&self.device);
+        let cached = LAST.with_borrow(|(last_device, pipelines)| {
+            if last_device.ptr_eq(&device) {
+                pipelines.upgrade()
+            } else {
+                None
+            }
+        });
+        if let Some(other) = cached
+            && other.compiled == self.pipelines.compiled.union(needed)
+            && other.surface_format == self.pipelines.surface_format
+            && other.alpha_mode == self.pipelines.alpha_mode
+            && other.depth_format == self.pipelines.depth_format
+            && other.dual_source_blending == self.pipelines.dual_source_blending
+            && other.uses_texture_instance_data == self.pipelines.uses_texture_instance_data
+        {
+            self.pipelines = other;
+            return 0;
+        }
+
+        let compiled = Rc::make_mut(&mut self.pipelines).ensure(
+            &self.device,
+            &self.bind_group_layouts,
+            needed,
+        );
+        LAST.set((device, Rc::downgrade(&self.pipelines)));
+        compiled
+    }
 }
 
 struct CachedTextureBindGroup {
@@ -1045,15 +1085,15 @@ impl WgpuRendererCore {
         depth_format: wgpu::TextureFormat,
         dual_source_blending: bool,
         uses_texture_instance_data: bool,
-    ) -> WgpuPipelines {
-        WgpuPipelines::new(
+    ) -> Rc<WgpuPipelines> {
+        Rc::new(WgpuPipelines::new(
             device,
             surface_format,
             alpha_mode,
             depth_format,
             dual_source_blending,
             uses_texture_instance_data,
-        )
+        ))
     }
 }
 
@@ -2196,11 +2236,7 @@ impl WgpuRendererCore {
             scissor.is_some(),
             clear_color,
         );
-        let compiled_pipelines = self.resources.pipelines.ensure(
-            &self.resources.device,
-            &self.resources.bind_group_layouts,
-            needed_pipelines,
-        );
+        let compiled_pipelines = self.resources.ensure_pipelines(needed_pipelines);
         #[cfg(test)]
         {
             self.pipeline_compilations = self
@@ -6395,11 +6431,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     .resources
                     .pipelines
                     .needed_for_frame(scene, false, false, clear_color);
-            self.core.resources.pipelines.ensure(
-                &self.core.resources.device,
-                &self.core.resources.bind_group_layouts,
-                needed,
-            );
+            self.core.resources.ensure_pipelines(needed);
             let globals = GlobalParams {
                 viewport_size: [size.width.0 as f32, size.height.0 as f32],
                 path_paint_base: instance_bindings.path_tiles.paint_base,
@@ -6499,6 +6531,47 @@ fn fs_main() -> @location(0) vec4<f32> {
             let expected = self.read_image()?;
             Ok((opaque, expected))
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn compatible_windows_reuse_only_live_wgpu_pipelines() -> anyhow::Result<()> {
+        let viewport = device_size(64, 48);
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 64., 48.));
+        scene.finish();
+        let mut first = WgpuHeadlessRenderer::new()?;
+        let expected = first.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(first.core.pipeline_compilations, 2);
+
+        let mut second = WgpuHeadlessRenderer::new()?;
+        let actual = second.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(actual.pixels(), expected.pixels());
+        assert_eq!(second.core.pipeline_compilations, 0);
+        let damage = Bounds::new(Point::default(), device_size(16, 16));
+        second.render_scene_damaged(&scene, viewport, Some(damage))?;
+        assert_eq!(second.core.pipeline_compilations, 1);
+        assert_eq!(first.core.resources.pipelines.compiled.count(), 2);
+
+        let mut transparent = WgpuHeadlessRenderer::new_for_test(
+            first.core.uses_texture_instance_data,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        )?;
+        let actual = transparent.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(actual.pixels(), expected.pixels());
+        assert_eq!(transparent.core.pipeline_compilations, 2);
+        let held = Rc::downgrade(&transparent.core.resources.pipelines);
+        drop(transparent);
+        assert!(held.upgrade().is_none());
+        drop(first);
+        let actual = second.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(actual.pixels(), expected.pixels());
+        drop(second);
+
+        let mut next = WgpuHeadlessRenderer::new()?;
+        next.render_scene(&scene, viewport)?;
+        assert_eq!(next.core.pipeline_compilations, 2);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
