@@ -15,7 +15,7 @@ use gpui_util::{
     font_data_cache::FontDataCache,
     maybe,
 };
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -139,6 +139,7 @@ struct DirectWriteState {
     /// Segoe UI Emoji, looked up on first use. It has no `FontId` here: that would replace the id
     /// of the same face served by DirectWrite, and a line shaped again would get another id.
     emoji_font: OnceLock<Option<FontInfo>>,
+    measured: Mutex<Option<MeasuredGlyph>>,
     tab_intervals_em: FxHashMap<FontId, f32>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -197,6 +198,7 @@ impl DirectWriteTextSystem {
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 emoji_font: OnceLock::new(),
+                measured: Mutex::new(None),
                 tab_intervals_em: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
@@ -550,6 +552,7 @@ impl DirectWriteState {
         if fonts.is_empty() {
             return Ok(());
         }
+        *self.measured.get_mut() = None;
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {
@@ -1348,14 +1351,14 @@ impl DirectWriteState {
         } else {
             Vec::new()
         };
-        let analyses: SmallVec<[IDWriteGlyphRunAnalysis; 1]> = if color_layers.is_empty() {
-            smallvec::smallvec![self.glyph_analysis(components, params)?]
+        let monochrome = if color_layers.is_empty() {
+            Some(self.glyph_analysis(components, params)?)
         } else {
-            color_layers
-                .into_iter()
-                .map(|layer| layer.analysis)
-                .collect()
+            None
         };
+        let analyses = monochrome
+            .iter()
+            .chain(color_layers.iter().map(|layer| &layer.analysis));
         let texture_type = if params.subpixel_rendering {
             DWRITE_TEXTURE_CLEARTYPE_3x1
         } else {
@@ -1373,7 +1376,29 @@ impl DirectWriteState {
                 union = Some(union.map_or(bounds, |union| union.union(&bounds)));
             }
         }
-        Ok(union.unwrap_or_default())
+        let bounds = union.unwrap_or_default();
+        const MAX_HANDOFF_PIXELS: i64 = 256 * 256;
+        const MAX_HANDOFF_LAYERS: usize = 64;
+        let pixels = i64::from(bounds.size.width.0) * i64::from(bounds.size.height.0);
+        let mut next = if (1..=MAX_HANDOFF_PIXELS).contains(&pixels)
+            && color_layers.len() <= MAX_HANDOFF_LAYERS
+            && (!params.is_emoji || !color_layers.is_empty())
+        {
+            Some(MeasuredGlyph {
+                params: params.clone(),
+                bounds,
+                analysis: match monochrome {
+                    Some(analysis) => GlyphAnalysis::Monochrome(analysis),
+                    None => GlyphAnalysis::Color(color_layers),
+                },
+            })
+        } else {
+            None
+        };
+        if let Some(mut slot) = self.measured.try_lock() {
+            std::mem::swap(&mut *slot, &mut next);
+        }
+        Ok(bounds)
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
@@ -1390,30 +1415,42 @@ impl DirectWriteState {
             anyhow::bail!("glyph bounds are empty");
         }
 
-        let bitmap_data = if params.is_emoji {
-            if let Ok(color) = self.rasterize_color(components, params, glyph_bounds) {
-                color
-            } else {
-                let monochrome = self.rasterize_monochrome(components, params, glyph_bounds)?;
-                monochrome
-                    .into_iter()
-                    .flat_map(|pixel| [0, 0, 0, pixel])
-                    .collect::<Vec<_>>()
+        let measured = self.measured.try_lock().and_then(|mut slot| {
+            slot.take_if(|entry| entry.params == *params && entry.bounds == glyph_bounds)
+        });
+        let analysis = measured.map(|entry| entry.analysis);
+        if params.is_emoji {
+            let layers = match analysis {
+                Some(GlyphAnalysis::Color(layers)) => layers,
+                _ => self.color_layers(components, params).unwrap_or_default(),
+            };
+            if !layers.is_empty()
+                && let Ok(bitmap) = self.rasterize_color(layers, glyph_bounds)
+            {
+                return Ok((glyph_bounds.size, bitmap));
             }
-        } else {
-            self.rasterize_monochrome(components, params, glyph_bounds)?
+            let analysis = self.glyph_analysis(components, params)?;
+            let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
+            let pixels = mask
+                .into_iter()
+                .flat_map(|alpha| [0, 0, 0, alpha])
+                .collect();
+            return Ok((glyph_bounds.size, pixels));
+        }
+        let analysis = match analysis {
+            Some(GlyphAnalysis::Monochrome(analysis)) => analysis,
+            _ => self.glyph_analysis(components, params)?,
         };
-
-        Ok((glyph_bounds.size, bitmap_data))
+        let mask = self.rasterize_monochrome(analysis, params, glyph_bounds)?;
+        Ok((glyph_bounds.size, mask))
     }
 
     fn rasterize_monochrome(
         &self,
-        components: &DirectWriteComponents,
+        glyph_analysis: IDWriteGlyphRunAnalysis,
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        let glyph_analysis = self.glyph_analysis(components, params)?;
         if !params.subpixel_rendering {
             let mut bitmap_data =
                 vec![0u8; glyph_bounds.size.width.0 as usize * glyph_bounds.size.height.0 as usize];
@@ -1474,12 +1511,9 @@ impl DirectWriteState {
 
     fn rasterize_color(
         &self,
-        components: &DirectWriteComponents,
-        params: &RenderGlyphParams,
+        layers: Vec<ColorLayer>,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<Vec<u8>> {
-        let layers = self.color_layers(components, params)?;
-        anyhow::ensure!(!layers.is_empty(), "the glyph has no color layers");
         let mut bitmap = ColorGlyphBitmap::new(glyph_bounds.size);
         let rendering_params = system_font_rendering_params();
         let mut coverage = Vec::new();
@@ -1588,6 +1622,17 @@ impl DirectWriteState {
         result.dedup();
         result
     }
+}
+
+struct MeasuredGlyph {
+    params: RenderGlyphParams,
+    bounds: Bounds<DevicePixels>,
+    analysis: GlyphAnalysis,
+}
+
+enum GlyphAnalysis {
+    Monochrome(IDWriteGlyphRunAnalysis),
+    Color(Vec<ColorLayer>),
 }
 
 struct ColorLayer {
@@ -2960,6 +3005,106 @@ mod tests {
             system.fallback_font(base, character, &[fallback]),
             Some(fallback)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rasterization_consumes_only_the_matching_glyph_analysis() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font = system.font_id(&gpui::font("Segoe UI"))?;
+        let emoji = system.font_id(&gpui::font("Segoe UI Emoji"))?;
+        let params = |font_id, ch, is_emoji, subpixel_rendering| RenderGlyphParams {
+            font_id,
+            glyph_id: system.glyph_for_char(font_id, ch).unwrap(),
+            font_size: px(17.),
+            scale_factor: 1.5,
+            subpixel_variant: gpui::point(1, 0),
+            is_emoji,
+            subpixel_rendering,
+            dilation: 0,
+        };
+        let other = params(font, 'A', false, false);
+        let other_bounds = system.glyph_raster_bounds(&other)?;
+        for glyph in [
+            params(font, 'W', false, false),
+            params(font, 'W', false, true),
+            params(emoji, '\u{1f600}', true, false),
+        ] {
+            let bounds = system.glyph_raster_bounds(&glyph)?;
+            assert!(!bounds.is_empty());
+            let pending = || {
+                system
+                    .state
+                    .read()
+                    .measured
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|m| m.params == glyph)
+            };
+            assert!(pending());
+            let _ = system.rasterize_glyph(&other, other_bounds)?;
+            assert!(pending());
+            let matched = system.rasterize_glyph(&glyph, bounds)?;
+            assert!(!pending());
+            assert!(matched.1.iter().any(|byte| *byte != 0));
+            assert_eq!(matched, system.rasterize_glyph(&glyph, bounds)?);
+            system.glyph_raster_bounds(&glyph)?;
+            system.glyph_raster_bounds(&other)?;
+            assert!(!pending());
+            assert_eq!(matched, system.rasterize_glyph(&glyph, bounds)?);
+        }
+        let font = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        system.add_fonts(vec![Cow::Borrowed(font)])?;
+        assert!(system.state.read().measured.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn raster_bounds_skip_empty_oversized_and_uncolored_emoji_runs() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&gpui::font("Segoe UI"))?;
+        let mut glyph = RenderGlyphParams {
+            font_id,
+            glyph_id: system.glyph_for_char(font_id, 'W').unwrap(),
+            font_size: px(17.),
+            scale_factor: 1.,
+            subpixel_variant: Default::default(),
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let empty = || system.state.read().measured.lock().is_none();
+        let bounds = system.glyph_raster_bounds(&glyph)?;
+        let mut wider = bounds;
+        wider.size.width.0 += 1;
+        system.rasterize_glyph(&glyph, wider)?;
+        assert!(!empty());
+        let (_, mask) = system.rasterize_glyph(&glyph, bounds)?;
+        assert!(empty());
+
+        glyph.is_emoji = true;
+        assert_eq!(system.glyph_raster_bounds(&glyph)?, bounds);
+        assert!(empty());
+        let (_, pixels) = system.rasterize_glyph(&glyph, bounds)?;
+        assert_eq!(
+            pixels,
+            mask.into_iter()
+                .flat_map(|alpha| [0, 0, 0, alpha])
+                .collect::<Vec<_>>()
+        );
+
+        glyph.is_emoji = false;
+        glyph.font_size = px(512.);
+        let large = system.glyph_raster_bounds(&glyph)?;
+        assert!(large.size.width.0 * large.size.height.0 > 256 * 256);
+        assert!(empty());
+
+        glyph.font_size = px(17.);
+        system.glyph_raster_bounds(&glyph)?;
+        assert!(!empty());
+        glyph.glyph_id = system.glyph_for_char(font_id, ' ').unwrap();
+        assert!(system.glyph_raster_bounds(&glyph)?.is_empty());
+        assert!(empty());
         Ok(())
     }
 

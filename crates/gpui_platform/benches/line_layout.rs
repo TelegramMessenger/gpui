@@ -602,6 +602,62 @@ fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[gpui::bench(inputs = ["grayscale", "cleartype", "emoji", "interleaved", "pixels-only"], input_name = "raster", group = "LineLayout")]
+fn glyph_raster(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    let emoji = *case == "emoji";
+    let font_id = system
+        .font_id(&font(if emoji { "Segoe UI Emoji" } else { "Segoe UI" }))
+        .unwrap();
+    let glyphs: Vec<_> = if emoji {
+        "😀🙂😂😎😴😺🥰🚀🏆🍎👀👻".chars().collect()
+    } else {
+        ('!'..='~').collect()
+    };
+    let entries: Vec<_> = (0..256)
+        .map(|i| {
+            let params = gpui::RenderGlyphParams {
+                font_id,
+                glyph_id: system
+                    .glyph_for_char(font_id, glyphs[i % glyphs.len()])
+                    .unwrap(),
+                font_size: px(15. + (i / glyphs.len()) as f32 * 0.25),
+                scale_factor: 1.5,
+                subpixel_variant: point((i % 4) as u8, 0),
+                is_emoji: emoji,
+                subpixel_rendering: *case == "cleartype",
+                dilation: 0,
+            };
+            let bounds = system.glyph_raster_bounds(&params).unwrap();
+            assert!(!bounds.is_empty());
+            let (size, bytes) = system.rasterize_glyph(&params, bounds).unwrap();
+            assert_eq!(size, bounds.size);
+            assert!(bytes.iter().any(|b| *b != 0));
+            (params, bounds)
+        })
+        .collect();
+    cx.bench_iter(|_| {
+        for pair in entries.chunks_exact(2) {
+            if *case == "interleaved" {
+                let first = system.glyph_raster_bounds(&pair[0].0).unwrap();
+                let second = system.glyph_raster_bounds(&pair[1].0).unwrap();
+                black_box(system.rasterize_glyph(&pair[0].0, first).unwrap());
+                black_box(system.rasterize_glyph(&pair[1].0, second).unwrap());
+            } else {
+                for (params, measured) in pair {
+                    let bounds = if *case == "pixels-only" {
+                        *measured
+                    } else {
+                        system.glyph_raster_bounds(params).unwrap()
+                    };
+                    black_box(system.rasterize_glyph(params, bounds).unwrap());
+                }
+            }
+        }
+    });
+}
+
 #[gpui::bench(inputs = ["label", "paragraph", "wrapped"], input_name = "visual_caret", group = "LineLayout")]
 fn visual_caret(case: &&str, cx: &mut BenchAppContext) {
     use gpui::{VisualCaretDirection, WrapAffinity};
@@ -675,4 +731,9 @@ gpui::bench_group!(
     styled_bidi,
     glyph_bounds
 );
+#[cfg(target_os = "windows")]
+gpui::bench_group!(direct_write, glyph_raster);
+#[cfg(target_os = "windows")]
+gpui::bench_main!(benches, direct_write);
+#[cfg(not(target_os = "windows"))]
 gpui::bench_main!(benches);
