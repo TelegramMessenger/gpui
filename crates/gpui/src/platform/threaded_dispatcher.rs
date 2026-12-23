@@ -34,6 +34,8 @@ pub struct ThreadedDispatcher {
     timers: Arc<TimerQueue>,
     idle: Arc<IdleTracker>,
     main_thread_id: thread::ThreadId,
+    #[cfg(test)]
+    timer_thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 /// Tracks how many background and timer runnables are queued or running so
@@ -77,9 +79,22 @@ struct TimerQueue {
     condvar: Condvar,
 }
 
+impl TimerQueue {
+    fn drain(&self, close: bool) -> BinaryHeap<TimerEntry> {
+        let mut state = self.state.lock();
+        if close {
+            state.closed = true;
+        }
+        let timers = std::mem::take(&mut state.heap);
+        self.condvar.notify_all();
+        timers
+    }
+}
+
 struct TimerQueueState {
     heap: BinaryHeap<TimerEntry>,
     next_seq: u64,
+    closed: bool,
 }
 
 struct TimerEntry {
@@ -124,8 +139,9 @@ impl Default for ThreadedDispatcher {
 impl ThreadedDispatcher {
     /// Creates a dispatcher whose main thread is the calling thread.
     ///
-    /// Worker and timer threads live for the lifetime of the process; the
-    /// dispatcher is expected to be created once and reused.
+    /// Worker and timer threads exit when the dispatcher is dropped; callers
+    /// that run many workloads should still reuse one dispatcher to avoid
+    /// repeatedly spawning threads.
     pub fn new() -> Self {
         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
         let (main_sender, main_receiver) = PriorityQueueReceiver::new();
@@ -156,10 +172,11 @@ impl ThreadedDispatcher {
             state: Mutex::new(TimerQueueState {
                 heap: BinaryHeap::new(),
                 next_seq: 0,
+                closed: false,
             }),
             condvar: Condvar::new(),
         });
-        {
+        let timer_thread = {
             let timers = timers.clone();
             let idle = idle.clone();
             thread::Builder::new()
@@ -167,6 +184,9 @@ impl ThreadedDispatcher {
                 .spawn(move || {
                     let mut state = timers.state.lock();
                     loop {
+                        if state.closed {
+                            return;
+                        }
                         let Some(entry) = state.heap.peek() else {
                             timers.condvar.wait(&mut state);
                             continue;
@@ -189,18 +209,22 @@ impl ThreadedDispatcher {
 
                         {
                             let _decrement = idle.decrement_on_drop();
+                            let close_on_panic = gpui_util::defer(|| drop(timers.drain(true)));
                             let location = entry.runnable.metadata().location;
                             let spawned = entry.runnable.metadata().spawned;
                             profiler::update_running_task(spawned, location);
                             entry.runnable.run();
                             profiler::save_task_timing();
+                            close_on_panic.abort();
                         }
 
                         state = timers.state.lock();
                     }
                 })
-                .expect("failed to spawn threaded dispatcher timer");
-        }
+                .expect("failed to spawn threaded dispatcher timer")
+        };
+        #[cfg(not(test))]
+        drop(timer_thread);
 
         Self {
             background_sender,
@@ -209,6 +233,8 @@ impl ThreadedDispatcher {
             timers,
             idle,
             main_thread_id: thread::current().id(),
+            #[cfg(test)]
+            timer_thread: Mutex::new(Some(timer_thread)),
         }
     }
 
@@ -375,12 +401,7 @@ impl ThreadedDispatcher {
     /// awaiting the timer. Call [`Self::run_until_idle`] after this method to
     /// drain any work that cancellation unblocks.
     pub fn cancel_pending_timers(&self) -> usize {
-        let timers = {
-            let mut state = self.timers.state.lock();
-            let timers: Vec<_> = state.heap.drain().collect();
-            self.timers.condvar.notify_all();
-            timers
-        };
+        let timers = self.timers.drain(false);
         let canceled = timers.len();
         drop(timers);
         canceled
@@ -439,6 +460,12 @@ impl ThreadedDispatcher {
     }
 }
 
+impl Drop for ThreadedDispatcher {
+    fn drop(&mut self) {
+        drop(self.timers.drain(true));
+    }
+}
+
 impl PlatformDispatcher for ThreadedDispatcher {
     fn is_main_thread(&self) -> bool {
         thread::current().id() == self.main_thread_id
@@ -484,6 +511,10 @@ impl PlatformDispatcher for ThreadedDispatcher {
             .checked_add(duration)
             .unwrap_or_else(|| now + FAR_FUTURE);
         let mut state = self.timers.state.lock();
+        if state.closed {
+            drop(state);
+            panic!("threaded dispatcher timer thread is no longer running");
+        }
         let seq = state.next_seq;
         state.next_seq += 1;
         state.heap.push(TimerEntry { due, seq, runnable });
@@ -797,5 +828,138 @@ mod tests {
 
         assert!(fired.load(Ordering::SeqCst));
         assert_eq!(dispatcher.cancel_pending_timers(), 0);
+    }
+
+    fn detached_runnable(f: impl FnOnce() + Send + 'static) -> RunnableVariant {
+        let (runnable, task) = async_task::Builder::new()
+            .metadata(crate::RunnableMeta::new_with_callers_location())
+            .spawn(move |_| async move { f() }, |_| {});
+        task.detach();
+        runnable
+    }
+
+    fn join_timer_thread(timer_thread: thread::JoinHandle<()>, message: &str) {
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            timer_thread.join().unwrap();
+            joined_tx.send(()).ok();
+        });
+        joined_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect(message);
+    }
+
+    #[test]
+    fn dropping_dispatcher_stops_timer_thread_and_drops_pending_timers() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let timer_thread = dispatcher.timer_thread.lock().take().unwrap();
+        let (pending_tx, pending_rx) = std::sync::mpsc::channel::<()>();
+        dispatcher.dispatch_after(
+            Duration::from_secs(60),
+            detached_runnable(move || {
+                let _pending_tx = pending_tx;
+            }),
+        );
+
+        drop(dispatcher);
+
+        assert_eq!(
+            pending_rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        join_timer_thread(
+            timer_thread,
+            "timer thread should exit when the dispatcher is dropped",
+        );
+    }
+
+    #[test]
+    fn dropping_last_dispatcher_from_firing_timer_stops_timer_thread() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let timer_thread = dispatcher.timer_thread.lock().take().unwrap();
+        let timer_thread_id = timer_thread.thread().id();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let dispatcher_in_timer = dispatcher.clone();
+        dispatcher.dispatch_after(
+            Duration::ZERO,
+            detached_runnable(move || {
+                assert_eq!(thread::current().id(), timer_thread_id);
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                assert_eq!(Arc::strong_count(&dispatcher_in_timer), 1);
+                drop(dispatcher_in_timer);
+            }),
+        );
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("firing timer should start");
+        drop(dispatcher);
+        release_tx.send(()).unwrap();
+
+        join_timer_thread(
+            timer_thread,
+            "timer thread should exit when dropped by a firing timer",
+        );
+    }
+
+    #[test]
+    fn panicking_timer_closes_queue_and_unblocks_run_until_idle() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let dispatcher = Arc::new(ThreadedDispatcher::new());
+            let timer_thread = dispatcher.timer_thread.lock().take().unwrap();
+            let foreground = ForegroundExecutor::new(dispatcher.clone());
+            let background = foreground.background_executor();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            dispatcher.dispatch_after(
+                Duration::ZERO,
+                detached_runnable(move || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    panic!("timer runnable panicked");
+                }),
+            );
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("panicking timer should start");
+
+            let woken = Arc::new(AtomicBool::new(false));
+            let pending_timer = background.timer(Duration::from_secs(60));
+            foreground
+                .spawn({
+                    let woken = woken.clone();
+                    async move {
+                        pending_timer.await;
+                        woken.store(true, Ordering::SeqCst);
+                    }
+                })
+                .detach();
+            assert!(dispatcher.run_ready_main_tasks());
+            dispatcher.dispatch_after(Duration::ZERO, detached_runnable(|| {}));
+
+            release_tx.send(()).unwrap();
+            assert!(timer_thread.join().is_err());
+
+            dispatcher.run_until_idle();
+            assert!(woken.load(Ordering::SeqCst));
+            assert!(dispatcher.is_idle());
+            assert_eq!(dispatcher.cancel_pending_timers(), 0);
+
+            let scheduled_after_close =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = background.timer(Duration::from_secs(1));
+                }));
+            assert!(scheduled_after_close.is_err());
+
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("run_until_idle should not hang after the timer thread panics");
     }
 }
