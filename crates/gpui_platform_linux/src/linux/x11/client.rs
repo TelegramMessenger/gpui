@@ -2575,6 +2575,11 @@ impl X11ClientState {
         x_window: xproto::Window,
         refresh_rate: Duration,
     ) -> RegistrationToken {
+        let refresh_rate = if refresh_rate.is_zero() {
+            Duration::from_millis(16)
+        } else {
+            refresh_rate
+        };
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
                 let this = self.this.clone();
@@ -2758,6 +2763,9 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
         dots *= 2;
     }
     let micros = dots * 1_000_000 / mode.dot_clock as u64;
+    if micros == 0 {
+        return Duration::from_millis(16);
+    }
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
 }
@@ -3642,6 +3650,40 @@ mod tests {
         for mode in [progressive, interlaced, double_scan] {
             assert_eq!(mode_refresh_rate(&mode).as_micros(), 16_666);
         }
+    }
+
+    #[test]
+    fn mode_refresh_rate_uses_default_for_a_too_fast_mode() {
+        let mode = randr::ModeInfo {
+            dot_clock: 2_000_000_000,
+            htotal: 100,
+            vtotal: 10,
+            ..Default::default()
+        };
+        assert_eq!(mode_refresh_rate(&mode), Duration::from_millis(16));
+    }
+
+    #[test]
+    fn mode_refresh_rate_uses_default_for_an_empty_interlaced_mode() {
+        let mode = randr::ModeInfo {
+            dot_clock: 1_000,
+            htotal: 1,
+            vtotal: 1,
+            mode_flags: randr::ModeFlag::INTERLACE,
+            ..Default::default()
+        };
+        assert_eq!(mode_refresh_rate(&mode), Duration::from_millis(16));
+    }
+
+    #[test]
+    fn mode_refresh_rate_keeps_a_normal_60_hz_mode() {
+        let mode = randr::ModeInfo {
+            dot_clock: 148_500_000,
+            htotal: 2200,
+            vtotal: 1125,
+            ..Default::default()
+        };
+        assert_eq!(mode_refresh_rate(&mode), Duration::from_micros(16_666));
     }
 
     #[test]
