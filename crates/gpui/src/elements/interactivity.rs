@@ -4024,14 +4024,15 @@ impl ScrollHandleState {
                 let inner = self.inner_bounds();
                 let top = ViewportEdge::Top.position(&inner) - offset;
                 let bottom = ViewportEdge::Bottom.position(&inner) - offset;
-                let start =
-                    children.partition_point(|child| ViewportEdge::Bottom.position(child) <= top);
-                let end =
-                    children.partition_point(|child| ViewportEdge::Top.position(child) < bottom);
-                let has_height = |index: &usize| !children[*index].size.height.is_zero();
+                // Hidden and absolutely positioned children can be out of order.
+                let is_visible = |child: &Bounds<Pixels>| {
+                    !child.size.height.is_zero()
+                        && ViewportEdge::Bottom.position(child) > top
+                        && ViewportEdge::Top.position(child) < bottom
+                };
                 let index = match edge {
-                    ViewportEdge::Top => (start..end).find(has_height),
-                    ViewportEdge::Bottom => (start..end).rfind(has_height),
+                    ViewportEdge::Top => children.iter().position(is_visible),
+                    ViewportEdge::Bottom => children.iter().rposition(is_visible),
                 };
                 let Some(index) = index else {
                     return (0, Pixels::ZERO);
@@ -7963,6 +7964,32 @@ mod tests {
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(40.));
         assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(40.));
+    }
+
+    #[gpui::test]
+    fn scroll_position_skips_hidden_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        for row in 0..6 {
+            handle.scroll_to_top_of_item(row);
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let rows = div()
+                    .id("rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .children((0..10).map(|row| {
+                        let row_element = div().h(px(50.));
+                        if row >= 7 {
+                            row_element.hidden()
+                        } else {
+                            row_element
+                        }
+                    }));
+                ScrollView::wrap(rows, cx)
+            });
+            assert_eq!((handle.top_item(), handle.bottom_item()), (row, row + 1));
+        }
     }
 
     #[gpui::test]
