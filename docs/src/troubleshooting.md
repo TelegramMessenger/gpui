@@ -19,6 +19,9 @@ Without it, the fallback text system lays out text but doesn't draw glyphs.
 3. Rerun your app from a terminal in your desktop session. Check `WAYLAND_DISPLAY`
    for Wayland or `DISPLAY` for X11. Setting the variable doesn't give your shell
    access to the display server.
+4. On X11, set `GPUI_RENDERER=cpu` to
+   [draw without the graphics driver](./platforms/linux.md#without-a-gpu). If
+   windows appear now, update the driver.
 
 Without a usable display backend, your app may start in headless mode.
 

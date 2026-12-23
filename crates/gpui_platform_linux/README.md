@@ -2,6 +2,8 @@
 
 The Linux and FreeBSD backend for [GPUI](https://gpui.rs) creates windows,
 handles input and draws through [gpui_renderer_wgpu](https://crates.io/crates/gpui_renderer_wgpu).
+X11 windows on machines without a GPU use
+[gpui_renderer_cpu](https://crates.io/crates/gpui_renderer_cpu).
 
 For applications, enable `wayland`, `x11` or both on
 [gpui_platform](https://crates.io/crates/gpui_platform) rather than depending

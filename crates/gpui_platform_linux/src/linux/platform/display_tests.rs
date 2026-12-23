@@ -6,9 +6,9 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    App, AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, KeyBinding, MouseButton, Pixels,
-    Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
-    WindowingModes, div, point, prelude::*, px,
+    App, AsyncApp, ClipboardItem, FocusHandle, GpuSpecs, Image, ImageFormat, KeyBinding,
+    MouseButton, Pixels, Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions,
+    WindowVisibility, WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
@@ -19,6 +19,8 @@ use std::{
 };
 
 mod compose;
+#[cfg(feature = "x11")]
+mod contents;
 #[cfg(feature = "x11")]
 mod file_drop;
 
@@ -205,7 +207,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         copy: None,
     })
     .await;
-    NEEDLESS_LIBRARIES.set(needless_libraries());
+    let specs = handle.update(cx, |_, window, _| window.gpu_specs());
+    NEEDLESS_LIBRARIES.set(needless_libraries(&specs.unwrap().unwrap()));
     let image = Image::from_bytes(ImageFormat::PNG, PNG.to_vec());
     let mixed = ClipboardItem {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
@@ -265,11 +268,16 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .unwrap();
     compose::check(cx).await;
     check_shifted_digit_bindings(cx).await;
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        contents::check(cx).await;
+    }
 }
 
-/// GL and Mesa's Vulkan drivers for GPUs, as far as they are loaded although lavapipe draws the
-/// window because this machine has no GPU. GL could only offer another software renderer.
-fn needless_libraries() -> BTreeSet<String> {
+/// Graphics libraries that are loaded although this machine has no GPU. If lavapipe draws the
+/// window, these are Mesa's other Vulkan drivers and GL, which could only offer another software
+/// renderer. GPUI's own renderer for the processor needs no such library.
+fn needless_libraries(specs: &GpuSpecs) -> BTreeSet<String> {
     let mut nodes = std::fs::read_dir("/sys/class/drm")
         .into_iter()
         .flatten()
@@ -278,7 +286,8 @@ fn needless_libraries() -> BTreeSet<String> {
         || nodes.any(|node| node.file_name().to_string_lossy().starts_with("renderD"));
     // Other systems don't have this file.
     let mapped = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
-    if has_gpu || !mapped.contains("libvulkan_lvp") {
+    let needs_none = specs.driver_name == "gpui_renderer_cpu";
+    if has_gpu || !(needs_none || mapped.contains("libvulkan_lvp")) {
         return BTreeSet::new();
     }
     let files = mapped.lines().filter_map(|line| line.rsplit('/').next());
@@ -290,7 +299,9 @@ fn needless_libraries() -> BTreeSet<String> {
     files
         .filter(|file| {
             let is_driver = file.starts_with("libvulkan_") && !file.starts_with("libvulkan_lvp");
-            file.starts_with("libEGL") || skips_drivers && is_driver
+            file.starts_with("libEGL")
+                || skips_drivers && is_driver
+                || needs_none && file.starts_with("libvulkan")
         })
         .map(str::to_owned)
         .collect()

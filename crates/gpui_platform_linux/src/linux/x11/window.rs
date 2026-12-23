@@ -1,7 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::linux::{ImeInput, X11ClientStatePtr};
+use crate::linux::{ImeInput, Renderer, RendererContext, X11ClientStatePtr};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -10,7 +10,7 @@ use gpui::{
     WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
     px,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
+use gpui_renderer_wgpu::{CompositorGpuHint, WgpuSurfaceConfig};
 
 use gpui_util::{ResultExt, collections::FxHashSet, maybe};
 use raw_window_handle as rwh;
@@ -30,7 +30,7 @@ use x11rb::{
 
 use std::{cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc};
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, cpu_surface::X11CpuSurface};
 
 x11rb::atom_manager! {
     #[cfg_attr(test, derive(Default))]
@@ -355,7 +355,7 @@ pub(crate) struct X11WindowState {
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
-    renderer: Option<WgpuRenderer>,
+    renderer: Option<Renderer<X11CpuSurface>>,
     display: Rc<dyn PlatformDisplay>,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
@@ -551,7 +551,7 @@ impl X11WindowState {
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        renderer_context: RendererContext,
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
@@ -885,7 +885,13 @@ impl X11WindowState {
                     transparent: false,
                     preferred_present_mode: None,
                 };
-                WgpuRenderer::new(gpu_context, &raw_window, config, compositor_gpu)?
+                Renderer::new(
+                    &renderer_context,
+                    &raw_window,
+                    config,
+                    compositor_gpu,
+                    || X11CpuSurface::new(xcb, x_window, visual.id),
+                )?
             };
 
             renderer.set_subpixel_layout(is_bgr);
@@ -1045,7 +1051,7 @@ impl X11Window {
         handle: AnyWindowHandle,
         client: X11ClientStatePtr,
         executor: ForegroundExecutor,
-        gpu_context: gpui_renderer_wgpu::GpuContext,
+        renderer_context: RendererContext,
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
@@ -1065,7 +1071,7 @@ impl X11Window {
                 handle,
                 client,
                 executor,
-                gpu_context,
+                renderer_context,
                 compositor_gpu,
                 params,
                 xcb,
@@ -1310,6 +1316,14 @@ impl X11WindowStatePtr {
 
     pub(super) fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
+    }
+
+    /// Calls `update` if the window is drawn on the processor.
+    pub(super) fn update_cpu_surface(&self, update: impl FnOnce(&mut X11CpuSurface)) {
+        let mut state = self.state.borrow_mut();
+        if let Some(surface) = state.renderer.as_mut().and_then(Renderer::cpu_surface) {
+            update(surface);
+        }
     }
 
     pub(crate) fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
@@ -1890,18 +1904,9 @@ impl PlatformWindow for X11Window {
         self.0
             .state
             .borrow()
-            .client
-            .0
-            .upgrade()
-            .map(|ref_cell| {
-                let state = ref_cell.borrow();
-                state
-                    .gpu_context
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.supports_dual_source_blending())
-            })
-            .unwrap_or_default()
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::supports_subpixel_text)
     }
 
     fn minimize(&self) {
@@ -2059,7 +2064,6 @@ impl PlatformWindow for X11Window {
             .as_ref()
             .expect("the renderer is only taken when the window is dropped")
             .sprite_atlas()
-            .clone()
     }
 
     fn show_window_menu(&self, position: Point<Pixels>) {

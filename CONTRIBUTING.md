@@ -103,7 +103,9 @@ Run [Linux input tests](./crates/gpui_platform_linux/src/linux/platform/display_
 window script, never against a personal display. Xvfb uses `setxkbmap` to
 provide a dead key for composition, `xdotool` for input and
 `xclip`; Sway uses `wtype` and `wl-paste`. Both verify that a second client
-can paste the text GPUI copies in response to a key press.
+can paste the text GPUI copies in response to a key press. On X11 they also
+verify that the screen shows what GPUI draws. Set `GPUI_RENDERER` to `cpu` or
+`wgpu` to test a renderer that GPUI doesn't select on your machine.
 
 ## Sending changes
 

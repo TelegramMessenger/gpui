@@ -560,6 +560,8 @@ impl WgpuContext {
     /// Otherwise it drops that instance and creates the `VULKAN | GL` one. `create_surface`
     /// creates the window's surface on the instance it is given, since a surface can only be
     /// used with the instance that created it.
+    ///
+    /// With `reject_software`, it fails on a machine without a GPU before it loads any driver.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new_with_surface<W>(
         window: &W,
@@ -571,8 +573,11 @@ impl WgpuContext {
     where
         W: raw_window_handle::HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        let gpu_possible = may_have_gpu(Path::new("/"));
+        if reject_software && !gpu_possible {
+            anyhow::bail!("This machine has no GPU");
+        }
         if Self::device_id_filter().is_none() {
-            let gpu_possible = may_have_gpu(Path::new("/"));
             let vulkan = Self::instance_with_backends(
                 Some(Box::new(window.clone())),
                 wgpu::Backends::VULKAN,

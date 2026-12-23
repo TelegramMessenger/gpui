@@ -60,7 +60,8 @@ use crate::linux::{
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{
-    ImeInput, LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info,
+    ImeInput, LinuxCommon, LinuxKeyboardLayout, RendererContext, X11Window,
+    modifiers_from_xinput_info,
 };
 
 use gpui::{
@@ -70,7 +71,7 @@ use gpui::{
     RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams,
     WindowVisibility, point, px, size,
 };
-use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
+use gpui_renderer_wgpu::CompositorGpuHint;
 
 /// Value for DeviceId parameters which selects all devices.
 pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
@@ -244,7 +245,7 @@ pub(crate) struct X11ClientState {
     pub(crate) current_count: usize,
     pub(crate) pinch_scale: f32,
 
-    pub(crate) gpu_context: GpuContext,
+    pub(crate) renderer_context: RendererContext,
     pub(crate) compositor_gpu: Option<CompositorGpuHint>,
 
     pub(crate) scale_factor: f32,
@@ -622,7 +623,7 @@ impl X11Connection {
                 last_location: Point::new(px(0.0), px(0.0)),
                 current_count: 0,
                 pinch_scale: 1.0,
-                gpu_context: Rc::new(RefCell::new(None)),
+                renderer_context: RendererContext::new(),
                 compositor_gpu,
                 scale_factor,
 
@@ -802,7 +803,19 @@ impl X11Client {
                     Ok(Some(event)) => {
                         match event {
                             Event::Expose(expose_event) => {
+                                if let Some(window) = self.get_window(expose_event.window) {
+                                    window.update_cpu_surface(|surface| {
+                                        surface.expose(&expose_event);
+                                    });
+                                }
                                 windows_to_refresh.insert(expose_event.window);
+                            }
+                            Event::ShmCompletion(completion_event) => {
+                                if let Some(window) = self.get_window(completion_event.drawable) {
+                                    window.update_cpu_surface(|surface| {
+                                        surface.copy_completed(completion_event);
+                                    });
+                                }
                             }
                             Event::KeyRelease(_) => {
                                 // Only the latest release can pair with the next press for auto-repeat.
@@ -2023,7 +2036,7 @@ impl X11Client {
             handle,
             X11ClientStatePtr(Rc::downgrade(&self.0)),
             state.common.borrow().foreground_executor.clone(),
-            state.gpu_context.clone(),
+            state.renderer_context.clone(),
             compositor_gpu,
             params,
             &xcb_connection,

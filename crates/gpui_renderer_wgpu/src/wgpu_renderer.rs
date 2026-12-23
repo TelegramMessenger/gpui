@@ -766,6 +766,35 @@ impl WgpuRenderer {
     where
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, false)
+    }
+
+    /// Like [`new`](Self::new), but fails if this window creates the shared context and no GPU
+    /// can draw it. Loads no graphics driver if this machine doesn't have a GPU.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn new_rejecting_software<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
+        Self::new_with_options(gpu_context, window, config, compositor_gpu, true)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn new_with_options<W>(
+        gpu_context: GpuContext,
+        window: &W,
+        config: WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        reject_software: bool,
+    ) -> anyhow::Result<Self>
+    where
+        W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+    {
         let window_handle = window
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
@@ -788,7 +817,7 @@ impl WgpuRenderer {
                     |instance| create_surface(instance, raw_window_handle),
                     &config,
                     compositor_gpu,
-                    false,
+                    reject_software,
                 )?;
                 (surface, Some(context))
             }

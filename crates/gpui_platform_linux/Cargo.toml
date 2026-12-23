@@ -44,10 +44,12 @@ wayland = [
 x11 = [
     "gpui/x11",
     "dep:accesskit_unix",
+    "gpui_renderer_cpu",
     "gpui_renderer_wgpu",
     "ashpd",
 
     "as-raw-xcb-connection",
+    "memmap2",
     "x11rb",
     "xkbcommon/x11",
     "xim",
@@ -64,6 +66,7 @@ bytemuck.workspace = true
 futures.workspace = true
 gpui.workspace = true
 gpui_util.workspace = true
+gpui_renderer_cpu = { workspace = true, optional = true }
 gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
 http_client.workspace = true
 libc.workspace = true
@@ -84,13 +87,13 @@ raw-window-handle.workspace = true
 
 # Used in both windowing options
 ashpd = { workspace = true, optional = true }
+memmap2 = { version = "0.9.0", optional = true }
 open = { version = "5.2.0", optional = true }
 xkbcommon = { workspace = true, optional = true }
 
 # Wayland
 calloop-wayland-source = { version = "0.4.1", optional = true }
 filedescriptor = { version = "0.8.2", optional = true }
-memmap2 = { version = "0.9.0", optional = true }
 wayland-backend = { version = "0.3.15", features = [
     "client_system",
     "dlopen",
@@ -122,6 +125,8 @@ x11rb = { version = "0.13.1", features = [
     "resource_manager",
     "sync",
     "dri3",
+    "image",
+    "shm",
 ], optional = true }
 # WARNING: If you change this, you must also publish a new version of zed-xim to crates.io
 xim = { git = "https://github.com/zed-industries/xim-rs.git", rev = "16f35a2c881b815a2b6cdfd6687988e84f8447d8", features = [

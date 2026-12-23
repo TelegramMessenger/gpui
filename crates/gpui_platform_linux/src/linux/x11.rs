@@ -1,5 +1,6 @@
 mod client;
 mod clipboard;
+mod cpu_surface;
 mod display;
 mod event;
 mod window;
