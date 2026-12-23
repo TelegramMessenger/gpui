@@ -236,13 +236,9 @@ impl VisualTestAppContext {
 
     /// Simulates typing text input on the given window.
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
+        let os = self.read(|cx| cx.platform_info().os);
         for char in input.chars() {
-            let key = char.to_string();
-            let keystroke = Keystroke {
-                modifiers: Modifiers::default(),
-                key: key.clone(),
-                key_char: Some(key),
-            };
+            let keystroke = Keystroke::parse_with_os(&char.to_string(), os).unwrap();
             self.dispatch_keystroke(window, keystroke);
         }
         self.run_until_parked();
@@ -489,6 +485,33 @@ mod tests {
         let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
         let cx = VisualTestAppContext::new(platform);
         cx.read(|app| assert!(Arc::ptr_eq(cx.text_system(), app.text_system())));
+    }
+
+    #[test]
+    fn simulate_input_preserves_key_identity_and_text() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let mut cx = VisualTestAppContext::new(platform);
+        let window = cx
+            .open_offscreen_window_default(|_, cx| cx.new(|_| crate::Empty))
+            .unwrap();
+        let typed = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            let typed = typed.clone();
+            cx.observe_keystrokes(move |event, _, _| {
+                typed.borrow_mut().push(event.keystroke.clone());
+            })
+            .detach();
+        });
+
+        cx.simulate_input(window.into(), "A ");
+
+        assert_eq!(
+            *typed.borrow(),
+            [
+                Keystroke::parse("shift-a->A").unwrap(),
+                Keystroke::parse("space-> ").unwrap(),
+            ]
+        );
     }
 
     struct Setting;
