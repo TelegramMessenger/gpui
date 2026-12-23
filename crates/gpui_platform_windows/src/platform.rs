@@ -375,8 +375,10 @@ impl WindowsPlatform {
         self.inner.windows.get(unsafe { GetActiveWindow() })
     }
 
-    fn dialog_owner(&self) -> Option<Rc<DialogOwner>> {
-        self.active_window_inner()
+    pub(crate) fn dialog_owner(&self) -> Option<Rc<DialogOwner>> {
+        self.inner
+            .windows
+            .dialog_owner()
             .map(|window| window.dialog_owner.clone())
     }
 

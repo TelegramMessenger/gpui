@@ -16,7 +16,10 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     System::Threading::GetCurrentThreadId,
-    UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
+    UI::{
+        Input::KeyboardAndMouse::GetActiveWindow,
+        WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
+    },
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
@@ -105,6 +108,25 @@ impl WindowRegistry {
             let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
             (visible && !window.destroyed.get()).then_some(window)
         }))
+    }
+
+    /// The window that a new dialog blocks and closes with. That is the active
+    /// window, or the one behind it if the active window is a pop-up or closing,
+    /// because the dialog has to outlive those.
+    pub(crate) fn dialog_owner(&self) -> Option<Rc<WindowsWindowInner>> {
+        // SAFETY: GetActiveWindow only queries the calling UI thread.
+        let active = unsafe { GetActiveWindow() };
+        if active.is_invalid() {
+            return None;
+        }
+        if let Some(window) = self.get(active)
+            && !window.is_popup()
+        {
+            return Some(window);
+        }
+        self.window_stack()?.find(|window| {
+            window.can_activate() && !window.is_popup() && is_shown_and_not_minimized(window.hwnd)
+        })
     }
 
     pub(crate) fn activation_target(
