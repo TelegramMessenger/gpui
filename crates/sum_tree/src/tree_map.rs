@@ -160,19 +160,15 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut predicate: F) {
-        let mut new_map = SumTree::<MapEntry<K, V>>::default();
-
-        let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
-        cursor.next();
-        while let Some(item) = cursor.item() {
-            if predicate(&item.key, &item.value) {
-                new_map.push(item.clone(), ());
-            }
-            cursor.next();
+        if !self.is_empty() {
+            self.0 = SumTree::from_iter(
+                self.0
+                    .iter()
+                    .filter(|item| predicate(&item.key, &item.value))
+                    .cloned(),
+                (),
+            );
         }
-        drop(cursor);
-
-        self.0 = new_map;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> + '_ {
@@ -407,6 +403,24 @@ mod tests {
         map.insert(6, "f");
         map.retain(|key, _| *key % 2 == 0);
         assert_eq!(map.iter().collect::<Vec<_>>(), vec![(&4, &"d"), (&6, &"f")]);
+    }
+
+    #[test]
+    fn retain_visits_entries_in_order_across_leaves() {
+        let mut map = TreeMap::from_ordered_entries((0..100).map(|i| (i, i * 2)));
+        let snapshot = map.clone();
+        let mut visited = Vec::new();
+        map.retain(|&key, &value| {
+            visited.push((key, value));
+            key % 3 == 0
+        });
+
+        assert_eq!(visited, (0..100).map(|i| (i, i * 2)).collect::<Vec<_>>());
+        assert_eq!(
+            map,
+            TreeMap::from_ordered_entries(visited.into_iter().step_by(3))
+        );
+        assert_eq!(snapshot.get(&1), Some(&2));
     }
 
     #[test]

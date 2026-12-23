@@ -1,29 +1,46 @@
+#[cfg(target_family = "wasm")]
 use crate::canvas_fallback::{CanvasFontFallback, classify_canvas_fallback};
+#[cfg(target_family = "wasm")]
 use crate::canvas_text::{self, CanvasTextMetrics};
+#[cfg(target_family = "wasm")]
 use crate::glyph_cache::{CanvasGlyph, GlyphCache};
+#[cfg(target_family = "wasm")]
 use crate::run_replacements::{Replacement, apply_replacements, collect_candidates};
-use anyhow::{Context as _, Result, ensure};
+#[cfg(target_family = "wasm")]
+use anyhow::Context as _;
+use anyhow::{Result, ensure};
+#[cfg(target_family = "wasm")]
+use gpui::px;
+#[cfg(target_family = "wasm")]
 use gpui::{
-    Bounds, DevicePixels, Font, FontData, FontId, FontMetrics, FontRun, FontStyle,
-    GenericFontFamily, GlyphId, Hsla, LineLayout, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size,
-    TextRenderingMode, point, px, size,
+    Bounds, DevicePixels, FontData, FontId, FontMetrics, FontRun, GenericFontFamily, GlyphId, Hsla,
+    LineLayout, MissingGlyphSink, PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ShapedGlyph, SharedString, Size, TextRenderingMode, point, size,
 };
+use gpui::{Font, FontStyle, Pixels};
+#[cfg(target_family = "wasm")]
 use gpui_renderer_wgpu::CosmicTextSystem;
+#[cfg(target_family = "wasm")]
 use gpui_util::collections::FxHashMap;
+#[cfg(target_family = "wasm")]
 use parking_lot::RwLock;
+#[cfg(target_family = "wasm")]
 use std::{borrow::Cow, sync::Arc};
 
 // Cosmic's font IDs index its loaded-font vector. Keep browser IDs in a disjoint namespace.
+#[cfg(target_family = "wasm")]
 const CANVAS_FONT_BIT: usize = 1 << (usize::BITS - 1);
+#[cfg(target_family = "wasm")]
 const MAX_MEASUREMENTS: usize = 4096;
 
+#[cfg(target_family = "wasm")]
 pub(crate) struct WebTextSystem {
     native: CosmicTextSystem,
     state: RwLock<State>,
     canvas_font_fallback: CanvasFontFallback,
 }
 
+#[cfg(target_family = "wasm")]
 #[derive(Default)]
 struct State {
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
@@ -35,11 +52,14 @@ struct State {
 }
 
 struct CanvasFont {
+    #[cfg(target_family = "wasm")]
     native_id: FontId,
     descriptor: Font,
-    monospace: bool,
+    normal_families: String,
+    color_families: String,
 }
 
+#[cfg(target_family = "wasm")]
 impl State {
     fn cached_fallback(
         &self,
@@ -55,6 +75,7 @@ impl State {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl WebTextSystem {
     pub(crate) fn new(
         system_font_fallback: &str,
@@ -114,11 +135,9 @@ impl WebTextSystem {
             "Canvas font ID space exhausted"
         );
         let font_id = FontId(CANVAS_FONT_BIT | state.canvas_fonts.len());
-        state.canvas_fonts.push(Arc::new(CanvasFont {
-            native_id,
-            descriptor,
-            monospace,
-        }));
+        state
+            .canvas_fonts
+            .push(Arc::new(CanvasFont::new(native_id, descriptor, monospace)));
         state.canvas_font_ids.insert(native_id, font_id);
         Ok(font_id)
     }
@@ -248,6 +267,7 @@ impl WebTextSystem {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl PlatformTextSystem for WebTextSystem {
     fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
         // Cosmic must not report missing glyphs before Canvas has a chance to replace them.
@@ -467,6 +487,20 @@ impl PlatformTextSystem for WebTextSystem {
 }
 
 impl CanvasFont {
+    fn new(
+        #[cfg(target_family = "wasm")] native_id: FontId,
+        descriptor: Font,
+        monospace: bool,
+    ) -> Self {
+        Self {
+            #[cfg(target_family = "wasm")]
+            native_id,
+            normal_families: canvas_families(&descriptor, monospace, false),
+            color_families: canvas_families(&descriptor, monospace, true),
+            descriptor,
+        }
+    }
+
     fn css_font(&self, font_size: Pixels, color: bool) -> Result<String> {
         let font_size = f32::from(font_size);
         ensure!(
@@ -478,34 +512,42 @@ impl CanvasFont {
             FontStyle::Italic => "italic",
             FontStyle::Oblique => "oblique",
         };
-        let mut families = Vec::new();
-        if !color && !self.descriptor.family.starts_with('.') {
-            families.push(quote_family(&self.descriptor.family));
-        }
-        if let Some(fallbacks) = &self.descriptor.fallbacks {
-            families.extend(
-                fallbacks
-                    .fallback_list()
-                    .iter()
-                    .map(|family| quote_family(family)),
-            );
-        }
-        families.push(
-            if color {
-                "emoji"
-            } else if self.monospace {
-                "monospace"
-            } else {
-                "sans-serif"
-            }
-            .to_owned(),
-        );
         Ok(format!(
             "{style} {} {font_size}px {}",
             self.descriptor.weight.0,
-            families.join(", ")
+            if color {
+                &self.color_families
+            } else {
+                &self.normal_families
+            }
         ))
     }
+}
+
+fn canvas_families(descriptor: &Font, monospace: bool, color: bool) -> String {
+    let mut families = Vec::new();
+    if !color && !descriptor.family.starts_with('.') {
+        families.push(quote_family(&descriptor.family));
+    }
+    if let Some(fallbacks) = &descriptor.fallbacks {
+        families.extend(
+            fallbacks
+                .fallback_list()
+                .iter()
+                .map(|family| quote_family(family)),
+        );
+    }
+    families.push(
+        if color {
+            "emoji"
+        } else if monospace {
+            "monospace"
+        } else {
+            "sans-serif"
+        }
+        .to_owned(),
+    );
+    families.join(", ")
 }
 
 fn quote_family(family: &str) -> String {
@@ -524,9 +566,59 @@ fn quote_family(family: &str) -> String {
     quoted
 }
 
+#[cfg(target_family = "wasm")]
 fn subpixel_offset(params: &RenderGlyphParams) -> (f32, f32) {
     (
         f32::from(params.subpixel_variant.x) / SUBPIXEL_VARIANTS_X as f32,
         f32::from(params.subpixel_variant.y) / SUBPIXEL_VARIANTS_Y as f32,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CanvasFont;
+    use gpui::{FontFallbacks, font, px};
+
+    fn canvas_font(family: &str, fallbacks: &[&str], monospace: bool) -> CanvasFont {
+        let mut descriptor = font(family);
+        descriptor.fallbacks = (!fallbacks.is_empty()).then(|| {
+            FontFallbacks::from_fonts(
+                fallbacks
+                    .iter()
+                    .map(|family| (*family).to_owned())
+                    .collect(),
+            )
+        });
+        CanvasFont::new(
+            #[cfg(target_family = "wasm")]
+            gpui::FontId(0),
+            descriptor,
+            monospace,
+        )
+    }
+
+    #[test]
+    fn css_font_preserves_canvas_family_selection_and_escaping() {
+        let regular = canvas_font("IBM Plex Sans", &["A\"B", "C\\D"], false);
+        assert_eq!(
+            regular.css_font(px(12.), false).unwrap(),
+            r#"normal 400 12px "IBM Plex Sans", "A\"B", "C\\D", sans-serif"#
+        );
+        assert_eq!(
+            regular.css_font(px(12.), true).unwrap(),
+            r#"normal 400 12px "A\"B", "C\\D", emoji"#
+        );
+
+        let system = canvas_font(".SystemUIFont", &[], false);
+        assert_eq!(
+            system.css_font(px(12.), false).unwrap(),
+            "normal 400 12px sans-serif"
+        );
+
+        let monospace = canvas_font("Code", &[], true);
+        assert_eq!(
+            monospace.css_font(px(12.), false).unwrap(),
+            "normal 400 12px \"Code\", monospace"
+        );
+    }
 }

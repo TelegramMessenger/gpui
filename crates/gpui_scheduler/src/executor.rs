@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 
-type LocalDestination = dyn Fn(Runnable<RunnableMeta>, LocalDispatch) + Send + Sync;
+type LocalDestination =
+    dyn Fn(Runnable<RunnableMeta>, LocalDispatch, Option<&dyn Scheduler>) + Send + Sync;
 
 /// A `!Send` executor pinned to a single session. Tasks spawned on it run in
 /// order on whichever thread drains the dispatch destination supplied at
@@ -42,8 +43,17 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(move |runnable, policy| {
-                if let Some(scheduler) = weak.upgrade() {
+            dispatch: Arc::new(move |runnable, policy, scheduler| {
+                // The first dispatch borrows the executor's scheduler. Wakes only have the weak handle.
+                let upgraded;
+                let scheduler = match scheduler {
+                    Some(scheduler) => Some(scheduler),
+                    None => {
+                        upgraded = weak.upgrade();
+                        upgraded.as_deref()
+                    }
+                };
+                if let Some(scheduler) = scheduler {
                     scheduler.schedule_local(session_id, runnable, policy);
                 } else if thread::current().id() != session_thread {
                     // The future may be `!Send`, so leak it rather than drop it here.
@@ -68,7 +78,7 @@ impl LocalExecutor {
         Self {
             session_id,
             scheduler,
-            dispatch: Arc::new(move |runnable, _policy| dispatch(runnable)),
+            dispatch: Arc::new(move |runnable, _policy, _scheduler| dispatch(runnable)),
             not_send: PhantomData,
         }
     }
@@ -76,7 +86,7 @@ impl LocalExecutor {
     /// Creates a thread-safe handle that submits `Send` futures to this executor's dispatch destination.
     pub fn to_send(&self) -> SendLocalExecutor {
         SendLocalExecutor {
-            _scheduler: self.scheduler.clone(),
+            scheduler: self.scheduler.clone(),
             dispatch: self.dispatch.clone(),
         }
     }
@@ -100,10 +110,7 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let dispatch = self.dispatch.clone();
-        self.spawn_with_dispatch(future, move |runnable| {
-            dispatch(runnable, LocalDispatch::Normal)
-        })
+        self.spawn_with_policy(future, || LocalDispatch::Normal)
     }
 
     /// Request idle polls on this executor's queue. Custom destinations created
@@ -114,10 +121,25 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
+        self.spawn_with_policy(future, move || LocalDispatch::WhenIdle { timeout })
+    }
+
+    #[track_caller]
+    fn spawn_with_policy<F>(
+        &self,
+        future: F,
+        policy: impl Fn() -> LocalDispatch + Copy + Send + Sync + 'static,
+    ) -> Task<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
         let dispatch = self.dispatch.clone();
-        self.spawn_with_dispatch(future, move |runnable| {
-            dispatch(runnable, LocalDispatch::WhenIdle { timeout })
-        })
+        let (runnable, task) = spawn_local_with_source_location(future, move |runnable| {
+            dispatch(runnable, policy(), None)
+        });
+        (self.dispatch)(runnable, policy(), Some(self.scheduler.as_ref()));
+        Task::from_async_task(task)
     }
 
     /// Like [`Self::spawn`], but routes the task's runnables through the
@@ -134,15 +156,7 @@ impl LocalExecutor {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let location = Location::caller();
-        let (runnable, task) = spawn_local_with_source_location(
-            future,
-            dispatch,
-            RunnableMeta {
-                location,
-                spawned: crate::SpawnTime(Instant::now()),
-            },
-        );
+        let (runnable, task) = spawn_local_with_source_location(future, dispatch);
         runnable.schedule();
         Task(TaskState::Spawned(task))
     }
@@ -232,7 +246,7 @@ impl LocalExecutor {
 /// Retains the scheduler and dispatch destination independently of the original executor.
 #[derive(Clone)]
 pub struct SendLocalExecutor {
-    _scheduler: Arc<dyn Scheduler>,
+    scheduler: Arc<dyn Scheduler>,
     dispatch: Arc<LocalDestination>,
 }
 
@@ -253,9 +267,13 @@ impl SendLocalExecutor {
             })
             .spawn(
                 move |_| future,
-                move |runnable| dispatch(runnable, LocalDispatch::Normal),
+                move |runnable| dispatch(runnable, LocalDispatch::Normal, None),
             );
-        runnable.schedule();
+        (self.dispatch)(
+            runnable,
+            LocalDispatch::Normal,
+            Some(self.scheduler.as_ref()),
+        );
         Task(TaskState::Spawned(task))
     }
 }
@@ -924,7 +942,6 @@ impl<T: 'static> Future for Task<T> {
 fn spawn_local_with_source_location<Fut, S>(
     future: Fut,
     schedule: S,
-    metadata: RunnableMeta,
 ) -> (
     async_task::Runnable<RunnableMeta>,
     async_task::Task<Fut::Output, RunnableMeta>,
@@ -985,6 +1002,7 @@ where
         }
     }
 
+    let metadata = RunnableMeta::new_with_callers_location();
     let location = metadata.location;
 
     let future = move |_| Checked {

@@ -315,9 +315,26 @@ struct StartupEnvironment {
     wayland_socket: Option<std::os::unix::net::UnixStream>,
 }
 
+/// Sets or removes a variable in this process's environment, which programs that we launch
+/// inherit.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn change_environment(name: &str, value: Option<&str>) {
+    // SAFETY: `LinuxPlatform::new` calls this before it starts any threads.
+    unsafe {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
 impl LinuxPlatform {
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
+        #[cfg(any(feature = "wayland", feature = "x11"))]
+        if let Some((name, value)) = gpui_renderer_wgpu::vulkan_driver_filter() {
+            change_environment(name, Some(value));
+        }
         let startup = StartupEnvironment {
             #[cfg(feature = "wayland")]
             activation_token: crate::linux::take_startup_activation_token_from_environment(),

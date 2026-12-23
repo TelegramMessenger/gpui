@@ -362,14 +362,30 @@ impl LineLayout {
             let glyphs = &run.glyphs;
             let glyph_ix = match glyphs.order {
                 GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
-                    glyphs.partition_point(|g| g.index < index)
-                }
-                GlyphIndexOrder::Descending => {
-                    let Some(last) = glyphs.partition_point(|g| g.index >= index).checked_sub(1)
-                    else {
+                    let Some((last, prefix)) = glyphs.split_last() else {
                         continue;
                     };
-                    glyphs.partition_point(|g| g.index > glyphs[last].index)
+                    if last.index < index {
+                        continue;
+                    }
+                    if glyphs.get(index).is_some_and(|g| g.index == index)
+                        && (index == 0 || glyphs[index - 1].index < index)
+                    {
+                        index
+                    } else {
+                        prefix.partition_point(|g| g.index < index)
+                    }
+                }
+                GlyphIndexOrder::Descending => {
+                    if glyphs[0].index < index {
+                        continue;
+                    }
+                    let last = glyphs.partition_point(|g| g.index >= index) - 1;
+                    if last > 0 && glyphs[last - 1].index == glyphs[last].index {
+                        glyphs[..last].partition_point(|g| g.index > glyphs[last].index)
+                    } else {
+                        last
+                    }
                 }
                 GlyphIndexOrder::Unordered => {
                     let Some((ix, _)) = glyphs

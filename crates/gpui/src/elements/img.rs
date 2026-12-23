@@ -1,9 +1,9 @@
 use crate::{
-    AnyElement, AnyImageCache, App, Bounds, DefiniteLength, Element, ElementId, Entity,
-    GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
+    AnyElement, AnyImageCache, App, AvailableSpace, Bounds, DefiniteLength, Element, ElementId,
+    Entity, GlobalElementId, Hitbox, ImageCache, ImageId, ImageSource, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, Length, ObjectFit, Pixels, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, element::ElementBox,
-    elements::animation::render_at, px,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, Task, Window, element::ElementBox,
+    elements::animation::render_at, px, size,
 };
 use gpui_scheduler::Instant;
 use gpui_util::ResultExt;
@@ -221,6 +221,7 @@ impl Element for Img {
                 cx,
                 |mut style, window, cx| {
                     let mut replacement_id = None;
+                    let mut percentage_ratio = None;
 
                     let cache = window.resolve_image_cache(self.image_cache.as_ref());
                     match self.source.use_data(cache, window, cx) {
@@ -271,14 +272,20 @@ impl Element for Img {
                             }
 
                             let image_size = data.render_size(frame_index);
+                            let image_ratio = image_size.width / image_size.height;
+                            // As in CSS, the image's ratio doesn't apply when both sides
+                            // are set. Taffy would grow the height to fit it.
+                            let both_sides_set = style.aspect_ratio.is_none()
+                                && style.size.width != Length::Auto
+                                && style.size.height != Length::Auto;
 
                             // With one dimension and an explicit ratio, leave the other
                             // dimension automatic so layout can resolve it against the parent.
                             let use_intrinsic_size = style.aspect_ratio.is_none()
                                 || (style.size.width == Length::Auto
                                     && style.size.height == Length::Auto);
-                            if style.aspect_ratio.is_none() {
-                                style.aspect_ratio = Some(image_size.width / image_size.height);
+                            if style.aspect_ratio.is_none() && !both_sides_set {
+                                style.aspect_ratio = Some(image_ratio);
                             }
 
                             if use_intrinsic_size && style.size.width == Length::Auto {
@@ -309,6 +316,18 @@ impl Element for Img {
                                     Length::Definite(DefiniteLength::Fraction(_))
                                     | Length::Auto => Length::Definite(image_size.height.into()),
                                 };
+                            }
+
+                            if both_sides_set
+                                && [style.size.width, style.size.height]
+                                    .into_iter()
+                                    .any(|side| match side {
+                                        Length::Definite(DefiniteLength::Fraction(_)) => true,
+                                        Length::Definite(DefiniteLength::Absolute(_))
+                                        | Length::Auto => false,
+                                    })
+                            {
+                                percentage_ratio = Some(image_ratio);
                             }
 
                             if let Some(state) = &mut state
@@ -363,7 +382,10 @@ impl Element for Img {
                         }
                     }
 
-                    window.request_layout(style, replacement_id, cx)
+                    match percentage_ratio {
+                        Some(ratio) => request_percentage_layout(style, ratio, window),
+                        None => window.request_layout(style, replacement_id, cx),
+                    }
                 },
             );
 
@@ -445,6 +467,30 @@ impl Element for Img {
             },
         )
     }
+}
+
+/// Lays out a loaded image whose sides are both set, at least one as a percentage.
+/// A percentage of an indefinite size behaves as `auto`, which the image's ratio sizes.
+fn request_percentage_layout(mut style: Style, ratio: f32, window: &mut Window) -> LayoutId {
+    // Measuring the image must not keep flex and grid items from shrinking it.
+    if style.min_size.width == Length::Auto {
+        style.min_size.width = px(0.).into();
+    }
+    if style.min_size.height == Length::Auto {
+        style.min_size.height = px(0.).into();
+    }
+
+    // Layout only reads the measured length of a side it could not resolve.
+    window.request_keyed_measured_layout(style, ratio, move |_, available_space, _, _| {
+        let definite = |space| match space {
+            AvailableSpace::Definite(length) => length,
+            AvailableSpace::MinContent | AvailableSpace::MaxContent => Pixels::ZERO,
+        };
+        size(
+            definite(available_space.height) * ratio,
+            definite(available_space.width) / ratio,
+        )
+    })
 }
 
 impl Styled for Img {
@@ -942,6 +988,67 @@ mod tests {
                 assert_eq!(
                     sprite.bounds.size,
                     size(px(120.), px(90.)).scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn set_sides_are_not_overridden_by_the_intrinsic_ratio(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        let wide = || img(ImageSource::Render(image.clone()));
+        let definite = || div().w(px(400.)).h(px(100.));
+
+        for (case, parent, element, expected) in [
+            (
+                "lengths",
+                definite(),
+                wide().w(px(300.)).h(px(50.)),
+                size(px(300.), px(50.)),
+            ),
+            (
+                "percentage and length",
+                definite(),
+                wide().w_full().h(px(50.)),
+                size(px(400.), px(50.)),
+            ),
+            (
+                "percentages",
+                definite(),
+                wide().size_full(),
+                size(px(400.), px(100.)),
+            ),
+            // A percentage of an indefinite size behaves as `auto`.
+            (
+                "indefinite height",
+                div().w(px(400.)),
+                wide().size_full(),
+                size(px(400.), px(200.)),
+            ),
+            (
+                "indefinite width",
+                div().absolute(),
+                wide().w_full().h(px(50.)),
+                size(px(100.), px(50.)),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+                div()
+                    .child(parent.child(element.object_fit(ObjectFit::Fill)))
+                    .into_any_element()
+            });
+            window.update(|window, _| {
+                let sprite = window
+                    .rendered_frame
+                    .scene
+                    .polychrome_sprites
+                    .last()
+                    .expect("loaded image should paint a sprite");
+                assert_eq!(
+                    sprite.bounds.size,
+                    expected.scale(window.scale_factor()),
+                    "{case}"
                 );
             });
         }

@@ -593,7 +593,15 @@ fn find_settle_time(
         }
     }
 
-    for _ in 0..32 {
+    // After doubling, the bracket spans less than 2^24 of its smallest spacing.
+    // Rounding can add at most one such spacing per halving, leaving at most
+    // two after 24 steps and adjacent floats after one more.
+    let iterations = if lower_bound * 2.0 == upper_bound && upper_bound <= f32::MAX / 2.0 {
+        f32::MANTISSA_DIGITS + 1
+    } else {
+        32
+    };
+    for _ in 0..iterations {
         let midpoint = (lower_bound + upper_bound) / 2.0;
         if is_below_threshold(midpoint) {
             upper_bound = midpoint;

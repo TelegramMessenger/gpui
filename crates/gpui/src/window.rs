@@ -159,7 +159,8 @@ struct WindowInvalidatorInner {
     window_id: WindowId,
     dirty: bool,
     draw_phase: DrawPhase,
-    dirty_views: FxHashSet<EntityId>,
+    notified_views: Vec<EntityId>,
+    notified_view_ids: FxHashSet<EntityId>,
     update_count: usize,
     #[cfg(feature = "profiler")]
     frame_dirty: FrameDirtyAccumulator,
@@ -191,7 +192,8 @@ impl WindowInvalidator {
                 window_id,
                 dirty: true,
                 draw_phase: DrawPhase::None,
-                dirty_views: FxHashSet::default(),
+                notified_views: Vec::new(),
+                notified_view_ids: FxHashSet::default(),
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -203,7 +205,9 @@ impl WindowInvalidator {
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
-        inner.dirty_views.insert(entity);
+        if inner.notified_view_ids.insert(entity) {
+            inner.notified_views.push(entity);
+        }
         // The frame is complete when focus listeners run, so they need another one.
         let needs_frame = match inner.draw_phase {
             DrawPhase::None | DrawPhase::Focus => true,
@@ -305,14 +309,6 @@ impl WindowInvalidator {
     #[cfg(feature = "profiler")]
     fn take_frame_dirty(&self) -> FrameDirtyAccumulator {
         mem::take(&mut self.inner.borrow_mut().frame_dirty)
-    }
-
-    pub(crate) fn take_views(&self) -> FxHashSet<EntityId> {
-        mem::take(&mut self.inner.borrow_mut().dirty_views)
-    }
-
-    pub(crate) fn replace_views(&self, views: FxHashSet<EntityId>) {
-        self.inner.borrow_mut().dirty_views = views;
     }
 
     pub(crate) fn not_drawing(&self) -> bool {
@@ -1329,6 +1325,7 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    processed_view_notifications: usize,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
@@ -1380,6 +1377,10 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// The button whose release ends the capture, if the capture started on its press.
+    capture_button: Option<MouseButton>,
+    /// The button of the mouse down event that is being dispatched.
+    dispatched_mouse_down: Option<MouseButton>,
     /// Дополнительные кнопки, удерживаемые во время перетаскивания.
     secondary_drag_buttons: SmallVec<[MouseButton; 2]>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2537,6 +2538,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            processed_view_notifications: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
@@ -2582,6 +2584,8 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            capture_button: None,
+            dispatched_mouse_down: None,
             secondary_drag_buttons: SmallVec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
@@ -2641,14 +2645,6 @@ impl Window {
             .view_path_reversed(view_id)
             .next()
             .is_some()
-    }
-
-    fn mark_view_dirty(&mut self, view_id: EntityId) {
-        self.dirty_views.extend(
-            self.rendered_frame
-                .dispatch_tree
-                .view_path_reversed(view_id),
-        );
     }
 
     pub(crate) fn refresh_visibility(&mut self, cx: &mut App) {
@@ -3908,9 +3904,11 @@ impl Window {
     /// regardless of actual hit testing. This enables drag operations that continue
     /// even when the pointer moves outside the element's bounds.
     ///
-    /// The capture is automatically released on mouse up.
+    /// The capture is automatically released on mouse up. If it started on a button press, a click
+    /// of another button doesn't release it while that button is held.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
         self.captured_hitbox = Some(hitbox_id);
+        self.capture_button = self.dispatched_mouse_down;
     }
 
     /// Releases any active pointer capture.
@@ -4194,6 +4192,8 @@ impl Window {
             .records
             .first_dispatch_node(self.rendered_frame.records.root());
         self.rendered_frame.dispatch_tree.publish(root_dispatch);
+        // Уведомления остаются до следующего кадра, но пути к предкам могли измениться.
+        self.processed_view_notifications = 0;
         for dd_id in self.freed_records.deferred_draws.drain(..) {
             self.rendered_frame.deferred_draws.remove(dd_id);
         }
@@ -4213,11 +4213,22 @@ impl Window {
     }
 
     fn invalidate_entities(&mut self) {
-        let mut views = self.invalidator.take_views();
-        for entity in views.drain() {
-            self.mark_view_dirty(entity);
+        self.apply_view_notifications();
+        let mut invalidator = self.invalidator.inner.borrow_mut();
+        invalidator.notified_views.clear();
+        invalidator.notified_view_ids.clear();
+        self.processed_view_notifications = 0;
+    }
+
+    fn apply_view_notifications(&mut self) {
+        let invalidator = self.invalidator.inner.borrow();
+        let views = &invalidator.notified_views;
+        // До публикации дерева все проверки кэша видят одни и те же пути.
+        for &entity in &views[self.processed_view_notifications..] {
+            self.dirty_views
+                .extend(self.rendered_frame.dispatch_tree.view_path_reversed(entity));
         }
-        self.invalidator.replace_views(views);
+        self.processed_view_notifications = views.len();
     }
 
     /// Whether `view_id` or a view inside it was notified since it was last drawn, including
@@ -4227,11 +4238,7 @@ impl Window {
             return true;
         }
         // Keep the notifications for the next frame, as these views may already be drawn.
-        let views = self.invalidator.take_views();
-        for &entity in &views {
-            self.mark_view_dirty(entity);
-        }
-        self.invalidator.replace_views(views);
+        self.apply_view_notifications();
         self.dirty_views.contains(&view_id)
     }
 
@@ -4643,6 +4650,9 @@ impl Window {
 
             round_start = round_end;
         }
+
+        // Keep the prompt and other roots drawn next out of the last deferred draw's parent.
+        self.rendered_frame.dispatch_tree.clear_active_node();
 
         // Attach this batch's active deferred draw records to the root in priority
         // order so hit-testing, tooltips, and native views respect priority directly.
@@ -5902,6 +5912,9 @@ impl Window {
 
     /// Paint a monochrome SVG into the scene for the next frame at the current stacking context.
     ///
+    /// When `data` is provided, the bytes identify the SVG in the atlas. Otherwise
+    /// `path` identifies an embedded asset.
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_svg(
         &mut self,
@@ -5912,8 +5925,8 @@ impl Window {
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
-        let content = data.map_or(SvgContent::Embedded, SvgContent::Bytes);
-        self.paint_animated_svg(bounds, path, content, transformation, None, color, cx)
+        let content = data.map_or(SvgContent::Embedded(&path), SvgContent::Bytes);
+        self.paint_animated_svg(bounds, content, transformation, None, color, cx)
     }
 
     /// Like [`Self::paint_svg`], with an `animation` the window applies before every
@@ -5921,7 +5934,6 @@ impl Window {
     pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
-        path: SharedString,
         content: SvgContent<'_>,
         transformation: TransformationMatrix,
         animation: Option<SpriteAnimation>,
@@ -5940,12 +5952,12 @@ impl Window {
             return Ok(());
         }
         let key = RenderSvgParams {
-            path: content.atlas_path(&path),
+            path: content.atlas_path(),
             size: mask_size,
         };
         let max_dimension = self.sprite_atlas.max_texture_dimension();
         let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
-            cx.svg_renderer.with_svg(&path, content, |svg| {
+            cx.svg_renderer.with_svg(content, |svg| {
                 svg.render_alpha_mask(mask_size, max_dimension)
             })
         })?
@@ -5957,7 +5969,7 @@ impl Window {
             None => {
                 let Some(size) = cx
                     .svg_renderer
-                    .with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?
+                    .with_svg(content, |svg| Ok(svg.intrinsic_size()))?
                 else {
                     return Ok(());
                 };
@@ -6614,15 +6626,30 @@ impl Window {
         &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
-        self.on_mouse_input(move |event, phase, window, cx| {
-            if let Some(event) = event.downcast_ref() {
-                listener(event, phase, window, cx)
-            }
-        });
+        self.on_any_mouse_event(
+            move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+                if let Some(event) = event.downcast_ref() {
+                    listener(event, phase, window, cx)
+                }
+            },
+        );
+    }
+
+    pub(crate) fn on_any_mouse_event(
+        &mut self,
+        listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        self.rendered_frame
+            .records
+            .current()
+            .mouse_listeners
+            .push(AnyMouseListener::Window(Box::new(listener)));
     }
 
     pub(crate) fn on_hover_input(&mut self, listener: impl Fn(&mut Window, &mut App) + 'static) {
-        self.on_mouse_input(move |event, phase, window, cx| {
+        self.on_any_mouse_event(move |event, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && (event.is::<MouseMoveEvent>()
                     || event
@@ -6632,18 +6659,6 @@ impl Window {
                 listener(window, cx);
             }
         });
-    }
-
-    fn on_mouse_input(
-        &mut self,
-        listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
-    ) {
-        self.invalidator.debug_assert_paint();
-        self.rendered_frame
-            .records
-            .current()
-            .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(listener)));
     }
 
     pub(crate) fn on_element_mouse_event(
@@ -7171,6 +7186,10 @@ impl Window {
             }
         }
 
+        self.dispatched_mouse_down = event
+            .downcast_ref::<crate::MouseDownEvent>()
+            .map(|mouse_down| mouse_down.button);
+
         let root = self.rendered_frame.records.root();
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
@@ -7181,6 +7200,8 @@ impl Window {
         if cx.is_propagating() {
             self.dispatch_mouse_listeners_bubble(root, event, cx);
         }
+
+        self.dispatched_mouse_down = None;
 
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>() {
             if self.releases_drag(mouse_up.button) {
@@ -7199,7 +7220,13 @@ impl Window {
         }
 
         // Auto-release pointer capture on mouse up
-        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
+        if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>()
+            && !self.capture_button.is_some_and(|button| {
+                button != mouse_up.button
+                    && self.pressed_buttons.contains(&button)
+                    && self.pressed_buttons.contains(&mouse_up.button)
+            })
+        {
             self.captured_hitbox = None;
         }
 
@@ -7317,9 +7344,6 @@ impl Window {
             self.draw(cx).clear(cx);
         }
 
-        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
-
         let mut keystroke: Option<Keystroke> = None;
 
         if let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() {
@@ -7370,11 +7394,12 @@ impl Window {
         }
 
         let Some(keystroke) = keystroke else {
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
             self.finish_dispatch_key_event(
                 event,
                 None,
                 InputPreference::KeyBindings,
-                dispatch_path,
+                self.rendered_frame.dispatch_tree.dispatch_path(node_id),
                 self.context_stack(),
                 cx,
             );
@@ -7395,6 +7420,13 @@ impl Window {
         if !cx.is_propagating() {
             return;
         }
+
+        // Interceptors can move focus or redraw the window before this key is resolved.
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+        let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
+        let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
@@ -8272,13 +8304,31 @@ impl Window {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
+        let has_listener = self
+            .a11y
+            .action_listeners
+            .get(&request.target_node)
+            .is_some_and(|listeners| {
+                listeners
+                    .iter()
+                    .any(|(action, _)| *action == request.action)
+            });
+        // For a control that says whether it is expanded, UI Automation offers these instead
+        // of a click.
+        let requested_action = match request.action {
+            accesskit::Action::Expand | accesskit::Action::Collapse if !has_listener => {
+                accesskit::Action::Click
+            }
+            action => action,
+        };
+
         // Take listeners out temporarily so the closures can borrow Window
         // mutably, then restore them afterward.
         if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
             let extra_data = request.data.as_ref();
             let mut matched = false;
             for (action, listener) in &mut listeners {
-                if *action == request.action {
+                if *action == requested_action {
                     listener(extra_data, self, cx);
                     matched = true;
                 }
@@ -8292,7 +8342,7 @@ impl Window {
         }
 
         // Fall back to built-in action handling.
-        match request.action {
+        match requested_action {
             accesskit::Action::Click => {
                 let visible_bounds = self
                     .a11y
@@ -11539,6 +11589,86 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    fn a11y_expand_and_collapse_click_a_node_without_its_own_listener(cx: &mut TestAppContext) {
+        struct DisclosureView {
+            events: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for DisclosureView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let disclosure = |name: &'static str| {
+                    div()
+                        .id(name)
+                        .role(accesskit::Role::Button)
+                        .aria_label(name)
+                        .aria_expanded(false)
+                        .size(px(20.))
+                };
+                let record = |event: &'static str| {
+                    let events = self.events.clone();
+                    move || events.borrow_mut().push(event)
+                };
+                let (clicked, click_action) = (record("clicked"), record("click action"));
+                let (expand_action, clicked_too) = (record("expand action"), record("clicked"));
+
+                div()
+                    .size_full()
+                    .child(disclosure("on_click").on_click(move |_, _, _| clicked()))
+                    .child(
+                        disclosure("click action")
+                            .on_a11y_action(accesskit::Action::Click, move |_, _, _| {
+                                click_action()
+                            }),
+                    )
+                    .child(
+                        disclosure("expand action")
+                            .on_click(move |_, _, _| clicked_too())
+                            .on_a11y_action(accesskit::Action::Expand, move |_, _, _| {
+                                expand_action()
+                            }),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let events = events.clone();
+            move |_, _| DisclosureView { events }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, action, expected) in [
+            ("on_click", accesskit::Action::Expand, "clicked"),
+            ("on_click", accesskit::Action::Collapse, "clicked"),
+            ("click action", accesskit::Action::Expand, "click action"),
+            ("expand action", accesskit::Action::Expand, "expand action"),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*events.borrow(), [expected], "{action:?} on {label:?}");
+            events.borrow_mut().clear();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     fn a11y_click_does_not_move_the_pointer(cx: &mut TestAppContext) {
         struct ButtonView {
             clicks: Rc<Cell<usize>>,
@@ -12213,6 +12343,91 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_survives_a_click_of_another_button(cx: &mut TestAppContext) {
+        struct Slider;
+
+        impl Render for Slider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble()
+                                && event.button == MouseButton::Left
+                                && hitbox.is_hovered(window)
+                            {
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Slider);
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let captured = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.captured_hitbox().is_some())
+        };
+        let none = crate::Modifiers::none();
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_down(outside, MouseButton::Right, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(captured(cx), "released by a click of another button");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(!captured(cx));
+
+        cx.simulate_mouse_down(outside, MouseButton::Right, none);
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(captured(cx), "released by a button pressed before");
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(!captured(cx));
+
+        // A release of a button that was never pressed stands for the held one.
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_up(outside, MouseButton::Right, none);
+        assert!(!captured(cx));
+    }
+
+    #[gpui::test]
+    fn pointer_capture_from_a_move_ends_with_its_button(cx: &mut TestAppContext) {
+        struct Dragged;
+
+        impl Render for Dragged {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(
+                            move |event: &crate::MouseMoveEvent, phase, window, _| {
+                                if phase.bubble() && event.pressed_button == Some(MouseButton::Left)
+                                {
+                                    window.capture_pointer(hitbox.id);
+                                }
+                            },
+                        );
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Dragged);
+        let inside = point(px(10.), px(10.));
+        let none = crate::Modifiers::none();
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_move(point(px(20.), px(10.)), Some(MouseButton::Left), none);
+        assert!(cx.update(|window, _| window.captured_hitbox().is_some()));
+        cx.simulate_mouse_down(inside, MouseButton::Right, none);
+        cx.simulate_mouse_up(inside, MouseButton::Left, none);
+        assert!(cx.update(|window, _| window.captured_hitbox().is_none()));
     }
 
     #[gpui::test]
@@ -14972,6 +15187,80 @@ mod tests {
         root.update(cx, |_, cx| cx.notify());
         cx.run_until_parked();
         assert_eq!(badge_color(cx), crate::red().into());
+    }
+
+    #[gpui::test]
+    fn cached_views_process_notifications_from_multiple_prepaint_callbacks(
+        cx: &mut TestAppContext,
+    ) {
+        struct Tile {
+            renders: usize,
+        }
+
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full()
+            }
+        }
+
+        let tiles = [(); 4].map(|()| cx.new(|_| Tile { renders: 0 }));
+        let notify_during_prepaint = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let [early, first, second, idle] = tiles.clone();
+            let notify_during_prepaint = notify_during_prepaint.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    let notify = notify_during_prepaint.replace(false);
+                    let first_target = first.clone();
+                    let (early_target, second_target) = (early.clone(), second.clone());
+                    div()
+                        .flex()
+                        .child(cached_box(&early, 20.))
+                        .child(canvas(
+                            move |_, _, cx| {
+                                if notify {
+                                    first_target.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                            |_, (), _, _| {},
+                        ))
+                        .child(cached_box(&first, 20.))
+                        .child(canvas(
+                            move |_, _, cx| {
+                                if notify {
+                                    early_target.update(cx, |_, cx| cx.notify());
+                                    second_target.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                            |_, (), _, _| {},
+                        ))
+                        .child(cached_box(&second, 20.))
+                        .child(cached_box(&idle, 20.))
+                        .into_any_element()
+                }))
+            }
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                tiles.each_ref().map(|tile| tile.read(cx).renders)
+            })
+            .unwrap()
+        };
+        assert_eq!(draw(cx), [1, 1, 1, 1]);
+
+        notify_during_prepaint.set(true);
+        assert_eq!(
+            draw(cx),
+            [1, 2, 2, 1],
+            "обе порции уведомлений обновляют кэши, до которых дошёл prepaint"
+        );
+
+        // Уведомление раннего соседа должно пережить обработку второй порции.
+        let [early, _, _, idle] = draw(cx);
+        assert_eq!(early, 2, "ранний сосед обновляется в следующем кадре");
+        assert_eq!(idle, 1, "чистый кэш сохраняется между кадрами");
     }
 
     #[gpui::test]

@@ -1685,13 +1685,13 @@ impl Element for List {
                 window.with_text_style(style.text_style().cloned(), |window| {
                     let state = self.state.0.borrow();
 
-                    let available_height = if let Some(last_bounds) = state.last_layout_bounds {
-                        last_bounds.size.height
-                    } else {
-                        // If we don't have the last layout bounds (first render),
-                        // we might just use the overdraw value as the available height to layout enough items.
-                        state.overdraw
-                    };
+                    // The list is as tall as its items, so lay out as many as the window
+                    // could show. The previous height alone would keep it from growing.
+                    let window_height = window.viewport_size().height;
+                    let available_height =
+                        state.last_layout_bounds.map_or(window_height, |bounds| {
+                            bounds.size.height.max(window_height)
+                        });
                     let padding = state.last_padding.unwrap_or_default();
 
                     let layout_response = state.layout_items(
@@ -4842,6 +4842,36 @@ mod test {
             .expect("item 1 was not painted");
         assert_eq!(bounds.origin.x, px(10.));
         assert_eq!(bounds.size.width, px(50.));
+    }
+
+    #[gpui::test]
+    fn test_inferred_height_is_not_limited_by_overdraw_or_previous_height(cx: &mut TestAppContext) {
+        struct InferredList(ListState);
+        impl Render for InferredList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(50.)).into_any())
+                    .with_sizing_behavior(ListSizingBehavior::Infer)
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let state = ListState::new(2, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(600.)), |_, cx| {
+                cx.new(|_| InferredList(state.clone())).into_any_element()
+            });
+        };
+
+        draw(cx);
+        assert_eq!(state.viewport_bounds().size.height, px(100.));
+
+        state.splice(2..2, 8);
+        draw(cx);
+        assert_eq!(state.viewport_bounds().size.height, px(500.));
+
+        state.splice(10..10, 10);
+        draw(cx);
+        assert_eq!(state.viewport_bounds().size.height, px(600.));
     }
 
     #[gpui::test]

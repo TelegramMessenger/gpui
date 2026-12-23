@@ -3,6 +3,7 @@ use crate::{
     MouseExitEvent, MouseMoveEvent, Pixels, ScrollEvent, Task, TooltipId, TouchPhase, Window,
 };
 use std::{
+    any::{Any, TypeId},
     cell::{Cell, RefCell},
     rc::Rc,
     time::Duration,
@@ -28,38 +29,30 @@ pub(in crate::elements) enum ActiveTooltip {
 }
 
 fn clear_active_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>, window: &mut Window) {
-    match active_tooltip.borrow_mut().take() {
-        None => {}
-        Some(ActiveTooltip::WaitingForShow { .. }) => {}
-        Some(ActiveTooltip::Visible { .. }) => window.refresh(),
-        Some(ActiveTooltip::WaitingForHide { .. }) => window.refresh(),
+    let previous = active_tooltip.borrow_mut().take();
+    match previous {
+        None | Some(ActiveTooltip::WaitingForShow { .. }) => {}
+        Some(ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. }) => {
+            window.refresh();
+        }
     }
 }
 
-/// Drops a tooltip that is still waiting for its show delay.
-fn cancel_pending_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>) {
-    let is_waiting_for_show = matches!(
-        active_tooltip.borrow().as_ref(),
-        Some(ActiveTooltip::WaitingForShow { .. })
-    );
-    if is_waiting_for_show {
-        active_tooltip.borrow_mut().take();
-    }
-}
-
-fn clear_active_tooltip_if_not_hoverable(
+fn clear_active_tooltip_if_dismissible(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    tooltip_id: Option<TooltipId>,
     window: &mut Window,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
-        None => false,
-        Some(ActiveTooltip::WaitingForShow { .. }) => false,
-        Some(ActiveTooltip::Visible { is_hoverable, .. }) => !is_hoverable,
-        Some(ActiveTooltip::WaitingForHide { .. }) => false,
+        Some(ActiveTooltip::WaitingForShow { .. }) => true,
+        Some(ActiveTooltip::Visible {
+            is_hoverable: false,
+            ..
+        }) => !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)),
+        _ => false,
     };
     if should_clear {
-        active_tooltip.borrow_mut().take();
-        window.refresh();
+        clear_active_tooltip(active_tooltip, window);
     }
 }
 
@@ -88,95 +81,68 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 ) {
     let current_view = window.current_view();
     let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
+    let active_tooltip = active_tooltip.clone();
 
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        let build_tooltip = build_tooltip.clone();
-        let check_is_hovered = check_is_hovered.clone();
-        let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
-        move |_: &MouseMoveEvent, phase, window, cx| {
-            handle_tooltip_mouse_move(
-                &active_tooltip,
-                &build_tooltip,
-                &check_is_hovered,
-                &check_is_hovered_during_prepaint,
-                tooltip_id,
-                current_view,
-                phase,
-                show_delay,
-                window,
-                cx,
-            )
-        }
-    });
-
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        move |_: &MouseDownEvent, _phase, window: &mut Window, _cx| {
-            cancel_pending_tooltip(&active_tooltip);
-            if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
-            }
-        }
-    });
-
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        let build_tooltip = build_tooltip.clone();
-        let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
-        move |event: &LongPressEvent, phase, window, cx| {
-            if !phase.bubble() {
-                return;
-            }
-
-            match event.phase {
-                TouchPhase::Started if !window.default_prevented() && check_is_hovered(window) => {
-                    if show_tooltip(
-                        &active_tooltip,
-                        &build_tooltip,
-                        &check_is_hovered_during_prepaint,
-                        Some(long_press_tooltip_active.clone()),
-                        window,
-                        cx,
-                    ) {
-                        long_press_tooltip_active.set(true);
-                        window.prevent_default();
+    window.on_any_mouse_event(
+        move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+            let event_type = event.type_id();
+            if event_type == TypeId::of::<MouseMoveEvent>() {
+                handle_tooltip_mouse_move(
+                    &active_tooltip,
+                    &build_tooltip,
+                    &check_is_hovered,
+                    &check_is_hovered_during_prepaint,
+                    tooltip_id,
+                    current_view,
+                    phase,
+                    show_delay,
+                    window,
+                    cx,
+                );
+            } else if event_type == TypeId::of::<MouseDownEvent>()
+                || event_type == TypeId::of::<ScrollEvent>()
+            {
+                // A press or scroll changes the target under the pointer, so cancel any pending
+                // tooltip and dismiss non-hoverable tooltips when the tooltip itself isn't hovered.
+                clear_active_tooltip_if_dismissible(&active_tooltip, tooltip_id, window);
+            } else if event_type == TypeId::of::<MouseExitEvent>() {
+                // No mouse move reports that the pointer left the window.
+                clear_active_tooltip(&active_tooltip, window);
+            } else if event_type == TypeId::of::<LongPressEvent>()
+                && phase.bubble()
+                && let Some(event) = event.downcast_ref::<LongPressEvent>()
+            {
+                match event.phase {
+                    TouchPhase::Started
+                        if !window.default_prevented() && check_is_hovered(window) =>
+                    {
+                        if show_tooltip(
+                            &active_tooltip,
+                            &build_tooltip,
+                            &check_is_hovered_during_prepaint,
+                            Some(long_press_tooltip_active.clone()),
+                            window,
+                            cx,
+                        ) {
+                            long_press_tooltip_active.set(true);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled
+                        if long_press_tooltip_active.replace(false) =>
+                    {
+                        clear_active_tooltip(&active_tooltip, window);
                         cx.stop_propagation();
                     }
+                    TouchPhase::Started
+                    | TouchPhase::Moved
+                    | TouchPhase::Ended
+                    | TouchPhase::Cancelled => {}
                 }
-                TouchPhase::Ended | TouchPhase::Cancelled
-                    if long_press_tooltip_active.replace(false) =>
-                {
-                    clear_active_tooltip(&active_tooltip, window);
-                    cx.stop_propagation();
-                }
-                TouchPhase::Started
-                | TouchPhase::Moved
-                | TouchPhase::Ended
-                | TouchPhase::Cancelled => {}
             }
-        }
-    });
-
-    // No mouse move reports that the pointer left the window.
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        move |_: &MouseExitEvent, _phase, window: &mut Window, _cx| {
-            clear_active_tooltip(&active_tooltip, window);
-        }
-    });
-
-    window.on_mouse_event({
-        let active_tooltip = active_tooltip.clone();
-        move |_: &ScrollEvent, _phase, window: &mut Window, _cx| {
-            // Scrolling moves content under a still pointer, so a pending tooltip would otherwise
-            // be shown over whatever element ends up beneath it.
-            cancel_pending_tooltip(&active_tooltip);
-            if !tooltip_id.is_some_and(|tooltip_id| tooltip_id.is_hovered(window)) {
-                clear_active_tooltip_if_not_hoverable(&active_tooltip, window);
-            }
-        }
-    });
+        },
+    );
 }
 
 /// Handles displaying tooltips when an element is hovered.
@@ -208,16 +174,14 @@ fn handle_tooltip_mouse_move(
 
     let action = match active_tooltip.borrow().as_ref() {
         None => {
-            let is_hovered = check_is_hovered(window);
-            if is_hovered && phase.bubble() {
+            if phase.bubble() && check_is_hovered(window) {
                 Action::ScheduleShow
             } else {
                 Action::None
             }
         }
         Some(ActiveTooltip::WaitingForShow { .. }) => {
-            let is_hovered = check_is_hovered(window);
-            if is_hovered {
+            if check_is_hovered(window) {
                 Action::None
             } else {
                 Action::CancelShow
@@ -253,42 +217,61 @@ fn handle_tooltip_mouse_move(
             active_tooltip.borrow_mut().take();
         }
         Action::ScheduleShow => {
-            let delayed_show_task = window.spawn(cx, {
-                let weak_active_tooltip = Rc::downgrade(active_tooltip);
-                let build_tooltip = build_tooltip.clone();
-                let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
-                async move |cx| {
-                    cx.background_executor().timer(show_delay).await;
-                    let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
-                        return;
-                    };
-                    cx.update(|window, cx| {
-                        // Tooltips aren't drawn during a drag, so one shown now would pop up as
-                        // soon as the drag ends.
-                        if cx.has_active_drag() || !check_is_hovered_during_prepaint(window) {
-                            active_tooltip.borrow_mut().take();
-                            return;
-                        }
-                        show_tooltip(
-                            &active_tooltip,
-                            &build_tooltip,
-                            &check_is_hovered_during_prepaint,
-                            None,
-                            window,
-                            cx,
-                        );
-                    })
-                    .ok();
-                }
-            });
-            active_tooltip
-                .borrow_mut()
-                .replace(ActiveTooltip::WaitingForShow {
-                    _task: delayed_show_task,
-                });
+            schedule_tooltip_show(
+                active_tooltip,
+                build_tooltip,
+                check_is_hovered_during_prepaint,
+                show_delay,
+                window,
+                cx,
+            );
         }
         Action::CheckVisible => cx.notify(current_view),
     }
+}
+
+#[cold]
+fn schedule_tooltip_show(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
+    show_delay: Duration,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let delayed_show_task = window.spawn(cx, {
+        let weak_active_tooltip = Rc::downgrade(active_tooltip);
+        let build_tooltip = build_tooltip.clone();
+        let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
+        async move |cx| {
+            cx.background_executor().timer(show_delay).await;
+            let Some(active_tooltip) = weak_active_tooltip.upgrade() else {
+                return;
+            };
+            cx.update(|window, cx| {
+                // Tooltips aren't drawn during a drag, so one shown now would pop up as
+                // soon as the drag ends.
+                if cx.has_active_drag() || !check_is_hovered_during_prepaint(window) {
+                    active_tooltip.borrow_mut().take();
+                    return;
+                }
+                show_tooltip(
+                    &active_tooltip,
+                    &build_tooltip,
+                    &check_is_hovered_during_prepaint,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        }
+    });
+    active_tooltip
+        .borrow_mut()
+        .replace(ActiveTooltip::WaitingForShow {
+            _task: delayed_show_task,
+        });
 }
 
 fn show_tooltip(
@@ -439,4 +422,325 @@ fn handle_tooltip_check_visible_and_update(
     }
 
     active_tooltip.borrow().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AppContext as _, Context, InputEvent as _, InteractiveElement as _, IntoElement, Modifiers,
+        MouseButton, ParentElement as _, Render, ScrollDelta, StatefulInteractiveElement as _,
+        Styled as _, TestAppContext, canvas, div, point, px,
+    };
+
+    struct TooltipLabel;
+
+    impl Render for TooltipLabel {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().child("tip")
+        }
+    }
+
+    #[gpui::test]
+    fn tooltip_registers_single_mouse_listener(cx: &mut TestAppContext) {
+        struct View {
+            with_tooltip: bool,
+        }
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let button = div().id("button").size(px(50.)).on_click(|_, _, _| {});
+                if self.with_tooltip {
+                    button.tooltip(|_, cx| cx.new(|_| TooltipLabel).into())
+                } else {
+                    button
+                }
+            }
+        }
+
+        let window = cx.add_window(|_, _| View {
+            with_tooltip: false,
+        });
+        let view = window.root(cx).unwrap();
+        let any_window = window.into();
+
+        let without_tooltip = cx
+            .update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.records.count_mouse_listeners()
+            })
+            .unwrap();
+
+        view.update(cx, |view, _| view.with_tooltip = true);
+        let with_tooltip = cx
+            .update_window(any_window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.records.count_mouse_listeners()
+            })
+            .unwrap();
+
+        assert_eq!(with_tooltip - without_tooltip, 1);
+    }
+
+    #[gpui::test]
+    fn idle_tooltip_skips_capture_hover_check_and_handles_events(cx: &mut TestAppContext) {
+        struct View {
+            active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
+            hovered: Rc<Cell<bool>>,
+            hover_checks: Rc<Cell<usize>>,
+            long_press_active: Rc<Cell<bool>>,
+        }
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let active_tooltip = self.active_tooltip.clone();
+                let hovered = self.hovered.clone();
+                let hover_checks = self.hover_checks.clone();
+                let long_press_active = self.long_press_active.clone();
+
+                let prepaint_active_tooltip = active_tooltip.clone();
+                canvas(
+                    move |_, window, _| set_tooltip_on_window(&prepaint_active_tooltip, window),
+                    move |_, tooltip_id, window, _| {
+                        let build_tooltip = Rc::new(|_window: &mut Window, cx: &mut App| {
+                            Some((cx.new(|_| TooltipLabel).into(), false))
+                        });
+                        let check_is_hovered = Rc::new({
+                            let hovered = hovered.clone();
+                            let hover_checks = hover_checks.clone();
+                            move |_: &Window| {
+                                hover_checks.set(hover_checks.get() + 1);
+                                hovered.get()
+                            }
+                        });
+                        let check_is_hovered_during_prepaint = Rc::new({
+                            let hovered = hovered.clone();
+                            move |_: &Window| hovered.get()
+                        });
+                        register_tooltip_mouse_handlers(
+                            &active_tooltip,
+                            tooltip_id,
+                            build_tooltip,
+                            check_is_hovered,
+                            check_is_hovered_during_prepaint,
+                            long_press_active,
+                            None,
+                            window,
+                        );
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let active_tooltip = Rc::new(RefCell::new(None));
+        let hovered = Rc::new(Cell::new(false));
+        let hover_checks = Rc::new(Cell::new(0));
+        let long_press_active = Rc::new(Cell::new(false));
+
+        let window = cx.add_window({
+            let active_tooltip = active_tooltip.clone();
+            let hovered = hovered.clone();
+            let hover_checks = hover_checks.clone();
+            move |_, _| View {
+                active_tooltip,
+                hovered,
+                hover_checks,
+                long_press_active,
+            }
+        });
+        let any_window = window.into();
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.records.count_mouse_listeners(), 1);
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(hover_checks.get(), 1);
+        assert!(active_tooltip.borrow().is_none());
+
+        hovered.set(true);
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert_eq!(hover_checks.get(), 2);
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(10.), px(10.)),
+                    delta: ScrollDelta::Lines(point(0., -1.)),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(active_tooltip.borrow().is_none());
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(10.), px(10.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(active_tooltip.borrow().is_none());
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::WaitingForShow { .. })
+        ));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseExitEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(active_tooltip.borrow().is_none());
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: point(px(400.), px(400.)),
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(active_tooltip.borrow().is_none());
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(matches!(
+            active_tooltip.borrow().as_ref(),
+            Some(ActiveTooltip::Visible { .. })
+        ));
+
+        cx.update_window(any_window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                MouseExitEvent {
+                    position: point(px(10.), px(10.)),
+                    pressed_button: None,
+                    modifiers: Modifiers::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        assert!(active_tooltip.borrow().is_none());
+    }
 }

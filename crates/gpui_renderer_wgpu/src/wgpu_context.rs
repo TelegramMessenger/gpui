@@ -942,7 +942,42 @@ fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
     )
 }
 
-/// Whether the machine with the root directory `root` may have a GPU for the GL backend.
+/// An environment variable, and the value of it that keeps the Vulkan loader from loading
+/// Mesa's drivers for GPUs on a machine without one. The loader loads every driver that is
+/// installed, and keeps all of them for as long as the instance exists.
+///
+/// `None` when the machine may have a GPU, or when the environment already chooses drivers.
+/// Programs that inherit the variable run on the same machine, so they need those drivers as
+/// little.
+#[cfg(not(target_family = "wasm"))]
+pub fn vulkan_driver_filter() -> Option<(&'static str, &'static str)> {
+    driver_filter(Path::new("/"), |name| std::env::var_os(name).is_some())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn driver_filter(
+    root: &Path,
+    is_set: impl Fn(&str) -> bool,
+) -> Option<(&'static str, &'static str)> {
+    const FILTER: &str = "VK_LOADER_DRIVERS_DISABLE";
+    const CHOICES: [&str; 5] = [
+        FILTER,
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+    ];
+    // The manifests of the drivers that can't do without a device that `may_have_gpu` looks
+    // for. NVIDIA's driver isn't one of them, because it can create its device files itself.
+    // The loader reads no more than 16 patterns.
+    const DRIVERS: &str = "asahi_icd*,broadcom_icd*,dzn_icd*,freedreno_icd*,\
+        gfxstream_vk_icd*,intel_hasvk_icd*,intel_icd*,nouveau_icd*,panfrost_icd*,\
+        powervr_mesa_icd*,radeon_icd*,virtio_icd*";
+    let is_chosen = CHOICES.iter().any(|name| is_set(name));
+    (!is_chosen && !may_have_gpu(root)).then_some((FILTER, DRIVERS))
+}
+
+/// Whether the machine with the root directory `root` may have a GPU.
 ///
 /// The drivers in the Linux kernel create a DRM render node for every GPU. Drivers that
 /// vendors ship themselves, and the one for GPUs of a Windows host, create other devices.
@@ -1133,6 +1168,33 @@ mod tests {
         assert!(!check(&[card, render, (virtio, "0100000000\n")]));
         assert!(check(&[card, render, (virtio, "1100000000\n")]));
         assert!(check(&[render, other_render, (virtio, "0100000000\n")]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu_drivers_are_skipped_without_a_gpu() {
+        let root = std::env::temp_dir().join(format!("gpui-driver-filter-{}", std::process::id()));
+        let (_, drivers) = super::driver_filter(&root, |_| false).unwrap();
+        assert!(drivers.split(',').count() <= 16);
+        let is_skipped = |manifest: &str| {
+            let mut prefixes = drivers
+                .split(',')
+                .map(|driver| driver.strip_suffix('*').unwrap());
+            prefixes.any(|prefix| manifest.starts_with(prefix))
+        };
+        assert!(is_skipped("radeon_icd.json"));
+        assert!(is_skipped("intel_hasvk_icd.x86_64.json"));
+        assert!(!is_skipped("lvp_icd.json"));
+        assert!(!is_skipped("vk_swiftshader_icd.json"));
+        assert!(!is_skipped("nvidia_icd.json"));
+
+        for choice in ["VK_LOADER_DRIVERS_DISABLE", "VK_DRIVER_FILES"] {
+            assert_eq!(super::driver_filter(&root, |name| name == choice), None);
+        }
+        std::fs::create_dir_all(root.join("dev/dri/renderD128")).unwrap();
+        let with_gpu = super::driver_filter(&root, |_| false);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(with_gpu, None);
     }
 
     #[test]

@@ -403,6 +403,49 @@ fn query(case: &Case, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
+#[gpui::bench(inputs = ["single", "short", "decorated", "mixed-scripts", "mixed-fonts"], input_name = "styled_line", group = "LineLayout")]
+fn styled_line(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    system
+        .add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            std::borrow::Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
+            )),
+        ])
+        .unwrap();
+    let regular = system.font_id(&font("IBM Plex Sans")).unwrap();
+    let italic = system.font_id(&font("IBM Plex Sans").italic()).unwrap();
+    let (span, count) = match *case {
+        "single" => ("abcdefgh", 1),
+        "short" => ("abcdefgh", 8),
+        "decorated" => ("abcdefgh", 400),
+        "mixed-scripts" => ("café مرحبا 中文 👋 ", 64),
+        "mixed-fonts" => ("abcdefgh", 64),
+        _ => unreachable!(),
+    };
+    let text = span.repeat(count);
+    let runs = (0..count)
+        .map(|i| gpui::FontRun {
+            font_id: if *case == "mixed-fonts" && i % 2 == 1 {
+                italic
+            } else {
+                regular
+            },
+            len: span.len(),
+        })
+        .collect::<Vec<_>>();
+    let layout = || system.layout_line(&text, px(16.), &runs);
+    let line = layout();
+    assert_eq!(line.len, text.len());
+    assert!(line.width > gpui::Pixels::ZERO);
+    cx.bench_iter(|_| {
+        black_box(layout());
+    });
+}
+
 #[gpui::bench(inputs = [128usize, 1024, 8192], input_name = "styled_paragraphs", group = "LineLayout")]
 fn styled_paragraphs(count: &usize, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
@@ -533,6 +576,7 @@ gpui::bench_group!(
     selection,
     query,
     visual_caret,
+    styled_line,
     styled_paragraphs,
     glyph_bounds
 );

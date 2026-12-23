@@ -80,6 +80,7 @@ impl Chunk {
 
 // Keep burst capacity across alternating windows and brief dips in frame size.
 const CLEARS_BEFORE_SHRINK: u8 = 64;
+const MAX_IDLE_ELEMENTS_BYTES: usize = 16 * 1024;
 
 pub(crate) struct Arena {
     chunks: Vec<Chunk>,
@@ -89,6 +90,8 @@ pub(crate) struct Arena {
     chunk_size: NonZeroUsize,
     scope_depth: usize,
     underused_clears: u8,
+    underused_element_clears: u8,
+    peak_low_elements: usize,
 }
 
 impl Drop for Arena {
@@ -108,6 +111,8 @@ impl Arena {
             chunk_size,
             scope_depth: 0,
             underused_clears: 0,
+            underused_element_clears: 0,
+            peak_low_elements: 0,
         }
     }
 
@@ -154,6 +159,7 @@ impl Arena {
     pub(crate) fn clear(&mut self) {
         if self.scope_depth == 0 {
             let used = self.current_chunk_index + 1;
+            let used_elements = self.elements.len();
             self.force_clear();
             // Only release unused chunks after the last live value has been
             // dropped. Halving leaves at least twice the recent working set.
@@ -165,6 +171,24 @@ impl Arena {
                 }
             } else {
                 self.underused_clears = 0;
+            }
+            let element_capacity = self.elements.capacity();
+            if element_capacity.saturating_mul(size_of::<ArenaElement>()) > MAX_IDLE_ELEMENTS_BYTES
+                && used_elements <= element_capacity / 4
+            {
+                self.peak_low_elements = self.peak_low_elements.max(used_elements);
+                self.underused_element_clears += 1;
+                if self.underused_element_clears == CLEARS_BEFORE_SHRINK {
+                    let target = self.peak_low_elements.saturating_mul(2);
+                    if target < element_capacity {
+                        self.elements.shrink_to(target);
+                    }
+                    self.underused_element_clears = 0;
+                    self.peak_low_elements = 0;
+                }
+            } else {
+                self.underused_element_clears = 0;
+                self.peak_low_elements = 0;
             }
         } else {
             log::debug!(
@@ -478,5 +502,38 @@ mod tests {
         arena.begin_scope();
         arena.end_scope();
         arena.end_scope();
+    }
+
+    #[test]
+    fn test_elements_buffer_shrinks_after_sustained_low_usage() {
+        let mut arena = Arena::new(4096);
+        for _ in 0..16_384 {
+            arena.alloc(|| 0u8);
+        }
+        let peak_bytes = arena.elements.capacity() * size_of::<ArenaElement>();
+        assert!(
+            peak_bytes >= 256 * 1024,
+            "expected large peak: {peak_bytes}"
+        );
+
+        arena.clear();
+        for _ in 0..CLEARS_BEFORE_SHRINK - 1 {
+            arena.alloc(|| 1u8);
+            arena.clear();
+            assert_eq!(
+                arena.elements.capacity() * size_of::<ArenaElement>(),
+                peak_bytes
+            );
+        }
+
+        arena.alloc(|| 2u8);
+        arena.clear();
+        let shrunk_bytes = arena.elements.capacity() * size_of::<ArenaElement>();
+        assert!(
+            shrunk_bytes <= MAX_IDLE_ELEMENTS_BYTES,
+            "expected elements buffer to shrink from {peak_bytes}, got {shrunk_bytes}"
+        );
+        let value = arena.alloc(|| 99u64);
+        assert_eq!(*value, 99);
     }
 }

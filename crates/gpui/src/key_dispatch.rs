@@ -369,9 +369,7 @@ impl DispatchTree {
     /// Clears the active traversal stacks before starting a new frame while keeping
     /// the previously committed `root_node` and lookup maps intact for prepaint queries.
     pub(crate) fn deactivate(&mut self) {
-        self.node_stack.clear();
-        self.context_stack.clear();
-        self.view_stack.clear();
+        self.clear_active_node();
         self.pending_updates.clear();
     }
 
@@ -442,6 +440,12 @@ impl DispatchTree {
             self.view_stack.reverse();
             self.node_stack.reverse();
         }
+    }
+
+    pub(crate) fn clear_active_node(&mut self) {
+        self.node_stack.clear();
+        self.context_stack.clear();
+        self.view_stack.clear();
     }
 
     pub(crate) fn set_key_context(&mut self, context: KeyContext) {
@@ -2483,6 +2487,28 @@ mod tests {
             assert_eq!(test.text.borrow().as_str(), "ąbąb");
             assert_eq!(test.action_count.get(), 2);
         });
+    }
+
+    #[crate::test]
+    fn test_key_uses_the_focus_selected_by_an_interceptor(cx: &mut TestAppContext) {
+        let (cx, actions, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("enter", TestAction, Some("Terminal"))]);
+        let _interceptor = cx.update(|window, cx| {
+            let terminal = window.focused(cx).unwrap();
+            cx.intercept_keystrokes(move |_, window, cx| {
+                if terminal.is_focused(window) {
+                    window.blur(cx);
+                } else {
+                    window.focus(&terminal, cx);
+                    window.draw(cx).clear(cx);
+                }
+            })
+        });
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(actions.get(), 0);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(actions.get(), 1);
     }
 
     #[crate::test]
