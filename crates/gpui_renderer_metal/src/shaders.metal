@@ -1464,24 +1464,36 @@ struct BlurUniforms {
   float4 options;
 };
 
+// Pixels of a reduced copy need not cover whole pixels of the source, so one on a border
+// is shared. Returns where to sample `first` and the pixel after it along one axis, and
+// with what weight, so that each counts by how much of it lies between `low` and `high`.
+float2 blur_reduce_tap(float first, float low, float high) {
+  float2 start = float2(first, first + 1.0);
+  float2 covered = saturate(min(start + 1.0, high) - max(start, low));
+  float weight = covered.x + covered.y;
+  return float2(first + 0.5 + covered.y / weight, weight);
+}
+
 fragment float4 blur_reduce_fragment(BlurVertex in [[stage_in]],
                                      constant BlurUniforms &uniforms [[buffer(0)]],
                                      texture2d<float> source [[texture(0)]],
                                      sampler source_sampler [[sampler(0)]]) {
   float2 size = float2(source.get_width(), source.get_height());
-  float2 center = uniforms.area.xy + in.uv * uniforms.area.zw;
-  float2 low = uniforms.area.xy + 0.5;
-  float2 high = uniforms.area.xy + uniforms.area.zw - 0.5;
-  int taps = max(1, int(uniforms.options.x) / 2);
+  float2 cell = uniforms.options.xy;
+  float2 low = uniforms.area.xy + floor(in.position.xy) * cell;
+  float2 high = low + cell;
+  float2 first = floor(low);
+  int2 taps = int2(ceil((high - first) * 0.5));
   float4 total = 0.0;
-  for (int row = 0; row < taps; row++) {
-    for (int column = 0; column < taps; column++) {
-      float2 offset = (float2(column, row) - float(taps - 1) * 0.5) * 2.0;
-      total += source.sample(source_sampler, clamp(center + offset, low, high) / size);
+  for (int row = 0; row < taps.y; row++) {
+    float2 y = blur_reduce_tap(first.y + float(row * 2), low.y, high.y);
+    for (int column = 0; column < taps.x; column++) {
+      float2 x = blur_reduce_tap(first.x + float(column * 2), low.x, high.x);
+      total += source.sample(source_sampler, float2(x.x, y.x) / size) * x.y * y.y;
     }
   }
-  total /= float(taps * taps);
-  if (uniforms.options.y > 0.5 && total.a > 0.0) {
+  total /= cell.x * cell.y;
+  if (uniforms.options.z > 0.5 && total.a > 0.0) {
     float3 color = saturate(total.rgb / total.a);
     color = select(pow((color + 0.055) / 1.055, 2.4), color / 12.92, color <= 0.04045);
     total.rgb = color * total.a;

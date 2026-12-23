@@ -454,7 +454,8 @@ impl MetalRenderer {
             .as_ref()
             .context("missing blur pipelines")?;
         let [x, y, w, h] = area;
-        let reduce = [x, y, w, h, factor, linear as u32 as f32, 0., 0.];
+        let cell = [w / width as f32, h / height as f32];
+        let reduce = [x, y, w, h, cell[0], cell[1], linear as u32 as f32, 0.];
         let across = [sigma * width as f32 / area[2], 0., 0., 0., 0., 1., 0., 0.];
         let down = [sigma * height as f32 / area[3], 0., 0., 0., 0., 0., 1., 0.];
         let gauss = &pipelines.gauss;

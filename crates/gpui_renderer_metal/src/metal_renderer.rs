@@ -3071,14 +3071,18 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         area: [f32; 4],
         sigma: f32,
     ) -> Result<()> {
-        insert_shaded_backdrop(renderer, scene, area, sigma, "backdrop_test_fragment")
+        let blur = BackdropBlur {
+            sigma,
+            linear: false,
+        };
+        insert_shaded_backdrop(renderer, scene, area, blur, "backdrop_test_fragment")
     }
 
     fn insert_shaded_backdrop(
         renderer: &mut MetalRenderer,
         scene: &mut Scene,
         [x, y, w, h]: [f32; 4],
-        sigma: f32,
+        blur: BackdropBlur,
         fragment: &'static str,
     ) -> Result<()> {
         let bounds = Bounds {
@@ -3097,10 +3101,7 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
                 vertices: &[],
                 vertex_count: 6,
             },
-            BackdropBlur {
-                sigma,
-                linear: false,
-            },
+            blur,
             None,
         )
     }
@@ -3181,6 +3182,105 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             assert_eq!(ptr::eq(&*blurred, &*source), step < 10);
             renderer.render_scene(&Scene::default(), frame)?;
             assert!(renderer.custom.blur_targets.len() <= 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_content_does_not_flicker_below_a_backdrop_blur() -> Result<()> {
+        const LENGTH: usize = 400;
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        // White bands on black below a backdrop with `length` pixels along `down` or
+        // across, read back through its middle.
+        let mut profile = |bands: &[[f32; 2]], down: bool, length: f32, sigma: f32| {
+            let turned =
+                |x: f32, y: f32, w: f32, h: f32| if down { [y, x, h, w] } else { [x, y, w, h] };
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid(0., 0., 400., 400., gpui::black()));
+            for [start, thickness] in bands {
+                let [x, y, w, h] = turned(*start, 0., *thickness, 400.);
+                scene.insert_primitive(solid(x, y, w, h, gpui::white()));
+            }
+            let start = LENGTH as f32 / 2. - f32::floor(length / 2.);
+            let bounds = turned(start, 180., length, 40.);
+            insert_backdrop(&mut renderer, &mut scene, bounds, sigma)?;
+            scene.finish();
+            let extent = size(DevicePixels(LENGTH as i32), DevicePixels(LENGTH as i32));
+            let image = renderer.render_scene_to_image(&scene, extent)?;
+            let step = if down { LENGTH } else { 1 };
+            let first = if down { 200 } else { 200 * LENGTH };
+            let green = |i: usize| image.as_bytes()[(first + i * step) * 4 + 1] as f32 / 255.;
+            anyhow::Ok((0..LENGTH).map(green).collect::<Vec<_>>())
+        };
+        for (sigma, length) in [
+            (6., 201.),
+            (9., 200.),
+            (9., 201.),
+            (18., 200.),
+            (18., 201.),
+            (18., 206.),
+            (33., 165.),
+        ] {
+            for down in [false, true] {
+                let case = format!("sigma {sigma}, length {length}, down {down}");
+                for x in 190..206 {
+                    let x = x as f32;
+                    let line: f32 = profile(&[[x, 1.]], down, length, sigma)?.iter().sum();
+                    assert!(
+                        (line - 1.).abs() < 0.2,
+                        "{case}: a line at {x} is {line} thick"
+                    );
+                    let half = profile(&[[x, 400. - x]], down, length, sigma)?;
+                    let edge = 400. - half.iter().sum::<f32>();
+                    assert!(
+                        (edge - x).abs() < 0.2,
+                        "{case}: an edge at {x} is at {edge}"
+                    );
+                }
+                let period = f32::floor(sigma / 2.);
+                let mut range = [[1f32, 0.]; 21];
+                for shift in 0..period as usize {
+                    let bands: Vec<_> = (0..=(400. / period) as usize)
+                        .map(|i| [i as f32 * period + shift as f32, f32::floor(period / 2.)])
+                        .collect();
+                    let stripes = profile(&bands, down, length, sigma)?;
+                    for ([low, high], level) in range.iter_mut().zip(&stripes[190..]) {
+                        *low = low.min(*level);
+                        *high = high.max(*level);
+                    }
+                }
+                for [low, high] in range {
+                    assert!(
+                        high - low < 0.02,
+                        "{case}: stripes flicker from {low} to {high}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_linear_backdrop_blur_converts_what_it_reads() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        for (sigma, length) in [(2., 60.), (9., 61.), (18., 62.)] {
+            for (linear, expected) in [(false, 128u8), (true, 55)] {
+                let mut scene = Scene::default();
+                let gray = gpui::rgb(0x808080).into();
+                scene.insert_primitive(solid(0., 0., 64., 64., gray));
+                let blur = BackdropBlur { sigma, linear };
+                let bounds = [0., 0., length, length];
+                let fragment = "backdrop_test_fragment";
+                insert_shaded_backdrop(&mut renderer, &mut scene, bounds, blur, fragment)?;
+                scene.finish();
+                let image = renderer
+                    .render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
+                let level = image.as_bytes()[(32 * 64 + 32) * 4];
+                assert!(
+                    level.abs_diff(expected) <= 1,
+                    "sigma {sigma}, linear {linear}: {level}, expected {expected}"
+                );
+            }
         }
         Ok(())
     }
@@ -3294,12 +3394,22 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
         let mut scene = Scene::default();
         scene.insert_primitive(solid(0., 0., 200., 200., gpui::red()));
+        let blur = BackdropBlur {
+            sigma: 2.,
+            linear: false,
+        };
         for area in [
             [0., 0., 120., 120.],
             [40., 40., 40., 40.],
             [160., 160., 40., 40.],
         ] {
-            insert_shaded_backdrop(&mut renderer, &mut scene, area, 2., "backdrop_test_invert")?;
+            insert_shaded_backdrop(
+                &mut renderer,
+                &mut scene,
+                area,
+                blur,
+                "backdrop_test_invert",
+            )?;
         }
         scene.insert_primitive(solid(50., 50., 10., 10., gpui::green()));
         scene.finish();
