@@ -142,6 +142,18 @@ impl App {
         self.drag.active.as_ref().map(|drag| &drag.item.value)
     }
 
+    /// Whether the active drag shows a view at the pointer. The platform draws files that come
+    /// from another application itself.
+    pub(crate) fn active_drag_has_preview(&self) -> bool {
+        self.drag
+            .active
+            .as_ref()
+            .is_some_and(|drag| match drag.owner {
+                DragOwner::Source(_) | DragOwner::PlatformSession => true,
+                DragOwner::ExternalTarget(_) => false,
+            })
+    }
+
     pub(crate) fn drag_generation(&self) -> u64 {
         self.drag.generation
     }

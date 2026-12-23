@@ -2102,8 +2102,9 @@ pub struct Window {
     long_press_capture: Option<EntityId>,
     long_press_cleanup: Option<Box<dyn FnOnce(&mut Window)>>,
     refreshing: bool,
-    /// Whether every view on screen was drawn during the active drag.
-    drag_drawn: bool,
+    /// The pointer position and modifiers in the last frame of the active drag, once every view on
+    /// screen was drawn during it.
+    drag_drawn: Option<(Point<Pixels>, Modifiers)>,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
@@ -3353,7 +3354,7 @@ impl Window {
             long_press_capture: None,
             long_press_cleanup: None,
             refreshing: false,
-            drag_drawn: false,
+            drag_drawn: None,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3600,7 +3601,7 @@ impl Window {
     }
 
     /// Schedules a frame that keeps cached views unless they were notified.
-    fn mark_dirty(&self) {
+    pub(crate) fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -4891,7 +4892,8 @@ impl Window {
         }
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
-        self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
+        self.drag_drawn = (cx.has_active_drag() && (full_refresh || self.drag_drawn.is_some()))
+            .then_some((self.mouse_position, self.modifiers));
         let prev_root = self.rendered_frame.records.begin_frame();
         let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
@@ -8655,10 +8657,12 @@ impl Window {
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
             // The preview is drawn outside the views, and drag-over styles notify theirs. A capture
             // listener that stopped the event may have kept it from them.
-            if self.drag_drawn && !captured {
-                self.mark_dirty();
-            } else {
+            if self.drag_drawn.is_none() || captured {
                 self.refresh();
+            } else if cx.active_drag_has_preview()
+                || self.drag_drawn != Some((self.mouse_position, self.modifiers))
+            {
+                self.mark_dirty();
             }
         }
 
@@ -14492,6 +14496,96 @@ mod tests {
         target.simulate_event(enter("/tmp/second"));
         target.simulate_event(FileDropEvent::Submit { position });
         assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/second")]);
+    }
+
+    #[gpui::test]
+    fn file_drag_events_at_rest_draw_no_frames(cx: &mut TestAppContext) {
+        struct Page {
+            frames: usize,
+            drag_moves: Option<Rc<Cell<usize>>>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.frames += 1;
+                let pointer = window.mouse_position();
+                let page = div().size_full().child(
+                    div()
+                        .absolute()
+                        .left(pointer.x)
+                        .size(px(5.))
+                        .debug_selector(|| "marker".into()),
+                );
+                let Some(drag_moves) = self.drag_moves.clone() else {
+                    return page;
+                };
+                page.on_drag_move(move |_: &DragMoveEvent<ExternalPaths>, _, _| {
+                    drag_moves.set(drag_moves.get() + 1)
+                })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Page {
+            frames: 0,
+            drag_moves: None,
+        });
+        let frames_for = |x: f32, cx: &mut crate::VisualTestContext| {
+            let before = view.read_with(cx, |view, _| view.frames);
+            let position = point(px(x), px(0.));
+            cx.simulate_event(FileDropEvent::Pending { position });
+            assert_eq!(cx.debug_bounds("marker").unwrap().origin, position);
+            view.read_with(cx, |view, _| view.frames) - before
+        };
+
+        cx.simulate_event(FileDropEvent::Entered {
+            position: point(px(100.), px(0.)),
+            paths: ExternalPaths([PathBuf::from("file.txt")].into_iter().collect()),
+        });
+        assert_eq!(frames_for(100., cx), 0, "at rest");
+        assert_eq!(frames_for(120., cx), 1, "moved");
+        assert_eq!(frames_for(120., cx), 0, "at rest again");
+        cx.update(|window, _| window.modifiers = crate::Modifiers::shift());
+        assert_eq!(frames_for(120., cx), 1, "other modifiers");
+
+        let drag_moves = Rc::new(Cell::new(0));
+        view.update(cx, |view, cx| {
+            view.drag_moves = Some(drag_moves.clone());
+            cx.notify();
+        });
+        assert_eq!(frames_for(120., cx), 1, "a drag move listener ran");
+        assert_eq!(drag_moves.get(), 1);
+    }
+
+    #[gpui::test]
+    fn drag_preview_returns_to_a_window_at_the_position_it_left(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(5.)).debug_selector(|| "preview".into())
+            }
+        }
+
+        let mut other = cx.clone();
+        let other = other.add_empty_window();
+        let (_, cx) = cx.add_window_view(|_, _| Empty);
+        cx.update(|window, cx| {
+            let item = crate::AnyDrag {
+                view: cx.new(|_| Preview).into(),
+                value: std::sync::Arc::new(()),
+                cursor_offset: Point::default(),
+                cursor_style: None,
+                external_payload_source: None,
+            };
+            cx.start_local_drag(window.window_handle().window_id(), item);
+        });
+        let position = point(px(10.), px(10.));
+        cx.simulate_mouse_move(position, MouseButton::Left, crate::Modifiers::none());
+        assert!(cx.debug_bounds("preview").is_some());
+        other.simulate_mouse_move(position, MouseButton::Left, crate::Modifiers::none());
+        assert!(cx.debug_bounds("preview").is_none());
+        cx.simulate_mouse_move(position, MouseButton::Left, crate::Modifiers::none());
+        assert!(cx.debug_bounds("preview").is_some());
     }
 
     #[gpui::test]

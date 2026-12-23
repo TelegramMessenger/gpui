@@ -573,6 +573,7 @@ impl Interactivity {
                             window,
                             cx,
                         );
+                        window.mark_dirty();
                     }
                 },
             ));
