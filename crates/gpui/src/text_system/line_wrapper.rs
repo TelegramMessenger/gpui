@@ -272,6 +272,37 @@ impl LineWrapper {
                 .peekable()
         });
         let char_widths = char_widths.as_mut();
+        let fits = is_ascii && {
+            let mut total = Pixels::ZERO;
+            let mut end = 0;
+            fragments.iter().all(|fragment| match fragment {
+                LineFragment::Text {
+                    text: fragment_text,
+                } => {
+                    let start = end;
+                    end += fragment_text.len();
+                    fragment_text.bytes().zip(start..).all(|(byte, ix)| {
+                        if byte != b'\n' {
+                            total += run_width(ix, &text[ix..ix + 1]).unwrap_or_else(|| {
+                                width_for_char(
+                                    char_widths,
+                                    char::from(byte),
+                                    text_system,
+                                    *font_id,
+                                    *font_size,
+                                )
+                            });
+                        }
+                        total <= wrap_width
+                    })
+                }
+                LineFragment::Element { width, len_utf8 } => {
+                    end += len_utf8;
+                    total += *width;
+                    total <= wrap_width
+                }
+            })
+        };
         let mut width_for_grapheme = move |grapheme: &str| {
             width_for_grapheme(char_widths, grapheme, text_system, *font_id, *font_size)
         };
@@ -279,7 +310,8 @@ impl LineWrapper {
         // The end of the text included in `width`. A grapheme is measured at its first character.
         let mut measured_end = 0;
         let mut measured_item = false;
-        let mut candidates = fragments
+        let unwrapped = if fits { fragments.len() } else { 0 };
+        let mut candidates = fragments[unwrapped..]
             .iter()
             .flat_map(move |fragment| fragment.wrap_boundary_candidates());
         iter::from_fn(move || {
@@ -2121,6 +2153,32 @@ mod tests {
                 .collect::<Vec<_>>(),
             &[Boundary::new(12, 0),], // special chars above take up 3, 2 and 3 bytes, so boundary ends up at 12
         );
+    }
+
+    #[test]
+    fn ascii_lines_wrap_only_where_they_overflow() {
+        let (mut wrapper, _) = fixed_width_system();
+        let mut wrap = |fragments: &[LineFragment], width: f32| {
+            wrapper
+                .wrap_line(fragments, px(width), IndentAdjustment::NoIndent)
+                .collect::<Vec<_>>()
+        };
+
+        let text = [LineFragment::text("aaa bbb")];
+        assert_eq!(wrap(&text, 42.), []);
+        assert_eq!(wrap(&text, 41.), [Boundary::new(4, 0)]);
+
+        assert_eq!(wrap(&[LineFragment::text("aaa\nbbb")], 36.), []);
+
+        let element = [LineFragment::text("aa "), LineFragment::element(px(20.), 1)];
+        assert_eq!(wrap(&element, 38.), []);
+        assert_eq!(wrap(&element, 37.), [Boundary::new(3, 0)]);
+
+        let shrinking = [
+            LineFragment::text("aa bb"),
+            LineFragment::element(px(-20.), 1),
+        ];
+        assert_eq!(wrap(&shrinking, 29.), [Boundary::new(3, 0)]);
     }
 
     #[test]
