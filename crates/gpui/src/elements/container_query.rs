@@ -75,7 +75,7 @@ impl Element for ContainerQuery {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.refine(&self.style);
-        let layout_id = window.request_layout(style.clone(), [], cx);
+        let layout_id = window.request_layout_with_style(&style, [], cx);
         (layout_id, style)
     }
 
