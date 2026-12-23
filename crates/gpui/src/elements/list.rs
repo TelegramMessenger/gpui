@@ -1052,11 +1052,14 @@ impl StateInner {
             position
         } else {
             let position = self.list_offset_at_y(new_scroll_top);
-            if self.alignment == ListAlignment::Bottom && at_end {
-                self.set_scroll_anchor(None);
-            } else {
-                self.set_scroll_anchor(Some(position));
-            }
+            let at_rest = match self.alignment {
+                // With every row in view there is no position to keep.
+                ListAlignment::Top => {
+                    scroll_max == px(0.) && !self.items.summary().has_unknown_height
+                }
+                ListAlignment::Bottom => at_end,
+            };
+            self.set_scroll_anchor((!at_rest).then_some(position));
             position
         };
 
@@ -1425,7 +1428,14 @@ impl StateInner {
                     offset_in_item: -backfill,
                 };
 
+                let shows_every_row = !provisional && scroll_top.item_ix == 0 && backfill >= px(0.);
                 match (self.alignment, at_bottom) {
+                    // The list rests at its start, like a new one. An anchor at the first
+                    // row would follow it when rows are added before it.
+                    (ListAlignment::Top, _) if shows_every_row => {
+                        scroll_top.offset_in_item = px(0.);
+                        scroll_anchor = None;
+                    }
                     (ListAlignment::Top, _) | (ListAlignment::Bottom, false) => {
                         scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
                         scroll_anchor = Some(ScrollAnchor {
@@ -3665,6 +3675,43 @@ mod test {
             painted.borrow().first().copied(),
             Some((8, px(-40.), px(60.)))
         );
+    }
+
+    #[gpui::test]
+    fn rows_added_to_a_list_that_fits_are_shown_from_its_start(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let row = |_| div().h(px(20.)).into_any();
+        let state = ListState::new(0, crate::ListAlignment::Top, px(100.));
+
+        draw_list(&state, 100., row, cx);
+        state.splice(0..0, 50);
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+
+        // Emptying a scrolled list leaves nothing to stay at.
+        state.scroll_to(list_offset(30, 0.));
+        draw_list(&state, 100., row, cx);
+        state.splice(0..50, 0);
+        draw_list(&state, 100., row, cx);
+        state.splice(0..0, 4);
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-5.))),
+            ..Default::default()
+        });
+        state.splice(0..0, 3);
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
+
+        // Once rows are out of view, the ones on screen stay where they are.
+        state.scroll_to(list_offset(2, 0.));
+        draw_list(&state, 100., row, cx);
+        state.splice(0..0, 3);
+        draw_list(&state, 100., row, cx);
+        assert_eq!(state.logical_scroll_top(), list_offset(5, 0.));
     }
 
     #[gpui::test]
