@@ -652,7 +652,7 @@ impl WgpuAtlasTextures {
             }
             let full_width = DEFAULT_ATLAS_SIZE.width.0;
             let width = match first.map(|page| page.texture.width() as i32) {
-                Some(used) if used < full_width => full_width - used,
+                Some(used) if full_width - used >= tile_width.0 => full_width - used,
                 _ => full_width / 4,
             };
             return Size {
@@ -2307,6 +2307,42 @@ mod tests {
             atlas.remove_where(&mut |_| true);
             assert_eq!(atlas.memory_stats().image_bytes, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn small_image_fits_after_a_wide_packed_page_is_left_alone() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let key = |id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(id),
+                frame_index: 0,
+            })
+        };
+        let pixels = vec![0; 112 * 512 * 4];
+        let insert = |id, width, height| {
+            let size = gpui::size(DevicePixels(width), DevicePixels(height));
+            let bytes = &pixels[..(width * height * 4) as usize];
+            atlas
+                .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(bytes)))))?
+                .context("missing image")
+        };
+
+        for id in 0..36 {
+            insert(id, 112, 512)?;
+        }
+        for id in 0..18 {
+            atlas.remove(&key(id));
+        }
+        assert_eq!(atlas.memory_stats().image_bytes, 1008 * 1024 * 4);
+        insert(36, 40, 40)?;
+        for id in 18..=36 {
+            atlas.remove(&key(id));
+        }
+        let stats = atlas.memory_stats();
+        assert_eq!(stats.live_textures, 0);
+        assert_eq!(stats.total_bytes(), 0);
         Ok(())
     }
 
