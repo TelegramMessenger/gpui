@@ -686,4 +686,54 @@ mod test {
             "Task should run normally when app is alive"
         );
     }
+
+    #[test]
+    fn context_spawns_record_their_callers_location() {
+        use crate::{AppContext as _, Priority, RunnableVariant, ThreadPriority};
+        use std::panic::Location;
+
+        #[derive(Default)]
+        struct LocationDispatcher(parking_lot::Mutex<Vec<&'static Location<'static>>>);
+
+        impl PlatformDispatcher for LocationDispatcher {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
+                self.0.lock().push(runnable.metadata().location);
+            }
+            fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _: Priority) {
+                self.0.lock().push(runnable.metadata().location);
+            }
+            fn dispatch_after(&self, _: Duration, _: RunnableVariant) {}
+            fn spawn_dedicated_thread(
+                &self,
+                _: String,
+                _: ThreadPriority,
+                _: Box<dyn FnOnce() + Send>,
+            ) -> anyhow::Result<()> {
+                anyhow::bail!("this dispatcher has no dedicated threads")
+            }
+        }
+
+        let dispatcher = Arc::new(LocationDispatcher::default());
+        let platform = TestPlatform::new(ForegroundExecutor::new(dispatcher.clone()));
+        let http_client = http_client::FakeHttpClient::with_404_response();
+        let app = App::new_app(platform, Arc::new(()), http_client);
+        let cx = &mut *app.borrow_mut();
+        dispatcher.0.lock().clear();
+
+        let line = line!();
+        drop(cx.background_spawn(async {}));
+        cx.new(|cx| drop(cx.background_spawn(async {})));
+        drop(cx.spawn_with_priority(Priority::High, async |_| {}));
+
+        let callers = dispatcher
+            .0
+            .lock()
+            .iter()
+            .map(|location| (location.file(), location.line()))
+            .collect::<Vec<_>>();
+        assert_eq!(callers, [1, 2, 3].map(|offset| (file!(), line + offset)));
+    }
 }

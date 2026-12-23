@@ -459,6 +459,7 @@ pub trait AppContext {
         T: 'static;
 
     /// Spawn a future on a background thread
+    #[track_caller]
     fn background_spawn<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
     where
         R: Send + 'static;
