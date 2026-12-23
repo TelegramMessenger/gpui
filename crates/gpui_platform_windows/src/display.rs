@@ -243,10 +243,40 @@ fn generate_uuid(device_name: &[u16]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
+fn scale_factor_from_dpi(dpi_x: u32, dpi_y: u32) -> f32 {
+    let dpi = if dpi_x != dpi_y {
+        log::warn!("monitor reported asymmetric DPI ({dpi_x}, {dpi_y})");
+        if dpi_x != 0 { dpi_x } else { dpi_y }
+    } else {
+        dpi_x
+    };
+    if dpi == 0 {
+        log::warn!("monitor reported zero DPI; falling back to scale factor 1.0");
+        1.0
+    } else {
+        dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32
+    }
+}
+
 pub(crate) fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
     let mut dpi_x = 0;
     let mut dpi_y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
-    assert_eq!(dpi_x, dpi_y);
-    Ok(dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+    Ok(scale_factor_from_dpi(dpi_x, dpi_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_factor_from_dpi;
+
+    #[test]
+    fn scale_factor_from_dpi_handles_standard_asymmetric_and_zero() {
+        assert_eq!(scale_factor_from_dpi(96, 96), 1.0);
+        assert_eq!(scale_factor_from_dpi(144, 144), 1.5);
+        assert_eq!(scale_factor_from_dpi(192, 192), 2.0);
+        assert_eq!(scale_factor_from_dpi(120, 96), 1.25);
+        assert_eq!(scale_factor_from_dpi(0, 144), 1.5);
+        assert_eq!(scale_factor_from_dpi(144, 0), 1.5);
+        assert_eq!(scale_factor_from_dpi(0, 0), 1.0);
+    }
 }
