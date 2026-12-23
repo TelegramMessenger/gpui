@@ -1986,23 +1986,29 @@ impl App {
                     });
                     let root_view = build_root_view(&mut window, cx);
                     window.root.replace(root_view.into());
-                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+                    if !window.removed {
+                        window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
-                    // allow a window to draw at least once before returning
-                    // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
-                    // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
-                    // where DispatchTree::root_node_id asserts on empty nodes
-                    let clear = window.draw(cx);
-                    clear.clear(cx);
+                        // allow a window to draw at least once before returning
+                        // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
+                        // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
+                        // where DispatchTree::root_node_id asserts on empty nodes
+                        let clear = window.draw(cx);
+                        clear.clear(cx);
+                    }
 
                     if let Some(entry) = cx.window_update_stack.pop() {
                         for image in entry.pending_image_drops {
                             window.drop_image(image).log_err();
                         }
                     }
-                    cx.window_handles.insert(id, window.handle);
-                    cx.windows.get_mut(id).unwrap().replace(Box::new(window));
-                    cx.pending_windows.quit_if_none_opens.set(false);
+                    if window.removed {
+                        cx.finish_removed_window(id);
+                    } else {
+                        cx.window_handles.insert(id, window.handle);
+                        cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                        cx.pending_windows.quit_if_none_opens.set(false);
+                    }
                     Ok(handle)
                 }
                 Err(e) => {
@@ -3669,6 +3675,49 @@ impl App {
         }
     }
 
+    fn finish_removed_window(&mut self, window_id: WindowId) {
+        self.close_drag_window(window_id);
+        self.window_handles.remove(&window_id);
+        self.windows.remove(window_id);
+        self.last_access_window = None;
+        if let Some(tracked) = self.tracked_entities.remove(&window_id) {
+            for entity_id in tracked.iter() {
+                Self::remove_window_invalidator(
+                    &mut self.window_invalidators_by_entity,
+                    entity_id,
+                    window_id,
+                );
+            }
+        }
+        // `tracked_entities` covers only the last frame, so check every entity.
+        let tracked_entities = &self.tracked_entities;
+        self.current_window_by_entity
+            .retain(|entity_id, current_window| {
+                if *current_window != window_id {
+                    return true;
+                }
+                // Another window may still show the entity without redrawing soon.
+                let Some((other_window, _)) = tracked_entities
+                    .iter()
+                    .find(|(_, entities)| entities.contains(*entity_id))
+                else {
+                    return false;
+                };
+                *current_window = *other_window;
+                true
+            });
+
+        self.notify_window_closed(window_id);
+
+        if quits_when_last_window_closed(self.quit_mode) && self.windows.is_empty() {
+            if self.pending_windows.count.get() > 0 {
+                self.pending_windows.quit_if_none_opens.set(true);
+            } else {
+                self.quit();
+            }
+        }
+    }
+
     #[inline(never)]
     fn update_window_erased(
         &mut self,
@@ -3694,54 +3743,12 @@ impl App {
                     window.drop_image(image).log_err();
                 }
             }
-            fn trail(window_id: WindowId, window: Box<Window>, cx: &mut App) -> Option<()> {
-                if window.removed {
-                    cx.close_drag_window(window_id);
-                    cx.window_handles.remove(&window_id);
-                    cx.windows.remove(window_id);
-                    cx.last_access_window = None;
-                    if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
-                        for entity_id in tracked.iter() {
-                            App::remove_window_invalidator(
-                                &mut cx.window_invalidators_by_entity,
-                                entity_id,
-                                window_id,
-                            );
-                        }
-                    }
-                    // `tracked_entities` covers only the last frame, so check every entity.
-                    let tracked_entities = &cx.tracked_entities;
-                    cx.current_window_by_entity
-                        .retain(|entity_id, current_window| {
-                            if *current_window != window_id {
-                                return true;
-                            }
-                            // Another window may still show the entity without redrawing soon.
-                            let Some((other_window, _)) = tracked_entities
-                                .iter()
-                                .find(|(_, entities)| entities.contains(*entity_id))
-                            else {
-                                return false;
-                            };
-                            *current_window = *other_window;
-                            true
-                        });
-
-                    cx.notify_window_closed(window_id);
-
-                    if quits_when_last_window_closed(cx.quit_mode) && cx.windows.is_empty() {
-                        if cx.pending_windows.count.get() > 0 {
-                            cx.pending_windows.quit_if_none_opens.set(true);
-                        } else {
-                            cx.quit();
-                        }
-                    }
-                } else {
-                    cx.windows.get_mut(window_id)?.replace(window);
-                }
-                Some(())
-            }
-            if trail(window_id, window, cx).is_none() {
+            if window.removed {
+                cx.finish_removed_window(window_id);
+            } else if let Some(slot) = cx.windows.get_mut(window_id) {
+                slot.replace(window);
+            } else {
+                drop(window);
                 update(None);
             }
         });
@@ -4706,6 +4713,153 @@ mod test {
         cx.run_until_parked();
         assert_eq!(cx.platform().quit_requests.get(), 0);
         assert_eq!(cx.windows().len(), 0);
+    }
+
+    #[gpui::test]
+    async fn removing_window_in_build_root_view_skips_initial_draw_and_cleans_up(
+        cx: &mut TestAppContext,
+    ) {
+        struct CountedView {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CountedView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                Empty
+            }
+        }
+
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let closed = closed.clone();
+            cx.on_window_closed(move |cx, id| {
+                closed.borrow_mut().push((id, cx.windows().len()));
+            })
+        });
+
+        let renders = Rc::new(Cell::new(0));
+        let deferred_ran = Rc::new(Cell::new(false));
+        let appearance_observed = Rc::new(Cell::new(false));
+        let pending = cx.update(|cx| {
+            let renders = renders.clone();
+            let deferred_ran = deferred_ran.clone();
+            let appearance_observed = appearance_observed.clone();
+            cx.open_window(WindowOptions::default(), move |window, cx| {
+                window
+                    .observe_window_appearance(move |_, _| appearance_observed.set(true))
+                    .detach();
+                window.defer(cx, move |_, _| deferred_ran.set(true));
+                window.remove_window();
+                cx.new(move |_| CountedView { renders })
+            })
+        });
+
+        let handle = pending.await.unwrap();
+        assert_eq!(renders.get(), 0);
+        assert!(!deferred_ran.get());
+        assert!(!appearance_observed.get());
+        assert!(cx.windows().is_empty());
+        assert_eq!(closed.take(), [(handle.window_id(), 0)]);
+        assert!(handle.update(cx, |_, _, _| ()).is_err());
+        assert_eq!(cx.platform().quit_requests.get(), 1);
+    }
+
+    #[gpui::test]
+    fn removing_window_in_initial_draw_cleans_up_tracking_and_quits(cx: &mut TestAppContext) {
+        struct CloseOnRender {
+            tracked: Entity<()>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for CloseOnRender {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let _ = self.tracked.read(cx);
+                window.remove_window();
+                Empty
+            }
+        }
+
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let tracked = cx.new(|_| ());
+        let closed = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|cx| {
+            let closed = closed.clone();
+            cx.on_window_closed(move |cx, id| {
+                closed.borrow_mut().push((id, cx.windows().len()));
+            })
+        });
+
+        let renders = Rc::new(Cell::new(0));
+        let deferred_ran = Rc::new(Cell::new(false));
+        let appearance_observed = Rc::new(Cell::new(false));
+        let handle = cx.update(|cx| {
+            let tracked_for_view = tracked.clone();
+            let renders = renders.clone();
+            let deferred_ran = deferred_ran.clone();
+            let appearance_observed = appearance_observed.clone();
+            let handle = cx
+                .open_window_sync(WindowOptions::default(), move |window, cx| {
+                    window
+                        .observe_window_appearance(move |_, _| appearance_observed.set(true))
+                        .detach();
+                    window.defer(cx, move |_, _| deferred_ran.set(true));
+                    cx.new(|_| CloseOnRender {
+                        tracked: tracked_for_view,
+                        renders,
+                    })
+                })
+                .unwrap();
+
+            assert!(cx.windows().is_empty());
+            assert_eq!(closed.take(), [(handle.window_id(), 0)]);
+            assert!(!cx.tracked_entities.contains_key(&handle.window_id()));
+            assert!(
+                !cx.window_invalidators_by_entity
+                    .contains_key(&tracked.entity_id())
+            );
+            assert!(
+                !cx.current_window_by_entity
+                    .contains_key(&tracked.entity_id())
+            );
+            assert_eq!(cx.last_access_window, None);
+            assert!(handle.update(cx, |_, _, _| ()).is_err());
+            handle
+        });
+
+        assert_eq!(renders.get(), 1);
+        assert!(!deferred_ran.get());
+        assert!(!appearance_observed.get());
+        assert!(cx.windows().is_empty());
+        assert!(handle.update(cx, |_, _, _| ()).is_err());
+        assert_eq!(cx.platform().quit_requests.get(), 1);
+    }
+
+    #[gpui::test]
+    async fn removing_window_during_open_waits_for_other_pending_windows(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_quit_mode(QuitMode::LastWindowClosed));
+        let appearance_observed = Rc::new(Cell::new(false));
+        let (first, second) = cx.update(|cx| {
+            let appearance_observed = appearance_observed.clone();
+            let first = cx.open_window(WindowOptions::default(), move |window, cx| {
+                window
+                    .observe_window_appearance(move |_, _| appearance_observed.set(true))
+                    .detach();
+                window.remove_window();
+                cx.new(|_| Empty)
+            });
+            let second = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
+            (first, second)
+        });
+
+        let first = first.await.unwrap();
+        let second = second.await.unwrap();
+        assert!(!appearance_observed.get());
+        assert!(first.update(cx, |_, _, _| ()).is_err());
+        assert_eq!(cx.windows(), vec![second.into()]);
+        assert_eq!(cx.platform().quit_requests.get(), 0);
     }
 
     #[gpui::test]
