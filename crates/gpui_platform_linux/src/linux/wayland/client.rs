@@ -2345,7 +2345,20 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let Some(keymap) = keymap_from_fd(&xkb_context, fd, size as usize).log_err() else {
                     return;
                 };
-                state.keymap_state = Some(xkb::State::new(&keymap));
+                let mut keymap_state = xkb::State::new(&keymap);
+                // The modifiers and the layout last until the next `modifiers` event, which only
+                // comes when they change.
+                if let Some(previous) = &state.keymap_state {
+                    keymap_state.update_mask(
+                        previous.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                        previous.serialize_mods(xkb::STATE_MODS_LATCHED),
+                        previous.serialize_mods(xkb::STATE_MODS_LOCKED),
+                        0,
+                        0,
+                        previous.serialize_layout(xkb::STATE_LAYOUT_LOCKED),
+                    );
+                }
+                state.keymap_state = Some(keymap_state);
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
 
@@ -3923,6 +3936,62 @@ mod tests {
     }
 
     #[test]
+    fn a_new_keymap_keeps_the_modifiers_and_the_layout() {
+        const SHIFT: u32 = 1 << 0;
+        const CONTROL: u32 = 1 << 2;
+        const DIGIT_6: Keycode = Keycode::new(15);
+        const LETTER_A: Keycode = Keycode::new(38);
+
+        let client = TestClient::connect();
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        let send_keymap = || {
+            let keymap = TWO_LAYOUT_KEYMAP.as_bytes();
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Keymap {
+                    format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                    fd: keymap_file(keymap),
+                    size: keymap.len() as u32,
+                },
+            );
+        };
+        // The keysyms that the keys type, and the name of the layout.
+        let keyboard_state = || {
+            let state = client.state();
+            let keymap_state = state.keymap_state.as_ref().expect("a keymap");
+            (
+                keymap_state.key_get_one_sym(DIGIT_6),
+                keymap_state.key_get_one_sym(LETTER_A),
+                state.keyboard_layout.name().to_owned(),
+            )
+        };
+        let shifted_russian = (
+            xkb::Keysym::asciicircum,
+            xkb::Keysym::Cyrillic_EF,
+            "Russian".to_owned(),
+        );
+
+        send_keymap();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Modifiers {
+                serial: 1,
+                mods_depressed: SHIFT | CONTROL,
+                mods_latched: 0,
+                mods_locked: 0,
+                group: 1,
+            },
+        );
+        assert_eq!(keyboard_state(), shifted_russian);
+
+        // The user leaves a text field, so an input method hands the keyboard back while
+        // Ctrl+Shift is still held. No event about the modifiers follows, as they didn't change.
+        send_keymap();
+        assert_eq!(keyboard_state(), shifted_russian);
+        assert_eq!(client.state().modifiers, Modifiers::control_shift());
+    }
+
+    #[test]
     fn reads_keymap_up_to_its_nul_terminator() {
         let context = new_xkb_context().expect("xkb context");
         let expected = xkb::Keymap::new_from_string(
@@ -4329,6 +4398,28 @@ mod tests {
     xkb_symbols \"gpui\" {
         key <AC01> { [ a ], repeat = yes };
         key <AB05> { [ b ], repeat = no };
+    };
+};";
+
+    const TWO_LAYOUT_KEYMAP: &str = "xkb_keymap {
+    xkb_keycodes \"gpui\" { <AE06> = 15; <AC01> = 38; };
+    xkb_types \"gpui\" {
+        type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; };
+    };
+    xkb_compat \"gpui\" { };
+    xkb_symbols \"gpui\" {
+        name[Group1] = \"English\";
+        name[Group2] = \"Russian\";
+        key <AE06> {
+            type = \"TWO_LEVEL\",
+            symbols[Group1] = [ 6, asciicircum ],
+            symbols[Group2] = [ 6, asciicircum ]
+        };
+        key <AC01> {
+            type = \"TWO_LEVEL\",
+            symbols[Group1] = [ a, A ],
+            symbols[Group2] = [ Cyrillic_ef, Cyrillic_EF ]
+        };
     };
 };";
 
