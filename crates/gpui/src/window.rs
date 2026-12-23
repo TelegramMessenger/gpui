@@ -5372,6 +5372,10 @@ impl Window {
         #[cfg(feature = "profiler")]
         let paint_start = self.window_profiler.now();
         self.invalidator.set_phase(DrawPhase::Paint);
+        if self.refreshing {
+            self.image_atlas_cache
+                .reap_before_paint(self.sprite_atlas.as_ref());
+        }
         // Корневые примитивы не попадают в записи представлений. Оставим
         // доступные через Path тайлы в живых на время отрисовки нового кадра.
         let previous_path_tiles = self.rendered_frame.scene.reusable_path_tiles();

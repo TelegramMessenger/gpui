@@ -372,6 +372,18 @@ impl WindowImageAtlasCache {
         }
     }
 
+    pub(super) fn reap_before_paint(&mut self, sprite_atlas: &dyn PlatformAtlas) {
+        if self.owners.count_dropped_tiles_until_batch() <= SMALL_DROP_LIMIT {
+            return;
+        }
+        // Leave one key per page until finish_frame so that replacing the entire
+        // grid can reuse its pages without destroying and recreating textures.
+        let mut pages = FxHashSet::default();
+        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+            !owners.is_dropped(*key) || pages.insert(tile.texture_id)
+        });
+    }
+
     fn reap_dropped_images(
         &mut self,
         sprite_atlas: &dyn PlatformAtlas,
@@ -2047,6 +2059,24 @@ mod tests {
 
         first.reap_dropped_images(&first_atlas, &[], &records);
         assert!(!first_atlas.contains(&params.into()));
+    }
+
+    #[test]
+    fn full_refresh_keeps_one_dropped_key_per_page_only_until_frame_end() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let live = make_test_render_image(1, 8, 8);
+        let painted = atlas.record(&mut cache, &live, 0);
+        for i in 0..16 {
+            atlas.record(&mut cache, &make_test_render_image(1, 8, 8), i % 2);
+        }
+
+        cache.reap_before_paint(&atlas);
+        assert_eq!(atlas.keys.borrow().len(), 3);
+        assert!(cache.resident_tiles.contains_key(&painted));
+        cache.finish_frame(&atlas, &[painted]);
+        assert_eq!(atlas.keys.borrow().len(), 1);
+        assert!(cache.resident_tiles.contains_key(&painted));
     }
 
     #[test]
