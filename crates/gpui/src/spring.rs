@@ -432,19 +432,23 @@ pub trait Interpolate: Sized {
 
 impl Interpolate for f32 {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        match phase {
+            0.0 => from,
+            1.0 => to,
+            _ => from + (to - from) * phase,
+        }
     }
 }
 
 impl Interpolate for Pixels {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        Self(f32::interpolate(from.0, to.0, phase))
     }
 }
 
 impl Interpolate for Rems {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
-        from + (to - from) * phase
+        Self(f32::interpolate(from.0, to.0, phase))
     }
 }
 
@@ -658,6 +662,20 @@ mod tests {
         assert_eq!(false.target(), 0.0);
         assert_eq!(true.target(), 1.0);
         assert_eq!(true.resolve(1.25), AnimationPhase(1.25));
+    }
+
+    #[test]
+    fn animation_phases_preserve_scalar_endpoints() {
+        let (_, easing) = sampled_easing(SpringConfig::new(100.0, 6.0, 1.0), 0.001);
+        let start = AnimationPhase(easing(0.0));
+        let end = AnimationPhase(easing(1.0));
+
+        assert_eq!(end.interpolate(100_000_000.0, 1.0), 1.0);
+        assert_eq!(end.interpolate(-0.3, 1.0), 1.0);
+        assert_eq!(end.interpolate(Pixels(-0.3), Pixels(1.0)), Pixels(1.0));
+        assert_eq!(end.interpolate(Rems(1.0), Rems(0.2)), Rems(0.2));
+        assert_eq!(AnimationPhase(1.25).interpolate_clamped(1.0, 0.2), 0.2);
+        assert_eq!(start.interpolate(-f32::MAX, f32::MAX), -f32::MAX);
     }
 
     #[test]
