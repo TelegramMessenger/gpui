@@ -655,7 +655,7 @@ where
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.did_seek {
+        if !self.did_seek || (self.stack.is_empty() && !self.at_end) {
             self.next();
         }
 
@@ -724,7 +724,7 @@ where
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.cursor.did_seek {
+        if !self.cursor.did_seek || (self.cursor.stack.is_empty() && !self.cursor.at_end) {
             self.next();
         }
 
@@ -1078,5 +1078,65 @@ mod tests {
             cursor.start().weight.to_bits(),
             expected_tree_prefix_weight(&tree, 23).to_bits()
         );
+    }
+
+    #[test]
+    fn test_iterators_restart_after_backward_search_before_start() {
+        let items: Vec<WeightedItem> = (0..40)
+            .map(|id| WeightedItem {
+                id,
+                weight: 1.,
+                marked: id == 5 || id == 23 || id == 39,
+            })
+            .collect();
+        let tree = SumTree::from_iter(items.iter().cloned(), ());
+
+        let mut cursor = tree.cursor::<WeightedSummary>(());
+        cursor.next();
+        cursor.prev();
+        assert_eq!(cursor.collect::<Vec<_>>(), items.iter().collect::<Vec<_>>());
+
+        let mut cursor = tree.cursor::<WeightedSummary>(());
+        cursor.next();
+        cursor.search_backward(|_| true);
+        assert_eq!(cursor.collect::<Vec<_>>(), items.iter().collect::<Vec<_>>());
+
+        let mut filtered =
+            FilterCursor::<_, _, WeightedSummary>::new(&tree, (), |summary: &WeightedSummary| {
+                summary.has_marked
+            });
+        filtered.next();
+        filtered.prev();
+        assert_eq!(
+            filtered.map(|item| item.id).collect::<Vec<_>>(),
+            vec![5, 23, 39]
+        );
+
+        let mut filtered =
+            FilterCursor::<_, _, WeightedSummary>::new(&tree, (), |summary: &WeightedSummary| {
+                summary.has_marked
+            });
+        filtered.next();
+        filtered
+            .cursor
+            .search_backward(|summary| summary.has_marked);
+        assert_eq!(
+            filtered.map(|item| item.id).collect::<Vec<_>>(),
+            vec![5, 23, 39]
+        );
+
+        let no_matches =
+            FilterCursor::<_, _, WeightedSummary>::new(&tree, (), |_: &WeightedSummary| false);
+        assert_eq!(no_matches.collect::<Vec<_>>(), Vec::<&WeightedItem>::new());
+
+        let empty = SumTree::<WeightedItem>::default();
+        assert_eq!(
+            empty.cursor::<WeightedSummary>(()).collect::<Vec<_>>(),
+            Vec::<&WeightedItem>::new()
+        );
+
+        let mut at_end = tree.cursor::<WeightedSummary>(());
+        at_end.seek(&ItemIndex(items.len()), Bias::Right);
+        assert_eq!(at_end.collect::<Vec<_>>(), Vec::<&WeightedItem>::new());
     }
 }
