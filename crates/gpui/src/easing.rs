@@ -47,7 +47,8 @@ pub fn bounce(easing: impl Fn(f32) -> f32) -> impl Fn(f32) -> f32 {
 
 /// A custom easing function for pulsating alpha that slows down as it approaches 0.1
 pub fn pulsating_between(min: f32, max: f32) -> impl Fn(f32) -> f32 {
-    let range = max - min;
+    let min = f64::from(min);
+    let max = f64::from(max);
 
     move |delta| {
         // Use a combination of sine and cubic functions for a more natural breathing rhythm
@@ -57,6 +58,22 @@ pub fn pulsating_between(min: f32, max: f32) -> impl Fn(f32) -> f32 {
         // Map the breath to our desired alpha range
         let normalized_alpha = (breath + 1.0) / 2.0;
 
-        min + (normalized_alpha * range)
+        let weight = f64::from(normalized_alpha);
+        (min * (1.0 - weight) + max * weight) as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pulsating_between;
+
+    #[test]
+    fn pulsating_between_reaches_both_opacity_bounds() {
+        let min = 0.04;
+        let max = 0.24;
+        let easing = pulsating_between(min, max);
+
+        assert_eq!(easing(0.75), min);
+        assert_eq!(easing(0.25), max);
     }
 }
