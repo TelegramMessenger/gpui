@@ -1041,6 +1041,9 @@ impl GpuiMode {
 /// You need a reference to an `App` to access the state of a [Entity].
 pub struct App {
     this: Weak<AppCell>,
+    // Drop windows before the platform, which may own the connection to the display server that
+    // their renderers still use. Quitting closes the windows, but a panic unwinds past that.
+    pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) platform: Rc<dyn Platform>,
     text_system: Arc<TextSystem>,
 
@@ -1054,7 +1057,6 @@ pub struct App {
     hang_monitor: Option<crate::profiler::hang::HangMonitor>,
     entities: EntityMap,
     new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
-    pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     window_handles: FxHashMap<WindowId, AnyWindowHandle>,
     focus_handles: FocusRegistry,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
@@ -4824,6 +4826,33 @@ mod test {
         });
 
         assert_eq!(observed.get(), 1);
+    }
+
+    #[gpui::test]
+    fn dropping_the_app_drops_its_windows_before_the_platform(cx: &mut TestAppContext) {
+        let platform = crate::TestPlatform::new(cx.foreground_executor().clone());
+        let weak_platform = Rc::downgrade(&platform);
+        let platform_outlived_window = Rc::new(Cell::new(None));
+        let app = crate::Application::with_platform(platform).run_embedded({
+            let platform_outlived_window = platform_outlived_window.clone();
+            move |cx| {
+                cx.open_window_sync(WindowOptions::default(), |window, cx| {
+                    let on_drop = gpui_util::defer(move || {
+                        platform_outlived_window.set(Some(weak_platform.strong_count() > 0));
+                    });
+                    // The platform's window owns this callback.
+                    window.on_window_should_close(cx, move |_, _| {
+                        let _on_drop = &on_drop;
+                        true
+                    });
+                    cx.new(|_| Empty)
+                })
+                .unwrap();
+            }
+        });
+
+        drop(app);
+        assert_eq!(platform_outlived_window.get(), Some(true));
     }
 
     #[gpui::test]
