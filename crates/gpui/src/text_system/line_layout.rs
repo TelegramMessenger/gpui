@@ -397,6 +397,8 @@ pub struct ShapedGlyph {
 struct LineCluster {
     index: usize,
     advance: Pixels,
+    /// The row it is painted in and its writing direction, once the rows are known.
+    placement: Option<(usize, WritingDirection)>,
     glyphs: SmallVec<[(FontId, ShapedGlyph); 1]>,
 }
 
@@ -1088,6 +1090,7 @@ impl LineLayout {
                     clusters.push(LineCluster {
                         index: glyph.index,
                         advance: Pixels::ZERO,
+                        placement: None,
                         glyphs: SmallVec::new(),
                     });
                 }
@@ -1104,26 +1107,40 @@ impl LineLayout {
         clusters
     }
 
-    /// This line with `clusters` painted from left to right.
+    /// This line with `clusters` painted from left to right. Runs also end with a row and where
+    /// the direction changes, so that a run still tells the direction of its clusters.
     fn with_clusters<'a>(&self, clusters: impl IntoIterator<Item = &'a LineCluster>) -> Self {
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut width = Pixels::ZERO;
+        let mut previous = None;
         for LineCluster {
             index: _,
             advance,
+            placement,
             glyphs,
         } in clusters
         {
+            let mut continues = std::mem::replace(&mut previous, *placement) == *placement;
             for (font_id, glyph) in glyphs {
                 let mut glyph = glyph.clone();
                 glyph.position.x += width;
                 match runs.last_mut() {
-                    Some(run) if run.font_id == *font_id => run.glyphs.push(glyph),
-                    Some(_) | None => runs.push(ShapedRun {
-                        font_id: *font_id,
-                        glyphs: ShapedGlyphs::from_vec(vec![glyph]),
-                    }),
+                    Some(run) if continues && run.font_id == *font_id => run.glyphs.push(glyph),
+                    Some(_) | None => {
+                        let mut glyphs = ShapedGlyphs::from_vec(vec![glyph]);
+                        // A single cluster has no order of its own to tell the direction by.
+                        glyphs.order = match placement {
+                            Some((_, WritingDirection::LeftToRight)) => GlyphIndexOrder::Ascending,
+                            Some((_, WritingDirection::RightToLeft)) => GlyphIndexOrder::Descending,
+                            None => GlyphIndexOrder::Constant,
+                        };
+                        runs.push(ShapedRun {
+                            font_id: *font_id,
+                            glyphs,
+                        });
+                    }
                 }
+                continues = true;
             }
             width += *advance;
         }
@@ -1159,10 +1176,27 @@ impl LineLayout {
             })
             .collect();
         let from_the_right = self.starts_from_the_right();
+        let is_trailing =
+            |row: usize, index: usize| text_ends.get(row).is_some_and(|&end| index >= end);
+        let line_clusters = line_clusters(self);
+        for cluster in &mut clusters {
+            let row = row_of(cluster.index);
+            let direction = if is_trailing(row, cluster.index) {
+                if from_the_right {
+                    WritingDirection::RightToLeft
+                } else {
+                    WritingDirection::LeftToRight
+                }
+            } else {
+                // The neighbors of a cluster can be in other rows.
+                cluster_writing_direction(&line_clusters, cluster.index)
+                    .unwrap_or(WritingDirection::LeftToRight)
+            };
+            cluster.placement = Some((row, direction));
+        }
         clusters.sort_by_key(|cluster| {
             let row = row_of(cluster.index);
-            let is_trailing = text_ends.get(row).is_some_and(|&end| cluster.index >= end);
-            match (is_trailing, from_the_right) {
+            match (is_trailing(row, cluster.index), from_the_right) {
                 (false, _) => (row, 1, 0),
                 (true, false) => (row, 2, cluster.index),
                 (true, true) => (row, 0, usize::MAX - cluster.index),
@@ -6138,6 +6172,59 @@ mod tests {
                     assert_eq!(row_at(WrapAffinity::Downstream), row as f32);
                     assert_eq!(row_at(WrapAffinity::Upstream), (row - above) as f32);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_mixed_lines_keep_the_direction_of_their_letters() {
+        // A right-to-left paragraph with a number, whose letters come from a fallback font.
+        let text = "אבג 12 דהו זחט";
+        let painted = [21, 19, 17, 16, 14, 12, 10, 9, 7, 8, 6, 4, 2, 0];
+        let line = || {
+            let mut layout = make_layout(Vec::new());
+            layout.runs.clear();
+            for (i, index) in painted.into_iter().enumerate() {
+                let font_id = FontId(usize::from(
+                    !text[index..].starts_with(|c: char| c.is_ascii()),
+                ));
+                if layout.runs.last().is_none_or(|run| run.font_id != font_id) {
+                    layout.runs.push(ShapedRun {
+                        font_id,
+                        glyphs: ShapedGlyphs::default(),
+                    });
+                }
+                let run = layout.runs.last_mut().unwrap();
+                run.glyphs.push(glyph_at(i as f32 * 10., index));
+            }
+            layout.len = text.len();
+            layout.width = px(painted.len() as f32 * 10.);
+            layout
+        };
+        let letters = || text.char_indices().filter(|(_, c)| !c.is_ascii());
+
+        for (width, rows) in [(140., 1), (70., 2), (40., 4), (10., 14)] {
+            let wrapped = wrapped(line(), text, px(width), None);
+            assert_eq!(wrapped.row_count(), rows);
+            for (index, letter) in letters() {
+                assert_eq!(
+                    wrapped.run_direction_for_index(index),
+                    Some(WritingDirection::RightToLeft),
+                    "{letter} in {rows} rows"
+                );
+            }
+            // The caret after the last letter is on its left.
+            assert_eq!(
+                wrapped.position_for_index(text.len(), px(16.)),
+                Some(point(px(0.), px(16.) * (rows - 1) as f32))
+            );
+            if rows == 2 {
+                assert_eq!(
+                    walk_visual(17, VisualCaretDirection::Left, |index, direction| {
+                        wrapped.visual_index_from(index, direction, 1, WrapAffinity::Downstream)
+                    }),
+                    [17, 19, 21, 23]
+                );
             }
         }
     }
