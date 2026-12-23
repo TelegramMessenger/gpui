@@ -250,6 +250,8 @@ fn safe_area_probe(
     // A CSP that blocks inline styles still allows per-property CSSOM writes.
     let style = probe.style();
     for (property, value) in [
+        // Стили хоста могут менять высоту измерительного элемента.
+        ("all", "initial"),
         ("position", "fixed"),
         ("left", "0"),
         ("top", "0"),
