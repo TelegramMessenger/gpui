@@ -2348,7 +2348,7 @@ impl PlatformWindow for WaylandWindow {
                     .compositor
                     .create_region(&state.globals.qh, ());
                 for rect in rects {
-                    let rect = rect.map(|pixels| f32::from(pixels) as i32);
+                    let rect = input_region_rect(*rect);
                     wl_region.add(
                         rect.origin.x,
                         rect.origin.y,
@@ -2568,6 +2568,13 @@ fn add_rounded_rect(
             height,
         );
     }
+}
+
+fn input_region_rect(rect: Bounds<Pixels>) -> Bounds<i32> {
+    // Rounding the size separately can leave a gap between adjacent input rectangles.
+    let edge = |value: Pixels| f32::from(value).round();
+    Bounds::from_corners(rect.origin.map(edge), rect.bottom_right().map(edge))
+        .map(|value| value as i32)
 }
 
 fn update_window(mut state: RefMut<WaylandWindowState>) {
@@ -3033,7 +3040,7 @@ mod presentation_state_tests {
 
 #[cfg(test)]
 mod rounded_rect_tests {
-    use super::add_rounded_rect;
+    use super::{add_rounded_rect, input_region_rect};
     use gpui::{Bounds, Corners, Pixels, point, px, size};
 
     fn rectangles(area: Bounds<i32>, radii: Corners<Pixels>) -> Vec<(i32, i32, i32, i32)> {
@@ -3042,6 +3049,15 @@ mod rounded_rect_tests {
             rectangles.push((x, y, width, height));
         });
         rectangles
+    }
+
+    #[test]
+    fn adjacent_input_rects_leave_no_gap() {
+        let left = Bounds::new(point(px(0.5), px(0.0)), size(px(10.5), px(20.0)));
+        let right = Bounds::new(point(px(11.0), px(0.0)), size(px(10.0), px(20.0)));
+        let left = input_region_rect(left);
+        let right = input_region_rect(right);
+        assert_eq!(left.origin.x + left.size.width, right.origin.x);
     }
 
     #[test]
