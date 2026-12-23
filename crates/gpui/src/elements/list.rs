@@ -1801,7 +1801,7 @@ impl Element for List {
         let content_clip = window
             .overflow_clip(bounds, &style)
             .map(|clip| clip.intersect(bounds.into()));
-        let padding = window.element_padding() + style.border_widths.to_pixels(window.rem_size());
+        let padding = window.element_padding() + window.element_border();
         let viewport = ListViewport {
             bounds,
             padding,
@@ -5820,6 +5820,31 @@ mod test {
                 }
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_rows_start_at_the_painted_border_at_fractional_scale(cx: &mut TestAppContext) {
+        struct BorderedList(ListState);
+        impl Render for BorderedList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| div().h(px(20.)).into_any())
+                    .with_sizing_behavior(ListSizingBehavior::Infer)
+                    .w_full()
+                    .border_1()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        // The border is one device pixel wide, not one and a half.
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        let state = ListState::new(3, crate::ListAlignment::Top, px(0.));
+        for _ in 0..2 {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(600.)), |_, cx| {
+                cx.new(|_| BorderedList(state.clone())).into_any_element()
+            });
+        }
+        assert_eq!(state.bounds_for_item(0).unwrap().top(), px(1. / 1.5));
+        assert!(state.max_offset_for_scrollbar().y < px(0.01));
     }
 
     #[gpui::test]
