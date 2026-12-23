@@ -388,6 +388,38 @@ fn throttled_resize_configure_applies_and_acks_on_next_frame() {
 }
 
 #[test]
+fn inner_window_bounds_leave_out_the_client_inset() {
+    let client = TestClient::connect();
+    let window = client.open_window();
+    let inner_size = || window.inner_window_bounds().get_bounds().size;
+    window.set_client_inset(px(10.));
+
+    send_toplevel_configure(&window, 780, 580, &[], 1);
+    assert_eq!(
+        window.window_bounds().get_bounds().size,
+        size(px(800.), px(600.))
+    );
+    assert_eq!(inner_size(), size(px(780.), px(580.)));
+
+    let tiled_left = [
+        xdg_toplevel::State::TiledLeft,
+        xdg_toplevel::State::TiledTop,
+        xdg_toplevel::State::TiledBottom,
+    ];
+    send_toplevel_configure(&window, 960, 1080, &tiled_left, 2);
+    assert_eq!(inner_size(), size(px(960.), px(1080.)));
+
+    send_toplevel_configure(&window, 780, 580, &[], 3);
+    for (state, serial) in [
+        (xdg_toplevel::State::Maximized, 4),
+        (xdg_toplevel::State::Fullscreen, 5),
+    ] {
+        send_toplevel_configure(&window, 1920, 1080, &[state], serial);
+        assert_eq!(inner_size(), size(px(780.), px(580.)), "{state:?}");
+    }
+}
+
+#[test]
 fn non_throttled_configure_cancels_deferred_resize_configure() {
     let client = TestClient::connect();
     let window = Rc::new(client.open_window());

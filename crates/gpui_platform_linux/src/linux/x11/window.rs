@@ -410,6 +410,7 @@ pub(crate) struct X11WindowState {
     decorations: WindowDecorations,
     edge_constraints: Option<EdgeConstraints>,
     pub(super) handle: AnyWindowHandle,
+    client_inset: Pixels,
     last_insets: [u32; 4],
     accesskit_adapter: Option<accesskit_unix::Adapter>,
 }
@@ -998,6 +999,7 @@ impl X11WindowState {
                 client_side_decorations_supported,
                 supports_net_moveresize_window,
                 decorations: WindowDecorations::Server,
+                client_inset: Pixels::ZERO,
                 last_insets: [0, 0, 0, 0],
                 edge_constraints: None,
                 accesskit_adapter: None,
@@ -1611,7 +1613,9 @@ impl PlatformWindow for X11Window {
         bounds.size.width -= left + right;
         bounds.size.height -= top + bottom;
 
-        state.wm_state.window_bounds(bounds, state.restore_bounds)
+        state
+            .wm_state
+            .window_bounds(bounds, state.restore_bounds.inset(state.client_inset))
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -2209,6 +2213,7 @@ impl PlatformWindow for X11Window {
 
     fn set_client_inset(&self, inset: Pixels) {
         let mut state = self.0.state.borrow_mut();
+        state.client_inset = inset;
 
         let dp = (f32::from(inset) * state.scale_factor) as u32;
 
@@ -2566,6 +2571,31 @@ mod tests {
             expected(Point::new(px(-20.), px(40.)))
         );
         assert_eq!(bounds(Some(Err(anyhow!("BadWindow")))), expected(previous));
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn inner_window_bounds_leave_out_the_client_inset() {
+        let (window, state) = x11_window();
+        let inner_size = || window.inner_window_bounds().get_bounds().size;
+        window.set_client_inset(px(10.));
+        assert_eq!(inner_size(), size(px(80.), px(80.)));
+
+        for wm_state in [
+            WmState {
+                maximized_vertical: true,
+                maximized_horizontal: true,
+                ..Default::default()
+            },
+            WmState {
+                fullscreen: true,
+                ..Default::default()
+            },
+        ] {
+            state.state.borrow_mut().wm_state = wm_state;
+            window.set_client_inset(px(10.));
+            assert_eq!(inner_size(), size(px(80.), px(80.)));
+        }
     }
 
     #[test]

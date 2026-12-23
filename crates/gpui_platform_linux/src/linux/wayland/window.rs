@@ -1939,14 +1939,13 @@ impl PlatformWindow for WaylandWindow {
 
     fn inner_window_bounds(&self) -> WindowBounds {
         let state = self.borrow();
+        let inset = state.inset();
         if state.fullscreen {
-            WindowBounds::Fullscreen(state.window_bounds)
+            WindowBounds::Fullscreen(state.window_bounds.inset(inset))
         } else if state.maximized {
-            WindowBounds::Maximized(state.window_bounds)
+            WindowBounds::Maximized(state.window_bounds.inset(inset))
         } else {
-            let inset = state.inset();
-            drop(state);
-            WindowBounds::Windowed(self.bounds().inset(inset))
+            WindowBounds::Windowed(inset_by_tiling(state.bounds, inset, state.tiling))
         }
     }
 
