@@ -3056,9 +3056,12 @@ impl App {
         let registration = self.missing_glyph_callback.replace(Box::new(callback));
 
         if let Some(mut receiver) = self.text_system.take_missing_glyph_receiver() {
-            let callback = self.missing_glyph_callback.clone();
+            let callback = Rc::downgrade(&self.missing_glyph_callback);
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
+                    let Some(callback) = callback.upgrade() else {
+                        break;
+                    };
                     cx.update(|cx| callback.invoke(&missing_glyphs, cx));
                 }
             })
@@ -3066,10 +3069,13 @@ impl App {
         }
         self.text_system.enable_missing_glyph_reporting();
 
-        let callback = self.missing_glyph_callback.clone();
+        let callback = Rc::downgrade(&self.missing_glyph_callback);
         let text_system = self.text_system.clone();
         Subscription::new(move || {
-            if callback.remove(&registration) {
+            if callback
+                .upgrade()
+                .is_none_or(|slot| slot.remove(&registration))
+            {
                 text_system.disable_missing_glyph_reporting();
             }
         })
@@ -5644,6 +5650,11 @@ mod test {
             cx.run_until_parked();
         }
         assert_eq!(calls.get(), 1);
+
+        let mut app = cx.new_app();
+        register_once(&mut app);
+        drop(app);
+        assert_eq!(Rc::strong_count(&calls), 1);
     }
 
     #[gpui::test]
