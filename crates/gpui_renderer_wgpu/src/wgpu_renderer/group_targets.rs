@@ -132,17 +132,16 @@ impl GroupTargetPool {
             let _ = device.poll(wgpu::PollType::Poll);
             false
         };
-        let mut pending = Vec::new();
-        for batch in self.retired.drain(..) {
+        self.retired.retain_mut(|batch| {
             // Последняя отправка этого пула покрывает все его кадры. Обработчик
             // общей очереди может ждать и более позднюю работу другого окна.
             if waited || batch.done.load(Ordering::Acquire) {
-                self.free.extend(batch.targets);
+                self.free.append(&mut batch.targets);
+                false
             } else {
-                pending.push(batch);
+                true
             }
-        }
-        self.retired = pending;
+        });
         if wait {
             self.hold_retirement = false;
         }
@@ -319,6 +318,40 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), 5);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn reclaim_keeps_pending_batches_in_order_and_in_place() -> anyhow::Result<()> {
+        let (context, format) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
+        let [a, b, c, d] = [false, true, false, true].map(|done| {
+            let target = pool.create_target(&context.device, format, 8, 8);
+            let id = target.id;
+            pool.retired.push(RetiredGroupTargets {
+                done: Arc::new(AtomicBool::new(done)),
+                targets: vec![target],
+            });
+            id
+        });
+        let storage = pool.retired.as_ptr();
+        pool.reclaim(&context.device, false)?;
+        assert_eq!(pool.retired.as_ptr(), storage);
+        assert!(
+            pool.retired
+                .iter()
+                .map(|batch| batch.targets[0].id)
+                .eq([a, c])
+        );
+        assert!(pool.free.iter().map(|target| target.id).eq([b, d]));
+
+        pool.retired[0].done.store(true, Ordering::Release);
+        pool.reclaim(&context.device, false)?;
+        assert_eq!(pool.retired.as_ptr(), storage);
+        assert_eq!(pool.retired.len(), 1);
+        assert_eq!(pool.retired[0].targets[0].id, c);
+        assert!(pool.free.iter().map(|target| target.id).eq([b, d, a]));
         Ok(())
     }
 
