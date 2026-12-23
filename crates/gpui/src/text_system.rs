@@ -1018,7 +1018,14 @@ impl WindowTextSystem {
         let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
         let mut font_runs = self.font_runs_buffer.take();
 
-        let mut lines = SmallVec::new();
+        let split = text.split_once('\n');
+        let mut lines = match (split, line_clamp) {
+            (Some((_, rest)), None) => {
+                let remaining_breaks = rest.as_bytes().iter().filter(|&&b| b == b'\n').count();
+                SmallVec::with_capacity(2 + remaining_breaks)
+            }
+            _ => SmallVec::new(),
+        };
         let mut remaining = line_clamp;
 
         let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
@@ -1106,7 +1113,7 @@ impl WindowTextSystem {
             remaining != Some(0)
         };
 
-        if let Some((first, rest)) = text.split_once('\n') {
+        if let Some((first, rest)) = split {
             let mut line_start = 0;
             for line_text in std::iter::once(first).chain(rest.split('\n')) {
                 let line_end = line_start + line_text.len();
@@ -2274,6 +2281,55 @@ mod window_font_cache_tests {
         shared.add_fonts(Vec::new()).unwrap();
         assert_eq!(window.resolve_font(&primary), FontId(2));
         assert_eq!(window.resolve_font(&primary), FontId(2));
+    }
+
+    #[test]
+    fn hard_lines_keep_empty_rows_and_utf8_decoration_lengths() {
+        let window =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let parts = ["", "café", "שלום", "", "🚀", "نص", "x\r", "中文", ""];
+        let text = SharedString::from(parts.join("\n"));
+        let run = TextRun {
+            len: text.len(),
+            color: crate::white(),
+            background_color: Some(crate::black()),
+            ..Default::default()
+        };
+        let shape = |limit| {
+            window
+                .shape_text(
+                    text.clone(),
+                    px(14.),
+                    std::slice::from_ref(&run),
+                    None,
+                    limit,
+                )
+                .unwrap()
+        };
+        let first = shape(None);
+        assert_eq!(first.len(), parts.len());
+        for (line, part) in first.iter().zip(parts) {
+            assert_eq!(line.text.as_ref(), part);
+            if part.is_empty() {
+                assert!(line.decoration_runs.is_empty());
+            } else {
+                assert_eq!(line.decoration_runs.len(), 1);
+                let decoration = &line.decoration_runs[0];
+                assert_eq!(decoration.len as usize, part.len());
+                assert_eq!(decoration.color, run.color);
+                assert_eq!(decoration.background_color, run.background_color);
+            }
+        }
+        let again = shape(None);
+        for (a, b) in first.iter().zip(&again) {
+            assert!(Arc::ptr_eq(&a.layout, &b.layout));
+        }
+        for limit in 0..=parts.len() + 1 {
+            let lines = shape(Some(limit));
+            let actual: Vec<&str> = lines.iter().map(|line| line.text.as_ref()).collect();
+            assert_eq!(actual, parts[..limit.min(parts.len())]);
+        }
+        assert_eq!(first.capacity(), parts.len());
     }
 
     #[test]
