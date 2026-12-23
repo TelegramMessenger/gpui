@@ -427,7 +427,10 @@ impl LineLayout {
                     }
                 }
                 GlyphIndexOrder::Descending => {
-                    if glyphs[0].index < index {
+                    let Some(first) = glyphs.first() else {
+                        continue;
+                    };
+                    if first.index < index {
                         continue;
                     }
                     let last = glyphs.partition_point(|g| g.index >= index) - 1;
@@ -513,6 +516,9 @@ impl LineLayout {
         self.runs
             .sort_by_key(|run| run.glyphs.first().map(|glyph| glyph.index));
         for run in &mut self.runs {
+            if run.glyphs.is_empty() {
+                continue;
+            }
             for glyph in &mut run.glyphs.glyphs {
                 glyph.index = start;
             }
@@ -5827,6 +5833,50 @@ mod tests {
             }],
             len: 0,
         }
+    }
+
+    #[test]
+    fn lone_rtl_letter_skips_empty_runs() {
+        let text = "\u{5d0}";
+        let mut layout = LineLayout {
+            len: text.len(),
+            ..make_layout(vec![glyph_at(3., 0)])
+        };
+        layout.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs: ShapedGlyphs::default(),
+        });
+        layout.find_lone_direction(text);
+        assert_eq!(layout.x_for_index(0), px(3.));
+        assert_eq!(layout.font_id_for_index(0), Some(FontId(0)));
+        assert_eq!(layout.runs[0].glyphs.order, GlyphIndexOrder::Constant);
+        assert!(layout.is_rtl());
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            ..Default::default()
+        };
+        assert_eq!(
+            wrapped.position_for_index(0, px(20.)),
+            Some(point(px(3.), px(0.)))
+        );
+    }
+
+    #[test]
+    fn glyph_lookup_skips_empty_descending_run() {
+        let mut layout = make_layout(Vec::new());
+        layout.runs[0].glyphs.order = GlyphIndexOrder::Descending;
+        assert_eq!(layout.glyph_for_index(0), None);
+        layout.runs.push(ShapedRun {
+            font_id: FontId(1),
+            glyphs: ShapedGlyphs::from_vec(vec![glyph_at(0., 2), glyph_at(5., 0)]),
+        });
+        assert_eq!(
+            layout.glyph_for_index(0),
+            Some(WrapBoundary {
+                run_ix: 1,
+                glyph_ix: 1
+            })
+        );
     }
 
     /// Core Text gives a letter and each of its marks an index of their own, in either order.
