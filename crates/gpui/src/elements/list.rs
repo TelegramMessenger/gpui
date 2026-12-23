@@ -810,7 +810,10 @@ impl ListState {
             offset_in_item: px(0.),
         };
         let mut space_above = Some(px(0.));
-        if ix > scroll_top.item_ix
+        if state.item_fills_viewport(ix) {
+            position = state.viewport_scroll_top();
+            space_above = None;
+        } else if ix > scroll_top.item_ix
             && let Some(bounds) = state.last_layout_bounds
         {
             let padding = state.last_padding.unwrap_or_default();
@@ -1300,6 +1303,21 @@ impl StateInner {
             }
             (None, ListAlignment::Top) | (Some(_), _) => self.logical_scroll_top(),
         }
+    }
+
+    fn item_fills_viewport(&self, ix: usize) -> bool {
+        let top = self.viewport_scroll_top();
+        let (_, _, item) = self.items.find::<Count, _>((), &Count(ix), Bias::Right);
+        let (Some(bounds), Some(size)) = (self.last_layout_bounds, item.and_then(ListItem::size))
+        else {
+            return false;
+        };
+        let padding = self.last_padding.unwrap_or_default();
+        let viewport_height = bounds.size.height - padding.top - padding.bottom;
+        top.item_ix == ix
+            && top.offset_in_item >= px(0.)
+            && viewport_height > px(0.)
+            && size.height - top.offset_in_item >= viewport_height
     }
 
     fn scroll_top(&self, logical_scroll_top: &ListOffset) -> Pixels {
@@ -6924,6 +6942,32 @@ mod test {
         state.splice(0..1, 1);
         assert_eq!(draw(cx).last(), Some(&(5, px(80.), px(100.))));
         assert_eq!(state.logical_scroll_top(), list_offset(1, 0.));
+    }
+
+    #[gpui::test]
+    fn test_reveal_keeps_a_row_that_fills_the_viewport(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let draw = |state: &ListState, cx: &mut VisualTestContext| {
+            draw_painted_list(state, [10., 5.], |ix| if ix == 1 { 300. } else { 20. }, cx)
+        };
+        let state = ListState::new(3, crate::ListAlignment::Top, px(0.));
+        draw(&state, cx);
+        for (offset, top) in [(50., -40.), (215., -205.), (216., 0.)] {
+            state.scroll_to(list_offset(1, offset));
+            draw(&state, cx);
+            state.scroll_to_reveal_item(1);
+            let painted = draw(&state, cx);
+            let row = painted.iter().find(|(ix, ..)| *ix == 1);
+            assert_eq!(row, Some(&(1, px(top), px(top + 300.))));
+        }
+
+        let state = ListState::new(2, crate::ListAlignment::Bottom, px(0.));
+        draw(&state, cx);
+        for appended in [0, 1] {
+            state.splice(2..2, appended);
+            state.scroll_to_reveal_item(1);
+            assert!(draw(&state, cx).contains(&(1, px(-205.), px(95.))));
+        }
     }
 
     #[gpui::test]
