@@ -2802,6 +2802,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 let Some(window) = state.keyboard_focused_window.clone() else {
                     return;
                 };
+                let caps_lock = state.capslock.on;
                 drop(state);
 
                 let committed = pending.commit.is_some();
@@ -2816,10 +2817,19 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     // IBus can intercept ASCII shortcuts. Keep composed text like `か` or `相`
                     // out of key dispatch so bindings don't consume it.
                     (None, Some(commit)) if commit.len() == 1 => {
+                        // Name the key as bindings do, like `space` and `shift-g`.
+                        let modifiers = Modifiers {
+                            shift: !caps_lock && commit.chars().all(|c| c.is_ascii_uppercase()),
+                            ..Modifiers::default()
+                        };
+                        let key = match commit.as_str() {
+                            " " => "space".to_owned(),
+                            _ => commit.to_ascii_lowercase(),
+                        };
                         window.handle_input(PlatformInput::KeyDown(KeyDownEvent {
                             keystroke: Keystroke {
-                                modifiers: Modifiers::default(),
-                                key: commit.clone(),
+                                modifiers,
+                                key,
                                 key_char: Some(commit),
                             },
                             is_held: false,
@@ -4990,6 +5000,63 @@ mod tests {
             matches!(events.as_slice(), [FileDropEvent::Entered {position, ..}] if *position == second)
         );
         assert!(drag.handle_leave().is_some());
+    }
+
+    #[test]
+    fn keys_an_input_method_commits_are_named_like_typed_keys() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    keys.borrow_mut().push(event.keystroke);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let backend = client.connection().backend().downgrade();
+        let keyboard = wl_keyboard::WlKeyboard::inert(backend.clone());
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.wayland.0.borrow_mut().ime_enabled = Some(true);
+        let text_input = zwp_text_input_v3::ZwpTextInputV3::inert(backend);
+
+        for (caps_lock, committed, binding) in [
+            (false, " ", "space"),
+            (false, "G", "shift-g"),
+            (false, "g", "g"),
+            (false, "?", "?"),
+            // Caps Lock types an upper case letter without Shift.
+            (true, "G", "g"),
+        ] {
+            client.wayland.0.borrow_mut().capslock = gpui::Capslock { on: caps_lock };
+            client.send(
+                &text_input,
+                zwp_text_input_v3::Event::CommitString {
+                    text: Some(committed.to_owned()),
+                },
+            );
+            client.send(&text_input, zwp_text_input_v3::Event::Done { serial: 0 });
+
+            let binding = Keystroke::parse(binding).expect("a keystroke");
+            assert_eq!(
+                keys.take(),
+                [Keystroke {
+                    key_char: Some(committed.to_owned()),
+                    ..binding
+                }],
+                "{committed:?}"
+            );
+        }
     }
 
     #[derive(Default)]
