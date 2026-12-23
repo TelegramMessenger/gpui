@@ -81,6 +81,8 @@ pub(crate) const XINPUT_ALL_DEVICES: xinput::DeviceId = 0;
 /// terminology is both archaic and unclear.
 pub(crate) const XINPUT_ALL_DEVICE_GROUPS: xinput::DeviceId = 1;
 
+mod drag_source;
+
 const GPUI_X11_SCALE_FACTOR_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 const XDND_TIMEOUT: Duration = Duration::from_secs(5);
 const XDND_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -293,6 +295,7 @@ pub(crate) struct X11ClientState {
     pub(crate) clipboard_item: Option<ClipboardItem>,
     primary_item: Option<ClipboardItem>,
     xdnd_state: Option<Xdnd>,
+    drag_source: drag_source::DragSource,
 }
 
 #[derive(Clone)]
@@ -335,6 +338,7 @@ impl X11ClientStatePtr {
             .as_ref()
             .is_some_and(|drag| drag.target == x_window);
         drop(state);
+        client.forget_drag_source(x_window);
         if had_focus {
             client.reset_ime();
         }
@@ -657,6 +661,7 @@ impl X11Connection {
                 clipboard_item: None,
                 primary_item: None,
                 xdnd_state: None,
+                drag_source: Default::default(),
             })
         })));
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -1227,6 +1232,16 @@ impl X11Client {
                 }
                 let mut state = self.0.borrow_mut();
                 let atoms = state.atoms;
+                if event.type_ == atoms.XdndStatus {
+                    drop(state);
+                    self.drag_status(event.data.as_data32());
+                    return Some(());
+                }
+                if event.type_ == atoms.XdndFinished {
+                    drop(state);
+                    self.drag_finished(event.data.as_data32());
+                    return Some(());
+                }
                 if event.type_ == atoms.XdndEnter {
                     let supported_text = [
                         atoms.TEXT_PLAIN_UTF8,
@@ -1322,6 +1337,11 @@ impl X11Client {
             Event::SelectionNotify(event) => {
                 if event.selection == self.0.borrow().atoms.XdndSelection {
                     self.read_xdnd_data(event.requestor, event.property, Some(event.time));
+                }
+            }
+            Event::SelectionRequest(event) => {
+                if event.selection == self.0.borrow().atoms.XdndSelection {
+                    self.send_drag_data(event);
                 }
             }
             Event::ConfigureNotify(event) => {
@@ -1472,6 +1492,13 @@ impl X11Client {
                     if keysym.is_modifier_key() {
                         return Some(());
                     }
+                    if keysym == xkbc::Keysym::Escape {
+                        drop(state);
+                        if self.cancel_drag() {
+                            return Some(());
+                        }
+                        state = self.0.borrow_mut();
+                    }
 
                     // Keys with other modifiers insert no text, so they don't compose it either.
                     if modifiers.is_subset_of(&Modifiers::shift())
@@ -1524,6 +1551,9 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
+                if self.press_during_drag(event.detail) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
@@ -1594,6 +1624,9 @@ impl X11Client {
                 }
             }
             Event::XinputButtonRelease(event) => {
+                if self.release_during_drag(event.detail, event.time) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 let modifiers = modifiers_from_xinput_info(event.mods);
@@ -1617,6 +1650,16 @@ impl X11Client {
                 }
             }
             Event::XinputMotion(event) => {
+                if self.move_drag(
+                    drag_source::root_point(event.root_x, event.root_y),
+                    event.time,
+                    event
+                        .button_mask
+                        .first()
+                        .and_then(|&mask| pressed_button_from_mask(mask)),
+                ) {
+                    return Some(());
+                }
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
                 state.restore_cursor_after_hide();

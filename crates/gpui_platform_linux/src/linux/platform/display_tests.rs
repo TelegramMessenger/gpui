@@ -20,6 +20,8 @@ use std::{
 
 mod compose;
 #[cfg(feature = "x11")]
+mod file_drag;
+#[cfg(feature = "x11")]
 mod file_drop;
 
 thread_local! {
@@ -265,6 +267,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
+        #[cfg(feature = "x11")]
+        file_drag::check(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())

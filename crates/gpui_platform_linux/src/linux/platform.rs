@@ -47,7 +47,7 @@ use gpui::{
     Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use gpui::{BackgroundExecutor, MouseButton, Pixels, Point, WindowId, px};
+use gpui::{BackgroundExecutor, FileDragPaths, MouseButton, Pixels, Point, WindowId, px};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const SCROLL_LINES: f32 = 3.0;
@@ -1188,6 +1188,19 @@ async fn write_keyring_credentials(
 async fn delete_keyring_credentials(keyring: &oo7::Keyring, key: &str) -> Result<()> {
     keyring.delete(&[(CREDENTIAL_KEY_ATTRIBUTE, key)]).await?;
     Ok(())
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn file_uri_list(paths: &FileDragPaths) -> String {
+    paths
+        .entries()
+        .iter()
+        .filter_map(|(path, _)| Url::from_file_path(path).ok())
+        .fold(String::new(), |mut list, url| {
+            list.push_str(url.as_str());
+            list.push_str("\r\n");
+            list
+        })
 }
 
 /// Linux appends ` (deleted)` to the path of the running executable once it has been removed, for
