@@ -104,6 +104,8 @@ const M_PI_F: f32 = 3.1415926;
 const GRAYSCALE_FACTORS: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
 const SIMPLE_PRIMITIVE_FLAG: u32 = 0x80000000u;
+// Marks quads without borders, which only need their corners cut off.
+const BORDERLESS_QUAD_FLAG: u32 = 0x40000000u;
 
 struct Bounds {
     origin: vec2<f32>,
@@ -442,13 +444,15 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
 struct PreparedBackground {
     color0: vec4<f32>,
     color1: vec4<f32>,
+    gradient_axis: vec3<f32>,
     tag: u32,
 }
 
-fn prepare_background(background: Background) -> PreparedBackground {
+fn prepare_background(background: Background, bounds: Bounds) -> PreparedBackground {
     var result: PreparedBackground;
     result.tag = background.tag;
     result.color1 = vec4<f32>(0.0);
+    result.gradient_axis = vec3<f32>(0.0);
 
     if (background.tag == 1u) {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
@@ -459,6 +463,22 @@ fn prepare_background(background: Background) -> PreparedBackground {
         if (background.color_space == 1u) {
             result.color0 = linear_srgb_to_oklab(srgba_to_linear(result.color0));
             result.color1 = linear_srgb_to_oklab(srgba_to_linear(result.color1));
+        }
+        // -90 degrees to match the CSS gradient angle.
+        let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
+            * (M_PI_F / 180.0);
+        let direction = vec2<f32>(cos(radians), sin(radians));
+        let extent = dot(abs(direction), bounds.size);
+        if (extent > 0.0) {
+            let center = dot(direction, bounds.origin + bounds.size * 0.5);
+            let start = center + (background.colors[0].percentage - 0.5) * extent;
+            let end = center + (background.colors[1].percentage - 0.5) * extent;
+            if (end > start) {
+                let span = max(end - start, 1e-6);
+                result.gradient_axis = vec3<f32>(direction, -start) / span;
+            } else {
+                result.gradient_axis = vec3<f32>(direction * 1024.0, 1.0 - start * 1024.0);
+            }
         }
     } else {
         result.color0 = hsla_to_rgba(background.solid);
@@ -478,46 +498,37 @@ fn dither_offset(position: vec2<f32>) -> f32 {
     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
-fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
-    position: vec2<f32>) -> vec4<f32> {
-    var color = prepared.color0;
-    if (prepared.tag == 0u) {
-        return color;
+fn linear_gradient_color(
+    color0: vec4<f32>,
+    color1: vec4<f32>,
+    color_space: u32,
+    gradient_axis: vec3<f32>,
+    position: vec2<f32>,
+) -> vec4<f32> {
+    let t = saturate(dot(position, gradient_axis.xy) + gradient_axis.z);
+    var color = mix(color0, color1, t);
+    if (color_space == 1u) {
+        color = linear_to_srgba(oklab_to_linear_srgb(color));
     }
 
-    switch (prepared.tag) {
-        case 1u: {
-            // -90 degrees to match the CSS gradient angle.
-            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
-                * (M_PI_F / 180.0);
-            let direction = vec2<f32>(cos(radians), sin(radians));
-            let extent = dot(abs(direction), bounds.size);
-            var t = 0.0;
-            if (extent > 0.0) {
-                let center = bounds.origin + bounds.size * 0.5;
-                let progress = 0.5 + dot(position - center, direction) / extent;
-                let start = background.colors[0].percentage;
-                let end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
-            }
-            color = mix(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1u) {
-                color = linear_to_srgba(oklab_to_linear_srgb(color));
-            }
+    // Dither to reduce banding in gradients (especially dark/alpha).
+    let dither = dither_offset(position);
+    return vec4<f32>(color.rgb + dither * (1.0 / 255.0), color.a + dither * (1.5 / 255.0));
+}
 
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            let dither = dither_offset(position);
-            color = vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
-        }
+fn pattern_color(
+    tag: u32,
+    solid_color: vec4<f32>,
+    pattern_param: f32,
+    origin: vec2<f32>,
+    position: vec2<f32>,
+) -> vec4<f32> {
+    var color = solid_color;
+    switch (tag) {
         case 2u: {
             // pattern slash
-            let pattern_height_encoded = background.gradient_angle_or_pattern_height;
-            let pattern_width = (pattern_height_encoded / 65535.0) / 255.0;
-            let pattern_interval = (pattern_height_encoded % 65535.0) / 255.0;
+            let pattern_width = (pattern_param / 65535.0) / 255.0;
+            let pattern_interval = (pattern_param % 65535.0) / 255.0;
             let pattern_height = pattern_width + pattern_interval;
             // Only the rotated x coordinate is used, and multiplying by the
             // rotation reduces it to dot(v, vec2(cos a, sin a)).
@@ -525,21 +536,19 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let stripe_direction = vec2<f32>(cos(stripe_angle), sin(stripe_angle));
             let pattern_period = pattern_height * sin(stripe_angle);
             let threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-            let pattern = dot(position - bounds.origin, stripe_direction) % pattern_period;
+            let pattern = dot(position - origin, stripe_direction) % pattern_period;
             let distance = min(pattern, pattern_period - pattern) - threshold;
             color.a *= saturate(0.5 - distance);
         }
         case 3u: {
             // checkerboard
-            let cell_size = background.gradient_angle_or_pattern_height;
-            let relative_position = position - bounds.origin;
-            let x_index = floor(relative_position.x / cell_size);
-            let y_index = floor(relative_position.y / cell_size);
+            let relative_position = position - origin;
+            let x_index = floor(relative_position.x / pattern_param);
+            let y_index = floor(relative_position.y / pattern_param);
             color.a *= saturate((x_index + y_index) % 2.0);
         }
         default: {}
     }
-
     return color;
 }
 
@@ -589,12 +598,25 @@ fn quad_depth(quad_id: u32) -> f32 {
     return saturate(f32(quad_id + 1u) * globals.depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+fn has_opaque_fill(quad: Quad) -> bool {
+    if (quad.background.tag == 1u) {
+        return min(quad.background.colors[0].color.a, quad.background.colors[1].color.a) >= 1.0;
+    }
+    return quad.background.tag == 0u && quad.background.solid.a >= 1.0;
+}
+
+// Edges on whole pixels need no antialiasing.
+fn is_aligned(bounds: Bounds) -> bool {
+    return all(fract(bounds.origin) == vec2<f32>(0.0)) && all(fract(bounds.size) == vec2<f32>(0.0));
+}
+
+// Only plain rectangles can skip the quad pass entirely. Shaped quads still
+// need it for their borders and rounded corners, and gradients for edges
+// between pixels.
 fn is_opaque_rectangle(quad: Quad) -> bool {
-    return quad.background.tag == 0u
-        && quad.background.solid.a >= 1.0
-        && !has_rounded_corners(quad.corner_radii)
-        && !has_border(quad.border_widths);
+    return has_opaque_fill(quad)
+        && !is_shaped(quad)
+        && (quad.background.tag == 0u || is_aligned(quad.bounds));
 }
 
 struct QuadVarying {
@@ -611,7 +633,7 @@ struct QuadVarying {
     @location(5) @interpolate(flat) bounds: vec4<f32>,
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
-    // The gradient angle or pattern height, and the two color stops' percentages.
+    // Precomputed `gradient_axis` for linear gradients, or `gradient_angle_or_pattern_height` in `.x` for patterns.
     @location(8) @interpolate(flat) background_params: vec3<f32>,
     // The background's color space, and the border style and corner curve.
     @location(9) @interpolate(flat) styles: vec2<u32>,
@@ -633,9 +655,15 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.position.z = quad_depth(instance_id);
 
     out.border_color = hsla_to_rgba(quad.border_color);
-    let simple = !is_shaped(quad) && quad.background.tag == 0u;
-    out.quad_id = instance_id | select(0u, SIMPLE_PRIMITIVE_FLAG, simple);
-    let background = prepare_background(quad.background);
+    let simple = !is_shaped(quad)
+        && (quad.background.tag == 0u || (quad.background.tag == 1u && is_aligned(quad.bounds)));
+    let borderless = !has_border(quad.border_widths)
+        && quad.border_color.a == 0.0
+        && quad.background.tag <= 1u;
+    out.quad_id = instance_id
+        | select(0u, SIMPLE_PRIMITIVE_FLAG, simple)
+        | select(0u, BORDERLESS_QUAD_FLAG, borderless);
+    let background = prepare_background(quad.background, quad.bounds);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
     out.background_tag = background.tag;
@@ -643,37 +671,81 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.corner_radii = corners_to_vec4(quad.corner_radii);
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
-    out.background_params = vec3<f32>(quad.background.gradient_angle_or_pattern_height,
-        quad.background.colors[0].percentage, quad.background.colors[1].percentage);
+    out.background_params = select(
+        vec3<f32>(quad.background.gradient_angle_or_pattern_height, 0.0, 0.0),
+        background.gradient_axis,
+        background.tag == 1u,
+    );
     out.styles = vec2<u32>(quad.background.color_space, quad.styles);
     return out;
 }
 
-@fragment
-fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.background_color0, 1.0);
+fn solid_or_gradient_color(input: QuadVarying) -> vec4<f32> {
+    var color = input.background_color0;
+    if (input.background_tag != 0u) {
+        color = linear_gradient_color(
+            input.background_color0,
+            input.background_color1,
+            input.styles.x,
+            input.background_params,
+            input.position.xy,
+        );
     }
+    return color;
+}
 
-    var quad: Quad;
-    quad.bounds = Bounds(input.bounds.xy, input.bounds.zw);
-    quad.corner_radii = vec4_to_corners(input.corner_radii);
-    quad.border_widths = Edges(input.border_widths.x, input.border_widths.y,
+fn borderless_quad_color(input: QuadVarying) -> vec4<f32> {
+    let color = solid_or_gradient_color(input);
+    let half_size = input.bounds.zw * 0.5;
+    let center_to_point = input.position.xy - input.bounds.xy - half_size;
+    let corner_radius = pick_corner_radius(center_to_point, vec4_to_corners(input.corner_radii));
+    let corner_to_point = abs(center_to_point) - half_size;
+    let continuous = (input.styles.y >> 16u) == CORNER_CURVE_CONTINUOUS;
+    let corner_size = select(corner_radius, CONTINUOUS_CORNER_REACH * corner_radius, continuous);
+    var alpha = 1.0;
+    if (any(corner_to_point >= vec2<f32>(0.0)) || all(corner_to_point >= vec2<f32>(-corner_size))) {
+        var distance: f32;
+        if (continuous && corner_radius > 0.0) {
+            distance = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+        } else {
+            distance = quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
+        }
+        alpha = saturate(0.5 - distance);
+    }
+    return blend_color(color, alpha);
+}
+
+fn bordered_quad_color(input: QuadVarying) -> vec4<f32> {
+    let bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    let corner_radii = vec4_to_corners(input.corner_radii);
+    let border_widths = Edges(input.border_widths.x, input.border_widths.y,
         input.border_widths.z, input.border_widths.w);
-    quad.styles = input.styles.y;
-    quad.background.tag = input.background_tag;
-    quad.background.color_space = input.styles.x;
-    quad.background.gradient_angle_or_pattern_height = input.background_params.x;
-    quad.background.colors[0].percentage = input.background_params.y;
-    quad.background.colors[1].percentage = input.background_params.z;
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
-    let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);
-    let unrounded = !has_rounded_corners(quad.corner_radii);
+    let quad_border_style = input.styles.y & 0xffffu;
+    let quad_corner_curve = input.styles.y >> 16u;
 
-    let size = quad.bounds.size;
+    var background = input.background_color0;
+    if (input.background_tag == 1u) {
+        background = linear_gradient_color(
+            input.background_color0,
+            input.background_color1,
+            input.styles.x,
+            input.background_params,
+            input.position.xy,
+        );
+    } else if (input.background_tag >= 2u) {
+        background = pattern_color(
+            input.background_tag,
+            input.background_color0,
+            input.background_params.x,
+            bounds.origin,
+            input.position.xy,
+        );
+    }
+    let unrounded = !has_rounded_corners(corner_radii);
+
+    let size = bounds.size;
     let half_size = size / 2.0;
-    let point = input.position.xy - quad.bounds.origin;
+    let point = input.position.xy - bounds.origin;
     let center_to_point = point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -681,12 +753,12 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     let antialias_threshold = 0.5;
 
     // Radius of the nearest corner
-    let corner_radius = pick_corner_radius(center_to_point, quad.corner_radii);
+    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
 
     // A wide border can reach past the center. Where a straight edge covers
     // the pixel, choose the side it lies deeper in. Elsewhere keep the nearest corner.
-    let start_widths = vec2<f32>(quad.border_widths.left, quad.border_widths.top);
-    let end_widths = vec2<f32>(quad.border_widths.right, quad.border_widths.bottom);
+    let start_widths = vec2<f32>(border_widths.left, border_widths.top);
+    let end_widths = vec2<f32>(border_widths.right, border_widths.bottom);
     let start_distance = point - start_widths;
     let end_distance = size - point - end_widths;
     let on_edge = min(start_distance, end_distance) < vec2<f32>(antialias_threshold);
@@ -727,254 +799,263 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
         straight_border_inner_corner_to_point.x < -antialias_threshold &&
         straight_border_inner_corner_to_point.y < -antialias_threshold;
 
-    let continuous = corner_curve(quad) == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0;
+    let continuous = quad_corner_curve == CORNER_CURVE_CONTINUOUS && corner_radius > 0.0;
 
     // Fast path for points that must be part of the background.
-    //
-    // This could be optimized further for large rounded corners by including
-    // points in an inscribed rectangle, or some other quick linear check.
-    // However, that might negatively impact performance in the case of
-    // reasonable sizes for rounded corners.
     var is_near_curve = is_near_rounded_corner;
     if (continuous) {
         is_near_curve = all(corner_to_point >= vec2<f32>(-CONTINUOUS_CORNER_REACH * corner_radius));
     }
-    if (is_within_inner_straight_border && !is_near_curve) {
-        return blend_color(background, 1.0);
-    }
-
-    // Signed distance of the point to the outside edge of the quad's border. It
-    // is positive outside this edge, and negative inside.
-    var outer_sdf: f32;
-    if (continuous) {
-        outer_sdf = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
-    } else {
-        outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
-    }
-
-    // Approximate signed distance of the point to the inside edge of the quad's
-    // border. It is negative outside this edge (within the border), and
-    // positive inside.
-    //
-    // This is not always an accurate signed distance:
-    // * The rounded portions with varying border width use an approximation of
-    //   nearest-point-on-ellipse.
-    // * When it is quickly known to be outside the edge, -1.0 is used.
-    // * Continuous corners scale it, as `continuous_corner_sdf` describes.
-    let inner_radii = corner_radius - reduced_border;
-    var inner_sdf = 0.0;
-    // A border that reaches the corner center leaves a straight inner edge.
-    if (any(inner_radii <= vec2<f32>(0.0)) ||
-            (!continuous && any(corner_center_to_point <= vec2<f32>(0.0)))) {
-        inner_sdf = -max(straight_border_inner_corner_to_point.x,
-                         straight_border_inner_corner_to_point.y);
-    } else if (continuous) {
-        inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
-            half_size - reduced_border, inner_radii);
-    } else if (is_beyond_inner_straight_border) {
-        // Fast path for points that must be outside the inner edge.
-        inner_sdf = -1.0;
-    } else if (reduced_border.x == reduced_border.y) {
-        // Fast path for circular inner edge.
-        inner_sdf = -(outer_sdf + reduced_border.x);
-    } else {
-        inner_sdf = quarter_ellipse_sdf(corner_center_to_point, inner_radii);
-    }
-
-    // Negative when inside the border
-    let border_sdf = max(inner_sdf, outer_sdf);
-
     var color = background;
-    if (border_sdf < antialias_threshold) {
-        var border_color = input.border_color;
+    var alpha = 1.0;
+    if (!(is_within_inner_straight_border && !is_near_curve)) {
+        // Signed distance of the point to the outside edge of the quad's border. It
+        // is positive outside this edge, and negative inside.
+        var outer_sdf: f32;
+        if (continuous) {
+            outer_sdf = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+        } else {
+            outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+        }
 
-        // Dashed border logic when border_style == 1
-        if (border_style(quad) == 1u) {
-            // Position along the perimeter in "dash space", where each dash
-            // period has length 1
-            var t = 0.0;
+        // Approximate signed distance of the point to the inside edge of the quad's
+        // border. It is negative outside this edge (within the border), and
+        // positive inside.
+        //
+        // This is not always an accurate signed distance:
+        // * The rounded portions with varying border width use an approximation of
+        //   nearest-point-on-ellipse.
+        // * When it is quickly known to be outside the edge, -1.0 is used.
+        // * Continuous corners scale it, as `continuous_corner_sdf` describes.
+        let inner_radii = corner_radius - reduced_border;
+        var inner_sdf = 0.0;
+        // A border that reaches the corner center leaves a straight inner edge.
+        if (any(inner_radii <= vec2<f32>(0.0)) ||
+                (!continuous && any(corner_center_to_point <= vec2<f32>(0.0)))) {
+            inner_sdf = -max(straight_border_inner_corner_to_point.x,
+                             straight_border_inner_corner_to_point.y);
+        } else if (continuous) {
+            inner_sdf = -continuous_corner_sdf(straight_border_inner_corner_to_point,
+                half_size - reduced_border, inner_radii);
+        } else if (is_beyond_inner_straight_border) {
+            // Fast path for points that must be outside the inner edge.
+            inner_sdf = -1.0;
+        } else if (reduced_border.x == reduced_border.y) {
+            // Fast path for circular inner edge.
+            inner_sdf = -(outer_sdf + reduced_border.x);
+        } else {
+            inner_sdf = quarter_ellipse_sdf(corner_center_to_point, inner_radii);
+        }
 
-            // Total number of dash periods, so that the dash spacing can be
-            // adjusted to evenly divide it
-            var max_t = 0.0;
+        // Negative when inside the border
+        let border_sdf = max(inner_sdf, outer_sdf);
 
-            // Border width is proportional to dash size. This is the behavior
-            // used by browsers, but also avoids dashes from different segments
-            // overlapping when dash size is smaller than the border width.
-            //
-            // Dash pattern: (2 * border width) dash, (1 * border width) gap
-            let dash_length_per_width = 2.0;
-            let dash_gap_per_width = 1.0;
-            let dash_period_per_width = dash_length_per_width + dash_gap_per_width;
+        if (border_sdf < antialias_threshold) {
+            var border_color = input.border_color;
 
-            // Since the dash size is determined by border width, the density of
-            // dashes varies. Multiplying a pixel distance by this returns a
-            // position in dash space - it has units (dash period / pixels). So
-            // a dash velocity of (1 / 10) is 1 dash every 10 pixels.
-            var dash_velocity = 0.0;
+            // Dashed border logic when border_style == 1
+            if (quad_border_style == 1u) {
+                // Position along the perimeter in "dash space", where each dash
+                // period has length 1
+                var t = 0.0;
 
-            // Dividing this by the border width gives the dash velocity
-            let dv_numerator = 1.0 / dash_period_per_width;
+                // Total number of dash periods, so that the dash spacing can be
+                // adjusted to evenly divide it
+                var max_t = 0.0;
 
-            if (unrounded) {
-                // When corners aren't rounded, the dashes are separately laid
-                // out on each straight line, rather than around the whole
-                // perimeter. This way each line starts and ends with a dash.
-                // The side whose border the pixel is deeper in, so that a side without a
-                // border doesn't cut into the ends of its neighbors' dashes.
-                let is_horizontal =
-                        straight_border_inner_corner_to_point.x <
-                        straight_border_inner_corner_to_point.y;
+                // Border width is proportional to dash size. This is the behavior
+                // used by browsers, but also avoids dashes from different segments
+                // overlapping when dash size is smaller than the border width.
+                //
+                // Dash pattern: (2 * border width) dash, (1 * border width) gap
+                let dash_length_per_width = 2.0;
+                let dash_gap_per_width = 1.0;
+                let dash_period_per_width = dash_length_per_width + dash_gap_per_width;
 
-                let border_width = select(border.x, border.y, is_horizontal);
-                dash_velocity = dv_numerator / border_width;
-                t = select(point.y, point.x, is_horizontal) * dash_velocity;
-                max_t = select(size.y, size.x, is_horizontal) * dash_velocity;
-            } else {
-                // When corners are rounded, the dashes are laid out clockwise
-                // around the whole perimeter.
+                // Since the dash size is determined by border width, the density of
+                // dashes varies. Multiplying a pixel distance by this returns a
+                // position in dash space - it has units (dash period / pixels). So
+                // a dash velocity of (1 / 10) is 1 dash every 10 pixels.
+                var dash_velocity = 0.0;
 
-                let r_tr = quad.corner_radii.top_right;
-                let r_br = quad.corner_radii.bottom_right;
-                let r_bl = quad.corner_radii.bottom_left;
-                let r_tl = quad.corner_radii.top_left;
+                // Dividing this by the border width gives the dash velocity
+                let dv_numerator = 1.0 / dash_period_per_width;
 
-                let w_t = quad.border_widths.top;
-                let w_r = quad.border_widths.right;
-                let w_b = quad.border_widths.bottom;
-                let w_l = quad.border_widths.left;
-
-                // Straight side dash velocities
-                let dv_t = select(dv_numerator / w_t, 0.0, w_t <= 0.0);
-                let dv_r = select(dv_numerator / w_r, 0.0, w_r <= 0.0);
-                let dv_b = select(dv_numerator / w_b, 0.0, w_b <= 0.0);
-                let dv_l = select(dv_numerator / w_l, 0.0, w_l <= 0.0);
-
-                // Straight side lengths in dash space
-                let s_t = (size.x - r_tl - r_tr) * dv_t;
-                let s_r = (size.y - r_tr - r_br) * dv_r;
-                let s_b = (size.x - r_br - r_bl) * dv_b;
-                let s_l = (size.y - r_bl - r_tl) * dv_l;
-
-                let corner_dash_velocity_tr = corner_dash_velocity(dv_t, dv_r);
-                let corner_dash_velocity_br = corner_dash_velocity(dv_b, dv_r);
-                let corner_dash_velocity_bl = corner_dash_velocity(dv_b, dv_l);
-                let corner_dash_velocity_tl = corner_dash_velocity(dv_t, dv_l);
-
-                // Corner lengths in dash space
-                let c_tr = r_tr * (M_PI_F / 2.0) * corner_dash_velocity_tr;
-                let c_br = r_br * (M_PI_F / 2.0) * corner_dash_velocity_br;
-                let c_bl = r_bl * (M_PI_F / 2.0) * corner_dash_velocity_bl;
-                let c_tl = r_tl * (M_PI_F / 2.0) * corner_dash_velocity_tl;
-
-                // Cumulative dash space upto each segment
-                let upto_tr = s_t;
-                let upto_r = upto_tr + c_tr;
-                let upto_br = upto_r + s_r;
-                let upto_b = upto_br + c_br;
-                let upto_bl = upto_b + s_b;
-                let upto_l = upto_bl + c_bl;
-                let upto_tl = upto_l + s_l;
-                max_t = upto_tl + c_tl;
-
-                if (is_near_rounded_corner) {
-                    let radians = atan2(corner_center_to_point.y,
-                                        corner_center_to_point.x);
-                    let corner_t = radians * corner_radius;
-
-                    if (center_to_point.x >= 0.0) {
-                        if (center_to_point.y < 0.0) {
-                            dash_velocity = corner_dash_velocity_tr;
-                            // Subtracted because radians is pi/2 to 0 when
-                            // going clockwise around the top right corner,
-                            // since the y axis has been flipped
-                            t = upto_r - corner_t * dash_velocity;
-                        } else {
-                            dash_velocity = corner_dash_velocity_br;
-                            // Added because radians is 0 to pi/2 when going
-                            // clockwise around the bottom-right corner
-                            t = upto_br + corner_t * dash_velocity;
-                        }
-                    } else {
-                        if (center_to_point.y >= 0.0) {
-                            dash_velocity = corner_dash_velocity_bl;
-                            // Subtracted because radians is pi/2 to 0 when
-                            // going clockwise around the bottom-left corner,
-                            // since the x axis has been flipped
-                            t = upto_l - corner_t * dash_velocity;
-                        } else {
-                            dash_velocity = corner_dash_velocity_tl;
-                            // Added because radians is 0 to pi/2 when going
-                            // clockwise around the top-left corner, since both
-                            // axis were flipped
-                            t = upto_tl + corner_t * dash_velocity;
-                        }
-                    }
-                } else {
-                    // Straight borders
+                if (unrounded) {
+                    // When corners aren't rounded, the dashes are separately laid
+                    // out on each straight line, rather than around the whole
+                    // perimeter. This way each line starts and ends with a dash.
                     // The side whose border the pixel is deeper in, so that a side without a
                     // border doesn't cut into the ends of its neighbors' dashes.
                     let is_horizontal =
                             straight_border_inner_corner_to_point.x <
                             straight_border_inner_corner_to_point.y;
-                    if (is_horizontal) {
-                        if (from_start.y) {
-                            dash_velocity = dv_t;
-                            t = (point.x - r_tl) * dash_velocity;
+                    let border_width = select(border.x, border.y, is_horizontal);
+                    dash_velocity = dv_numerator / border_width;
+                    t = select(point.y, point.x, is_horizontal) * dash_velocity;
+                    max_t = select(size.y, size.x, is_horizontal) * dash_velocity;
+                } else {
+                    // When corners are rounded, the dashes are laid out clockwise
+                    // around the whole perimeter.
+
+                    let r_tr = corner_radii.top_right;
+                    let r_br = corner_radii.bottom_right;
+                    let r_bl = corner_radii.bottom_left;
+                    let r_tl = corner_radii.top_left;
+
+                    let w_t = border_widths.top;
+                    let w_r = border_widths.right;
+                    let w_b = border_widths.bottom;
+                    let w_l = border_widths.left;
+
+                    // Straight side dash velocities
+                    let dv_t = select(dv_numerator / w_t, 0.0, w_t <= 0.0);
+                    let dv_r = select(dv_numerator / w_r, 0.0, w_r <= 0.0);
+                    let dv_b = select(dv_numerator / w_b, 0.0, w_b <= 0.0);
+                    let dv_l = select(dv_numerator / w_l, 0.0, w_l <= 0.0);
+
+                    // Straight side lengths in dash space
+                    let s_t = (size.x - r_tl - r_tr) * dv_t;
+                    let s_r = (size.y - r_tr - r_br) * dv_r;
+                    let s_b = (size.x - r_br - r_bl) * dv_b;
+                    let s_l = (size.y - r_bl - r_tl) * dv_l;
+
+                    let corner_dash_velocity_tr = corner_dash_velocity(dv_t, dv_r);
+                    let corner_dash_velocity_br = corner_dash_velocity(dv_b, dv_r);
+                    let corner_dash_velocity_bl = corner_dash_velocity(dv_b, dv_l);
+                    let corner_dash_velocity_tl = corner_dash_velocity(dv_t, dv_l);
+
+                    // Corner lengths in dash space
+                    let c_tr = r_tr * (M_PI_F / 2.0) * corner_dash_velocity_tr;
+                    let c_br = r_br * (M_PI_F / 2.0) * corner_dash_velocity_br;
+                    let c_bl = r_bl * (M_PI_F / 2.0) * corner_dash_velocity_bl;
+                    let c_tl = r_tl * (M_PI_F / 2.0) * corner_dash_velocity_tl;
+
+                    // Cumulative dash space upto each segment
+                    let upto_tr = s_t;
+                    let upto_r = upto_tr + c_tr;
+                    let upto_br = upto_r + s_r;
+                    let upto_b = upto_br + c_br;
+                    let upto_bl = upto_b + s_b;
+                    let upto_l = upto_bl + c_bl;
+                    let upto_tl = upto_l + s_l;
+                    max_t = upto_tl + c_tl;
+
+                    if (is_near_rounded_corner) {
+                        let radians = atan2(corner_center_to_point.y,
+                                            corner_center_to_point.x);
+                        let corner_t = radians * corner_radius;
+
+                        if (center_to_point.x >= 0.0) {
+                            if (center_to_point.y < 0.0) {
+                                dash_velocity = corner_dash_velocity_tr;
+                                // Subtracted because radians is pi/2 to 0 when
+                                // going clockwise around the top right corner,
+                                // since the y axis has been flipped
+                                t = upto_r - corner_t * dash_velocity;
+                            } else {
+                                dash_velocity = corner_dash_velocity_br;
+                                // Added because radians is 0 to pi/2 when going
+                                // clockwise around the bottom-right corner
+                                t = upto_br + corner_t * dash_velocity;
+                            }
                         } else {
-                            dash_velocity = dv_b;
-                            t = upto_bl - (point.x - r_bl) * dash_velocity;
+                            if (center_to_point.y >= 0.0) {
+                                dash_velocity = corner_dash_velocity_bl;
+                                // Subtracted because radians is pi/2 to 0 when
+                                // going clockwise around the bottom-left corner,
+                                // since the x axis has been flipped
+                                t = upto_l - corner_t * dash_velocity;
+                            } else {
+                                dash_velocity = corner_dash_velocity_tl;
+                                // Added because radians is 0 to pi/2 when going
+                                // clockwise around the top-left corner, since both
+                                // axis were flipped
+                                t = upto_tl + corner_t * dash_velocity;
+                            }
                         }
                     } else {
-                        if (from_start.x) {
-                            dash_velocity = dv_l;
-                            t = upto_tl - (point.y - r_tl) * dash_velocity;
+                        // Straight borders
+                        // The side whose border the pixel is deeper in, so that a side without a
+                        // border doesn't cut into the ends of its neighbors' dashes.
+                        let is_horizontal =
+                                straight_border_inner_corner_to_point.x <
+                                straight_border_inner_corner_to_point.y;
+                        if (is_horizontal) {
+                            if (from_start.y) {
+                                dash_velocity = dv_t;
+                                t = (point.x - r_tl) * dash_velocity;
+                            } else {
+                                dash_velocity = dv_b;
+                                t = upto_bl - (point.x - r_bl) * dash_velocity;
+                            }
                         } else {
-                            dash_velocity = dv_r;
-                            t = upto_r + (point.y - r_tr) * dash_velocity;
+                            if (from_start.x) {
+                                dash_velocity = dv_l;
+                                t = upto_tl - (point.y - r_tl) * dash_velocity;
+                            } else {
+                                dash_velocity = dv_r;
+                                t = upto_r + (point.y - r_tr) * dash_velocity;
+                            }
                         }
                     }
                 }
-            }
 
-            let dash_length = dash_length_per_width / dash_period_per_width;
-            let desired_dash_gap = dash_gap_per_width / dash_period_per_width;
+                let dash_length = dash_length_per_width / dash_period_per_width;
 
-            // Straight borders should start and end with a dash, so max_t is
-            // reduced to cause this.
-            max_t -= select(0.0, dash_length, unrounded);
-            if (max_t >= 1.0) {
-                // Adjust dash gap to evenly divide max_t.
-                let dash_count = floor(max_t);
-                let dash_period = max_t / dash_count;
-                border_color.a *= dash_alpha(
-                    t,
-                    dash_period,
-                    dash_length,
-                    dash_velocity,
-                    antialias_threshold);
-            } else if (unrounded) {
-                // When there isn't enough space for the full gap between the
-                // two start / end dashes of a straight border, reduce gap to
-                // make them fit.
-                let dash_gap = max_t - dash_length;
-                if (dash_gap > 0.0) {
-                    let dash_period = dash_length + dash_gap;
+                // Straight borders should start and end with a dash, so max_t is
+                // reduced to cause this.
+                max_t -= select(0.0, dash_length, unrounded);
+                if (max_t >= 1.0) {
+                    // Adjust dash gap to evenly divide max_t.
+                    let dash_count = floor(max_t);
+                    let dash_period = max_t / dash_count;
                     border_color.a *= dash_alpha(
                         t,
                         dash_period,
                         dash_length,
                         dash_velocity,
                         antialias_threshold);
+                } else if (unrounded) {
+                    // When there isn't enough space for the full gap between the
+                    // two start / end dashes of a straight border, reduce gap to
+                    // make them fit.
+                    let dash_gap = max_t - dash_length;
+                    if (dash_gap > 0.0) {
+                        let dash_period = dash_length + dash_gap;
+                        border_color.a *= dash_alpha(
+                            t,
+                            dash_period,
+                            dash_length,
+                            dash_velocity,
+                            antialias_threshold);
+                    }
                 }
             }
+
+            border_color.a *= saturate(antialias_threshold - inner_sdf);
+            color = over(background, border_color);
         }
 
-        border_color.a *= saturate(antialias_threshold - inner_sdf);
-        color = over(background, border_color);
+        alpha = saturate(antialias_threshold - outer_sdf);
     }
 
-    return blend_color(color, saturate(antialias_threshold - outer_sdf));
+    return blend_color(color, alpha);
+}
+
+// The cases are alternatives instead of early returns so software rasterizers
+// do not make simple or borderless quads pay for the border math below.
+@fragment
+fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+    var color: vec4<f32>;
+    if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
+        color = blend_color(solid_or_gradient_color(input), 1.0);
+    } else if ((input.quad_id & BORDERLESS_QUAD_FLAG) != 0u) {
+        color = borderless_quad_color(input);
+    } else {
+        color = bordered_quad_color(input);
+    }
+    return color;
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two
@@ -1037,21 +1118,66 @@ struct OpaqueQuadVarying {
     @location(0) @interpolate(flat) color: vec4<f32>,
 }
 
+struct OpaqueGradientVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color0: vec4<f32>,
+    @location(1) @interpolate(flat) color1: vec4<f32>,
+    @location(2) @interpolate(flat) gradient_axis: vec3<f32>,
+    @location(3) @interpolate(flat) color_space: u32,
+}
+
+fn opaque_quad_position(vertex_id: u32, quad_id: u32, quad: Quad) -> vec4<f32> {
+    let only_interior = !is_opaque_rectangle(quad);
+    if (!has_opaque_fill(quad)) {
+        return CULLED_POSITION;
+    }
+
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    var clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
+
+    if (only_interior) {
+        // `fs_quad` returns the fill away from borders and curves. A curve
+        // needs both coordinates near a corner, so inset only the longer axis
+        // by its reach. Leave one extra pixel for antialiasing and snapping.
+        let r = quad.corner_radii;
+        var reach = max(max(r.top_left, r.top_right), max(r.bottom_left, r.bottom_right));
+        if (corner_curve(quad) == CORNER_CURVE_CONTINUOUS) {
+            reach *= CONTINUOUS_CORNER_REACH;
+        }
+        let b = quad.border_widths;
+        let border = vec2<f32>(max(b.left, b.right), max(b.top, b.bottom));
+        let curve = select(
+            vec2<f32>(0.0, reach),
+            vec2<f32>(reach, 0.0),
+            quad.bounds.size.x >= quad.bounds.size.y,
+        );
+        let inset = max(border, curve) + vec2<f32>(1.0);
+        // Clamp the already clipped vertices so the mask edges keep the same
+        // rounding. An empty interior collapses to a degenerate strip.
+        let start = quad.bounds.origin + inset;
+        let end = max(start, quad.bounds.origin + quad.bounds.size - inset);
+        clipped.position = min(max(clipped.position, start), end);
+    }
+
+    var position = to_device_position_impl(clipped.position);
+    position.z = quad_depth(quad_id);
+    return position;
+}
+
 @vertex
 fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
     let quad_id = globals.quad_count - 1u - instance_id;
     let quad = load_quad(quad_id);
 
     var out = OpaqueQuadVarying();
-    if (!is_opaque_rectangle(quad)) {
+    if (quad.background.tag != 0u) {
         out.position = CULLED_POSITION;
         return out;
     }
-
-    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
-    let clipped = clip_to_mask(unit_vertex, quad.bounds, quad.content_mask);
-    out.position = to_device_position_impl(clipped.position);
-    out.position.z = quad_depth(quad_id);
+    out.position = opaque_quad_position(vertex_id, quad_id, quad);
+    if (out.position.z == 0.0) {
+        return out;
+    }
     out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
     return out;
 }
@@ -1059,6 +1185,41 @@ fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 @fragment
 fn fs_opaque_quad(input: OpaqueQuadVarying) -> @location(0) vec4<f32> {
     return input.color;
+}
+
+// Gradients have shaders of their own so solid opaque quads do not pay for gradient varyings or math.
+@vertex
+fn vs_opaque_gradient(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueGradientVarying {
+    let quad_id = globals.quad_count - 1u - instance_id;
+    let quad = load_quad(quad_id);
+
+    var out = OpaqueGradientVarying();
+    if (quad.background.tag != 1u) {
+        out.position = CULLED_POSITION;
+        return out;
+    }
+    out.position = opaque_quad_position(vertex_id, quad_id, quad);
+    if (out.position.z == 0.0) {
+        return out;
+    }
+    let background = prepare_background(quad.background, quad.bounds);
+    out.color0 = background.color0;
+    out.color1 = background.color1;
+    out.gradient_axis = background.gradient_axis;
+    out.color_space = quad.background.color_space;
+    return out;
+}
+
+@fragment
+fn fs_opaque_gradient(input: OpaqueGradientVarying) -> @location(0) vec4<f32> {
+    let color = linear_gradient_color(
+        input.color0,
+        input.color1,
+        input.color_space,
+        input.gradient_axis,
+        input.position.xy,
+    );
+    return vec4<f32>(color.rgb, 1.0);
 }
 
 // --- shadows --- //
@@ -1268,8 +1429,10 @@ struct PathTileVarying {
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(1) @interpolate(flat) background_color0: vec4<f32>,
     @location(2) @interpolate(flat) background_color1: vec4<f32>,
-    @location(3) @interpolate(flat) background_tag: u32,
+    // `.x` is `background.tag`, `.y` is `paint.color.color_space`, `.z` is `paint.even_odd`.
+    @location(3) @interpolate(flat) styles: vec3<u32>,
     @location(4) @interpolate(flat) curve_box: vec4<f32>,
+    @location(5) @interpolate(flat) gradient_axis: vec3<f32>,
 }
 
 @vertex
@@ -1290,10 +1453,11 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     out.position = to_device_position_impl(position);
     out.tile_id = instance_id;
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
-    let background = prepare_background(paint.color);
+    let background = prepare_background(paint.color, paint.bounds);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
-    out.background_tag = background.tag;
+    out.styles = vec3<u32>(background.tag, paint.color.color_space, paint.even_odd);
+    out.gradient_axis = background.gradient_axis;
     return out;
 }
 
@@ -1361,13 +1525,23 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
 
 @fragment
 fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+    let tag = input.styles.x;
     let center = floor(input.position.xy) + 0.5;
-    if (input.background_tag == 0u
-        && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
-        return blend_color(input.background_color0, 1.0);
+    if (tag <= 1u && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
+        var fill = input.background_color0;
+        if (tag == 1u) {
+            fill = linear_gradient_color(
+                input.background_color0,
+                input.background_color1,
+                input.styles.y,
+                input.gradient_axis,
+                input.position.xy,
+            );
+        }
+        return blend_color(fill, 1.0);
     }
+
     let tile = load_path_tile(input.tile_id);
-    let paint = load_path_paint(tile.paint);
 
     var winding = vec2<f32>(f32(tile.backdrop));
     var weight = vec2<f32>(0.0);
@@ -1388,7 +1562,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
     var coverage = max(
         abs(dot(winding, weight)) / max(weight.x + weight.y, 1.0 / 65536.0),
         min(abs(winding.x), abs(winding.y)));
-    if (paint.even_odd != 0u) {
+    if (input.styles.z != 0u) {
         coverage = 1.0 - abs(1.0 - fract(coverage * 0.5) * 2.0);
     } else {
         coverage = saturate(coverage);
@@ -1398,9 +1572,25 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    let prepared = PreparedBackground(input.background_color0, input.background_color1,
-        input.background_tag);
-    let color = background_color(prepared, paint.color, paint.bounds, input.position.xy);
+    var color = input.background_color0;
+    if (tag == 1u) {
+        color = linear_gradient_color(
+            input.background_color0,
+            input.background_color1,
+            input.styles.y,
+            input.gradient_axis,
+            input.position.xy,
+        );
+    } else if (tag >= 2u) {
+        let paint = load_path_paint(tile.paint);
+        color = pattern_color(
+            tag,
+            input.background_color0,
+            paint.color.gradient_angle_or_pattern_height,
+            paint.bounds.origin,
+            input.position.xy,
+        );
+    }
     return blend_color(color, coverage);
 }
 
@@ -1449,27 +1639,24 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     const WAVE_FREQUENCY: f32 = 2.0;
     const WAVE_HEIGHT_RATIO: f32 = 0.8;
 
-    if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(input.color, 1.0);
+    var alpha = 1.0;
+    if ((input.underline_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
+        let bounds = Bounds(input.bounds.xy, input.bounds.zw);
+        let half_thickness = input.thicknesses.x * 0.5;
+        let wave_thickness = input.thicknesses.y;
+
+        let st = (input.position.xy - bounds.origin) / bounds.size.y - vec2<f32>(0.0, 0.5);
+        let frequency = M_PI_F * WAVE_FREQUENCY * wave_thickness / bounds.size.y;
+        let amplitude = (wave_thickness * WAVE_HEIGHT_RATIO) / bounds.size.y;
+
+        let sine = sin(st.x * frequency) * amplitude;
+        let dSine = cos(st.x * frequency) * amplitude * frequency;
+        let distance = (st.y - sine) / sqrt(1.0 + dSine * dSine);
+        let distance_in_pixels = distance * bounds.size.y;
+        let distance_from_top_border = distance_in_pixels - half_thickness;
+        let distance_from_bottom_border = distance_in_pixels + half_thickness;
+        alpha = saturate(0.5 - max(-distance_from_bottom_border, distance_from_top_border));
     }
-
-    var underline: Underline;
-    underline.bounds = Bounds(input.bounds.xy, input.bounds.zw);
-    underline.thickness = input.thicknesses.x;
-    underline.wave_thickness = input.thicknesses.y;
-    let half_thickness = underline.thickness * 0.5;
-
-    let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);
-    let frequency = M_PI_F * WAVE_FREQUENCY * underline.wave_thickness / underline.bounds.size.y;
-    let amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
-
-    let sine = sin(st.x * frequency) * amplitude;
-    let dSine = cos(st.x * frequency) * amplitude * frequency;
-    let distance = (st.y - sine) / sqrt(1.0 + dSine * dSine);
-    let distance_in_pixels = distance * underline.bounds.size.y;
-    let distance_from_top_border = distance_in_pixels - half_thickness;
-    let distance_from_bottom_border = distance_in_pixels + half_thickness;
-    let alpha = saturate(0.5 - max(-distance_from_bottom_border, distance_from_top_border));
     return blend_color(input.color, alpha);
 }
 
@@ -1592,14 +1779,26 @@ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
     if ((input.styles.y >> 16u) != 0u && color.a > 0.0) {
         color = vec4<f32>(color.rgb / color.a, color.a);
     }
-    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
-        return blend_color(color, input.opacity);
+    var alpha = input.opacity;
+    if ((input.sprite_id & SIMPLE_PRIMITIVE_FLAG) == 0u) {
+        if (input.styles.x != 0u) {
+            color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
+        }
+        let half_size = input.bounds.zw * 0.5;
+        let center_to_point = input.position.xy - input.bounds.xy - half_size;
+        let corner_radius = pick_corner_radius(center_to_point, vec4_to_corners(input.corner_radii));
+        let corner_to_point = abs(center_to_point) - half_size;
+        let continuous = (input.styles.y & 0xffffu) == CORNER_CURVE_CONTINUOUS;
+        let corner_size = select(corner_radius, CONTINUOUS_CORNER_REACH * corner_radius, continuous);
+        if (any(corner_to_point > vec2<f32>(-0.5)) || all(corner_to_point >= vec2<f32>(-corner_size))) {
+            var distance: f32;
+            if (continuous && corner_radius > 0.0) {
+                distance = continuous_corner_sdf(corner_to_point, half_size, vec2<f32>(corner_radius));
+            } else {
+                distance = quad_sdf_impl(corner_to_point + corner_radius, corner_radius);
+            }
+            alpha *= saturate(0.5 - distance);
+        }
     }
-
-    if (input.styles.x != 0u) {
-        color = vec4<f32>(vec3<f32>(dot(color.rgb, GRAYSCALE_FACTORS)), color.a);
-    }
-    let distance = quad_sdf(input.position.xy, Bounds(input.bounds.xy, input.bounds.zw),
-        vec4_to_corners(input.corner_radii), input.styles.y & 0xffffu);
-    return blend_color(color, input.opacity * saturate(0.5 - distance));
+    return blend_color(color, alpha);
 }

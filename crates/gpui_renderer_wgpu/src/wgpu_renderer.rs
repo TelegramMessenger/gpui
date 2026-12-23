@@ -131,10 +131,12 @@ impl PipelineMask {
     const MONO_SPRITES: Self = Self(1 << 7);
     const SUBPIXEL_SPRITES: Self = Self(1 << 8);
     const POLY_SPRITES: Self = Self(1 << 9);
+    const OPAQUE_GRADIENTS: Self = Self(1 << 10);
 
     const MAIN_SHADERS: Self = Self(
         Self::QUADS.0
             | Self::OPAQUE_QUADS.0
+            | Self::OPAQUE_GRADIENTS.0
             | Self::SHADOWS.0
             | Self::PATH_TILES.0
             | Self::UNDERLINES.0
@@ -172,6 +174,7 @@ impl PipelineMask {
 struct WgpuPipelines {
     quads: Option<wgpu::RenderPipeline>,
     opaque_quads: Option<wgpu::RenderPipeline>,
+    opaque_gradients: Option<wgpu::RenderPipeline>,
     clear_opaque: Option<wgpu::RenderPipeline>,
     clear_transparent: Option<wgpu::RenderPipeline>,
     shadows: Option<wgpu::RenderPipeline>,
@@ -981,6 +984,7 @@ impl WgpuPipelines {
         Self {
             quads: None,
             opaque_quads: None,
+            opaque_gradients: None,
             clear_opaque: None,
             clear_transparent: None,
             shadows: None,
@@ -1015,7 +1019,13 @@ impl WgpuPipelines {
             });
         }
         if !scene.quads.is_empty() {
-            needed = needed.union(PipelineMask::OPAQUE_QUADS.union(PipelineMask::QUADS));
+            needed = needed.union(PipelineMask::QUADS);
+            if scene.quads.iter().any(is_opaque_solid_quad) {
+                needed = needed.union(PipelineMask::OPAQUE_QUADS);
+            }
+            if scene.quads.iter().any(is_non_solid_quad) {
+                needed = needed.union(PipelineMask::OPAQUE_GRADIENTS);
+            }
         }
         if !scene.shadows.is_empty() {
             needed = needed.union(PipelineMask::SHADOWS);
@@ -1132,6 +1142,11 @@ impl WgpuPipelines {
                 label: Some("gpui_shaders"),
                 source: wgpu::ShaderSource::Wgsl(shader_source.into()),
             });
+            let opaque_target = wgpu::ColorTargetState {
+                format: self.surface_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            };
 
             if missing.contains(PipelineMask::QUADS) {
                 self.quads = Some(create_pipeline(
@@ -1158,15 +1173,27 @@ impl WgpuPipelines {
                     &layouts.instances,
                     None,
                     wgpu::PrimitiveTopology::TriangleStrip,
-                    &[Some(wgpu::ColorTargetState {
-                        format: self.surface_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    &[Some(opaque_target.clone())],
                     true,
                     &shader_module,
                 ));
                 self.compiled = self.compiled.union(PipelineMask::OPAQUE_QUADS);
+                compiled_count += 1;
+            }
+            if missing.contains(PipelineMask::OPAQUE_GRADIENTS) {
+                self.opaque_gradients = Some(create_pipeline(
+                    "opaque_gradients",
+                    "vs_opaque_gradient",
+                    "fs_opaque_gradient",
+                    &layouts.globals,
+                    &layouts.instances,
+                    None,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(opaque_target)],
+                    true,
+                    &shader_module,
+                ));
+                self.compiled = self.compiled.union(PipelineMask::OPAQUE_GRADIENTS);
                 compiled_count += 1;
             }
             if missing.contains(PipelineMask::SHADOWS) {
@@ -1603,10 +1630,25 @@ impl WgpuRendererCore {
         target_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) -> Self {
+        Self::new_with_transport(
+            context,
+            atlas,
+            target_format,
+            alpha_mode,
+            context.uses_texture_instance_data(),
+        )
+    }
+
+    fn new_with_transport(
+        context: &WgpuContext,
+        atlas: Rc<WgpuAtlas>,
+        target_format: wgpu::TextureFormat,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        uses_texture_instance_data: bool,
+    ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
         let rendering_params = RenderingParameters::new();
-        let uses_texture_instance_data = context.uses_texture_instance_data();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
@@ -2325,22 +2367,56 @@ impl WgpuRendererCore {
         instance_bindings: &InstanceBindings,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
+        self.draw_opaque_quad_pipeline(
+            quads,
+            range.clone(),
+            damage,
+            instance_bindings,
+            self.resources().pipelines.opaque_quads.as_ref(),
+            is_opaque_solid_quad,
+            pass,
+        );
+        self.draw_opaque_quad_pipeline(
+            quads,
+            range,
+            damage,
+            instance_bindings,
+            self.resources().pipelines.opaque_gradients.as_ref(),
+            is_non_solid_quad,
+            pass,
+        );
+    }
+
+    fn draw_opaque_quad_pipeline(
+        &self,
+        quads: &[gpui::Quad],
+        range: Range<usize>,
+        damage: Option<DamageRect>,
+        instance_bindings: &InstanceBindings,
+        pipeline: Option<&wgpu::RenderPipeline>,
+        predicate: fn(&gpui::Quad) -> bool,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
         if range.is_empty() {
             return;
         }
+        let slice = &quads[range.clone()];
+        let Some(first_rel) = slice.iter().position(predicate) else {
+            return;
+        };
+        let last_rel = slice
+            .iter()
+            .rposition(predicate)
+            .expect("slice contains at least one matching quad");
+        let trimmed = (range.start + first_rel)..(range.start + last_rel + 1);
+
         let quad_count = quads.len();
-        // `vs_opaque_quad` indexes quads in reverse order for front-to-back early-Z.
-        let instances = quad_count - range.end..quad_count - range.start;
+        // `vs_opaque_quad` and `vs_opaque_gradient` index quads in reverse order for front-to-back early-Z.
+        let instances = quad_count - trimmed.end..quad_count - trimmed.start;
         let mut bound = false;
         let mut emit_run = |run: Range<usize>| {
             if !bound {
-                pass.set_pipeline(
-                    self.resources()
-                        .pipelines
-                        .opaque_quads
-                        .as_ref()
-                        .expect("opaque_quads pipeline compiled"),
-                );
+                pass.set_pipeline(pipeline.expect("opaque quad pipeline compiled"));
                 pass.set_bind_group(1, instance_bindings.quads.bind_group.as_ref(), &[]);
                 bound = true;
             }
@@ -2355,17 +2431,22 @@ impl WgpuRendererCore {
             emit_run(instances);
             return;
         };
-        let mut run_start: Option<usize> = None;
-        for instance_id in instances.clone() {
+        let mut run: Option<Range<usize>> = None;
+        for instance_id in instances {
             let quad = &quads[quad_count - 1 - instance_id];
             if rect.intersects_clipped(quad.bounds, &quad.content_mask) {
-                run_start.get_or_insert(instance_id);
-            } else if let Some(start) = run_start.take() {
-                emit_run(start..instance_id);
+                if predicate(quad) {
+                    match &mut run {
+                        Some(active) => active.end = instance_id + 1,
+                        None => run = Some(instance_id..instance_id + 1),
+                    }
+                }
+            } else if let Some(active) = run.take() {
+                emit_run(active);
             }
         }
-        if let Some(start) = run_start {
-            emit_run(start..instances.end);
+        if let Some(active) = run {
+            emit_run(active);
         }
     }
 
@@ -3840,6 +3921,18 @@ fn fit_surface_config(
         // Every surface supports this mode.
         config.present_mode = wgpu::PresentMode::Fifo;
     }
+}
+
+#[inline]
+fn is_opaque_solid_quad(quad: &gpui::Quad) -> bool {
+    quad.background
+        .as_solid()
+        .is_some_and(|solid| solid.a >= 1.0)
+}
+
+#[inline]
+fn is_non_solid_quad(quad: &gpui::Quad) -> bool {
+    quad.background.as_solid().is_none()
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -5662,6 +5755,186 @@ fn fs_main() -> @location(0) vec4<f32> {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    impl WgpuHeadlessRenderer {
+        fn new_for_test(
+            uses_texture_instance_data: bool,
+            alpha_mode: wgpu::CompositeAlphaMode,
+        ) -> anyhow::Result<Self> {
+            let (context, target_format) = WgpuContext::new_headless()?;
+            let observed_error_generation = context.errors().current_generation();
+            #[cfg(feature = "bench-support")]
+            let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
+            let atlas = Rc::new(WgpuAtlas::from_context(&context));
+            let core = WgpuRendererCore::new_with_transport(
+                &context,
+                atlas,
+                target_format,
+                alpha_mode,
+                uses_texture_instance_data,
+            );
+            Ok(Self {
+                context,
+                core,
+                render_target: None,
+                observed_error_generation,
+                #[cfg(feature = "bench-support")]
+                gpu_frame_profiler,
+            })
+        }
+
+        fn render_with_clear(
+            &mut self,
+            scene: &Scene,
+            size: Size<DevicePixels>,
+            clear_color: wgpu::Color,
+        ) -> anyhow::Result<gpui::BgraImage> {
+            self.check_gpu_errors()?;
+            self.ensure_render_target(size)?;
+            let target = self
+                .render_target
+                .as_ref()
+                .context("headless render target missing")?;
+            let (texture, view) = (target.texture.clone(), target.view.clone());
+            self.core
+                .render_frame(scene, &texture, &view, size, clear_color, None)?;
+            self.read_image()
+        }
+
+        /// Draws the opaque pass and the quad pass in isolation. When no quad in `scene`
+        /// satisfies `is_opaque_rectangle`, the quad pass alone draws every pixel without
+        /// early-Z rejection, providing an exact reference for the combined two-pass frame.
+        fn isolated_quad_passes(
+            &mut self,
+            scene: &Scene,
+            size: Size<DevicePixels>,
+            clear_color: wgpu::Color,
+        ) -> anyhow::Result<(gpui::BgraImage, gpui::BgraImage)> {
+            self.check_gpu_errors()?;
+            self.ensure_render_target(size)?;
+            let target = self
+                .render_target
+                .as_ref()
+                .context("headless render target missing")?;
+            let frame_view = target.view.clone();
+
+            let count = scene.quads.len();
+            let depth_scale = quad_depth_scale(count);
+            let depth_format = scene_depth_format(scene, depth_scale);
+            self.core.use_depth_format(depth_format);
+            let mut instance_offset = 0;
+            let instance_bindings = self.core.write_instances(scene, &mut instance_offset)?;
+            let needed =
+                self.core
+                    .resources
+                    .pipelines
+                    .needed_for_frame(scene, false, false, clear_color);
+            self.core.resources.pipelines.ensure(
+                &self.core.resources.device,
+                &self.core.resources.bind_group_layouts,
+                needed,
+            );
+            let globals = GlobalParams {
+                viewport_size: [size.width.0 as f32, size.height.0 as f32],
+                path_paint_base: instance_bindings.path_tiles.paint_base,
+                path_curve_base: instance_bindings.path_tiles.curve_base,
+                depth_scale,
+                quad_count: count as u32,
+                premultiplied_alpha: self.core.resources().pipelines.premultiplied_alpha as u32,
+                pad: 0,
+            };
+            self.core.resources().queue.write_buffer(
+                &self.core.resources().globals_buffer,
+                0,
+                bytemuck::bytes_of(&globals),
+            );
+            self.core.ensure_depth_texture(size, depth_format);
+            let depth_view = self
+                .core
+                .depth_texture
+                .as_ref()
+                .context("depth texture missing")?
+                .view
+                .clone();
+
+            {
+                let mut encoder = self.core.resources().device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("isolated_opaque_pass"),
+                    },
+                );
+                let mut queries = None;
+                let mut pass = begin_scene_pass(
+                    &mut encoder,
+                    &frame_view,
+                    &depth_view,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    &mut queries,
+                );
+                pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
+                self.core.draw_opaque_quads(
+                    &scene.quads,
+                    0..count,
+                    None,
+                    &instance_bindings,
+                    &mut pass,
+                );
+                end_scene_pass(pass, &mut queries);
+                self.core
+                    .resources()
+                    .queue
+                    .submit(std::iter::once(encoder.finish()));
+            }
+            let opaque = self.read_image()?;
+
+            {
+                let mut encoder = self.core.resources().device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("isolated_quad_pass"),
+                    },
+                );
+                let mut queries = None;
+                let mut pass = begin_scene_pass(
+                    &mut encoder,
+                    &frame_view,
+                    &depth_view,
+                    wgpu::LoadOp::Clear(clear_color),
+                    &mut queries,
+                );
+                pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
+                pass.set_viewport(
+                    0.0,
+                    0.0,
+                    size.width.0 as f32,
+                    size.height.0 as f32,
+                    0.0,
+                    1.0,
+                );
+                self.core.draw_instances_visible(
+                    &instance_bindings.quads,
+                    self.core
+                        .resources()
+                        .pipelines
+                        .quads
+                        .as_ref()
+                        .expect("quads pipeline compiled"),
+                    &scene.quads,
+                    0..count,
+                    None,
+                    |_| true,
+                    &mut pass,
+                );
+                end_scene_pass(pass, &mut queries);
+                self.core
+                    .resources()
+                    .queue
+                    .submit(std::iter::once(encoder.finish()));
+            }
+            let expected = self.read_image()?;
+            Ok((opaque, expected))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wgpu_pipelines_compile_lazily_on_first_use_and_skip_unused_primitives() -> anyhow::Result<()>
     {
@@ -5987,6 +6260,670 @@ fn fs_main() -> @location(0) vec4<f32> {
             compilations_before_custom
         );
 
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn test_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
+        let bounds = scaled_bounds(x, y, width, height);
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            corner_curve: Default::default(),
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            border_color: Hsla::default(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn build_scene(primitives: &[gpui::Primitive]) -> Scene {
+        let mut scene = Scene::default();
+        for primitive in primitives.iter().cloned() {
+            scene.insert_primitive(primitive);
+        }
+        scene.finish();
+        scene
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn assert_images_within(
+        actual: &gpui::BgraImage,
+        expected: &gpui::BgraImage,
+        tolerance: u8,
+        case: &str,
+    ) {
+        assert_eq!(actual.size(), expected.size(), "{case}: size mismatch");
+        for (index, (a, b)) in actual.pixels().iter().zip(expected.pixels()).enumerate() {
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= tolerance),
+                "{case}: {a:?} instead of {b:?} at pixel {index} (tolerance {tolerance})"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_opaque_quad_predicates_skip_unused_subpasses() {
+        let mut quad = Quad::default();
+        quad.background = gpui::red().into();
+        assert!(is_opaque_solid_quad(&quad));
+        assert!(!is_non_solid_quad(&quad));
+
+        quad.background = gpui::red().opacity(0.5).into();
+        assert!(!is_opaque_solid_quad(&quad));
+        assert!(!is_non_solid_quad(&quad));
+
+        quad.background = linear_gradient(
+            45.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+        assert!(!is_opaque_solid_quad(&quad));
+        assert!(is_non_solid_quad(&quad));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn opaque_pass_covers_only_the_solid_interior_of_shaped_quads() -> anyhow::Result<()> {
+        let viewport = device_size(128, 128);
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            for curve in [gpui::CornerCurve::Circular, gpui::CornerCurve::Continuous] {
+                for (width, height) in [(118.5, 50.0), (50.0, 118.5)] {
+                    let mut card = test_quad(3.25, 4.5, width, height, gpui::red());
+                    card.corner_curve = curve;
+                    card.corner_radii = Corners {
+                        top_left: 18.0.into(),
+                        top_right: 7.5.into(),
+                        bottom_right: 12.0.into(),
+                        bottom_left: 0.0.into(),
+                    };
+                    card.border_style = BorderStyle::Dashed;
+                    card.border_color = gpui::green();
+                    card.border_widths = Edges {
+                        top: 1.5.into(),
+                        right: 3.25.into(),
+                        bottom: 0.0.into(),
+                        left: 2.0.into(),
+                    };
+                    card.content_mask.bounds = scaled_bounds(6.75, 7.25, 103.0, 105.0);
+                    let mut behind = test_quad(0.0, 0.0, 128.0, 128.0, gpui::blue());
+                    behind.background = gpui::checkerboard(gpui::blue(), 5.0);
+                    let above = test_quad(21.0, 28.0, 64.0, 46.0, gpui::green().opacity(0.5));
+                    // Also include an unclipped card whose inner border edge lands on pixel
+                    // centers (`4.25 + 2.25 = 6.5`), requiring the `+ 1.0` antialiasing inset.
+                    let mut unclipped = test_quad(68.25, 64.25, 48.0, 48.0, gpui::red());
+                    unclipped.corner_curve = curve;
+                    unclipped.corner_radii = Corners::all(8.0.into());
+                    unclipped.border_color = gpui::green();
+                    unclipped.border_widths = Edges::all(2.25.into());
+                    // Also include a small pill whose inset exceeds half its size (empty interior).
+                    let mut pill = test_quad(108.0, 10.0, 12.0, 12.0, gpui::yellow());
+                    pill.corner_curve = curve;
+                    pill.corner_radii = Corners::all(6.0.into());
+
+                    let scene = build_scene(&[
+                        behind.into(),
+                        card.into(),
+                        unclipped.into(),
+                        pill.into(),
+                        above.into(),
+                    ]);
+                    let (opaque, expected) =
+                        renderer.isolated_quad_passes(&scene, viewport, wgpu::Color::BLACK)?;
+                    let center = (4 + height as usize / 2) * 128 + 3 + width as usize / 2;
+                    assert_eq!(
+                        opaque.pixels()[center],
+                        [0, 0, 255, 255],
+                        "transport={uses_texture} {curve:?} {width}x{height}"
+                    );
+                    assert_eq!(opaque.pixels()[0], [0; 4]);
+                    assert_eq!(opaque.pixels()[16 * 128 + 114], [0; 4]);
+                    let actual = renderer.render_scene_to_image(&scene, viewport)?;
+                    assert!(
+                        actual == expected,
+                        "transport={uses_texture} {curve:?} {width}x{height}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn opaque_pass_draws_gradients_like_the_quad_pass() -> anyhow::Result<()> {
+        let viewport = device_size(128, 128);
+        for (uses_texture, alpha_mode, clear_color) in [
+            (false, wgpu::CompositeAlphaMode::Opaque, wgpu::Color::BLACK),
+            (true, wgpu::CompositeAlphaMode::Opaque, wgpu::Color::BLACK),
+            (
+                false,
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::Color::TRANSPARENT,
+            ),
+        ] {
+            let mut renderer = WgpuHeadlessRenderer::new_for_test(uses_texture, alpha_mode)?;
+            let mut behind = test_quad(0.0, 0.0, 128.0, 128.0, gpui::blue());
+            behind.background = gpui::checkerboard(gpui::white(), 5.0);
+            let above = test_quad(21.0, 28.0, 64.0, 46.0, gpui::green().opacity(0.5));
+            for (start_alpha, is_opaque) in [(1.0, true), (0.9, false)] {
+                for color_space in [ColorSpace::Srgb, ColorSpace::Oklab] {
+                    for angle in [0.0, 60.0, 200.0, -45.0] {
+                        // `1e-6` draws a rectangle in both passes so we can also compare the
+                        // culled `Corners::default()` rectangle shortcut against it.
+                        for (origin, radius) in [(3.0, 12.0), (3.25, 0.0), (3.5, 0.0), (3.0, 1e-6)]
+                        {
+                            let mut card = test_quad(origin, origin, 90.0, 60.0, gpui::red());
+                            card.corner_radii = Corners::all(radius.into());
+                            card.background = linear_gradient(
+                                angle,
+                                linear_color_stop(gpui::red().opacity(start_alpha), 0.2),
+                                linear_color_stop(gpui::green(), 0.9),
+                            )
+                            .color_space(color_space);
+                            let case = format!(
+                                "transport={uses_texture}, alpha_mode={alpha_mode:?}, \
+                                 alpha={start_alpha}, {color_space:?}, {angle}deg, \
+                                 origin={origin}, radius={radius}"
+                            );
+                            let scene = build_scene(&[behind.into(), card.into(), above.into()]);
+                            let (opaque, expected) =
+                                renderer.isolated_quad_passes(&scene, viewport, clear_color)?;
+                            assert_eq!(
+                                opaque.pixels()[34 * 128 + 48][3] == 255,
+                                is_opaque,
+                                "{case}"
+                            );
+                            assert_eq!(opaque.pixels()[0], [0; 4], "{case}");
+                            let actual =
+                                renderer.render_with_clear(&scene, viewport, clear_color)?;
+                            assert_images_within(&actual, &expected, 2, &case);
+                            if is_opaque {
+                                // Uncovered opaque gradient interior pixels (`x=18, y=20` is inside
+                                // the `[16..80, 4..62]` inset interior and outside `above`) must
+                                // have alpha 255 even on premultiplied transparent surfaces.
+                                assert_eq!(actual.pixels()[20 * 128 + 18][3], 255, "{case}");
+                            }
+
+                            if radius == 1e-6 {
+                                card.corner_radii = Corners::default();
+                                let rect_scene =
+                                    build_scene(&[behind.into(), card.into(), above.into()]);
+                                let rectangle = renderer.render_with_clear(
+                                    &rect_scene,
+                                    viewport,
+                                    clear_color,
+                                )?;
+                                assert_images_within(&rectangle, &expected, 2, &case);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn borderless_quads_look_the_same_with_and_without_their_shortcut() -> anyhow::Result<()> {
+        let viewport = device_size(70, 60);
+        let color = gpui::red();
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let mut render = |quad: &Quad, border_color| {
+                let scene = build_scene(&[Quad {
+                    border_color,
+                    ..*quad
+                }
+                .into()]);
+                renderer.render_scene_to_image(&scene, viewport)
+            };
+            for (x, y, width, height) in [
+                (3.0, 5.0, 50.0, 40.0),
+                (3.3, 5.6, 40.5, 20.2),
+                (3.5, 5.5, 40.0, 20.0),
+            ] {
+                for corner_curve in [gpui::CornerCurve::Circular, gpui::CornerCurve::Continuous] {
+                    for radii in [
+                        [0.0; 4],
+                        [6.0; 4],
+                        [10.1; 4],
+                        [0.0, 3.0, 8.0, 10.0],
+                        [0.0, 0.0, 9.0, 0.0],
+                    ] {
+                        let [top_left, top_right, bottom_right, bottom_left] =
+                            radii.map(ScaledPixels::from);
+                        let quad = Quad {
+                            corner_curve,
+                            corner_radii: Corners {
+                                top_left,
+                                top_right,
+                                bottom_right,
+                                bottom_left,
+                            },
+                            ..test_quad(x, y, width, height, color)
+                        };
+                        assert!(
+                            render(&quad, Hsla::default())? == render(&quad, color)?,
+                            "transport={uses_texture} {corner_curve:?} {radii:?} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn linear_gradients_handle_wrapped_angles_hard_stops_and_paths() -> anyhow::Result<()> {
+        let viewport = device_size(96, 96);
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+
+            // Negative and >= 360 angles must match their canonical [0, 360) equivalents.
+            for (angle_a, angle_b) in [(-90.0, 270.0), (-135.0, 225.0), (450.0, 90.0), (720.0, 0.0)]
+            {
+                let mut q1 = test_quad(4.0, 4.0, 88.0, 88.0, gpui::red());
+                q1.background = linear_gradient(
+                    angle_a,
+                    linear_color_stop(gpui::red(), 0.15),
+                    linear_color_stop(gpui::blue(), 0.85),
+                );
+                let mut q2 = q1;
+                q2.background = linear_gradient(
+                    angle_b,
+                    linear_color_stop(gpui::red(), 0.15),
+                    linear_color_stop(gpui::blue(), 0.85),
+                );
+                let img_a = renderer.render_scene_to_image(&build_scene(&[q1.into()]), viewport)?;
+                let img_b = renderer.render_scene_to_image(&build_scene(&[q2.into()]), viewport)?;
+                assert_images_within(
+                    &img_a,
+                    &img_b,
+                    1,
+                    &format!("transport={uses_texture} angle {angle_a} vs {angle_b}"),
+                );
+            }
+
+            // Normal `end > start` stops at a non-zero origin must place stop 0, midpoint, and
+            // stop 1 at their exact CSS positions (`x = 20 + 0.25*60 = 35`, `50`, `65`).
+            let mut normal = test_quad(20.0, 16.0, 60.0, 60.0, gpui::red());
+            normal.background = linear_gradient(
+                90.0,
+                linear_color_stop(gpui::red(), 0.25),
+                linear_color_stop(gpui::blue(), 0.75),
+            );
+            let normal_img =
+                renderer.render_scene_to_image(&build_scene(&[normal.into()]), viewport)?;
+            let at_start = normal_img.pixels()[40 * 96 + 34];
+            let at_mid = normal_img.pixels()[40 * 96 + 50];
+            let at_end = normal_img.pixels()[40 * 96 + 66];
+            assert!(
+                at_start[2] >= 253 && at_start[0] <= 2,
+                "transport={uses_texture} start={at_start:?}"
+            );
+            assert!(
+                at_mid[0].abs_diff(128) <= 6 && at_mid[2].abs_diff(128) <= 6,
+                "transport={uses_texture} mid={at_mid:?}"
+            );
+            assert!(
+                at_end[0] >= 253 && at_end[2] <= 2,
+                "transport={uses_texture} end={at_end:?}"
+            );
+
+            // Reversed stops (`end < start`) and coincident stops (`end == start`) must both
+            // produce a clean hard step at `start` (x = 50% of [0, 96] -> x = 48).
+            for end_stop in [0.5, 0.2] {
+                let mut q = test_quad(0.0, 0.0, 96.0, 96.0, gpui::red());
+                q.background = linear_gradient(
+                    90.0,
+                    linear_color_stop(gpui::red(), 0.5),
+                    linear_color_stop(gpui::blue(), end_stop),
+                );
+                let img = renderer.render_scene_to_image(&build_scene(&[q.into()]), viewport)?;
+                // Left of 48 is red (BGRA [0, 0, ~255, 255]), right of 48 is blue ([~255, 0, 0, 255]).
+                let left = img.pixels()[48 * 96 + 46];
+                let right = img.pixels()[48 * 96 + 50];
+                assert!(left[2] >= 253 && left[0] <= 2, "left={left:?}");
+                assert!(right[0] >= 253 && right[2] <= 2, "right={right:?}");
+            }
+
+            // Zero-extent bounds must not produce NaN.
+            let mut zero_w = test_quad(10.0, 10.0, 0.0, 40.0, gpui::red());
+            zero_w.background = linear_gradient(
+                90.0,
+                linear_color_stop(gpui::red(), 0.2),
+                linear_color_stop(gpui::blue(), 0.8),
+            );
+            let zero_img =
+                renderer.render_scene_to_image(&build_scene(&[zero_w.into()]), viewport)?;
+            assert_eq!(zero_img.pixels()[20 * 96 + 10], [0, 0, 0, 255]);
+
+            // Gradient-filled `PaintedPath` (both interior tiles outside `curve_box` and edge tiles)
+            // must match a `Quad` with the exact same bounds and gradient.
+            for color_space in [ColorSpace::Srgb, ColorSpace::Oklab] {
+                let bg = linear_gradient(
+                    125.0,
+                    linear_color_stop(gpui::red(), 0.1),
+                    linear_color_stop(gpui::green(), 0.9),
+                )
+                .color_space(color_space);
+                let mut builder = gpui::PathBuilder::fill();
+                builder.move_to(gpui::point(gpui::px(8.), gpui::px(8.)));
+                builder.line_to(gpui::point(gpui::px(88.), gpui::px(8.)));
+                builder.line_to(gpui::point(gpui::px(88.), gpui::px(88.)));
+                builder.line_to(gpui::point(gpui::px(8.), gpui::px(88.)));
+                builder.close();
+                let path = builder.build()?;
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                        size: gpui::size(gpui::px(96.), gpui::px(96.)),
+                    },
+                };
+                let path_scene = build_scene(&[PaintedPath::new(path, 1.0, mask, bg).into()]);
+                let mut quad = test_quad(8.0, 8.0, 80.0, 80.0, gpui::red());
+                quad.background = bg;
+                let quad_scene = build_scene(&[quad.into()]);
+
+                let path_img = renderer.render_scene_to_image(&path_scene, viewport)?;
+                let quad_img = renderer.render_scene_to_image(&quad_scene, viewport)?;
+                assert_images_within(
+                    &path_img,
+                    &quad_img,
+                    2,
+                    &format!("transport={uses_texture} path vs quad gradient {color_space:?}"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn rounded_polychrome_sprites_match_exact_quad_sdf_at_integer_and_fractional_bounds()
+    -> anyhow::Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        let viewport = device_size(72, 64);
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let tile = renderer
+                .core
+                .atlas
+                .get_or_insert_with(
+                    AtlasKey::Image(RenderImageParams {
+                        image_id: ImageId(999_001),
+                        frame_index: 0,
+                    }),
+                    &mut || Ok(Some((device_size(4, 4), vec![255u8; 4 * 4 * 4].into()))),
+                )?
+                .context("missing white tile")?;
+            let mask = ContentMask {
+                bounds: scaled_bounds(0.0, 0.0, 72.0, 64.0),
+            };
+
+            for (x, y, w, h) in [
+                (4.0, 6.0, 52.0, 44.0),
+                (4.3, 6.6, 52.5, 44.2),
+                (4.5, 6.5, 52.0, 44.0),
+            ] {
+                for corner_curve in [gpui::CornerCurve::Circular, gpui::CornerCurve::Continuous] {
+                    // Rounded or grayscale sprites bypass `SIMPLE_PRIMITIVE_FLAG` and run the
+                    // interior-skipping `quad_sdf` branch in `fs_poly_sprite`.
+                    for (radii, grayscale, opacity) in [
+                        ([10.0; 4], false, 1.0),
+                        ([0.0, 6.0, 12.0, 16.0], false, 1.0),
+                        ([10.0; 4], true, 0.75),
+                        ([0.0; 4], true, 0.75),
+                    ] {
+                        {
+                            let bounds = scaled_bounds(x, y, w, h);
+                            let [tl, tr, br, bl] = radii.map(ScaledPixels::from);
+                            let corner_radii = Corners {
+                                top_left: tl,
+                                top_right: tr,
+                                bottom_right: br,
+                                bottom_left: bl,
+                            };
+                            let sprite = PolychromeSprite {
+                                order: 0,
+                                corner_curve,
+                                pad: 0,
+                                tile,
+                                grayscale: grayscale.into(),
+                                opacity,
+                                bounds,
+                                content_mask: mask,
+                                corner_radii,
+                            };
+                            // A zero-blur white `Shadow` evaluates `quad_sdf` directly on every pixel.
+                            let shadow = Shadow {
+                                order: 0,
+                                blur_radius: ScaledPixels(0.0),
+                                bounds,
+                                corner_radii,
+                                content_mask: mask,
+                                color: gpui::white().opacity(opacity),
+                                shape_bounds: bounds,
+                                shape_corner_radii: corner_radii,
+                                inset: Default::default(),
+                                corner_curve,
+                                pad: 0,
+                            };
+                            let sprite_img = renderer
+                                .render_scene_to_image(&build_scene(&[sprite.into()]), viewport)?;
+                            let shadow_img = renderer
+                                .render_scene_to_image(&build_scene(&[shadow.into()]), viewport)?;
+                            assert_images_within(
+                                &sprite_img,
+                                &shadow_img,
+                                1,
+                                &format!(
+                                    "transport={uses_texture} {corner_curve:?} {radii:?} \
+                                     at ({x},{y},{w},{h}) gray={grayscale} op={opacity}"
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn fuzz_two_pass_quads_and_partial_damage_match_reference() -> anyhow::Result<()> {
+        struct Rng(u64);
+        impl Rng {
+            fn next_u32(&mut self) -> u32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 32) as u32
+            }
+            fn f32(&mut self) -> f32 {
+                (self.next_u32() & 0xffffff) as f32 / (0x1000000 as f32)
+            }
+            fn range(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + (hi - lo) * self.f32()
+            }
+        }
+
+        let viewport = device_size(96, 96);
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            for scene_idx in 0..24 {
+                let mut quads = Vec::with_capacity(28);
+                let mut ref_quads = Vec::with_capacity(28);
+                for order in 0..28u32 {
+                    let snap = rng.next_u32() % 3;
+                    let quant = |v: f32| match snap {
+                        0 => v.round(),
+                        1 => (v * 2.0).round() * 0.5,
+                        _ => v,
+                    };
+                    let x = quant(rng.range(-8.0, 80.0));
+                    let y = quant(rng.range(-8.0, 80.0));
+                    let w = quant(rng.range(4.0, 88.0));
+                    let h = quant(rng.range(4.0, 88.0));
+                    let bounds = scaled_bounds(x, y, w, h);
+                    let mask_bounds = if rng.next_u32().is_multiple_of(4) {
+                        scaled_bounds(
+                            quant(rng.range(0.0, 48.0)),
+                            quant(rng.range(0.0, 48.0)),
+                            quant(rng.range(16.0, 80.0)),
+                            quant(rng.range(16.0, 80.0)),
+                        )
+                    } else {
+                        scaled_bounds(0.0, 0.0, 96.0, 96.0)
+                    };
+
+                    let opaque = rng.next_u32().is_multiple_of(2);
+                    let a0 = if opaque { 1.0 } else { rng.range(0.15, 0.95) };
+                    let a1 = if opaque { 1.0 } else { rng.range(0.15, 0.95) };
+                    let c0 = gpui::hsla(rng.f32(), rng.range(0.2, 1.0), rng.range(0.2, 0.8), a0);
+                    let c1 = gpui::hsla(rng.f32(), rng.range(0.2, 1.0), rng.range(0.2, 0.8), a1);
+                    let background = match rng.next_u32() % 6 {
+                        0..=1 => c0.into(),
+                        2..=4 => {
+                            let s0 = rng.range(0.0, 1.0);
+                            let s1 = if rng.next_u32().is_multiple_of(6) {
+                                s0
+                            } else {
+                                rng.range(0.0, 1.0)
+                            };
+                            let space = if rng.next_u32().is_multiple_of(2) {
+                                ColorSpace::Srgb
+                            } else {
+                                ColorSpace::Oklab
+                            };
+                            linear_gradient(
+                                rng.range(-360.0, 720.0),
+                                linear_color_stop(c0, s0),
+                                linear_color_stop(c1, s1),
+                            )
+                            .color_space(space)
+                        }
+                        _ => gpui::checkerboard(c0, 6.0),
+                    };
+
+                    let corner_radii = match rng.next_u32() % 3 {
+                        0 => Corners::default(),
+                        1 => Corners::all(rng.range(1.0, 18.0).into()),
+                        _ => Corners {
+                            top_left: rng.range(0.0, 16.0).into(),
+                            top_right: rng.range(0.0, 16.0).into(),
+                            bottom_right: rng.range(0.0, 16.0).into(),
+                            bottom_left: rng.range(0.0, 16.0).into(),
+                        },
+                    };
+                    let has_b = rng.next_u32().is_multiple_of(3);
+                    let border_widths = if has_b {
+                        Edges {
+                            top: rng.range(0.0, 4.0).into(),
+                            right: rng.range(0.0, 4.0).into(),
+                            bottom: rng.range(0.0, 4.0).into(),
+                            left: rng.range(0.0, 4.0).into(),
+                        }
+                    } else {
+                        Edges::default()
+                    };
+                    let border_color = if has_b {
+                        gpui::hsla(
+                            rng.f32(),
+                            0.8,
+                            0.5,
+                            if rng.next_u32().is_multiple_of(2) {
+                                1.0
+                            } else {
+                                0.6
+                            },
+                        )
+                    } else {
+                        Hsla::default()
+                    };
+                    let quad = Quad {
+                        order,
+                        border_style: if has_b && rng.next_u32().is_multiple_of(4) {
+                            BorderStyle::Dashed
+                        } else {
+                            BorderStyle::Solid
+                        },
+                        corner_curve: if rng.next_u32().is_multiple_of(2) {
+                            gpui::CornerCurve::Circular
+                        } else {
+                            gpui::CornerCurve::Continuous
+                        },
+                        bounds,
+                        content_mask: ContentMask {
+                            bounds: mask_bounds,
+                        },
+                        background,
+                        border_color,
+                        corner_radii,
+                        border_widths,
+                    };
+                    let mut ref_quad = quad;
+                    if opaque {
+                        ref_quad.background = ref_quad.background.opacity(0.9999);
+                    }
+                    quads.push(gpui::Primitive::from(quad));
+                    ref_quads.push(gpui::Primitive::from(ref_quad));
+                }
+
+                let scene = build_scene(&quads);
+                let ref_scene = build_scene(&ref_quads);
+                let (_, expected) =
+                    renderer.isolated_quad_passes(&ref_scene, viewport, wgpu::Color::BLACK)?;
+                let actual = renderer.render_scene_to_image(&scene, viewport)?;
+                assert_images_within(
+                    &actual,
+                    &expected,
+                    2,
+                    &format!("transport={uses_texture} fuzz scene {scene_idx}"),
+                );
+
+                // Also verify damaged partial redraw with mixed opaque solids and gradients.
+                let damage = Bounds::new(
+                    gpui::point(DevicePixels(16), DevicePixels(14)),
+                    device_size(48, 52),
+                );
+                renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
+                let partial = renderer.read_image()?;
+                assert_eq!(
+                    partial, actual,
+                    "transport={uses_texture} damaged fuzz scene {scene_idx}"
+                );
+            }
+        }
         Ok(())
     }
 }
