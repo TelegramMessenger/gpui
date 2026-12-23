@@ -1203,21 +1203,14 @@ fn read_representations(
         .filter(offered)
         .chain(utf8_aliases)
         .chain(text_formats.fallback.iter().filter(offered));
-    let candidates = images
-        .iter()
-        .map(|(atom, format)| (*atom, Some(format)))
-        .chain(text.map(|atom| (*atom, None)));
+    let candidates = text
+        .map(|atom| (*atom, None))
+        .chain(images.iter().map(|(atom, format)| (*atom, Some(format))));
     let mut deferred_text = None;
     for (target, image) in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if image.is_none()
-            && let Some(data) = deferred_text
-        {
-            return Ok(ReadData::Text(data));
-        }
-
         let ClipboardData { bytes, format } = match convert(target, deadline) {
             Ok(data) => data,
             Err(Error::ContentNotAvailable) => continue,
@@ -1236,7 +1229,7 @@ fn read_representations(
         }
         if text_formats.contains(&format) || utf8_aliases.contains(&format) {
             let data = ClipboardData { bytes, format };
-            if image.is_none() {
+            if image.is_none() && (images.is_empty() || !data.bytes.is_empty()) {
                 return Ok(ReadData::Text(data));
             }
             deferred_text.get_or_insert(data);
@@ -1257,7 +1250,7 @@ fn read_representations(
                 return Ok(ReadData::Image(Image::from_bytes(image.clone(), bytes)));
             }
             Some(_) => continue,
-            None if advertised.is_none() || requested_alias => {
+            None if advertised.is_none() || requested_alias || !images.is_empty() => {
                 log::trace!("Conversion to atom {target} responded with unsupported atom {format}");
             }
             None => return Err(Error::ConversionFailure),
@@ -2026,7 +2019,38 @@ mod tests {
     }
 
     #[test]
-    fn declined_and_empty_images_retry_before_text() {
+    fn text_is_preferred_to_an_image_of_it() {
+        for (text, expected) in [("1\t2", Some("1\t2")), ("", None)] {
+            for advertised in [Some([1, 2].as_slice()), None] {
+                let result = read_representations(
+                    &[(1, ImageFormat::PNG)],
+                    &TextFormats {
+                        utf8: &[2],
+                        fallback: &[],
+                    },
+                    &[],
+                    advertised,
+                    Instant::now() + LONG_TIMEOUT_DUR,
+                    |target, _| {
+                        Ok(ClipboardData {
+                            bytes: if target == 1 { "png" } else { text }.into(),
+                            format: target,
+                        })
+                    },
+                )
+                .unwrap();
+                match (result, expected) {
+                    (ReadData::Text(data), Some(text)) => assert_eq!(data.bytes, text.as_bytes()),
+                    (ReadData::Image(image), None) => assert_eq!(image.bytes, b"png"),
+                    (ReadData::Text(_), None) => panic!("expected the image"),
+                    (ReadData::Image(_), Some(_)) => panic!("expected the text"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn declined_and_empty_images_retry_the_next_image() {
         let images = [
             (1, ImageFormat::PNG),
             (2, ImageFormat::JPEG),
@@ -2041,7 +2065,7 @@ mod tests {
                 fallback: &[],
             },
             &[],
-            Some(&[4, 3, 2, 1]),
+            Some(&[3, 2, 1]),
             deadline,
             |target, attempt_deadline| {
                 assert_eq!(deadline, attempt_deadline);
@@ -2091,7 +2115,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(attempts, [1, 2]);
+            assert_eq!(attempts, [2, 1]);
             let ReadData::Text(data) = result else {
                 panic!("expected text");
             };
