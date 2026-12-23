@@ -195,58 +195,74 @@ impl ScrollPhysics {
         }
     }
 
-    /// How long a fling released at `speed` pixels per second coasts before
-    /// it stops.
-    fn fling_duration(self, speed: f32) -> Duration {
-        match self {
+    fn prepare_fling(self, speed: f32) -> Option<FlingCurve> {
+        let (duration, distance) = match self {
             Self::Exponential { decay_per_ms } => {
                 if speed <= MOMENTUM_STOP_VELOCITY {
-                    return Duration::ZERO;
+                    return None;
                 }
-                let milliseconds = (MOMENTUM_STOP_VELOCITY / speed).ln() / decay_per_ms.ln();
-                Duration::try_from_secs_f32(milliseconds / 1000.).unwrap_or(Duration::ZERO)
+                let log_decay = decay_per_ms.ln();
+                let milliseconds = (MOMENTUM_STOP_VELOCITY / speed).ln() / log_decay;
+                let duration = Duration::try_from_secs_f32(milliseconds / 1000.).ok()?;
+                let distance = FlingDistance::Exponential {
+                    decay_per_ms,
+                    log_decay,
+                    pixels_per_ms: speed / 1000.,
+                };
+                (duration, distance)
             }
             Self::FrictionSpline {
                 friction,
                 pixels_per_inch,
             } => {
                 if speed <= 0. {
-                    return Duration::ZERO;
+                    return None;
                 }
                 let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
-                let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
-                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
-            }
-        }
-    }
-
-    /// Distance traveled `elapsed` into a fling released at `speed` pixels
-    /// per second, in pixels along the fling direction. Evaluated in closed
-    /// form so the trajectory is independent of tick timing.
-    fn fling_distance(self, speed: f32, elapsed: Duration) -> f32 {
-        let duration = self.fling_duration(speed);
-        if duration.is_zero() {
-            return 0.;
-        }
-        let elapsed = elapsed.min(duration);
-        match self {
-            Self::Exponential { decay_per_ms } => {
-                // ∫₀ᵗ v₀·kᵐˢ dms, with speed converted to pixels per
-                // millisecond.
-                let milliseconds = elapsed.as_secs_f32() * 1000.;
-                (speed / 1000.) * (decay_per_ms.powf(milliseconds) - 1.) / decay_per_ms.ln()
-            }
-            Self::FrictionSpline {
-                friction,
-                pixels_per_inch,
-            } => {
-                let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
                 let rate = friction_spline::deceleration_rate();
+                let seconds = (deceleration / (rate - 1.)).exp();
+                let duration = Duration::try_from_secs_f64(seconds).ok()?;
                 let total_distance = friction as f64
                     * friction_spline::physical_coefficient(pixels_per_inch)
                     * (rate / (rate - 1.) * deceleration).exp();
-                let progress = elapsed.as_secs_f64() / duration.as_secs_f64();
-                total_distance as f32 * friction_spline::distance_coefficient(progress as f32)
+                (duration, FlingDistance::Spline(total_distance as f32))
+            }
+        };
+        (!duration.is_zero()).then_some(FlingCurve { duration, distance })
+    }
+}
+
+/// Параметры, общие для всех шагов инерционной прокрутки.
+struct FlingCurve {
+    duration: Duration,
+    distance: FlingDistance,
+}
+
+enum FlingDistance {
+    Exponential {
+        decay_per_ms: f32,
+        log_decay: f32,
+        pixels_per_ms: f32,
+    },
+    Spline(f32),
+}
+
+impl FlingCurve {
+    /// Расстояние вдоль направления прокрутки за время `elapsed` в пикселях.
+    fn distance_at(&self, elapsed: Duration) -> f32 {
+        let elapsed = elapsed.min(self.duration);
+        match self.distance {
+            FlingDistance::Exponential {
+                decay_per_ms,
+                log_decay,
+                pixels_per_ms,
+            } => {
+                let milliseconds = elapsed.as_secs_f32() * 1000.;
+                pixels_per_ms * (decay_per_ms.powf(milliseconds) - 1.) / log_decay
+            }
+            FlingDistance::Spline(total_distance) => {
+                let progress = elapsed.as_secs_f64() / self.duration.as_secs_f64();
+                total_distance * friction_spline::distance_coefficient(progress as f32)
             }
         }
     }
@@ -534,9 +550,10 @@ struct Momentum {
     /// Unit vector of the release velocity.
     direction: Point<f32>,
     /// Release speed in pixels per second.
+    #[cfg(test)]
     speed: f32,
     started_at: Instant,
-    duration: Duration,
+    curve: FlingCurve,
     /// Distance already emitted along `direction`, in pixels.
     emitted_distance: f32,
     /// Whether the last nonzero step scrolled anything. Until the first
@@ -822,10 +839,8 @@ impl TouchGestureRecognizer {
                     if speed >= self.tuning.min_fling_velocity {
                         let direction = point(velocity.x / speed, velocity.y / speed);
                         let speed = speed.min(MAX_FLING_VELOCITY);
-                        let duration = self.tuning.scroll_physics.fling_duration(speed);
-                        if !duration.is_zero() {
-                            let total_distance =
-                                self.tuning.scroll_physics.fling_distance(speed, duration);
+                        if let Some(curve) = self.tuning.scroll_physics.prepare_fling(speed) {
+                            let total_distance = curve.distance_at(curve.duration);
                             // Prediction may have left the content ahead of
                             // the raw release position. Emitting that
                             // correction here would visibly snap the content
@@ -845,9 +860,10 @@ impl TouchGestureRecognizer {
                             self.momentum = Some(Momentum {
                                 position: touch.start_position,
                                 direction,
+                                #[cfg(test)]
                                 speed,
                                 started_at: now,
-                                duration,
+                                curve,
                                 emitted_distance,
                                 moves_content: true,
                                 last_step: 0.,
@@ -1040,10 +1056,7 @@ impl TouchGestureRecognizer {
     pub(crate) fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
         let elapsed = now.duration_since(momentum.started_at);
-        let distance = self
-            .tuning
-            .scroll_physics
-            .fling_distance(momentum.speed, elapsed);
+        let distance = momentum.curve.distance_at(elapsed);
         // Prediction overshoot can start momentum ahead of its curve. Hold
         // that position until the curve catches up instead of stepping back.
         let step = (distance - momentum.emitted_distance).max(0.);
@@ -1054,7 +1067,7 @@ impl TouchGestureRecognizer {
             px(momentum.direction.y * step),
         );
         let position = momentum.position;
-        if elapsed >= momentum.duration {
+        if elapsed >= momentum.curve.duration {
             self.momentum = None;
             Some(RecognizedTouchGesture::Scroll(scroll_event(
                 position,
@@ -1112,7 +1125,7 @@ impl TouchGestureRecognizer {
     pub(crate) fn momentum_curve(&self) -> Option<(Instant, Duration)> {
         self.momentum
             .as_ref()
-            .map(|momentum| (momentum.started_at, momentum.duration))
+            .map(|momentum| (momentum.started_at, momentum.curve.duration))
     }
 }
 
@@ -2337,20 +2350,27 @@ mod tests {
     #[test]
     fn fling_curves_are_sane_for_both_physics() {
         for physics in [ScrollPhysics::ios(), ScrollPhysics::android()] {
-            let slow = physics.fling_duration(500.);
-            let fast = physics.fling_duration(4000.);
-            assert!(slow > Duration::ZERO, "{physics:?}");
-            assert!(fast > slow, "faster flings must coast longer: {physics:?}");
+            let slow = physics
+                .prepare_fling(500.)
+                .expect("ненулевая длительность медленной прокрутки");
+            let fast = physics
+                .prepare_fling(4000.)
+                .expect("ненулевая длительность быстрой прокрутки");
+            assert!(slow.duration > Duration::ZERO, "{physics:?}");
+            assert!(
+                fast.duration > slow.duration,
+                "faster flings must coast longer: {physics:?}"
+            );
 
-            let halfway = physics.fling_distance(4000., fast / 2);
-            let total = physics.fling_distance(4000., fast);
+            let halfway = fast.distance_at(fast.duration / 2);
+            let total = fast.distance_at(fast.duration);
             assert!(halfway > 0. && halfway < total, "{physics:?}");
             assert!(
-                physics.fling_distance(4000., fast * 2) == total,
+                fast.distance_at(fast.duration * 2) == total,
                 "distance must not grow past the fling duration: {physics:?}"
             );
             assert!(
-                physics.fling_distance(4000., fast) > physics.fling_distance(500., slow),
+                total > slow.distance_at(slow.duration),
                 "faster flings must travel further: {physics:?}"
             );
         }
@@ -2359,7 +2379,7 @@ mod tests {
     #[test]
     fn unrepresentable_fling_durations_skip_momentum() {
         let check = |scroll_physics: ScrollPhysics| {
-            assert_eq!(scroll_physics.fling_duration(1000.), Duration::ZERO);
+            assert!(scroll_physics.prepare_fling(1000.).is_none());
             let tuning = GestureTuning {
                 scroll_physics,
                 ..GestureTuning::default()
@@ -2384,7 +2404,7 @@ mod tests {
         }
         for physics in [ScrollPhysics::ios(), ScrollPhysics::android()] {
             for speed in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
-                assert_eq!(physics.fling_duration(speed), Duration::ZERO);
+                assert!(physics.prepare_fling(speed).is_none());
             }
         }
     }
