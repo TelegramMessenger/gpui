@@ -6,6 +6,8 @@ use std::borrow::Cow;
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const NOTO_HEBREW: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 
 // ~4 000 chars of typical ASCII code text, as a single display line.
 //
@@ -95,6 +97,26 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("mixed_direction_paragraphs", |b| {
         b.iter(|| system.layout_line(&text_mixed_direction, px(14.0), &runs_mixed_direction))
+    });
+
+    // Letters without a space, as in Thai, Khmer and Burmese, in a script the font lacks. The words
+    // don't fit into the cache of shaped words together, so each is shaped every time.
+    let system = CosmicTextSystem::new_without_system_fonts("Lilex");
+    system
+        .add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(NOTO_HEBREW)])
+        .unwrap();
+    let font_id = system.font_id(&font("Lilex")).unwrap();
+    let letters = '\u{5d0}'..='\u{5ea}';
+    let words: Vec<String> = (1_000..1_064)
+        .map(|len| letters.clone().cycle().take(len).collect())
+        .collect();
+    let mut words = words.iter().cycle();
+    group.bench_function("long_word_in_system_fallback", |b| {
+        b.iter(|| {
+            let word = words.next().unwrap();
+            let len = word.len();
+            system.layout_line(word, px(14.0), &[FontRun { len, font_id }])
+        })
     });
 
     group.finish();

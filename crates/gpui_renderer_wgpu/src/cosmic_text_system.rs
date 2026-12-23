@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
-    Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
+    Attrs, AttrsList, AttrsOwned, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Stretch,
     Style, Weight,
     fallback::{FontFallbackIter, PlatformFallback},
@@ -48,6 +48,10 @@ use crate::paint_graph;
 
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
+
+/// Parts of a word of at least this many bytes get their fallback font before they are shaped.
+/// Shorter ones gain nothing from it.
+const LONG_WORD: usize = 64;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
 
@@ -1916,6 +1920,8 @@ impl CosmicTextSystemState {
         if offs < text.len() {
             self.ensure_default_system_font_promoted();
         }
+        let own_attrs = attrs_list;
+        let mut attrs_list = self.with_long_word_fallbacks(text, &own_attrs);
         let shaping = cosmic_text::Shaping::Advanced;
         let mut line = if let Some(mut line) = self.scratch_line.take_if(|_| first_segment) {
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
@@ -1924,8 +1930,9 @@ impl CosmicTextSystemState {
             ShapeLine::new(&mut self.font_system, text, &attrs_list, shaping, 4)
         };
         let mut promoted_any = false;
-        while self.promote_missing_system_fallbacks(text, offs, &attrs_list, &line) {
+        while self.promote_missing_system_fallbacks(text, offs, &own_attrs, &line) {
             promoted_any = true;
+            attrs_list = self.with_long_word_fallbacks(text, &own_attrs);
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let line_is_rtl = line.rtl;
@@ -1940,6 +1947,7 @@ impl CosmicTextSystemState {
         } else {
             self.trim_shaped_words(text.len());
         }
+        let has_split_word = has_split_word || matches!(attrs_list, Cow::Owned(_));
         if has_partial_span || has_split_word {
             order_runs_in_rtl_words(&mut line);
         }
@@ -2198,6 +2206,125 @@ impl CosmicTextSystemState {
                 );
             }
         }
+    }
+
+    /// Selects the fallback fonts of long words before they are shaped.
+    ///
+    /// cosmic-text 0.19 shapes a word in the font of its attributes, and then replaces the missing
+    /// glyphs one by one, which takes quadratic time. Thai, Khmer and Burmese have no spaces between
+    /// words, so a whole paragraph can be one word here.
+    fn with_long_word_fallbacks<'a>(
+        &mut self,
+        text: &str,
+        attrs_list: &'a AttrsList,
+    ) -> Cow<'a, AttrsList> {
+        let mut result = Cow::Borrowed(attrs_list);
+        if text.is_ascii() || !has_long_part(text) {
+            return result;
+        }
+        let spans = attrs_list.spans_iter().collect::<SmallVec<[_; 4]>>();
+        // cosmic-text shapes letters together across spans that select the same font.
+        for spans in spans.chunk_by(|(a, a_attrs), (b, b_attrs)| {
+            a.end == b.start && a_attrs.as_attrs().compatible(&b_attrs.as_attrs())
+        }) {
+            let ((first, attrs), (last, _)) = (spans[0], spans[spans.len() - 1]);
+            let run_text = text.get(first.start..last.end).unwrap_or_default();
+            let mut start = first.start;
+            for piece in run_text.split_inclusive(ends_word) {
+                if has_long_part(piece)
+                    && let Some((parts, fallback)) =
+                        self.fallback_for_word(piece.trim_end_matches(ends_word), attrs)
+                {
+                    for part in parts {
+                        let part = start + part.start..start + part.end;
+                        for (span, attrs) in overlapping(spans, &part) {
+                            let range = part.start.max(span.start)..part.end.min(span.end);
+                            let attrs = attrs
+                                .as_attrs()
+                                .family(Family::Name(&fallback.primary_family_name))
+                                .stretch(fallback.stretch)
+                                .style(fallback.style)
+                                .weight(fallback.weight);
+                            result.to_mut().add_span(range, &attrs);
+                        }
+                    }
+                }
+                start += piece.len();
+            }
+        }
+        result
+    }
+
+    /// The letters of `word` that its own font lacks, and the font cosmic-text falls back to for
+    /// them. `None` if they are of several scripts or need several fonts, since the shape of a
+    /// letter can depend on its neighbors.
+    fn fallback_for_word(
+        &mut self,
+        word: &str,
+        attrs: &AttrsOwned,
+    ) -> Option<(SmallVec<[Range<usize>; 4]>, FontMatchProperties)> {
+        let script = letter_scripts(word).find(|&script| script != Script::Latin)?;
+        let own_font = span_font_id(attrs.metadata);
+        let mut covers = |ch: char| {
+            is_ignorable_fallback_char(ch) || charmap_covers(&self.loaded_fonts, own_font, ch)
+        };
+        let mut letters = Vec::new();
+        let mut symbols = SmallVec::<[&str; 4]>::new();
+        for (start, grapheme) in word.grapheme_indices(true) {
+            let is_covered = covers_grapheme(grapheme, &mut covers);
+            match letter_scripts(grapheme).next() {
+                Some(letter) if (letter == script) == is_covered => return None,
+                Some(_) if !is_covered => letters.push((start, grapheme)),
+                None if !is_covered => symbols.push(grapheme),
+                _ => {}
+            }
+        }
+
+        let attrs = attrs.as_attrs();
+        let matches = self.font_system.get_font_matches(&attrs);
+        let default_families = [&attrs.family];
+        let mut fonts = FontFallbackIter::new(
+            &mut self.font_system,
+            &matches,
+            &default_families,
+            std::slice::from_ref(&script),
+            word,
+            attrs.weight,
+        );
+        let (font, charmap) = fonts.find_map(|font| {
+            let charmap = Charmap::of(font.data(), font.as_peniko().index)?;
+            let draws = |ch| charmap.map(&font, ch).is_some();
+            let draws_any = letters
+                .iter()
+                .any(|(_, grapheme)| covers_grapheme(grapheme, draws));
+            draws_any.then_some((font, charmap))
+        })?;
+        let draws = |ch| charmap.map(&font, ch).is_some();
+        // Apart from the letters, a symbol that this font has could get another one.
+        if symbols.iter().any(|symbol| symbol.chars().any(draws)) {
+            return None;
+        }
+
+        let mut parts = SmallVec::<[Range<usize>; 4]>::new();
+        for (start, grapheme) in letters {
+            if !covers_grapheme(grapheme, draws) {
+                return None;
+            }
+            // Letters also join across characters that aren't drawn.
+            let end = start + grapheme.len();
+            let start = word[..start]
+                .trim_end_matches(is_ignorable_fallback_char)
+                .len();
+            match parts.last_mut() {
+                Some(last) if last.end >= start => last.end = end,
+                _ => parts.push(start..end),
+            }
+        }
+        // cosmic-text goes through all spans for each word and each change of direction. That
+        // takes longer than replacing the few glyphs of a short part.
+        parts.retain(|part| part.len() >= LONG_WORD);
+        let font_id = self.font_id_for_cosmic_id(font.id(), attrs.weight).ok()?;
+        Some((parts, self.font_match_properties(font_id)?))
     }
 
     fn trim_shaped_words(&mut self, text_len: usize) {
@@ -3481,6 +3608,38 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
     .unwrap_or_default()
 }
 
+/// Whether `text` has a part of at least `LONG_WORD` bytes without an ASCII character.
+fn has_long_part(text: &str) -> bool {
+    let mut len = 0;
+    text.len() >= LONG_WORD
+        && text.bytes().any(|byte| {
+            len = if byte.is_ascii() { 0 } else { len + 1 };
+            len == LONG_WORD
+        })
+}
+
+/// Those of `spans`, which are in order, that overlap `range`.
+fn overlapping<'a, T>(
+    spans: &'a [(&'a Range<usize>, T)],
+    range: &Range<usize>,
+) -> &'a [(&'a Range<usize>, T)] {
+    let start = spans.partition_point(|(span, _)| span.end <= range.start);
+    let end = spans.partition_point(|(span, _)| span.start < range.end);
+    &spans[start..end]
+}
+
+/// Whether a word ends at `ch`, since a line can break there.
+fn ends_word(ch: char) -> bool {
+    use swash::text::{Codepoint as _, LineBreak};
+
+    match ch.line_break() {
+        LineBreak::CJ | LineBreak::H2 | LineBreak::H3 | LineBreak::ID => true,
+        // No-break spaces.
+        LineBreak::GL => false,
+        _ => ch.is_whitespace(),
+    }
+}
+
 /// The scripts of the letters in `text`. Digits, punctuation and marks take those of their
 /// neighbors.
 fn letter_scripts(text: &str) -> impl Iterator<Item = Script> {
@@ -3759,6 +3918,243 @@ mod tests {
             let (together, width) = glyphs(&text, before.len());
             assert_eq!(together, alone, "{text}");
             assert!((width - before_width - after_width).abs() < 0.01, "{text}");
+        }
+        Ok(())
+    }
+
+    fn attributes(state: &CosmicTextSystemState, font_id: FontId, text: &str) -> AttrsList {
+        let properties = state.font_match_properties(font_id).unwrap();
+        let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        let mut attrs_list = AttrsList::new(&Attrs::new());
+        attrs_list.add_span(0..text.len(), &attrs);
+        attrs_list
+    }
+
+    #[test]
+    fn long_words_start_with_their_fallback_font() -> Result<()> {
+        const NOTO_ARABIC: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+        const TOFU: &[u8] = include_bytes!("../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
+        const SEMIBOLD_ITALIC: &[u8] =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf");
+        type FontFace = (String, Weight, Style, Stretch);
+        fn face(attrs: &Attrs) -> FontFace {
+            let family = format!("{:?}", attrs.family);
+            (family, attrs.weight, attrs.style, attrs.stretch)
+        }
+        // The parts of `text` that get another font than IBM Plex Sans.
+        fn fallbacks(system: &CosmicTextSystem, text: &str) -> Result<Vec<(FontFace, String)>> {
+            let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+            let state = &mut *system.0.write();
+            let own_attrs = attributes(state, font_id, text);
+            let own_face = face(&own_attrs.get_span(0));
+            let attrs_list = state.with_long_word_fallbacks(text, &own_attrs);
+            let parts = attrs_list
+                .spans_iter()
+                .map(|(range, attrs)| (face(&attrs.as_attrs()), text[range.clone()].to_string()));
+            Ok(parts.filter(|(face, _)| *face != own_face).collect())
+        }
+        let in_hebrew = |parts: &[&str]| {
+            let attrs = Attrs::new().family(Family::Name("Noto Sans Hebrew"));
+            let parts = parts.iter().map(|part| (face(&attrs), part.to_string()));
+            parts.collect::<Vec<_>>()
+        };
+
+        let system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        system.add_fonts(vec![
+            Cow::Owned(with_width(SEMIBOLD_ITALIC, 3)?),
+            Cow::Borrowed(NOTO_DEVANAGARI),
+            Cow::Borrowed(NOTO_ARABIC),
+            Cow::Borrowed(NOTO_HEBREW),
+        ])?;
+        let word = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}".repeat(LONG_WORD / 8);
+        // The font has the first three itself, and lines can break around the last two.
+        for between in ["(12)", "PDF", " ", "\u{4e2d}", "\u{ac00}"] {
+            let text = format!("{between}{word}{between}{word}{between}");
+            assert_eq!(
+                fallbacks(&system, &text)?,
+                in_hebrew(&[&word, &word]),
+                "{text:?}"
+            );
+        }
+        // No font has U+2500, and letters join across invisible characters.
+        let text = format!("{word}\u{2500}{word}");
+        assert_eq!(fallbacks(&system, &text)?, in_hebrew(&[&word, &word]));
+        for invisible in ["\u{200d}", "\u{200f}", "\u{2060}"] {
+            let text = format!("{invisible}{word}{invisible}{word}");
+            assert_eq!(fallbacks(&system, &text)?, in_hebrew(&[&text]), "{text:?}");
+        }
+
+        // No font has U+0E01.
+        let short = &word[..LONG_WORD - 4];
+        let text = format!("{short}PDF{word}.{short} {word}\u{e01}");
+        assert_eq!(fallbacks(&system, &text)?, in_hebrew(&[&word]));
+        let arabic = "\u{643}\u{62a}\u{628}".repeat(20);
+        for text in [
+            format!("{short} {short}\u{3000}{short}\u{4e2d}{short}\u{ac00}{short}"),
+            format!("{short}PDF{short}.{short}"),
+            // The font of the letters has U+25CC too, but no font has U+1EE00.
+            format!("{word}\u{25cc}{word}"),
+            format!("{word}\u{a0}\u{25cc}"),
+            format!("{arabic}\u{1ee00}"),
+        ] {
+            assert_eq!(fallbacks(&system, &text)?, [], "{text:?}");
+        }
+
+        let system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            // This font has every letter, but the next one is made for Hebrew.
+            Cow::Borrowed(TOFU),
+            Cow::Borrowed(NOTO_HEBREW),
+        ])?;
+        assert_eq!(fallbacks(&system, &word)?, in_hebrew(&[&word]));
+        for text in [
+            // The own font has U+0431, but not U+0460.
+            "\u{431}".to_owned() + &"\u{460}".repeat(LONG_WORD),
+            "\u{460}".repeat(LONG_WORD) + "\u{431}",
+            // Letters of two scripts.
+            "\u{460}".repeat(LONG_WORD) + "\u{e01}",
+        ] {
+            assert_eq!(fallbacks(&system, &text)?, [], "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_words_with_many_styles_visit_each_span_once() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+        let plex = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let same_face = system.font_id(&Font {
+            features: FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"zero"), 0)]),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let state = &mut *system.0.write();
+        // Every other letter has a style of its own, also the first and last one of a part.
+        let part = "\u{5d1}\u{5d0}".repeat(LONG_WORD) + "\u{5d1}";
+        let text = format!("{part}a").repeat(16);
+        let mut own_attrs = attributes(state, plex, &text);
+        let styled = attributes(state, same_face, &text);
+        for (start, letter) in text.match_indices('\u{5d1}') {
+            own_attrs.add_span(start..start + letter.len(), &styled.get_span(0));
+        }
+        let spans = own_attrs.spans_iter().collect::<Vec<_>>();
+        for (start, _) in text.match_indices(&part) {
+            let visited = overlapping(&spans, &(start..start + part.len()));
+            assert_eq!(visited.len(), 2 * LONG_WORD + 1);
+        }
+
+        let attrs_list = state.with_long_word_fallbacks(&text, &own_attrs);
+        assert_eq!(attrs_list.spans_iter().count(), spans.len());
+        for (start, ch) in text.char_indices() {
+            let (attrs, own) = (attrs_list.get_span(start), own_attrs.get_span(start));
+            assert_eq!(attrs.metadata, own.metadata);
+            assert_eq!(attrs.family == Family::Name("Noto Sans Hebrew"), ch != 'a');
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn long_words_start_with_the_system_font_that_was_loaded_for_them() -> Result<()> {
+        const SEMIBOLD: &[u8] =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
+        const TOFU: &[u8] = include_bytes!("../../gpui_visual_tests/fonts/GpuiVisualTofu.ttf");
+        let mut system_db = cosmic_text::fontdb::Database::new();
+        for font in [SEMIBOLD, TOFU, NOTO_HEBREW] {
+            system_db.load_font_data(font.to_vec());
+        }
+        let system = CosmicTextSystem::from_locale_and_system_db(
+            "en-US".to_string(),
+            system_db,
+            "IBM Plex Sans",
+        );
+        let word = "\u{5d0}".repeat(LONG_WORD);
+        layout_text(&system, &word)?;
+        // Noto Sans Hebrew would come first for a regular font, but this one is semibold.
+        assert_eq!(
+            loaded_family_names(&system),
+            ["IBM Plex Sans", "GpuiVisualTofu"]
+        );
+        assert_eq!(system.0.read().promoted_system_faces.len(), 2);
+
+        let layout = layout_text(&system, &format!("{word}/{word}"))?;
+        let glyphs = layout.runs.iter().flat_map(|run| &run.glyphs);
+        assert!(glyphs.is_sorted_by_key(|glyph| std::cmp::Reverse(glyph.index)));
+
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let state = &mut *system.0.write();
+        let own_attrs = attributes(state, font_id, &word);
+        let attrs_list = state.with_long_word_fallbacks(&word, &own_attrs);
+        assert!(matches!(attrs_list, Cow::Owned(_)));
+        let spans = attrs_list.spans_iter();
+        let key = cosmic_text::ShapeRunKey {
+            text: word.clone(),
+            default_attrs: AttrsOwned::new(&Attrs::new()),
+            attrs_spans: spans
+                .map(|(range, attrs)| (range.clone(), attrs.clone()))
+                .collect(),
+        };
+        assert!(state.font_system.shape_run_cache.get(&key).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn long_words_look_as_cosmic_text_shapes_them() -> Result<()> {
+        const NOTO_ARABIC: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+        let system = text_system()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(NOTO_ARABIC),
+            Cow::Borrowed(NOTO_DEVANAGARI),
+            Cow::Borrowed(NOTO_HEBREW),
+        ])?;
+        let plex = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let same_face = system.font_id(&Font {
+            features: FontFeatures::new([(gpui::FontFeatureTag::expect_valid(*b"zero"), 0)]),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        let state = &mut *system.0.write();
+        let visible_glyphs = |fonts: &mut FontSystem, text: &str, attrs_list: &AttrsList| {
+            let shaping = cosmic_text::Shaping::Advanced;
+            let line = ShapeLine::new(fonts, text, attrs_list, shaping, 4);
+            let mut glyphs = line
+                .spans
+                .iter()
+                .flat_map(|span| span.words.iter().flat_map(|word| &word.glyphs))
+                .filter(|glyph| !text[glyph.start..].starts_with(is_ignorable_fallback_char))
+                .map(|glyph| {
+                    let placement = [glyph.x_advance, glyph.x_offset, glyph.y_offset];
+                    let run = span_font_id(glyph.metadata);
+                    (glyph.start, run, glyph.font_id, glyph.glyph_id, placement)
+                })
+                .collect::<Vec<_>>();
+            glyphs.sort_by_key(|glyph| glyph.0);
+            glyphs
+        };
+        for word in [
+            "\u{5e9}\u{5c1}\u{5b8}\u{5dc}\u{5d5}\u{5b9}\u{5dd}",
+            "\u{645}\u{64e}\u{631}\u{62d}\u{628}\u{627}\u{647}",
+            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940}",
+        ] {
+            let word = word.repeat(3);
+            for between in [
+                "", " ", "12", "/", "(", "a", "\u{200d}", "\u{2060}", "\u{2500}", "\u{e01}",
+                "\u{640}", "\u{964}",
+            ] {
+                let text = format!("a {}", format!("{word}{between}").repeat(5));
+                let mut own_attrs = attributes(state, plex, &text);
+                let last_run = text.ceil_char_boundary(text.len() - LONG_WORD / 2);
+                let same_face = attributes(state, same_face, &text);
+                own_attrs.add_span(last_run..text.len(), &same_face.get_span(0));
+                mark_right_to_left_spans(&text, text.len(), &mut own_attrs);
+                let attrs_list = state.with_long_word_fallbacks(&text, &own_attrs);
+                assert_eq!(
+                    visible_glyphs(&mut state.font_system, &text, &attrs_list),
+                    visible_glyphs(&mut state.font_system, &text, &own_attrs),
+                    "{text:?}"
+                );
+            }
         }
         Ok(())
     }
