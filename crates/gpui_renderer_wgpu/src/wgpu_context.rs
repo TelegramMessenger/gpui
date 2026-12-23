@@ -210,7 +210,8 @@ impl WgpuContext {
         #[cfg(target_os = "linux")]
         if device_id_filter.is_none() {
             let vulkan = Self::instance_with_backends(None, wgpu::Backends::VULKAN);
-            if let Ok(context) = Self::create_headless_on(vulkan, None, headless_vulkan_precedes_gl)
+            if let Ok(context) =
+                Self::create_headless_on(vulkan, None, |info| vulkan_choice_is_final(info, None))
             {
                 return Ok(context);
             }
@@ -548,8 +549,9 @@ impl WgpuContext {
     /// adapter that selection on a `VULKAN | GL` instance would have picked:
     ///
     /// - `GPUI_DEVICE_ID` isn't set, because it can name an adapter only the GL backend lists.
-    /// - The adapter is a discrete, integrated or "other" GPU. [`Self::sort_adapters`] ranks
-    ///   those ahead of or level with a GL adapter, but ranks a virtual GPU behind GL's "other".
+    /// - The adapter is a discrete or integrated GPU. [`Self::sort_adapters`] ranks those ahead
+    ///   of or level with a GL adapter, while wgpu's GLES backend can report an integrated GPU
+    ///   and outrank a Vulkan adapter of type `Other` or `VirtualGpu`.
     /// - The adapter is the compositor's GPU, when the compositor's GPU is known. GL adapters
     ///   report no device ID, so they never match it.
     ///
@@ -965,25 +967,17 @@ fn vulkan_choice_is_final(
     info: &wgpu::AdapterInfo,
     compositor_gpu: Option<&CompositorGpuHint>,
 ) -> bool {
+    // wgpu's GLES backend reports `IntegratedGpu`, `Other` or `Cpu`. An integrated Vulkan
+    // adapter wins the backend tiebreaker, but a Vulkan adapter of type `Other` can lose
+    // to an integrated GLES adapter.
     let outranks_gl = matches!(
         info.device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Other
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     );
     let is_compositor_gpu = compositor_gpu.is_none_or(|hint| {
         info.device != 0 && info.vendor == hint.vendor_id && info.device == hint.device_id
     });
     outranks_gl && is_compositor_gpu
-}
-
-#[cfg(all(target_os = "linux", any(test, feature = "headless-renderer")))]
-fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
-    // wgpu's GLES backend reports IntegratedGpu, Other or Cpu. An integrated Vulkan
-    // adapter wins the backend tiebreaker, but a Vulkan adapter of type Other can
-    // lose to an integrated GLES adapter.
-    matches!(
-        info.device_type,
-        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
-    )
 }
 
 /// An environment variable, and the value of it that keeps the Vulkan loader from loading
@@ -1194,27 +1188,18 @@ mod tests {
         assert!(vulkan_choice_is_final(&other_gpu, None));
         assert!(!vulkan_choice_is_final(&other_gpu, Some(&hint)));
 
-        // GL reports no device ID, so a virtual GPU behind GL's "other" type loses to it.
-        let virtual_gpu = adapter_info(wgpu::DeviceType::VirtualGpu, 0x1af4, 0x1050);
-        assert!(!vulkan_choice_is_final(&virtual_gpu, None));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_vulkan_only_skips_gles_when_it_cannot_outrank_vulkan() {
-        use super::headless_vulkan_precedes_gl;
-        use wgpu::DeviceType;
-
-        for (device_type, preferred) in [
-            (DeviceType::DiscreteGpu, true),
-            (DeviceType::IntegratedGpu, true),
-            (DeviceType::Other, false),
-            (DeviceType::VirtualGpu, false),
-            (DeviceType::Cpu, false),
+        // wgpu's GLES backend reports IntegratedGpu, Other, or Cpu, so only DiscreteGpu
+        // and IntegratedGpu on Vulkan are guaranteed to outrank or tie-break ahead of GL.
+        for (device_type, is_final) in [
+            (wgpu::DeviceType::DiscreteGpu, true),
+            (wgpu::DeviceType::IntegratedGpu, true),
+            (wgpu::DeviceType::Other, false),
+            (wgpu::DeviceType::VirtualGpu, false),
+            (wgpu::DeviceType::Cpu, false),
         ] {
             assert_eq!(
-                headless_vulkan_precedes_gl(&adapter_info(device_type, 0, 0)),
-                preferred,
+                vulkan_choice_is_final(&adapter_info(device_type, 0x1af4, 0x1050), None),
+                is_final,
                 "Vulkan {device_type:?} priority over GLES"
             );
         }
