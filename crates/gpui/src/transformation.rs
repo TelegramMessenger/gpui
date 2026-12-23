@@ -469,32 +469,48 @@ impl TimedTransformation {
             delta = 1.0 - (2.0 * delta - 1.0).abs();
         }
 
-        let interpolate =
-            |from: f32, to: f32, easing: Easing| from + (to - from) * easing.apply(delta);
+        let scale = self.scale_easing.apply(delta);
+        let phase = |easing: Easing| {
+            if easing == self.scale_easing {
+                scale
+            } else {
+                easing.apply(delta)
+            }
+        };
+        let translation = phase(self.translation_easing);
+        let rotation = if self.rotation_easing == self.translation_easing {
+            translation
+        } else {
+            phase(self.rotation_easing)
+        };
+        let alpha = if self.alpha_easing == self.translation_easing {
+            translation
+        } else if self.alpha_easing == self.rotation_easing {
+            rotation
+        } else {
+            phase(self.alpha_easing)
+        };
+        let interpolate = |from: f32, to: f32, phase: f32| from + (to - from) * phase;
         let (from, to) = (self.from, self.to);
         Transformation {
             scale: size(
-                interpolate(from.scale.width, to.scale.width, self.scale_easing),
-                interpolate(from.scale.height, to.scale.height, self.scale_easing),
+                interpolate(from.scale.width, to.scale.width, scale),
+                interpolate(from.scale.height, to.scale.height, scale),
             ),
             translate: point(
                 px(interpolate(
                     from.translate.x.0,
                     to.translate.x.0,
-                    self.translation_easing,
+                    translation,
                 )),
                 px(interpolate(
                     from.translate.y.0,
                     to.translate.y.0,
-                    self.translation_easing,
+                    translation,
                 )),
             ),
-            rotate: radians(interpolate(
-                from.rotate.0,
-                to.rotate.0,
-                self.rotation_easing,
-            )),
-            alpha: interpolate(from.alpha, to.alpha, self.alpha_easing),
+            rotate: radians(interpolate(from.rotate.0, to.rotate.0, rotation)),
+            alpha: interpolate(from.alpha, to.alpha, alpha),
         }
     }
 }
@@ -505,5 +521,67 @@ impl From<Transformation> for TimedTransformation {
         Self::new(Duration::ZERO)
             .from(transformation)
             .to(transformation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_transformation_keeps_each_channels_easing() {
+        let from = Transformation::scale(size(0.75, 1.5))
+            .with_translation(point(px(-12.0), px(33.0)))
+            .with_rotation(radians(0.25))
+            .with_alpha(0.25);
+        let to = Transformation::scale(size(2.5, 0.125))
+            .with_translation(point(px(91.0), px(-47.0)))
+            .with_rotation(radians(1.75))
+            .with_alpha(0.85);
+        let period = Duration::from_secs(1);
+        for [scale, translation, rotation, alpha] in [
+            [Easing::Heartbeat; 4],
+            [Easing::Linear; 4],
+            [
+                Easing::Heartbeat,
+                Easing::EaseInOut,
+                Easing::Heartbeat,
+                Easing::EaseInOut,
+            ],
+            [
+                Easing::EaseOutQuint,
+                Easing::Linear,
+                Easing::Heartbeat,
+                Easing::Quadratic,
+            ],
+        ] {
+            let at = TimedTransformation::new(period)
+                .from(from)
+                .to(to)
+                .with_scale_easing(scale)
+                .with_translation_easing(translation)
+                .with_rotation_easing(rotation)
+                .with_alpha_easing(alpha)
+                .alternate();
+            for millis in [0, 100, 200, 500, 800, 900, 999, 1100] {
+                let elapsed = Duration::from_millis(millis);
+                let delta = Duration::from_millis(millis % 1000).as_secs_f32();
+                let delta = 1.0 - (2.0 * delta - 1.0).abs();
+                let value = |a, b, easing: Easing| a + (b - a) * easing.apply(delta);
+                let expected = Transformation {
+                    scale: size(
+                        value(from.scale.width, to.scale.width, scale),
+                        value(from.scale.height, to.scale.height, scale),
+                    ),
+                    translate: point(
+                        px(value(from.translate.x.0, to.translate.x.0, translation)),
+                        px(value(from.translate.y.0, to.translate.y.0, translation)),
+                    ),
+                    rotate: radians(value(from.rotate.0, to.rotate.0, rotation)),
+                    alpha: value(from.alpha, to.alpha, alpha),
+                };
+                assert_eq!(at.at(elapsed), expected);
+            }
+        }
     }
 }
