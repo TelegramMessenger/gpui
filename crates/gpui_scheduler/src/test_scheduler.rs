@@ -159,6 +159,7 @@ impl TestScheduler {
             state: Arc::new(Mutex::new(SchedulerState {
                 runnables: VecDeque::new(),
                 timers: Vec::new(),
+                endless_timers: Vec::new(),
                 blocked_sessions: Vec::new(),
                 randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
@@ -444,13 +445,18 @@ impl TestScheduler {
         // so drop until we reach a fixpoint
         loop {
             let mut state = self.state.lock();
-            if state.runnables.is_empty() && state.timers.is_empty() {
+            if state.runnables.is_empty()
+                && state.timers.is_empty()
+                && state.endless_timers.is_empty()
+            {
                 break;
             }
             let runnables = std::mem::take(&mut state.runnables);
             let timers = std::mem::take(&mut state.timers);
+            let endless_timers = std::mem::take(&mut state.endless_timers);
             drop(state);
             drop(timers);
+            drop(endless_timers);
             drop(runnables);
         }
     }
@@ -744,11 +750,15 @@ impl Scheduler for TestScheduler {
     fn timer(&self, duration: Duration) -> Timer {
         let (tx, rx) = oneshot::channel();
         let state = &mut *self.state.lock();
-        state.timers.push(ScheduledTimer {
-            expiration: self.clock.now() + duration,
-            _notify: tx,
-        });
-        state.timers.sort_by_key(|timer| timer.expiration);
+        if let Some(expiration) = self.clock.now().checked_add(duration) {
+            state.timers.push(ScheduledTimer {
+                expiration,
+                _notify: tx,
+            });
+            state.timers.sort_by_key(|timer| timer.expiration);
+        } else {
+            state.endless_timers.push(tx);
+        }
         Timer::new(rx)
     }
 
@@ -862,6 +872,8 @@ struct BlockingTasks {
 struct SchedulerState {
     runnables: VecDeque<ScheduledRunnable>,
     timers: Vec<ScheduledTimer>,
+    /// Timers that end after the last instant the clock can represent, so they never elapse.
+    endless_timers: Vec<oneshot::Sender<()>>,
     blocked_sessions: Vec<SessionId>,
     randomize_order: bool,
     allow_parking: bool,

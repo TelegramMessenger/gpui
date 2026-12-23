@@ -477,14 +477,16 @@ impl PlatformDispatcher for ThreadedDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
+        // A timer past the end of the clock is due after the process is long gone.
+        const FAR_FUTURE: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+        let now = Instant::now();
+        let due = now
+            .checked_add(duration)
+            .unwrap_or_else(|| now + FAR_FUTURE);
         let mut state = self.timers.state.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
-        state.heap.push(TimerEntry {
-            due: Instant::now() + duration,
-            seq,
-            runnable,
-        });
+        state.heap.push(TimerEntry { due, seq, runnable });
         self.timers.condvar.notify_one();
     }
 
@@ -503,6 +505,8 @@ impl PlatformDispatcher for ThreadedDispatcher {
 mod tests {
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use futures::FutureExt as _;
 
     use super::*;
     use crate::ForegroundExecutor;
@@ -554,6 +558,16 @@ mod tests {
         dispatcher.cancel_pending_timers();
         dispatcher.run_until_idle();
         assert!(dispatcher.is_idle());
+    }
+
+    #[test]
+    fn the_longest_timer_stays_pending_until_it_is_canceled() {
+        let dispatcher = Arc::new(ThreadedDispatcher::new());
+        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let timer = foreground.background_executor().timer(Duration::MAX);
+        assert!(dispatcher.is_idle());
+        assert_eq!(timer.now_or_never(), None);
+        assert_eq!(dispatcher.cancel_pending_timers(), 1);
     }
 
     #[test]

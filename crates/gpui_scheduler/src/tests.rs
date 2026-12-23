@@ -396,6 +396,19 @@ fn zero_duration_timers_are_ready_without_scheduling() {
 }
 
 #[test]
+fn timers_past_the_end_of_the_clock_never_elapse() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let background = scheduler.background();
+    let mut longest = background.timer(Duration::MAX);
+    let mut second = background.timer(Duration::from_secs(1));
+
+    scheduler.run_with_clock_advancement();
+    assert_eq!((&mut second).now_or_never(), Some(()));
+    assert_eq!((&mut longest).now_or_never(), None);
+    assert!(!scheduler.has_pending_tasks());
+}
+
+#[test]
 fn test_timer_ordering() {
     TestScheduler::many(1, async |scheduler| {
         let background = scheduler.background();
