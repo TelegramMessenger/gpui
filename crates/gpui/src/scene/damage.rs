@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use gpui_util::collections::{FxHashMap, FxHasher};
+use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
@@ -392,9 +392,147 @@ fn sprite_region(
     DamageRegion::painted(&transformation.transform_bounds(*bounds), mask)
 }
 
+const KEY_MULTIPLIER: u64 = 0xf135_7aea_2e62_a9c5;
+const KEY_SEED_MASK: u64 = 0x9e37_79b9_7f4a_7c15;
+
+/// Spreads primitive field hashing across four independent multiply chains so hashing each
+/// primitive isn't serialized on one dependency chain.
+struct KeyHasher {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+impl KeyHasher {
+    #[inline(always)]
+    fn new(seed: u64) -> Self {
+        Self {
+            a: (seed ^ KEY_SEED_MASK)
+                .wrapping_mul(KEY_MULTIPLIER)
+                .rotate_left(26),
+            b: 0,
+            c: 0,
+            d: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn write_word(&mut self, word: u64) {
+        let next = self.a.wrapping_add(word).wrapping_mul(KEY_MULTIPLIER);
+        self.a = self.b;
+        self.b = self.c;
+        self.c = self.d;
+        self.d = next;
+    }
+}
+
+impl Hasher for KeyHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let ab = self
+            .a
+            .rotate_left(26)
+            .wrapping_add(self.b.rotate_left(13))
+            .wrapping_mul(KEY_MULTIPLIER);
+        let cd = self
+            .c
+            .rotate_left(26)
+            .wrapping_add(self.d.rotate_left(13))
+            .wrapping_mul(KEY_MULTIPLIER);
+        ab.rotate_left(26)
+            .wrapping_add(cd)
+            .wrapping_mul(KEY_MULTIPLIER)
+            .rotate_left(26)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.write_u64(u64::from_ne_bytes(*chunk));
+        }
+        if !remainder.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..remainder.len()].copy_from_slice(remainder);
+            self.write_u64(u64::from_ne_bytes(tail));
+        }
+        self.write_u64(bytes.len() as u64);
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.write_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.write_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.write_word(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        let next = self
+            .a
+            .rotate_left(27)
+            .wrapping_add(i)
+            .wrapping_mul(KEY_MULTIPLIER);
+        self.a = self.b;
+        self.b = self.c;
+        self.c = self.d;
+        self.d = next;
+    }
+
+    #[inline(always)]
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i8(&mut self, i: i8) {
+        self.write_word(u64::from(i as u8));
+    }
+
+    #[inline(always)]
+    fn write_i16(&mut self, i: i16) {
+        self.write_word(u64::from(i as u16));
+    }
+
+    #[inline(always)]
+    fn write_i32(&mut self, i: i32) {
+        self.write_word(u64::from(i as u32));
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_i128(&mut self, i: i128) {
+        self.write_u128(i as u128);
+    }
+
+    #[inline(always)]
+    fn write_isize(&mut self, i: isize) {
+        self.write_u64(i as u64);
+    }
+}
+
+#[inline(always)]
 fn key(seed: u64, primitive: &impl Hash) -> u64 {
-    let mut hasher = FxHasher::default();
-    seed.hash(&mut hasher);
+    let mut hasher = KeyHasher::new(seed);
     primitive.hash(&mut hasher);
     hasher.finish()
 }
@@ -1136,5 +1274,68 @@ mod tests {
         assert_eq!(changed(&[1, 2, 3, 4], &[1, 3, 4]), region(2, 0, 3, 1));
         assert_eq!(changed(&[7, 7, 1], &[7, 1]), region(7, 0, 8, 1));
         assert!(changed(&[1, 2, 2, 3], &[1, 2, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn key_hasher_distinguishes_fields_order_and_byte_slices() {
+        let base = quad(10.0, 20.0);
+        let base_key = key(1, &base);
+        assert_eq!(base_key, key(1, &quad(10.0, 20.0)));
+        assert_ne!(base_key, key(0, &base));
+        assert_ne!(base_key, key(2, &base));
+
+        let mut moved_x = base;
+        moved_x.bounds.origin.x = ScaledPixels(10.5);
+        assert_ne!(base_key, key(1, &moved_x));
+
+        let mut swapped_xy = base;
+        swapped_xy.bounds.origin = point(base.bounds.origin.y, base.bounds.origin.x);
+        assert_ne!(base_key, key(1, &swapped_xy));
+
+        let mut recolored = base;
+        recolored.background = crate::white().into();
+        assert_ne!(base_key, key(1, &recolored));
+
+        let mut rounded = base;
+        rounded.corner_radii.top_left = ScaledPixels(2.0);
+        let mut rounded_other = base;
+        rounded_other.corner_radii.top_right = ScaledPixels(2.0);
+        assert_ne!(base_key, key(1, &rounded));
+        assert_ne!(key(1, &rounded), key(1, &rounded_other));
+
+        let mut border = base;
+        border.border_style = crate::BorderStyle::Dashed;
+        assert_ne!(base_key, key(1, &border));
+
+        // Swapping lanes or flipping the top bit of consecutive u64 words must not cancel.
+        assert_ne!(
+            key(1, &(1u32, 2u32, 3u32, 4u32)),
+            key(1, &(2u32, 1u32, 3u32, 4u32))
+        );
+        assert_ne!(
+            key(1, &(1u32, 2u32, 3u32, 4u32)),
+            key(1, &(3u32, 4u32, 1u32, 2u32))
+        );
+        let hi = 1u64 << 63;
+        assert_ne!(
+            key(1, &(0u64, 0u64, 0u64, 0u64, 0u64)),
+            key(1, &(hi, 0u64, 0u64, 0u64, hi))
+        );
+
+        let slices: [&[u8]; 7] = [
+            b"",
+            b"\0",
+            b"\0\0",
+            b"\0\0\0\0\0\0\0\0",
+            b"\0\0\0\0\0\0\0\0\0",
+            b"\x01\0",
+            b"\0\x01",
+        ];
+        let keys: Vec<u64> = slices.iter().map(|bytes| key(7, bytes)).collect();
+        for i in 0..keys.len() {
+            for j in (i + 1)..keys.len() {
+                assert_ne!(keys[i], keys[j], "collision between slices {i} and {j}");
+            }
+        }
     }
 }
