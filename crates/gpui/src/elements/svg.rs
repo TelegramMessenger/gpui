@@ -33,6 +33,8 @@ impl Svg {
     /// Set the path to the SVG file for this element.
     pub fn path(mut self, path: impl Into<SharedString>) -> Self {
         self.path = Some(path.into());
+        self.external_path = None;
+        self.data = None;
         self
     }
 
@@ -40,6 +42,8 @@ impl Svg {
     /// resolved against the directory containing this file.
     pub fn external_path(mut self, path: impl Into<SharedString>) -> Self {
         self.external_path = Some(path.into());
+        self.path = None;
+        self.data = None;
         self
     }
 
@@ -47,6 +51,8 @@ impl Svg {
     /// The SVG will be rendered directly from the provided bytes.
     pub fn data(mut self, data: &[u8]) -> Self {
         self.data = Some(Arc::from(data));
+        self.path = None;
+        self.external_path = None;
         self
     }
 
@@ -577,6 +583,105 @@ mod tests {
         cx.update(|window, _| {
             assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 1);
         });
+    }
+
+    #[crate::test]
+    fn svg_source_setters_replace_previous_source(cx: &mut TestAppContext) {
+        struct EmbeddedSvg(&'static [u8]);
+
+        impl crate::AssetSource for EmbeddedSvg {
+            fn load(&self, path: &str) -> anyhow::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+                Ok((path == "embedded.svg").then_some(std::borrow::Cow::Borrowed(self.0)))
+            }
+
+            fn list(&self, _: &str) -> anyhow::Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Icon {
+            build: fn() -> crate::Svg,
+        }
+
+        impl Render for Icon {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.build)().size(px(16.)).text_color(red())
+            }
+        }
+
+        const EMBEDDED_BAR: &[u8] =
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="4"><rect width="16" height="4"/></svg>"#;
+
+        let files = Arc::new(VirtualFiles::default());
+        cx.set_file_system(files.clone());
+        cx.update(|cx| {
+            cx.svg_renderer = crate::SvgRenderer::new(
+                Arc::new(EmbeddedSvg(EMBEDDED_BAR)),
+                cx.text_system().clone(),
+            );
+        });
+
+        let (view, cx) = cx.add_window_view(|_, _| Icon { build: svg });
+        cx.update(|window, _| window.set_scale_factor(1.));
+
+        let cases: [(&str, fn() -> crate::Svg, f32, bool); 6] = [
+            (
+                "external_path -> path",
+                || svg().external_path("virtual/icon.svg").path("embedded.svg"),
+                4.,
+                false,
+            ),
+            (
+                "external_path -> data",
+                || svg().external_path("virtual/icon.svg").data(SQUARE_SVG),
+                16.,
+                false,
+            ),
+            (
+                "data -> path",
+                || svg().data(SQUARE_SVG).path("embedded.svg"),
+                4.,
+                false,
+            ),
+            (
+                "path -> data",
+                || svg().path("embedded.svg").data(SQUARE_SVG),
+                16.,
+                false,
+            ),
+            (
+                "data -> external_path",
+                || svg().data(SQUARE_SVG).external_path("virtual/icon.svg"),
+                8.,
+                true,
+            ),
+            (
+                "path -> external_path",
+                || svg().path("embedded.svg").external_path("virtual/icon.svg"),
+                8.,
+                true,
+            ),
+        ];
+
+        for (label, build, expected_height, expects_external_read) in cases {
+            view.update(cx, |view, cx| {
+                view.build = build;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if !expects_external_read {
+                assert!(
+                    files.reads.lock().is_empty(),
+                    "{label} should not load overridden external_path"
+                );
+            }
+            cx.update(|window, _| {
+                let [sprite] = window.rendered_frame.scene.monochrome_sprites.as_slice() else {
+                    panic!("{label}: expected one painted SVG sprite");
+                };
+                assert_eq!(sprite.bounds.size.height.0, expected_height, "{label}");
+            });
+        }
     }
 
     struct AnimatedSvgView {
