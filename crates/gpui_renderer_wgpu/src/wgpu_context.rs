@@ -928,6 +928,25 @@ fn required_limits(base_limits: wgpu::Limits, adapter_limits: &wgpu::Limits) -> 
             .max_storage_textures_per_shader_stage
             .min(*limit);
     }
+    // Vulkan 1.0 and OpenGL ES 3.1 guarantee 128 compute invocations and 128x128x64 workgroups,
+    // not 256. Leaving max_compute_workgroups_per_dimension uncapped keeps downlevel_defaults()
+    // rejecting zero-compute adapters.
+    for (limit, adapter_limit) in [
+        (
+            &mut limits.max_compute_invocations_per_workgroup,
+            adapter_limits.max_compute_invocations_per_workgroup,
+        ),
+        (
+            &mut limits.max_compute_workgroup_size_x,
+            adapter_limits.max_compute_workgroup_size_x,
+        ),
+        (
+            &mut limits.max_compute_workgroup_size_y,
+            adapter_limits.max_compute_workgroup_size_y,
+        ),
+    ] {
+        *limit = adapter_limit.min(*limit);
+    }
     limits
 }
 
@@ -1160,6 +1179,52 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
+    }
+
+    #[test]
+    fn devices_can_be_created_on_adapters_with_lower_compute_limits() {
+        // Vulkan 1.0 and OpenGL ES 3.1 guarantee 128 compute invocations per workgroup, not 256.
+        let low_compute = wgpu::Limits {
+            max_compute_invocations_per_workgroup: 128,
+            max_compute_workgroup_size_x: 128,
+            max_compute_workgroup_size_y: 128,
+            ..wgpu::Limits::defaults()
+        };
+        let requested = required_limits(wgpu::Limits::downlevel_defaults(), &low_compute);
+        assert!(requested.check_limits(&low_compute));
+        assert_eq!(requested.max_compute_invocations_per_workgroup, 128);
+        assert_eq!(requested.max_compute_workgroup_size_x, 128);
+        assert_eq!(requested.max_compute_workgroup_size_y, 128);
+
+        // Adapters without compute stay rejected when the base preset requires compute.
+        let no_compute = wgpu::Limits {
+            max_compute_workgroup_storage_size: 0,
+            max_compute_invocations_per_workgroup: 0,
+            max_compute_workgroup_size_x: 0,
+            max_compute_workgroup_size_y: 0,
+            max_compute_workgroup_size_z: 0,
+            max_compute_workgroups_per_dimension: 0,
+            ..wgpu::Limits::defaults()
+        };
+        let rejected = required_limits(wgpu::Limits::downlevel_defaults(), &no_compute);
+        assert!(!rejected.check_limits(&no_compute));
+
+        // WebGL2 downlevel presets stay at zero regardless of adapter compute support.
+        let webgl_on_compute = required_limits(
+            wgpu::Limits::downlevel_webgl2_defaults(),
+            &wgpu::Limits::defaults(),
+        );
+        assert!(webgl_on_compute.check_limits(&wgpu::Limits::defaults()));
+        assert_eq!(webgl_on_compute.max_compute_invocations_per_workgroup, 0);
+        assert_eq!(webgl_on_compute.max_compute_workgroup_size_x, 0);
+        assert_eq!(webgl_on_compute.max_compute_workgroup_size_y, 0);
+
+        let webgl_no_compute =
+            required_limits(wgpu::Limits::downlevel_webgl2_defaults(), &no_compute);
+        assert!(webgl_no_compute.check_limits(&no_compute));
+        assert_eq!(webgl_no_compute.max_compute_invocations_per_workgroup, 0);
+        assert_eq!(webgl_no_compute.max_compute_workgroup_size_x, 0);
+        assert_eq!(webgl_no_compute.max_compute_workgroup_size_y, 0);
     }
 
     fn adapter_info(device_type: wgpu::DeviceType, vendor: u32, device: u32) -> wgpu::AdapterInfo {
