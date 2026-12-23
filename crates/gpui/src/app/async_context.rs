@@ -193,7 +193,7 @@ impl AsyncApp {
     {
         let app = self.app();
         let mut lock = app.borrow_mut();
-        lock.subscribe(entity, on_event)
+        lock.update(|cx| cx.subscribe(entity, on_event))
     }
 
     /// Open a window with the given options based on the root view returned by the given function.
@@ -576,6 +576,41 @@ mod tests {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             Empty
         }
+    }
+
+    #[gpui::test]
+    fn async_app_subscribe_flushes_activation_effect(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Emitter;
+        struct Ping(usize);
+        impl EventEmitter<Ping> for Emitter {}
+
+        let emitter = cx.new(|_| Emitter);
+        let mut async_app = cx.to_async();
+
+        for _ in 0..8 {
+            let subscription = async_app.subscribe(&emitter, |_, _: &Ping, _| {});
+            drop(subscription);
+        }
+
+        cx.read(|app| {
+            assert!(
+                app.pending_effects.is_empty(),
+                "expected no queued effects after AsyncApp::subscribe, found {}",
+                app.pending_effects.len()
+            );
+        });
+
+        let received = Rc::new(Cell::new(0));
+        let _subscription = async_app.subscribe(&emitter, {
+            let received = received.clone();
+            move |_, event: &Ping, _| received.set(event.0)
+        });
+        cx.read(|app| assert!(app.pending_effects.is_empty()));
+
+        emitter.update(cx, |_, cx| cx.emit(Ping(7)));
+        assert_eq!(received.get(), 7);
     }
 
     #[gpui::test]
