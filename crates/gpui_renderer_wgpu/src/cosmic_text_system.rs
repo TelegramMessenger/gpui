@@ -1797,6 +1797,16 @@ impl CosmicTextSystemState {
         }
 
         let segment_font_runs = take_font_runs(font_runs, range.len());
+        // A separator draws nothing and takes no space, though a font may have a glyph for it.
+        let is_separator = text[range.clone()].starts_with(is_paragraph_separator);
+        if is_separator {
+            let (ascent, descent) = self.font_run_metrics(segment_font_runs.iter(), font_size);
+            if ascent > 0.0 || descent > 0.0 {
+                layout.ascent = layout.ascent.max(ascent.into());
+                layout.descent = layout.descent.max(descent.into());
+                return;
+            }
+        }
         let segment = self.layout_line_no_separators(
             &text[range.clone()],
             font_size,
@@ -1804,8 +1814,7 @@ impl CosmicTextSystemState {
             range.start == 0,
         );
 
-        // A separator draws nothing and takes no space, though a font may have a glyph for it.
-        if !text[range.clone()].starts_with(is_paragraph_separator) {
+        if !is_separator {
             for mut run in segment.runs {
                 run.glyphs.translate(range.start, layout.width);
                 if let Some(same_run) = layout
@@ -1825,6 +1834,29 @@ impl CosmicTextSystemState {
         layout.descent = layout.descent.max(segment.descent);
     }
 
+    /// Returns the largest ascent and descent of the fonts of `font_runs`.
+    fn font_run_metrics<'a>(
+        &self,
+        font_runs: impl Iterator<Item = &'a FontRun>,
+        font_size: Pixels,
+    ) -> (f32, f32) {
+        let mut max_ascent = 0.0f32;
+        let mut max_descent = 0.0f32;
+        let mut prev_font_id = None;
+        for run in font_runs {
+            if prev_font_id.replace(run.font_id) == Some(run.font_id) {
+                continue;
+            }
+            let metrics = self.loaded_font(run.font_id).font.metrics();
+            if metrics.units_per_em > 0 {
+                let upem = f32::from(metrics.units_per_em);
+                max_ascent = max_ascent.max(f32::from(font_size) * (metrics.ascent / upem));
+                max_descent = max_descent.max(f32::from(font_size) * (-metrics.descent / upem));
+            }
+        }
+        (max_ascent, max_descent)
+    }
+
     fn layout_line_no_separators(
         &mut self,
         text: &str,
@@ -1832,26 +1864,14 @@ impl CosmicTextSystemState {
         font_runs: &[FontRun],
         first_segment: bool,
     ) -> LineLayout {
+        let font_runs = font_runs
+            .iter()
+            .filter(|run| run.len > 0 || text.is_empty());
+        let (max_ascent, max_descent) = self.font_run_metrics(font_runs.clone(), font_size);
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
-        let mut max_ascent = 0.0f32;
-        let mut max_descent = 0.0f32;
-        let mut prev_font_id = None;
         for run in font_runs {
-            if run.len == 0 && !text.is_empty() {
-                continue;
-            }
             let run_end = offs + run.len;
-
-            if prev_font_id != Some(run.font_id) {
-                prev_font_id = Some(run.font_id);
-                let metrics = self.loaded_font(run.font_id).font.metrics();
-                if metrics.units_per_em > 0 {
-                    let upem = f32::from(metrics.units_per_em);
-                    max_ascent = max_ascent.max(f32::from(font_size) * (metrics.ascent / upem));
-                    max_descent = max_descent.max(f32::from(font_size) * (-metrics.descent / upem));
-                }
-            }
 
             let Some(properties) = self.font_match_properties(run.font_id) else {
                 offs = run_end;
@@ -4816,21 +4836,23 @@ mod tests {
         Ok(())
     }
 
+    fn is_shaped_word_cached(text_system: &CosmicTextSystem, font_id: FontId, word: &str) -> bool {
+        let mut state = text_system.0.write();
+        let properties = state.font_match_properties(font_id).unwrap();
+        let attrs = properties.attributes(font_id, &properties.primary_family_name);
+        let key = cosmic_text::ShapeRunKey {
+            text: word.to_string(),
+            default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
+            attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
+        };
+        state.font_system.shape_run_cache.get(&key).is_some()
+    }
+
     #[test]
     fn shaped_words_are_trimmed_and_follow_font_changes() -> Result<()> {
         let text_system = text_system()?;
         let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
-        let is_cached = |word: &str| {
-            let mut state = text_system.0.write();
-            let properties = state.font_match_properties(font_id).unwrap();
-            let attrs = properties.attributes(font_id, &properties.primary_family_name);
-            let key = cosmic_text::ShapeRunKey {
-                text: word.to_string(),
-                default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
-                attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
-            };
-            state.font_system.shape_run_cache.get(&key).is_some()
-        };
+        let is_cached = |word: &str| is_shaped_word_cached(&text_system, font_id, word);
         layout_text(&text_system, "first")?;
         assert!(is_cached("first"));
         for line in 0..4_000 {
@@ -4991,6 +5013,49 @@ mod tests {
         ] {
             assert!(!contains_paragraph_separator(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn separators_take_their_height_from_the_font_without_shaping() -> Result<()> {
+        let text_system = CosmicTextSystem::new_without_system_fonts("IBM Plex Sans");
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+        let fonts = [
+            text_system.font_id(&gpui::font("IBM Plex Sans"))?,
+            text_system.font_id(&gpui::font("Lilex"))?,
+        ];
+        layout_text(&text_system, "a line\r")?;
+        assert!(is_shaped_word_cached(&text_system, fonts[0], "line"));
+        assert!(!is_shaped_word_cached(&text_system, fonts[0], "\r"));
+
+        let words = [("ab", fonts[0]), ("\u{05d0} 1", fonts[1]), ("", fonts[0])];
+        for (before, after) in words.into_iter().cartesian_product(words) {
+            for (&separator, font_id) in SEPARATORS.iter().cartesian_product(fonts) {
+                let separator = separator.to_string();
+                let parts = [before, (&separator, font_id), after];
+                let text = parts.map(|(part, _)| part).concat();
+                let runs = parts.map(|(part, font_id)| FontRun {
+                    len: part.len(),
+                    font_id,
+                });
+                let layout = text_system.layout_line(&text, gpui::px(16.), &runs);
+
+                let mut state = text_system.0.write();
+                let shaped = parts
+                    .iter()
+                    .zip(runs)
+                    .filter(|((part, _), _)| !part.is_empty())
+                    .map(|((part, _), run)| {
+                        state.layout_line_no_separators(part, gpui::px(16.), &[run], false)
+                    })
+                    .collect_vec();
+                let tallest = |height: fn(&LineLayout) -> Pixels| {
+                    shaped.iter().map(height).fold(Pixels::ZERO, Pixels::max)
+                };
+                assert_eq!(layout.ascent, tallest(|part| part.ascent), "{text:?}");
+                assert_eq!(layout.descent, tallest(|part| part.descent), "{text:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

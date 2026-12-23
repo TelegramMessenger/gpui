@@ -1,18 +1,13 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use gpui::{FontFallbacks, FontRun, PlatformTextSystem, font, px};
 use gpui_renderer_wgpu::CosmicTextSystem;
-use std::borrow::Cow;
+use std::{borrow::Cow, hint::black_box};
 
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
 
-// ~4 000 chars of typical ASCII code text, as a single display line.
-//
-// `layout_line` is handed one line at a time, already split on `\n` by its
-// callers, so the newlines are replaced rather than kept: leaving them in would
-// make this measure the multi-paragraph path instead of the common one, since
-// `\n` is itself a bidi paragraph separator.
+// ~4 000 chars of typical ASCII code text.
 fn code_text() -> String {
     concat!(
         "    fn compute_run_spans(\n",
@@ -43,7 +38,6 @@ fn code_text() -> String {
         "    }\n",
     )
     .repeat(8) // ~3 800 chars
-    .replace('\n', " ")
 }
 
 fn bench_layout_line(c: &mut Criterion) {
@@ -60,7 +54,11 @@ fn bench_layout_line(c: &mut Criterion) {
         system.font_id(&f).unwrap()
     };
 
-    let text = code_text();
+    // `layout_line` is handed one line at a time, already split on `\n` by its
+    // callers, so the newlines are replaced rather than kept: leaving them in would
+    // make this measure the multi-paragraph path instead of the common one, since
+    // `\n` is itself a bidi paragraph separator.
+    let text = code_text().replace('\n', " ");
 
     // Same text, but with a bidi paragraph separator (U+001C) and RTL content
     // forcing the per-paragraph shaping path.
@@ -69,6 +67,19 @@ fn bench_layout_line(c: &mut Criterion) {
         !text.contains('\n'),
         "fast-path corpus must contain no separator"
     );
+
+    // The lines of a file with CRLF line endings.
+    let crlf_text = code_text().replace('\n', "\r\n");
+    let crlf_lines: Vec<_> = crlf_text
+        .split_terminator('\n')
+        .map(|line| {
+            let run = FontRun {
+                len: line.len(),
+                font_id: font_id_no_fallback,
+            };
+            (line, [run])
+        })
+        .collect();
 
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
@@ -95,6 +106,14 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("mixed_direction_paragraphs", |b| {
         b.iter(|| system.layout_line(&text_mixed_direction, px(14.0), &runs_mixed_direction))
+    });
+
+    group.bench_function("crlf_lines", |b| {
+        b.iter(|| {
+            for (line, runs) in &crlf_lines {
+                black_box(system.layout_line(line, px(14.0), runs));
+            }
+        })
     });
 
     group.finish();
