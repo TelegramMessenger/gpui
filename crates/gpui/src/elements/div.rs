@@ -202,50 +202,43 @@ impl Element for Div {
             .as_mut()
             .map(|provider| provider.provide(window, cx));
 
-        let has_prepaint_listener = self.prepaint_listener.is_some();
-        let mut children_bounds = Vec::with_capacity(if has_prepaint_listener {
-            request_layout.child_layout_ids.len()
-        } else {
-            0
-        });
-
-        // The content starts inside the border and padding, so that a margin before
-        // the first child is part of it.
-        let insets = window.element_padding() + window.element_border();
-        let mut child_min = bounds.origin + point(insets.left, insets.top);
-        let mut child_max = point(Pixels::MIN, Pixels::MIN);
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);
-        let content_size = if request_layout.child_layout_ids.is_empty() {
-            if let Some(handle) = &self.interactivity.tracked_scroll_handle {
-                handle.set_children(Vec::new());
-            }
+        let scroll_handle = self.interactivity.tracked_scroll_handle.as_ref();
+        let report_bounds = self.prepaint_listener.is_some() || scroll_handle.is_some();
+        let mut children_bounds = Vec::new();
+        let content_size = if request_layout.child_layout_ids.is_empty()
+            || !(report_bounds
+                || self.interactivity.scroll_offset.is_some()
+                || cfg!(any(feature = "inspector", debug_assertions)))
+        {
             Size::default()
-        } else if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
-            let mut children = Vec::with_capacity(request_layout.child_layout_ids.len());
-            for child_layout_id in &request_layout.child_layout_ids {
-                let child_bounds = window.layout_bounds(*child_layout_id);
-                child_min = child_min.min(&child_bounds.origin);
-                child_max = child_max.max(&child_bounds.bottom_right());
-                children.push(child_bounds);
-            }
-            if has_prepaint_listener {
-                children_bounds.extend_from_slice(&children);
-            }
-            scroll_handle.set_children(children);
-            (child_max - child_min).into()
         } else {
+            // The content starts inside the border and padding, so that a margin before
+            // the first child is part of it.
+            let insets = window.element_padding() + window.element_border();
+            let mut child_min = bounds.origin + point(insets.left, insets.top);
+            let mut child_max = point(Pixels::MIN, Pixels::MIN);
+            if report_bounds {
+                children_bounds.reserve_exact(request_layout.child_layout_ids.len());
+            }
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
                 child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
-
-                if has_prepaint_listener {
+                if report_bounds {
                     children_bounds.push(child_bounds);
                 }
             }
             (child_max - child_min).into()
         };
+        if let Some(handle) = scroll_handle {
+            if self.prepaint_listener.is_some() {
+                handle.set_children(children_bounds.clone());
+            } else {
+                handle.set_children(std::mem::take(&mut children_bounds));
+            }
+        }
 
         self.interactivity.prepaint(
             global_id,
