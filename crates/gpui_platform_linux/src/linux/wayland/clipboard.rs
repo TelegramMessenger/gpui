@@ -7,8 +7,14 @@ use std::{
 use calloop::{LoopHandle, PostAction};
 use filedescriptor::{FileDescriptor, Pipe};
 use uuid::Uuid;
-use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
-use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
+use wayland_client::{
+    Connection,
+    protocol::{wl_data_offer::WlDataOffer, wl_data_source::WlDataSource},
+};
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1,
+    zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
+};
 
 use crate::linux::platform::{
     PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
@@ -33,6 +39,9 @@ pub(crate) struct Clipboard {
     // Internal clipboard
     contents: Option<ClipboardItem>,
     primary_contents: Option<ClipboardItem>,
+    /// The source that offers `contents`, until the compositor cancels it.
+    source: Option<WlDataSource>,
+    primary_source: Option<ZwpPrimarySelectionSourceV1>,
     /// Whether `contents` is newer than `current_offer`: the compositor has not yet
     /// announced a selection since it was written.
     contents_unannounced: bool,
@@ -181,6 +190,8 @@ impl Clipboard {
 
             contents: None,
             primary_contents: None,
+            source: None,
+            primary_source: None,
             contents_unannounced: false,
             primary_contents_unannounced: false,
 
@@ -191,20 +202,70 @@ impl Clipboard {
         }
     }
 
-    pub(super) fn set(&mut self, item: ClipboardItem) {
+    pub(super) fn set(&mut self, item: ClipboardItem, source: WlDataSource) {
         self.contents = Some(item);
+        self.source = Some(source);
         self.contents_unannounced = true;
     }
 
-    pub(super) fn set_primary(&mut self, item: ClipboardItem) {
+    pub(super) fn set_primary(&mut self, item: ClipboardItem, source: ZwpPrimarySelectionSourceV1) {
         self.primary_contents = Some(item);
+        self.primary_source = Some(source);
         self.primary_contents_unannounced = true;
+    }
+
+    /// Forgets what `source` offered, unless a newer copy replaced it.
+    pub(super) fn cancel(&mut self, source: &WlDataSource, has_focus: bool) {
+        if self.source.take_if(|current| current == source).is_none() {
+            return;
+        }
+        if has_focus {
+            self.release_unused();
+        } else {
+            // Offers are valid only while the app has the keyboard focus.
+            self.set_offer(None);
+        }
+    }
+
+    pub(super) fn cancel_primary(&mut self, source: &ZwpPrimarySelectionSourceV1, has_focus: bool) {
+        if self
+            .primary_source
+            .take_if(|current| current == source)
+            .is_none()
+        {
+            return;
+        }
+        if has_focus {
+            self.release_unused();
+        } else {
+            self.set_primary_offer(None);
+        }
+    }
+
+    /// Drops copied items that can't be pasted anymore. A clipboard manager can replace the source
+    /// and offer the same types, so an item stays while the current offer has its type.
+    fn release_unused(&mut self) {
+        let offered = self
+            .current_offer
+            .as_ref()
+            .is_some_and(|offer| offer.has_mime_type(&self.self_mime));
+        let primary_offered = self
+            .current_primary_offer
+            .as_ref()
+            .is_some_and(|offer| offer.has_mime_type(&self.self_mime));
+        if self.source.is_none() && !self.contents_unannounced && !offered {
+            self.contents = None;
+        }
+        if self.primary_source.is_none() && !self.primary_contents_unannounced && !primary_offered {
+            self.primary_contents = None;
+        }
     }
 
     pub(super) fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
         self.contents_unannounced = false;
         self.current_offer = data_offer;
+        self.release_unused();
     }
 
     pub(super) fn set_primary_offer(
@@ -214,6 +275,7 @@ impl Clipboard {
         self.cached_primary_read = None;
         self.primary_contents_unannounced = false;
         self.current_primary_offer = data_offer;
+        self.release_unused();
     }
 
     pub(super) fn self_mime(&self) -> String {
@@ -273,8 +335,10 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
+        if offer.has_mime_type(&self.self_mime)
+            && let Some(contents) = &self.contents
+        {
+            return Some(contents.clone());
         }
 
         let item = offer
@@ -297,8 +361,10 @@ impl Clipboard {
             return Some(cached);
         }
 
-        if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
+        if offer.has_mime_type(&self.self_mime)
+            && let Some(contents) = &self.primary_contents
+        {
+            return Some(contents.clone());
         }
 
         let item = offer
@@ -358,13 +424,122 @@ mod tests {
     use calloop::EventLoop;
     use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
 
+    /// An object that the compositor doesn't know, to stand for a source or an offer.
+    fn inert<P: wayland_client::Proxy>(clipboard: &Clipboard) -> P {
+        P::inert(clipboard.connection.backend().downgrade())
+    }
+
+    fn copy(clipboard: &mut Clipboard, item: &ClipboardItem) {
+        clipboard.set(item.clone(), inert(clipboard));
+        clipboard.set_primary(item.clone(), inert(clipboard));
+    }
+
+    fn cancel(clipboard: &mut Clipboard, has_focus: bool) {
+        clipboard.cancel(&inert(clipboard), has_focus);
+        clipboard.cancel_primary(&inert(clipboard), has_focus);
+    }
+
+    fn announce(clipboard: &mut Clipboard, mime_type: &str) {
+        let mut offer = DataOffer::new(inert(clipboard));
+        offer.add_mime_type(mime_type.into());
+        clipboard.set_offer(Some(offer));
+        let mut offer = DataOffer::new(inert(clipboard));
+        offer.add_mime_type(mime_type.into());
+        clipboard.set_primary_offer(Some(offer));
+    }
+
+    fn kept(clipboard: &Clipboard) -> [Option<ClipboardItem>; 2] {
+        [
+            clipboard.contents.clone(),
+            clipboard.primary_contents.clone(),
+        ]
+    }
+
+    #[test]
+    fn a_copied_item_is_released_when_nothing_offers_it() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let own_type = clipboard.self_mime();
+        let item = ClipboardItem::new_string("copied".into());
+        let copied = [Some(item.clone()), Some(item.clone())];
+        let released = [None, None];
+
+        // Another program copies while the app has the focus. Either event can come first.
+        copy(&mut clipboard, &item);
+        announce(&mut clipboard, &own_type);
+        cancel(&mut clipboard, true);
+        assert_eq!(kept(&clipboard), copied);
+        announce(&mut clipboard, "text/plain");
+        assert_eq!(kept(&clipboard), released);
+
+        // The announcement of an older selection arrives after the copy.
+        copy(&mut clipboard, &item);
+        announce(&mut clipboard, "text/plain");
+        assert_eq!(kept(&clipboard), copied);
+        cancel(&mut clipboard, true);
+        assert_eq!(kept(&clipboard), released);
+
+        // A clipboard manager takes over the copy with all its types.
+        copy(&mut clipboard, &item);
+        cancel(&mut clipboard, true);
+        assert_eq!(kept(&clipboard), copied);
+        announce(&mut clipboard, &own_type);
+        let preferences = ClipboardImagePreferences::new(&[]);
+        assert_eq!(clipboard.read(&preferences), Some(item.clone()));
+        assert_eq!(clipboard.read_primary(&preferences), Some(item.clone()));
+
+        // Without the focus, the app isn't told what replaced its copy.
+        copy(&mut clipboard, &item);
+        announce(&mut clipboard, &own_type);
+        cancel(&mut clipboard, false);
+        assert_eq!(kept(&clipboard), released);
+        // A slow clipboard manager offers it again. Its offer is asked, and here it sends no text.
+        announce(&mut clipboard, &own_type);
+        let offer = clipboard.current_offer.as_mut().unwrap();
+        offer.add_mime_type("text/plain".into());
+        let offer = clipboard.current_primary_offer.as_mut().unwrap();
+        offer.add_mime_type("text/plain".into());
+        let empty = Some(ClipboardItem::new_string(String::new()));
+        assert_eq!(clipboard.read(&preferences), empty);
+        assert_eq!(clipboard.read_primary(&preferences), empty);
+    }
+
+    #[test]
+    fn a_paste_that_began_before_the_copy_was_replaced_is_complete() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        // More than a pipe holds.
+        let text = "text".repeat(1 << 18);
+        copy(&mut clipboard, &ClipboardItem::new_string(text.clone()));
+        let (mut pipe, writer) = std::io::pipe().unwrap();
+        clipboard.send("text/plain".into(), writer.into());
+        cancel(&mut clipboard, false);
+        assert_eq!(kept(&clipboard), [None, None]);
+
+        let reader = std::thread::spawn(move || {
+            let mut received = String::new();
+            pipe.read_to_string(&mut received).unwrap();
+            received
+        });
+        while !reader.is_finished() {
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+        }
+        assert!(reader.join().unwrap() == text);
+    }
+
     #[test]
     fn primary_selection_sends_only_offered_text_formats() {
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let mut event_loop = EventLoop::try_new().unwrap();
         let mut clipboard = Clipboard::new(connection, event_loop.handle());
-        clipboard.set_primary(ClipboardItem::new_string("sample".into()));
+        copy(&mut clipboard, &ClipboardItem::new_string("sample".into()));
 
         let mut receive = |mime: &str| {
             let (mut reader, writer) = UnixStream::pair().unwrap();
@@ -391,9 +566,8 @@ mod tests {
         let preferences = ClipboardImagePreferences::new(&[]);
         let item = ClipboardItem::new_string("new".into());
 
-        clipboard.set(item.clone());
+        copy(&mut clipboard, &item);
         assert_eq!(clipboard.read(&preferences), Some(item.clone()));
-        clipboard.set_primary(item.clone());
         assert_eq!(clipboard.read_primary(&preferences), Some(item));
 
         // Another program took the selections, then cleared them.

@@ -1866,13 +1866,13 @@ impl WaylandConnection {
                 );
                 return;
             };
-            state.clipboard.set_primary(item);
             let data_source = primary_selection_manager.create_source(&state.globals.qh, ());
             for mime_type in TEXT_MIME_TYPES {
                 data_source.offer(mime_type.to_string());
             }
             data_source.offer(state.clipboard.self_mime());
             primary_selection.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.set_primary(item, data_source);
         }
     }
 
@@ -1892,7 +1892,6 @@ impl WaylandConnection {
                 );
                 return;
             };
-            state.clipboard.set(item);
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
             for mime_type in mime_types {
@@ -1900,6 +1899,7 @@ impl WaylandConnection {
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            state.clipboard.set(item, data_source);
         }
     }
 
@@ -3681,6 +3681,8 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
                 state.clipboard.send(mime_type, fd);
             }
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+                let has_focus = state.keyboard_focused_window.is_some();
+                state.clipboard.cancel(data_source, has_focus);
                 data_source.destroy();
             }
             (DataSourceKind::Drag(uri_list), wl_data_source::Event::Send { fd, .. }) => {
@@ -3780,13 +3782,15 @@ impl Dispatch<zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1, ()>
         _: &QueueHandle<Self>,
     ) {
         let client = this.get_client();
-        let state = client.borrow_mut();
+        let mut state = client.borrow_mut();
 
         match event {
             zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
                 state.clipboard.send_primary(mime_type, fd);
             }
             zwp_primary_selection_source_v1::Event::Cancelled => {
+                let has_focus = state.keyboard_focused_window.is_some();
+                state.clipboard.cancel_primary(selection_source, has_focus);
                 selection_source.destroy();
             }
             _ => {}
@@ -3992,6 +3996,87 @@ mod tests {
         );
         assert_eq!(devices_with(Capability::Keyboard), (keyboard, None));
         assert_eq!(devices_with(Capability::empty()), (None, None));
+    }
+
+    #[test]
+    fn a_copy_is_forgotten_when_another_program_replaces_it() {
+        let mut client = TestClient::connect_with(
+            &[
+                RegistryEvent::Global(100, "wl_data_device_manager", 3),
+                RegistryEvent::Global(101, "zwp_primary_selection_device_manager_v1", 1),
+            ],
+            &[],
+        );
+        let window = client.open_window();
+        let keyboard = client.enable_keyboard();
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Key {
+                serial: 2,
+                time: 0,
+                key: 30,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            },
+        );
+
+        let copy = |client: &TestClient, text: &str| {
+            let item = gpui::ClipboardItem::new_string(text.into());
+            client.wayland.write_to_clipboard(item.clone());
+            client.wayland.write_to_primary(item);
+            let state = client.state();
+            let clipboard = state.data_device.as_ref().expect("a clipboard").id();
+            let primary = state.primary_selection.as_ref().expect("a primary").id();
+            [
+                (clipboard, wl_data_device::REQ_SET_SELECTION_OPCODE),
+                (
+                    primary,
+                    zwp_primary_selection_device_v1::REQ_SET_SELECTION_OPCODE,
+                ),
+            ]
+            .map(|(device, opcode)| {
+                let request = client.last_request(device.protocol_id(), opcode);
+                request.expect("a selection")[0]
+            })
+        };
+        let cancel = |client: &mut TestClient, [clipboard, primary]: [u32; 2]| {
+            client.emit(clipboard, wl_data_source::EVT_CANCELLED_OPCODE, &[]);
+            let cancelled = zwp_primary_selection_source_v1::EVT_CANCELLED_OPCODE;
+            client.emit(primary, cancelled, &[]);
+        };
+        let read = |client: &TestClient| {
+            let preferences = gpui::ClipboardImagePreferences::default();
+            [
+                client.wayland.read_from_clipboard(&preferences),
+                client.wayland.read_from_primary(&preferences),
+            ]
+            .map(|item| item.and_then(|item| item.text()))
+        };
+
+        let first = copy(&client, "first");
+        let second = copy(&client, "second");
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 3,
+                surface: window.0.surface(),
+            },
+        );
+        // The second copy replaced the first one.
+        cancel(&mut client, first);
+        assert_eq!(
+            read(&client),
+            [Some("second".into()), Some("second".into())]
+        );
+        cancel(&mut client, second);
+        assert_eq!(read(&client), [None, None]);
     }
 
     #[test]
