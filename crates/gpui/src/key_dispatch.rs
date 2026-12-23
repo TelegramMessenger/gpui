@@ -710,10 +710,14 @@ impl DispatchTree {
             return true;
         }
 
-        let (Some(parent_nodes), Some(child_nodes)) = (
-            self.focusable_node_ids.get(&parent),
-            self.focusable_node_ids.get(&child),
-        ) else {
+        let Some(parent_nodes) = self.focusable_node_ids.get(&parent) else {
+            return false;
+        };
+        if let &[parent_node] = parent_nodes.as_slice() {
+            return self.focus_is_within(child, parent_node);
+        }
+
+        let Some(child_nodes) = self.focusable_node_ids.get(&child) else {
             return false;
         };
         for &child_node_id in child_nodes {
