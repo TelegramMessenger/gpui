@@ -3774,17 +3774,26 @@ impl ScrollAnchor {
     pub fn scroll_to(&self, window: &mut Window, _cx: &mut App) {
         let this = self.clone();
 
-        window.on_next_frame(move |_, _| {
+        window.on_next_frame(move |window, _| {
             let state = this.handle.0.borrow();
             let target =
                 (state.bounds.origin - *this.last_origin.borrow()).map(PrecisePixels::from);
             let mut offset = state.offset.borrow_mut();
+            let previous = *offset;
             // The user has no way to scroll an axis with visible overflow back.
             if state.overflow.x != Overflow::Visible {
                 offset.x = target.x;
             }
             if state.overflow.y != Overflow::Visible {
                 offset.y = target.y;
+            }
+            // Drawing clamps the offset. A target past the end must not redraw
+            // on every request once the end is reached.
+            let max = state.max_offset;
+            if offset.x.clamp(-max.x, PrecisePixels::ZERO) != previous.x
+                || offset.y.clamp(-max.y, PrecisePixels::ZERO) != previous.y
+            {
+                window.refresh();
             }
         });
     }
@@ -8250,6 +8259,58 @@ mod tests {
             ScrollView::wrap(strip, cx)
         });
         assert_eq!(handle.offset(), point(px(-80.), px(0.)));
+    }
+
+    #[gpui::test]
+    fn scrolling_to_a_target_redraws_only_when_the_offset_moves(cx: &mut TestAppContext) {
+        struct Page {
+            handle: ScrollHandle,
+            anchor: ScrollAnchor,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div()
+                    .id("page")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().h(px(80.)))
+                    .child(
+                        div()
+                            .id("target")
+                            .anchor_scroll(Some(self.anchor.clone()))
+                            .debug_selector(|| "target".into())
+                            .h(px(10.)),
+                    )
+                    .child(div().h(px(40.)))
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Page {
+            handle: handle.clone(),
+            anchor: anchor.clone(),
+            renders: renders.clone(),
+        });
+        let scroll_to_target = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| anchor.scroll_to(window, cx));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+
+        // The page ends 30px below the viewport, so the target cannot reach the top.
+        scroll_to_target(cx);
+        assert_eq!(cx.debug_bounds("target").unwrap().top(), px(50.));
+        assert_eq!(handle.offset().y, px(-30.));
+
+        let renders_after_scrolling = renders.get();
+        scroll_to_target(cx);
+        assert_eq!(renders.get(), renders_after_scrolling);
     }
 
     #[gpui::test]
