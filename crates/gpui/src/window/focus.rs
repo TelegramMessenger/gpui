@@ -351,16 +351,15 @@ impl Window {
                     .clone()
                     .retain(|listener| listener(self, cx));
                 self.focus_lost_path = SmallVec::new();
-                // An explicit blur can hand focus to another visible element. It needs a
-                // frame even if the old element is still present. Don't keep redrawing
-                // when a fallback blurs itself or forwards focus to a missing element.
+                // A different rendered fallback needs a frame even if the old element is
+                // still present. Suppress repeated focus loss when the listener returns
+                // to the old element or leaves focus outside the tree.
                 let tree = &self.rendered_frame.dispatch_tree;
                 let is_rendered = |id| tree.focusable_node_id(id).is_some();
                 let blurred = previous_focus_path.last().copied();
-                let moved_after_blur = focus_before_listeners.is_none()
-                    && self.focus != blurred
-                    && self.focus.is_some_and(is_rendered);
-                if !moved_after_blur && blurred.is_some_and(is_rendered) {
+                let moved_to_rendered_element =
+                    self.focus != blurred && self.focus.is_some_and(is_rendered);
+                if !moved_to_rendered_element && blurred.is_some_and(is_rendered) {
                     focus_before_listeners = self.focus;
                 }
             }

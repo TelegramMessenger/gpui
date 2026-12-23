@@ -14998,6 +14998,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn focus_restored_after_focusing_an_unrendered_element_is_dispatched(cx: &mut TestAppContext) {
+        let fallback_focus_count = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let a = cx.focus_handle();
+            let b = cx.focus_handle();
+            window.focus(&a, cx);
+            cx.on_focus_lost(window, |view: &mut FocusForwarder, window, cx| {
+                window.focus(&view.b, cx);
+            })
+            .detach();
+            let fallback_focus_count = fallback_focus_count.clone();
+            cx.on_focus(&b, window, move |_, _, _| {
+                fallback_focus_count.set(fallback_focus_count.get() + 1);
+            })
+            .detach();
+            FocusForwarder { a, b }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        let unrendered = cx.update(|_, cx| cx.focus_handle());
+        cx.update(|window, cx| window.focus(&unrendered, cx));
+        let platform = cx.platform_window();
+        platform.simulate_scheduled_frame();
+        platform.simulate_scheduled_frame();
+
+        assert_eq!(fallback_focus_count.get(), 1);
+    }
+
+    #[gpui::test]
     fn restoring_focus_to_a_missing_element_after_blur_does_not_request_a_frame(
         cx: &mut TestAppContext,
     ) {
