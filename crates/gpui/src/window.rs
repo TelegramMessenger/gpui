@@ -4863,10 +4863,15 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
-        } else if let Some(element) = cx.prepaint_drag_preview(self) {
-            active_drag_element = Some(element);
         }
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
+
+        // The preview follows the pointer, so it goes above the prompt.
+        let drag_deferred_start = self.rendered_frame.active_deferred_draws.len();
+        if let Some(element) = cx.prepaint_drag_preview(self) {
+            active_drag_element = Some(element);
+        }
+        self.prepaint_deferred_draws(drag_deferred_start, cx);
 
         // After the prompt, whose elements can ask for a tooltip too.
         let tooltip_deferred_start = self.rendered_frame.active_deferred_draws.len();
@@ -4903,10 +4908,12 @@ impl Window {
                 .records
                 .push_tab_stop(tab_stop::TabStopOperation::Cover);
             prompt_element.paint(self, cx);
-        } else if let Some(mut drag_element) = active_drag_element {
+        }
+        self.paint_deferred_draws(overlay_deferred_start..drag_deferred_start, cx);
+        if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
         }
-        self.paint_deferred_draws(overlay_deferred_start..tooltip_deferred_start, cx);
+        self.paint_deferred_draws(drag_deferred_start..tooltip_deferred_start, cx);
         if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
