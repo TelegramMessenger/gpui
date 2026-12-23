@@ -4751,7 +4751,7 @@ impl ScrollHandleState {
                 // Hidden and absolutely positioned children can be out of order.
                 let is_visible = |child: &Bounds<Pixels>| {
                     let child = child.map(PrecisePixels::from);
-                    if allows_programmatic_scroll(self.overflow.x) {
+                    if self.overflow != point(Overflow::Visible, Overflow::Visible) {
                         inner.intersects(&child)
                     } else {
                         child.size.height > PrecisePixels::ZERO
@@ -8045,6 +8045,25 @@ mod tests {
         assert_eq!(handle.offset(), point(px(-40.), px(-20.)));
         assert_eq!(handle.logical_scroll_top(), (1, px(-20.)));
         assert_eq!(handle.logical_scroll_bottom(), (4, px(20.)));
+    }
+
+    #[gpui::test]
+    fn vertical_scroll_handle_skips_children_clipped_on_the_sides(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        handle.set_offset(point(px(0.), px(-20.)));
+        cx.draw(Point::default(), size(px(40.), px(40.)), |_, cx| {
+            let strip = div()
+                .id("strip")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .children(
+                    [-40., 0., 40.].map(|x| div().absolute().left(px(x)).w(px(40.)).h(px(80.))),
+                );
+            ScrollView::wrap(strip, cx)
+        });
+        assert_eq!((handle.top_item(), handle.bottom_item()), (1, 1));
     }
 
     #[gpui::test]
