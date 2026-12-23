@@ -1,6 +1,6 @@
 use crate::{
-    AnyImageCache, App, AssetLogger, Global, Image, ImageCacheError, ImgResourceLoader,
-    RenderImage, Resource, SharedString, SharedUri, Window,
+    AnyImageCache, App, AssetLogger, Global, Image, ImageAssetLoader, ImageCacheError,
+    ImgResourceLoader, RenderImage, Resource, SharedString, SharedUri, Window,
     assets::image_loader::MemoryImageLoader,
 };
 use gpui_util::collections::FxHashMap;
@@ -147,6 +147,7 @@ impl ImageSource {
         match self {
             ImageSource::Resource(resource) => {
                 cx.remove_asset::<ImgResourceLoader>(resource);
+                cx.remove_asset::<ImageAssetLoader>(resource);
             }
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
             ImageSource::Image(data) => {
@@ -163,7 +164,10 @@ impl ImageSource {
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_asset_cached(&self, cx: &App) -> bool {
         match self {
-            ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
+            ImageSource::Resource(resource) => {
+                cx.has_asset::<ImgResourceLoader>(resource)
+                    || cx.has_asset::<ImageAssetLoader>(resource)
+            }
             ImageSource::Custom(_) | ImageSource::Render(_) => false,
             ImageSource::Image(data) => cx.has_asset::<AssetLogger<MemoryImageLoader>>(data),
         }
@@ -233,6 +237,76 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        AssetSource, ImageDecodeLimits, ImageDecoder, ImageFormat, ImageFrame, NoopTextSystem,
+        TestApp,
+    };
+    use std::{
+        borrow::Cow,
+        sync::atomic::{AtomicU8, Ordering},
+        time::Duration,
+    };
+
+    #[test]
+    fn removing_a_resource_reloads_it_through_both_image_loaders() {
+        struct Assets(AtomicU8);
+
+        impl AssetSource for Assets {
+            fn load(&self, _: &str) -> crate::Result<Option<Cow<'static, [u8]>>> {
+                Ok(Some(Cow::Owned(vec![self.0.load(Ordering::Relaxed)])))
+            }
+
+            fn list(&self, _: &str) -> crate::Result<Vec<SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+
+        struct Decoder;
+
+        impl ImageDecoder for Decoder {
+            fn decode(
+                &self,
+                bytes: &[u8],
+                _: Option<&ImageFormat>,
+                _: ImageDecodeLimits,
+            ) -> crate::Result<Option<RenderImage>> {
+                let frame = ImageFrame::from_bgra(1, 1, vec![bytes[0], 0, 0, 255], Duration::ZERO)?;
+                Ok(Some(RenderImage::from_frames([frame])))
+            }
+        }
+
+        let assets = Arc::new(Assets(AtomicU8::new(17)));
+        let mut app =
+            TestApp::with_text_system_and_assets(Arc::new(NoopTextSystem), assets.clone());
+        let resource = Resource::Embedded("logo.png".into());
+        let source = ImageSource::Resource(resource.clone());
+        let fetch = |cx: &mut App| {
+            [
+                cx.fetch_asset::<crate::ImageAssetLoader>(&resource),
+                cx.fetch_asset::<ImgResourceLoader>(&resource),
+            ]
+            .map(|image| image.map(|image| image.unwrap().as_bytes(0).unwrap()[0]))
+        };
+
+        app.update(|cx| cx.set_image_decoder(Arc::new(Decoder)));
+        assert_eq!(app.update(fetch), [None, None]);
+        assets.0.store(29, Ordering::Relaxed);
+        assert_eq!(app.update(fetch), [Some(17), Some(17)]);
+
+        app.update(|cx| source.remove_asset(cx));
+        app.update(fetch);
+        assert_eq!(app.update(fetch), [Some(29), Some(29)]);
+
+        app.update(|cx| {
+            source.remove_asset(cx);
+            assert!(!source.is_asset_cached(cx));
+            assert!(
+                cx.fetch_asset::<crate::ImageAssetLoader>(&resource)
+                    .is_none()
+            );
+            assert!(source.is_asset_cached(cx));
+        });
+    }
 
     #[gpui::test]
     fn removing_an_image_resets_its_claims(cx: &mut crate::TestAppContext) {
