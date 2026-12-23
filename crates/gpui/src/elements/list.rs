@@ -1467,7 +1467,15 @@ impl StateInner {
         let mut scroll_anchor = self.scroll_anchor;
         let mut follow_state = self.follow_state;
         let mut measured_items = VecDeque::new();
-        let mut measurements_changed = false;
+        let mut change_count = 0usize;
+        let mut changed_index = 0;
+        let mut measure = |index, item: &ListItem, size, ready: bool| {
+            if !ready || item.size() != Some(size) {
+                change_count += 1;
+                changed_index = index;
+            }
+            item.with_measurement(size, ready)
+        };
         let mut item_layouts = VecDeque::new();
         let mut rendered_height = padding.top;
         let mut reveal_space = px(0.);
@@ -1590,8 +1598,7 @@ impl StateInner {
             rendered_height += size.height;
             max_item_width = max_item_width.max(size.width);
             provisional |= !ready;
-            measurements_changed |= !ready || item.size() != Some(size);
-            measured_items.push_back(item.with_measurement(size, ready));
+            measured_items.push_back(measure(item_index, item, size, ready));
             if !ready && visible_height >= available_height {
                 break;
             }
@@ -1625,8 +1632,7 @@ impl StateInner {
                     provisional |= !ready;
                     backfill -= element_size.height;
                     backfill_max_width = backfill_max_width.max(element_size.width);
-                    measurements_changed |= !ready || item.size() != Some(element_size);
-                    measured_items.push_front(item.with_measurement(element_size, ready));
+                    measured_items.push_front(measure(item_index, item, element_size, ready));
                     item_layouts.push_front(ItemLayout {
                         index: item_index,
                         element,
@@ -1713,8 +1719,7 @@ impl StateInner {
                 let ready = self.is_item_ready(item_index, cx);
                 leading_overdraw += element_size.height;
                 max_item_width = max_item_width.max(element_size.width);
-                measurements_changed |= !ready || item.size() != Some(element_size);
-                measured_items.push_front(item.with_measurement(element_size, ready));
+                measured_items.push_front(measure(item_index, item, element_size, ready));
                 item_layouts.push_front(ItemLayout {
                     index: item_index,
                     element,
@@ -1743,8 +1748,7 @@ impl StateInner {
                     leading_overdraw += size.height;
                     max_item_width = max_item_width.max(size.width);
                     let ready = self.is_item_ready(cursor.start().0, cx);
-                    measurements_changed |= !ready || item.size() != Some(size);
-                    measured_items.push_front(item.with_measurement(size, ready));
+                    measured_items.push_front(measure(cursor.start().0, item, size, ready));
                     if !ready {
                         break;
                     }
@@ -1767,10 +1771,16 @@ impl StateInner {
         if !preserve_anchor || (!provisional && at_bottom && !scrolled_up) {
             follow_state.start_following();
         }
-        let items = if measurements_changed {
-            replace_item_range(&self.items, measured_range, measured_items)
-        } else {
+        let items = if change_count == 0 {
             self.items.clone()
+        } else if change_count == 1
+            && let Some(row) = measured_items.swap_remove_back(changed_index - measured_range.start)
+        {
+            let mut items = self.items.clone();
+            replace_item(&mut items, changed_index, row);
+            items
+        } else {
+            replace_item_range(&self.items, measured_range, measured_items)
         };
 
         // If none of the visible items are focused, check if an off-screen item is focused
@@ -2379,6 +2389,46 @@ mod test {
         ParentElement, Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, black,
         canvas, div, list, point, px, size, white,
     };
+
+    #[gpui::test]
+    fn changing_tail_height_reuses_unchanged_overdraw(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let cx = cx.add_empty_window();
+        let state = ListState::new(4096, crate::ListAlignment::Bottom, px(2048.))
+            .with_uniform_item_height(px(20.));
+        let last = state.item_count() - 1;
+        state.splice_focusable(last..last + 1, [Some(focus.clone())]);
+        let draw = |height, cx: &mut VisualTestContext| {
+            draw_list(
+                &state,
+                200.,
+                move |ix| {
+                    div()
+                        .h(px(if ix == last { height } else { 20. }))
+                        .into_any()
+                },
+                cx,
+            );
+        };
+
+        draw(20., cx);
+        let before = state.0.borrow().items.clone();
+        draw(24., cx);
+
+        assert_eq!(state.logical_scroll_top(), list_offset(last + 1, 0.));
+        assert_eq!(state.bounds_for_item(last).unwrap().bottom(), px(200.));
+        assert_eq!(state.bounds_for_item(last).unwrap().size.height, px(24.));
+        assert_eq!(state.bounds_for_item(last - 1).unwrap().bottom(), px(176.));
+        let state = state.0.borrow();
+        assert_eq!(state.items.last().unwrap().focus_handle(), Some(focus));
+        let unchanged = last - 64;
+        let old_row = before.iter().nth(unchanged).unwrap();
+        assert!(old_row.size().is_some());
+        assert!(std::ptr::eq(
+            old_row,
+            state.items.iter().nth(unchanged).unwrap()
+        ));
+    }
 
     #[gpui::test]
     fn first_layout_preserves_distant_unmeasured_rows(cx: &mut TestAppContext) {
