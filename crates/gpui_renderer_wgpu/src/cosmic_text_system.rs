@@ -1,7 +1,8 @@
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Stretch,
+    Style, Weight,
     fallback::{FontFallbackIter, PlatformFallback},
     skrifa::{
         MetadataProvider as _, Tag as SkrifaTag,
@@ -1665,6 +1666,8 @@ impl CosmicTextSystemState {
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
         let line_is_rtl = line.rtl;
+        let has_split_word = has_several_scripts(text)
+            && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
         if let Some(shared_words) = shared_words {
             self.font_system.shape_run_cache = if promoted_any {
                 Default::default()
@@ -1674,7 +1677,7 @@ impl CosmicTextSystemState {
         } else {
             self.trim_shaped_words(text.len());
         }
-        if has_partial_span {
+        if has_partial_span || has_split_word {
             order_runs_in_rtl_words(&mut line);
         }
         let mut layout_lines = Vec::with_capacity(1);
@@ -3164,6 +3167,91 @@ fn font_face_info(db: &cosmic_text::fontdb::Database, id: cosmic_text::fontdb::I
     .unwrap_or_default()
 }
 
+/// The scripts of the letters in `text`. Digits, punctuation and marks take those of their
+/// neighbors.
+fn letter_scripts(text: &str) -> impl Iterator<Item = Script> {
+    text.chars()
+        .map(|ch| ch.script())
+        .filter(|script| !matches!(script, Script::Common | Script::Inherited | Script::Unknown))
+}
+
+/// Whether `text` may have letters of a script with shaping rules of its own. Latin, Cyrillic,
+/// Greek, Chinese and Japanese letters look the same whichever script they are shaped as.
+fn has_complex_script(text: &str) -> bool {
+    !text.is_ascii()
+        && text.chars().any(|ch| {
+            matches!(
+                ch,
+                '\u{590}'..='\u{1cff}'
+                    | '\u{a800}'..='\u{abff}'
+                    | '\u{fb1d}'..='\u{fdff}'
+                    | '\u{fe70}'..='\u{fefc}'
+                    | '\u{10800}'..='\u{11fff}'
+                    | '\u{1e800}'..='\u{1efff}'
+            )
+        })
+}
+
+fn has_several_scripts(text: &str) -> bool {
+    has_complex_script(text) && !letter_scripts(text).all_equal()
+}
+
+/// cosmic-text 0.19 shapes a word with the rules of its first script. Letters of another script
+/// that follow without a space then lose their ligatures, and vowel signs their place. Shape the
+/// part in each script on its own. Returns whether it changed a word.
+fn split_words_at_scripts(
+    line: &mut ShapeLine,
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs_list: &AttrsList,
+) -> bool {
+    let mut has_split = false;
+    for span in &mut line.spans {
+        for word in &mut span.words {
+            let start = word.glyphs.iter().map(|glyph| glyph.start).min();
+            let end = word.glyphs.iter().map(|glyph| glyph.end).max();
+            let Some((start, end)) = start.zip(end) else {
+                continue;
+            };
+            if !has_several_scripts(&text[start..end]) {
+                continue;
+            }
+            let mut script = None;
+            let mut starts = SmallVec::<[usize; 4]>::new();
+            for (offset, grapheme) in text[start..end].grapheme_indices(true) {
+                let Some(own) = letter_scripts(grapheme).next() else {
+                    continue;
+                };
+                if script.replace(own).is_some_and(|previous| previous != own) {
+                    starts.push(start + offset);
+                }
+            }
+            has_split = true;
+            word.glyphs.clear();
+            starts.push(end);
+            let mut part_start = start;
+            for part_end in starts {
+                let mut part = ShapeWord::new(
+                    font_system,
+                    text,
+                    attrs_list,
+                    part_start..part_end,
+                    span.level,
+                    word.blank,
+                    cosmic_text::Shaping::Advanced,
+                );
+                // ShapeSpan does this with each word.
+                if line.rtl {
+                    part.glyphs.reverse();
+                }
+                word.glyphs.append(&mut part.glyphs);
+                part_start = part_end;
+            }
+        }
+    }
+    has_split
+}
+
 /// cosmic-text 0.19 appends runs in source order even though each RTL run
 /// is shaped in visual order. Repair this before layout assigns positions.
 /// Remove this workaround once we use a version of cosmic-text that fixes
@@ -3289,6 +3377,53 @@ mod tests {
     const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
     const NOTO_HEBREW: &[u8] =
         include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
+
+    #[test]
+    fn letters_after_another_script_keep_their_shapes() -> Result<()> {
+        const NOTO_ARABIC: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+        const NOTO_DEVANAGARI: &[u8] =
+            include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf");
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![
+            Cow::Borrowed(IBM_PLEX),
+            Cow::Borrowed(NOTO_ARABIC),
+            Cow::Borrowed(NOTO_DEVANAGARI),
+            Cow::Borrowed(NOTO_HEBREW),
+        ])?;
+        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let size = gpui::px(16.);
+        let glyphs = |text: &str, from: usize| {
+            let len = text.len();
+            let layout = text_system.layout_line(text, size, &[FontRun { len, font_id }]);
+            let glyphs = layout.runs.iter().flat_map(|run| {
+                run.glyphs
+                    .iter()
+                    .filter(|glyph| glyph.index >= from)
+                    .map(|glyph| (run.font_id, glyph.id, glyph.index - from))
+            });
+            (glyphs.collect::<Vec<_>>(), f32::from(layout.width))
+        };
+        // The vowel sign of "कि" is drawn before its letter, and Arabic letters are joined.
+        for (before, after) in [
+            ("PDF", "किताब"),
+            ("PDF", "क्षि"),
+            ("Файл", "हिन्दी"),
+            ("«PDF", "श्री»"),
+            ("हिन्दी", "PDF"),
+            ("של", "سلام"),
+            ("سلام", "של"),
+            ("PDF של", "سلام"),
+        ] {
+            let text = format!("{before}{after}");
+            let (_, before_width) = glyphs(before, 0);
+            let (alone, after_width) = glyphs(after, 0);
+            let (together, width) = glyphs(&text, before.len());
+            assert_eq!(together, alone, "{text}");
+            assert!((width - before_width - after_width).abs() < 0.01, "{text}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn generic_monospace_uses_an_available_monospace_family() -> Result<()> {
