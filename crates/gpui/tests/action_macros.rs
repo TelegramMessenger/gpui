@@ -9,6 +9,12 @@ fn test_action_macros() {
         test_only,
         [
             SomeAction,
+            Option,
+            Some,
+            None,
+            Ok,
+            #[action(no_json)]
+            Err,
             /// Documented action
             SomeActionWithDocs,
         ]

@@ -130,17 +130,17 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
 
     let build_fn_body = if no_json {
         let error_msg = format!("{} cannot be built from JSON", full_name);
-        quote! { Err(::gpui::private::anyhow::anyhow!(#error_msg)) }
+        quote! { ::core::result::Result::Err(::gpui::private::anyhow::anyhow!(#error_msg)) }
     } else if is_unit_struct {
-        quote! { Ok(Box::new(Self {})) }
+        quote! { ::core::result::Result::Ok(Box::new(Self {})) }
     } else {
-        quote! { Ok(Box::new(::gpui::private::serde_json::from_value::<Self>(_value)?)) }
+        quote! { ::core::result::Result::Ok(Box::new(::gpui::private::serde_json::from_value::<Self>(_value)?)) }
     };
 
     let json_schema_fn_body = if no_json || is_unit_struct {
-        quote! { None }
+        quote! { ::core::option::Option::None }
     } else {
-        quote! { Some(<Self as ::gpui::private::schemars::JsonSchema>::json_schema(_generator)) }
+        quote! { ::core::option::Option::Some(<Self as ::gpui::private::schemars::JsonSchema>::json_schema(_generator)) }
     };
 
     let deprecated_aliases_fn_body = if deprecated_aliases.is_empty() {
@@ -151,16 +151,16 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     };
 
     let deprecation_fn_body = if let Some(message) = deprecated {
-        quote! { Some(#message) }
+        quote! { ::core::option::Option::Some(#message) }
     } else {
-        quote! { None }
+        quote! { ::core::option::Option::None }
     };
 
     let documentation_fn_body = if let Some(doc) = doc_str {
         let doc = doc.trim();
-        quote! { Some(#doc) }
+        quote! { ::core::option::Option::Some(#doc) }
     } else {
-        quote! { None }
+        quote! { ::core::option::Option::None }
     };
 
     let registration = if no_register {
@@ -201,7 +201,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
 
             fn action_json_schema(
                 _generator: &mut ::gpui::private::schemars::SchemaGenerator,
-            ) -> Option<::gpui::private::schemars::Schema> {
+            ) -> ::core::option::Option<::gpui::private::schemars::Schema> {
                 #json_schema_fn_body
             }
 
@@ -209,11 +209,11 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                 #deprecated_aliases_fn_body
             }
 
-            fn deprecation_message() -> Option<&'static str> {
+            fn deprecation_message() -> ::core::option::Option<&'static str> {
                 #deprecation_fn_body
             }
 
-            fn documentation() -> Option<&'static str> {
+            fn documentation() -> ::core::option::Option<&'static str> {
                 #documentation_fn_body
             }
         }
