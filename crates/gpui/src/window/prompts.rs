@@ -107,6 +107,11 @@ pub fn fallback_prompt_renderer(
         detail: detail.map(ToString::to_string),
         actions: actions.to_vec(),
         focus: cx.focus_handle(),
+        action_focuses: (0..actions.len())
+            .map(|_| cx.focus_handle().tab_stop(true))
+            .collect(),
+        scroll_handle: crate::ScrollHandle::new(),
+        scrolled_action: None,
     });
 
     handle.with_view(renderer, window, cx)
@@ -119,10 +124,25 @@ pub struct FallbackPromptRenderer {
     detail: Option<String>,
     actions: Vec<PromptButton>,
     focus: FocusHandle,
+    action_focuses: Vec<FocusHandle>,
+    scroll_handle: crate::ScrollHandle,
+    scrolled_action: Option<usize>,
 }
 
 impl Render for FallbackPromptRenderer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focused_action = self
+            .action_focuses
+            .iter()
+            .position(|focus| focus.is_focused(window));
+        if focused_action != self.scrolled_action {
+            self.scrolled_action = focused_action;
+            if let Some(ix) = focused_action {
+                let first_action = 1 + usize::from(self.detail.is_some());
+                self.scroll_handle.scroll_to_item(first_action + ix);
+            }
+        }
+
         let prompt = div()
             .id("fallback-prompt")
             .role(Role::AlertDialog)
@@ -152,6 +172,7 @@ impl Render for FallbackPromptRenderer {
             .rounded_lg()
             .overflow_hidden()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
             .p_3()
             .child(
                 div()
@@ -186,8 +207,7 @@ impl Render for FallbackPromptRenderer {
                     .id(ix)
                     .role(Role::Button)
                     .aria_label(action.label().clone())
-                    .focusable()
-                    .tab_stop(true)
+                    .track_focus(&self.action_focuses[ix])
                     .focus_visible(|style| {
                         style
                             .border_color(crate::rgb(0x1d4ed8))
@@ -360,6 +380,146 @@ mod tests {
         );
         cx.simulate_click(button.center(), Modifiers::default());
         assert_eq!(answer.try_recv(), Ok(Some(0)));
+    }
+
+    #[gpui::test]
+    fn fallback_prompt_scrolls_focused_button_into_view(cx: &mut TestAppContext) {
+        use crate::{KeyUpEvent, Keystroke};
+
+        let cx = cx.add_empty_window();
+        let focused_button_bounds = |window: &mut Window| {
+            let focused_bg: crate::Hsla = crate::rgb(0xdbeafe).into();
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.solid == focused_bg)
+                .map(|quad| quad.bounds.map(|value| px(value.0 / window.scale_factor())))
+        };
+
+        let mut answer = cx.update(|window, cx| {
+            cx.set_prompt_builder(fallback_prompt_renderer);
+            window.prompt(
+                PromptLevel::Critical,
+                "message",
+                Some(&"detail ".repeat(2000)),
+                &["Save", "Cancel"],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let viewport_size = cx.update(|window, _| {
+            assert_eq!(focused_button_bounds(window), None);
+            window.viewport_size()
+        });
+
+        cx.simulate_keystrokes("tab");
+        let focused = cx
+            .update(|window, _| focused_button_bounds(window))
+            .expect("the focused button should scroll into view");
+        assert!(
+            focused.top() >= px(0.) && focused.bottom() <= viewport_size.height,
+            "{focused:?} is outside {viewport_size:?}"
+        );
+
+        let center = point(viewport_size.width / 2., viewport_size.height / 2.);
+        cx.simulate_mouse_move(center, None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.), px(100_000.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                focused_button_bounds(window),
+                None,
+                "manual scroll should not snap back while focus stays on the same button"
+            );
+        });
+
+        cx.simulate_keystrokes("tab");
+        let second = cx
+            .update(|window, _| focused_button_bounds(window))
+            .expect("moving focus to the next button should scroll it into view");
+        assert!(
+            second.top() >= px(0.) && second.bottom() <= viewport_size.height,
+            "{second:?} is outside {viewport_size:?}"
+        );
+
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(answer.try_recv(), Ok(Some(1)));
+
+        let labels: Vec<_> = (0..30)
+            .map(|ix| crate::PromptButton::new(format!("Action {ix}")))
+            .collect();
+        let mut many_answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "Choose", None, &labels, cx));
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("shift-tab");
+        let last = cx
+            .update(|window, _| focused_button_bounds(window))
+            .expect("shift-tab should scroll the last button into view");
+        assert!(
+            last.top() >= px(0.) && last.bottom() <= viewport_size.height,
+            "{last:?} is outside {viewport_size:?}"
+        );
+
+        cx.simulate_keystrokes("tab");
+        let first = cx
+            .update(|window, _| focused_button_bounds(window))
+            .expect("wrapping back to the first button should scroll up");
+        assert!(
+            first.top() >= px(0.) && first.bottom() <= viewport_size.height,
+            "{first:?} is outside {viewport_size:?}"
+        );
+        assert!(
+            first.top() < last.top(),
+            "first button {first:?} should be above last button {last:?}"
+        );
+
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(many_answer.try_recv(), Ok(Some(0)));
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            cx.simulate_accessibility_activation();
+            let _a11y_answer = cx
+                .update(|window, cx| window.prompt(PromptLevel::Info, "Choose", None, &labels, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (last_node, _) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some("Action 29"))
+                    .unwrap();
+                let request = accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target_tree: update.tree_id,
+                    target_node: *last_node,
+                    data: None,
+                };
+                window.handle_a11y_action(request, cx);
+            });
+            cx.run_until_parked();
+            let focused = cx
+                .update(|window, _| focused_button_bounds(window))
+                .expect("a11y focus should scroll the off-screen button into view");
+            assert!(
+                focused.top() >= px(0.) && focused.bottom() <= viewport_size.height,
+                "{focused:?} is outside {viewport_size:?}"
+            );
+        }
     }
 
     #[gpui::test]
