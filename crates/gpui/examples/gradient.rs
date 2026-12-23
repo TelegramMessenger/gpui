@@ -215,7 +215,7 @@ impl Render for GradientViewer {
                     let size = size(bounds.size.width * 0.8, px(80.));
                     let square_bounds = Bounds {
                         origin: point(
-                            bounds.size.width.half() - size.width.half(),
+                            bounds.origin.x + (bounds.size.width - size.width).half(),
                             bounds.origin.y,
                         ),
                         size,
