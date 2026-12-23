@@ -277,29 +277,11 @@ fn hsla_to_rgba(hsla: Hsla) -> vec4<f32> {
     let c = (1.0 - abs(2.0 * l - 1.0)) * s;
     let x = c * (1.0 - abs(h % 2.0 - 1.0));
     let m = l - c / 2.0;
-    var color = vec3<f32>(m);
-
-    if (h >= 0.0 && h < 1.0) {
-        color.r += c;
-        color.g += x;
-    } else if (h >= 1.0 && h < 2.0) {
-        color.r += x;
-        color.g += c;
-    } else if (h >= 2.0 && h < 3.0) {
-        color.g += c;
-        color.b += x;
-    } else if (h >= 3.0 && h < 4.0) {
-        color.g += x;
-        color.b += c;
-    } else if (h >= 4.0 && h < 5.0) {
-        color.r += x;
-        color.b += c;
-    } else {
-        color.r += c;
-        color.b += x;
-    }
-
-    return vec4<f32>(color, a);
+    let red_yellow = select(vec3<f32>(x, c, 0.0), vec3<f32>(c, x, 0.0), h < 1.0);
+    let green_cyan = select(vec3<f32>(0.0, x, c), vec3<f32>(0.0, c, x), h < 3.0);
+    let blue_magenta = select(vec3<f32>(c, 0.0, x), vec3<f32>(x, 0.0, c), h >= 4.0 && h < 5.0);
+    let color = select(blue_magenta, select(green_cyan, red_yellow, h < 2.0), h >= 0.0 && h < 4.0);
+    return vec4<f32>(color + m, a);
 }
 
 /// Convert a linear sRGB to Oklab space.
