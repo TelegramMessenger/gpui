@@ -2606,8 +2606,9 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                     {
+                        // Drawing an earlier window can close this one.
                         self.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-                            .unwrap();
+                            .ok();
                     }
                 }
 
@@ -4375,6 +4376,48 @@ mod test {
         cx.run_until_parked();
         assert_eq!(observed.take(), [2]);
         assert_eq!(cx.read(|cx| list.read(cx).renders), renders + 1);
+    }
+
+    #[gpui::test]
+    fn drawing_a_window_can_close_one_that_waits_to_be_drawn(cx: &mut TestAppContext) {
+        struct Owner {
+            popup: Option<crate::AnyWindowHandle>,
+            show_popup: bool,
+        }
+
+        impl Render for Owner {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                if !self.show_popup
+                    && let Some(popup) = self.popup.take()
+                {
+                    popup
+                        .update(cx, |_, window, _| window.remove_window())
+                        .unwrap();
+                }
+                Empty
+            }
+        }
+
+        let owner = cx.add_window(|_, _| Owner {
+            popup: None,
+            show_popup: true,
+        });
+        let popup = cx.add_window(|_, _| Empty);
+        owner
+            .update(cx, |owner, _, _| owner.popup = Some(popup.into()))
+            .unwrap();
+
+        cx.update(|cx| {
+            owner
+                .update(cx, |owner, _, cx| {
+                    owner.show_popup = false;
+                    cx.notify();
+                })
+                .unwrap();
+            popup.update(cx, |_, _, cx| cx.notify()).unwrap();
+        });
+
+        assert_eq!(cx.windows(), [owner.into()]);
     }
 
     #[gpui::test]
