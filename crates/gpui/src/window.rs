@@ -92,7 +92,7 @@ mod tab_stop;
 
 pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
-pub(crate) use focus::FocusGeneration;
+pub(crate) use focus::{FocusGeneration, TabStopReveal};
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
@@ -2110,6 +2110,7 @@ pub struct Window {
     /// Incremented every time focus moves or the window is deactivated. Used
     /// to invalidate a pending keyboard activation state when focus changes.
     focus_generation: FocusGeneration,
+    pub(crate) tab_stop_reveal: TabStopReveal,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
@@ -3358,6 +3359,7 @@ impl Window {
             focus: None,
             focus_enabled: true,
             focus_generation: FocusGeneration::INITIAL,
+            tab_stop_reveal: TabStopReveal::Idle,
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
@@ -4860,6 +4862,7 @@ impl Window {
             || self.window_profiler.now(),
         );
         self.requested_autoscroll = None;
+        self.tab_stop_reveal.begin_frame();
 
         if let Some(mut input_handler) = self.platform_window.take_input_handler() {
             if input_handler.focus_id() == self.focus {
@@ -7799,6 +7802,11 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
         if focus_handle.is_focused(self) {
             self.rendered_frame.focus = Some(focus_handle.id);
+            if matches!(self.tab_stop_reveal, TabStopReveal::Drawing(_))
+                && let Some(layout_id) = self.prepaint_layout_id
+            {
+                self.tab_stop_reveal = TabStopReveal::Drawing(Some(self.layout_bounds(layout_id)));
+            }
         }
         self.rendered_frame
             .dispatch_tree

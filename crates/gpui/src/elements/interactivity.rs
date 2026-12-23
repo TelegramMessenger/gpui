@@ -14,7 +14,7 @@ use crate::{
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
-    window::{DeferredOpacityScope, ElementMouseListener},
+    window::{DeferredOpacityScope, ElementMouseListener, TabStopReveal},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2561,6 +2561,8 @@ impl Interactivity {
                                 f(style, scroll_offset, hitbox, window, cx)
                             })
                         };
+                        let looks_for_tab_stop =
+                            matches!(window.tab_stop_reveal, TabStopReveal::Drawing(None));
                         let result = if let Some(drag) = drag {
                             let (result, scope) =
                                 window.with_drag_opacity_scope(style.opacity, prepaint);
@@ -2569,6 +2571,9 @@ impl Interactivity {
                         } else {
                             window.with_element_opacity(style.opacity, prepaint)
                         };
+                        if looks_for_tab_stop {
+                            this.scroll_to_tab_stop(bounds, style, window, cx);
+                        }
                         if pushed_group {
                             window.prepaint_group_hover.pop();
                         }
@@ -2724,6 +2729,67 @@ impl Interactivity {
         } else {
             Point::default()
         }
+    }
+
+    /// Scrolls to the tab stop that was just focused if it's inside this element.
+    fn scroll_to_tab_stop(
+        &self,
+        bounds: Bounds<Pixels>,
+        style: &Style,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        /// How far `target` has to move to be inside `viewport`. Its start counts if it's larger.
+        fn distance(target: Range<Pixels>, viewport: Range<Pixels>) -> PrecisePixels {
+            let start = PrecisePixels::from(viewport.start) - PrecisePixels::from(target.start);
+            let end = PrecisePixels::from(viewport.end) - PrecisePixels::from(target.end);
+            if start > PrecisePixels::ZERO && end > PrecisePixels::ZERO {
+                start
+            } else if start < PrecisePixels::ZERO && end < PrecisePixels::ZERO {
+                start.max(end)
+            } else {
+                PrecisePixels::ZERO
+            }
+        }
+
+        let TabStopReveal::Drawing(Some(target)) = window.tab_stop_reveal else {
+            return;
+        };
+        let Some(scroll_offset) = self.scroll_offset.as_ref() else {
+            return;
+        };
+        let border = window.element_border();
+        let viewport = Bounds::from_corners(
+            bounds.origin + point(border.left, border.top),
+            bounds.bottom_right() - point(border.right, border.bottom),
+        );
+        let mut scroll_offset = scroll_offset.borrow_mut();
+        let previous = *scroll_offset;
+        if allows_programmatic_scroll(style.overflow.x) {
+            let distance = distance(
+                target.left()..target.right(),
+                viewport.left()..viewport.right(),
+            );
+            scroll_offset.x =
+                (previous.x + distance).clamp(-self.scroll_max.x, PrecisePixels::ZERO);
+        }
+        if allows_programmatic_scroll(style.overflow.y) {
+            let distance = distance(
+                target.top()..target.bottom(),
+                viewport.top()..viewport.bottom(),
+            );
+            scroll_offset.y =
+                (previous.y + distance).clamp(-self.scroll_max.y, PrecisePixels::ZERO);
+        }
+        if *scroll_offset == previous {
+            return;
+        }
+
+        let moved = (*scroll_offset - previous).map(Pixels::from);
+        window.tab_stop_reveal = TabStopReveal::Drawing(Some(target + moved));
+        // What is inside already has its place in this frame.
+        let current_view = window.current_view();
+        window.defer(cx, move |_, cx| cx.notify(current_view));
     }
 
     /// Paint this element according to this interactivity state's configured styles

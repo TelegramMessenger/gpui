@@ -1,6 +1,6 @@
 use crate::{
-    Action, App, Entity, FocusHandle, FocusId, Subscription, WeakFocusHandle, Window,
-    window::AnyObserver,
+    Action, App, Bounds, Entity, FocusHandle, FocusId, Pixels, Subscription, WeakFocusHandle,
+    Window, window::AnyObserver,
 };
 use smallvec::SmallVec;
 
@@ -12,6 +12,26 @@ impl FocusGeneration {
 
     pub(super) fn advance(&mut self) {
         self.0 = self.0.wrapping_add(1);
+    }
+}
+
+/// The tab stop that [`Window::focus_next`] or [`Window::focus_prev`] moved to, on its way into
+/// view.
+#[derive(Clone, Copy)]
+pub(crate) enum TabStopReveal {
+    Idle,
+    /// The next frame looks for the tab stop.
+    Requested,
+    /// This frame looks for it, and has drawn it at these bounds.
+    Drawing(Option<Bounds<Pixels>>),
+}
+
+impl TabStopReveal {
+    pub(super) fn begin_frame(&mut self) {
+        *self = match self {
+            Self::Requested => Self::Drawing(None),
+            Self::Idle | Self::Drawing(_) => Self::Idle,
+        };
     }
 }
 
@@ -215,6 +235,7 @@ impl Window {
 
         self.end_composition_when_focus_leaves(cx);
         self.focus = Some(handle.id);
+        self.tab_stop_reveal = TabStopReveal::Idle;
         self.sync_native_view_focus();
         self.focus_generation.advance();
         self.clear_pending_keystrokes(cx);
@@ -269,25 +290,32 @@ impl Window {
         self.focus_enabled = false;
     }
 
-    /// Move focus to next tab stop.
+    /// Move focus to next tab stop. Elements that scroll bring it into view.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx)
         }
     }
 
-    /// Move focus to previous tab stop.
+    /// Move focus to previous tab stop. Elements that scroll bring it into view.
     pub fn focus_prev(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle, cx)
+            self.focus_tab_stop(&handle, cx)
+        }
+    }
+
+    fn focus_tab_stop(&mut self, handle: &FocusHandle, cx: &mut App) {
+        if self.focus != Some(handle.id) {
+            self.focus(handle, cx);
+            self.tab_stop_reveal = TabStopReveal::Requested;
         }
     }
 
@@ -388,8 +416,9 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Entity, FocusHandle, IntoElement, Pixels, Render, StyleRefinement, TestAppContext,
-        Window, canvas, div, prelude::*, px,
+        AnyElement, Context, Div, Entity, FocusHandle, IntoElement, Pixels, Render, ScrollHandle,
+        StyleRefinement, TestAppContext, UniformListScrollHandle, VisualTestContext, Window,
+        canvas, div, point, prelude::*, px, uniform_list,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -685,5 +714,223 @@ mod tests {
         cx.update(|window, cx| field.read(cx).focus_handle.clone().focus(window, cx));
         cx.run_until_parked();
         assert_eq!((drawn_focused.get(), observed_focused.get()), (true, true));
+    }
+
+    struct ScrolledTabStops {
+        stops: Vec<FocusHandle>,
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+        rows: UniformListScrollHandle,
+        frames: usize,
+        content: fn(&Self) -> AnyElement,
+    }
+
+    impl ScrolledTabStops {
+        fn window(
+            stops: usize,
+            cx: &mut TestAppContext,
+            content: fn(&Self) -> AnyElement,
+        ) -> (Entity<Self>, &mut VisualTestContext) {
+            let (root, cx) = cx.add_window_view(|_, cx| {
+                CachedTabStops(cx.new(|cx| {
+                    Self {
+                        stops: (0..stops)
+                            .map(|_| cx.focus_handle().tab_stop(true))
+                            .collect(),
+                        outer: ScrollHandle::new(),
+                        inner: ScrollHandle::new(),
+                        rows: UniformListScrollHandle::new(),
+                        frames: 0,
+                        content,
+                    }
+                }))
+            });
+            (root.read_with(cx, |root, _| root.0.clone()), cx)
+        }
+
+        fn column(&self, heights: impl IntoIterator<Item = f32>) -> Div {
+            let rows = self.stops.iter().zip(heights);
+            div().flex().flex_col().children(
+                rows.map(|(stop, height)| div().flex_none().h(px(height)).track_focus(stop)),
+            )
+        }
+    }
+
+    struct CachedTabStops(Entity<ScrolledTabStops>);
+
+    impl Render for CachedTabStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+        }
+    }
+
+    impl Render for ScrolledTabStops {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.frames += 1;
+            (self.content)(self)
+        }
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_to_the_element_that_it_focuses(cx: &mut TestAppContext) {
+        let (view, cx) = ScrolledTabStops::window(24, cx, |view| {
+            div()
+                .id("outer")
+                .size(px(210.))
+                .border_5()
+                .overflow_y_scroll()
+                .track_scroll(&view.outer)
+                .child(view.column([40.; 24]))
+                .into_any_element()
+        });
+        let mut check = |move_focus: fn(&mut Window, &mut crate::App), row: usize, top: f32| {
+            let (before, frames) =
+                view.read_with(cx, |view, _| (view.outer.offset().y, view.frames));
+            cx.update(|window, cx| move_focus(window, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let view = view.read(cx);
+                assert!(view.stops[row].is_focused(window));
+                assert_eq!(view.outer.offset().y, px(-top), "row {row}");
+                // Another frame is only needed to scroll.
+                let scrolled = view.outer.offset().y != before;
+                assert_eq!(view.frames - frames, 1 + scrolled as usize, "row {row}");
+            });
+        };
+        let next: fn(&mut Window, &mut crate::App) = Window::focus_next;
+        let prev: fn(&mut Window, &mut crate::App) = Window::focus_prev;
+        // Five rows are on screen.
+        for row in 0..24 {
+            check(next, row, 40. * row.saturating_sub(4) as f32);
+        }
+        for row in (0..23).rev() {
+            check(prev, row, 40. * row.min(19) as f32);
+        }
+        check(prev, 23, 760.);
+        check(next, 0, 0.);
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_a_uniform_list_to_a_row_that_is_cut_off(cx: &mut TestAppContext) {
+        let (view, cx) = ScrolledTabStops::window(8, cx, |view| {
+            let stops = view.stops.clone();
+            uniform_list("rows", stops.len(), move |rows, _, _| {
+                rows.map(|row| div().h(px(40.)).track_focus(&stops[row]))
+                    .collect()
+            })
+            .size(px(100.))
+            .track_scroll(&view.rows)
+            .into_any_element()
+        });
+        for top in [0., 0., 20.] {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            let offset = view.read_with(cx, |view, _| view.rows.0.borrow().base_handle.offset());
+            assert_eq!(offset.y, px(-top));
+        }
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_every_container_around_the_focused_element(cx: &mut TestAppContext) {
+        let (view, cx) = ScrolledTabStops::window(1, cx, |view| {
+            // Its end sticks out of what the inner container can scroll to.
+            let field = div()
+                .absolute()
+                .top(px(380.))
+                .left(px(300.))
+                .size(px(40.))
+                .track_focus(&view.stops[0]);
+            div()
+                .id("outer")
+                .size(px(200.))
+                .overflow_y_scroll()
+                .track_scroll(&view.outer)
+                .child(div().h(px(300.)))
+                .child(
+                    div()
+                        .id("inner")
+                        .size(px(100.))
+                        .overflow_scroll()
+                        .track_scroll(&view.inner)
+                        .child(div().relative().size(px(400.)).child(field)),
+                )
+                .child(div().h(px(300.)))
+                .into_any_element()
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.inner.offset(), point(px(-240.), px(-300.)));
+            assert_eq!(view.outer.offset(), point(px(0.), px(-220.)));
+        });
+
+        // The user can scroll away from the only tab stop, also after another Tab.
+        cx.update(|window, cx| window.focus_next(cx));
+        let outer = view.read_with(cx, |view, _| view.outer.clone());
+        outer.set_offset(point(px(0.), px(0.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(outer.offset().y, px(0.));
+    }
+
+    #[gpui::test]
+    fn tab_leaves_other_scroll_positions_alone(cx: &mut TestAppContext) {
+        let (view, cx) = ScrolledTabStops::window(4, cx, |view| {
+            div()
+                .child(
+                    div()
+                        .id("outer")
+                        .size(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&view.outer)
+                        .child(view.column([40., 300., 40., 40.])),
+                )
+                .child(
+                    div()
+                        .id("inner")
+                        .size(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&view.inner)
+                        .child(div().h(px(500.))),
+                )
+                .into_any_element()
+        });
+        let outer = view.read_with(cx, |view, _| {
+            view.inner.set_offset(point(px(0.), px(-150.)));
+            view.outer.clone()
+        });
+        let next = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            outer.offset().y
+        };
+        assert_eq!(next(cx), px(0.));
+        // The start of a row that is higher than the container.
+        assert_eq!(next(cx), px(-40.));
+        assert_eq!(next(cx), px(-280.));
+
+        // The user can scroll away from the focused row.
+        outer.set_offset(point(px(0.), px(-10.)));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(outer.offset().y, px(-10.));
+
+        // It stays when the row fills the container.
+        let stops = view.read_with(cx, |view, _| view.stops.clone());
+        cx.update(|window, cx| window.focus(&stops[0], cx));
+        outer.set_offset(point(px(0.), px(-100.)));
+        assert_eq!(next(cx), px(-100.));
+
+        // Only Tab scrolls.
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.focus(&stops[3], cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(outer.offset().y, px(-100.));
+
+        view.read_with(cx, |view, _| assert_eq!(view.inner.offset().y, px(-150.)));
     }
 }

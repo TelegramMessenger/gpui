@@ -77,8 +77,9 @@ Focus changes when:
   one under the pointer takes focus.
 - **You move to the next or previous tab stop.** `window.focus_next(cx)` and
   `window.focus_prev(cx)` move between handles marked with `.tab_stop(true)`,
-  ordered by `.tab_index(...)`. GPUI doesn't bind Tab for you; call these from
-  your own Tab and Shift-Tab bindings.
+  ordered by `.tab_index(...)`. Elements with `overflow_scroll()` scroll to show
+  the tab stop. GPUI doesn't bind Tab for you; call these from your own Tab and
+  Shift-Tab bindings.
 - **You blur.** `window.blur(cx)` leaves the window with no focused element.
 
 ## Check and observe focus {#check-focus}
