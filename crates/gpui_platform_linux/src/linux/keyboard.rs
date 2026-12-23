@@ -3,7 +3,9 @@ use std::rc::Rc;
 use gpui::{
     KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper, SharedString,
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use gpui_util::collections::FxHashSet;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb;
 

@@ -140,7 +140,7 @@ impl SystemNotificationState {
         }
 
         let sender = self.response_sender.clone();
-        let tag = notification.tag.clone();
+        let tag = notification.tag;
         let posting = self.posting.clone();
         let posted = self.posted.clone();
         let post = posted.lock().begin(&tag);

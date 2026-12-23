@@ -1981,6 +1981,7 @@ pub(crate) fn pinch_delta(previous_scale: f32, scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     use gpui::{Point, px};
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -2437,6 +2438,7 @@ mod tests {
         assert_eq!(clicks.press(window, MouseButton::Right, there, later), 1);
     }
 
+    #[cfg(any(feature = "wayland", feature = "x11"))]
     #[test]
     fn test_is_within_click_distance() {
         let zero = Point::new(px(0.0), px(0.0));
