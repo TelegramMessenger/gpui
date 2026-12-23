@@ -589,6 +589,7 @@ impl Element for StyledText {
             && !overrides.is_empty()
         {
             let mut explicit = match runs {
+                Some(MeasuredRuns::Explicit(runs)) => runs,
                 Some(runs) => runs.resolve(&self.text, &text_style).into_owned(),
                 None => vec![text_style.to_run(self.text.len())],
             };
