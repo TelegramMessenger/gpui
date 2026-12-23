@@ -16706,6 +16706,89 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn touch_momentum_continues_when_scroll_listener_calls_refresh_windows(
+        cx: &mut TestAppContext,
+    ) {
+        struct RefreshOnScroll {
+            momentum_steps: Rc<Cell<usize>>,
+        }
+
+        impl Render for RefreshOnScroll {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let momentum_steps = self.momentum_steps.clone();
+                div()
+                    .id("refresh-on-scroll")
+                    .w(px(200.))
+                    .h(px(400.))
+                    .on_scroll(move |event, _, cx| {
+                        if event.touch_phase == TouchPhase::Moved {
+                            momentum_steps.set(momentum_steps.get() + 1);
+                        }
+                        cx.refresh_windows();
+                    })
+            }
+        }
+
+        let momentum_steps = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let momentum_steps = momentum_steps.clone();
+            move |_, _| RefreshOnScroll { momentum_steps }
+        });
+
+        let start = std::time::Instant::now() - Duration::from_millis(80);
+        let at = |ms| start + Duration::from_millis(ms);
+        for (phase, y, ms) in [
+            (TouchPhase::Started, 300., 0),
+            (TouchPhase::Moved, 267., 16),
+            (TouchPhase::Moved, 234., 32),
+            (TouchPhase::Moved, 201., 48),
+            (TouchPhase::Ended, 200., 64),
+        ] {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.dispatch_event(
+                    TouchEvent {
+                        id: TouchId(1),
+                        phase,
+                        position: point(px(100.), px(y)),
+                        predicted_position: None,
+                        force: None,
+                        timestamp: Some(at(ms)),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            })
+            .unwrap();
+        }
+        assert!(
+            window
+                .update(cx, |_, window, _| window.touch_gestures.has_momentum())
+                .unwrap(),
+            "the flick leaves a fling running"
+        );
+
+        let steps_before_momentum = momentum_steps.get();
+        for n in 1..=10 {
+            cx.update_window(window.into(), |_, window, cx| {
+                let Some((started, _)) = window.touch_gestures.momentum_curve() else {
+                    return;
+                };
+                window.tick_touch_momentum(started + Duration::from_millis(16) * n, cx);
+            })
+            .unwrap();
+        }
+
+        let has_momentum = window
+            .update(cx, |_, window, _| window.touch_gestures.has_momentum())
+            .unwrap();
+        assert_eq!(
+            (has_momentum, momentum_steps.get() - steps_before_momentum),
+            (true, 10),
+            "refresh_windows in a scroll listener should keep touch momentum running across all 10 frames"
+        );
+    }
+
     fn dispatch_touch<T: 'static>(
         window: crate::WindowHandle<T>,
         cx: &mut TestAppContext,

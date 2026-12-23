@@ -1684,7 +1684,7 @@ impl App {
     /// Schedules all windows in the application to be redrawn. This can be called
     /// multiple times in an update cycle and still result in a single redraw.
     pub fn refresh_windows(&mut self) {
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.push_effect(Effect::RefreshWindows);
     }
 
     /// Returns whether a window's last frame read this entity without drawing it as a view.
@@ -3253,13 +3253,13 @@ impl App {
     /// Register key bindings.
     pub fn bind_keys(&mut self, bindings: impl IntoIterator<Item = KeyBinding>) {
         self.keymap.borrow_mut().add_bindings(bindings);
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.refresh_windows();
     }
 
     /// Clear all key bindings in the app.
     pub fn clear_key_bindings(&mut self) {
         self.keymap.borrow_mut().clear();
-        self.pending_effects.push_back(Effect::RefreshWindows);
+        self.refresh_windows();
     }
 
     /// Get all key bindings in the app.
@@ -5466,6 +5466,42 @@ mod test {
         handle.update(|cx| cx.refresh_windows());
 
         assert_eq!(render_count.get(), render_count_before_refresh + 1);
+    }
+
+    #[gpui::test]
+    fn refresh_windows_and_key_binding_updates_record_changes_told(cx: &mut TestAppContext) {
+        crate::actions!(refresh_windows_changes_told_test, [TestRefreshAction]);
+
+        cx.update(|cx| {
+            let before_refresh = cx.changes_told();
+            cx.refresh_windows();
+            let after_refresh = cx.changes_told();
+
+            cx.bind_keys([crate::KeyBinding::new("ctrl-r", TestRefreshAction, None)]);
+            let after_bind = cx.changes_told();
+
+            cx.clear_key_bindings();
+            let after_clear = cx.changes_told();
+
+            let initial_reduce_motion = cx.reduce_motion();
+            cx.set_reduce_motion(!initial_reduce_motion);
+            let after_reduce_motion = cx.changes_told();
+
+            cx.set_text_rendering_mode(crate::TextRenderingMode::Subpixel);
+            let after_text_mode = cx.changes_told();
+
+            assert_eq!(
+                [
+                    after_refresh - before_refresh,
+                    after_bind - after_refresh,
+                    after_clear - after_bind,
+                    after_reduce_motion - after_clear,
+                    after_text_mode - after_reduce_motion,
+                ],
+                [1, 1, 1, 1, 1],
+                "refresh_windows, bind_keys, clear_key_bindings, set_reduce_motion, and set_text_rendering_mode should each increment changes_told"
+            );
+        });
     }
 
     #[gpui::test]
