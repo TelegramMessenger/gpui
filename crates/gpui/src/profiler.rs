@@ -746,6 +746,7 @@ impl ThreadTimings {
     }
 
     fn snapshot(&self, thread_id: ThreadId, include_running: bool) -> ThreadTaskTimings {
+        let mut stats = self.stats.clone();
         let active_len = if include_running {
             self.active_timings_len()
         } else {
@@ -757,19 +758,23 @@ impl ThreadTimings {
         timings.extend_from_slice(s2);
         if active_len > 0 {
             let end = YieldTime(Instant::now());
-            timings.extend(self.active_timings().map(|active| TaskTiming {
-                location: active.location,
-                spawned: active.spawned,
-                start: active.start,
-                end,
-            }));
+            for active in self.active_timings() {
+                let timing = TaskTiming {
+                    location: active.location,
+                    spawned: active.spawned,
+                    start: active.start,
+                    end,
+                };
+                stats.record(timing, active.kind);
+                timings.push(timing);
+            }
         }
 
         ThreadTaskTimings {
             thread_name: self.thread_name.clone(),
             thread_id,
             timings,
-            stats: self.stats.clone(),
+            stats,
             total_pushed: self.total_pushed,
         }
     }
@@ -2143,6 +2148,22 @@ mod tests {
         let active = &completed_and_running_collected[0].timings[1..];
         assert_eq!(active[0].end.0, active[1].end.0);
         assert_eq!(active[1].end.0, active[2].end.0);
+
+        for snapshot in [
+            &completed_and_running_thread,
+            &completed_and_running_collected[0],
+        ] {
+            for timing in &snapshot.timings {
+                let same_task = |entry: &TaskTiming| {
+                    entry.location == timing.location && entry.end.0 == timing.end.0
+                };
+                assert!(snapshot.stats.longest_runtimes.iter().any(same_task));
+                assert_eq!(
+                    snapshot.stats.longest_poll_times.iter().any(same_task),
+                    timing.location != middle_loc
+                );
+            }
+        }
 
         let only_completed_stats = ThreadTaskStatistics::collect_and_reset(
             vec![(id, timings.clone())],
