@@ -788,23 +788,26 @@ fn display_key(
     os: OperatingSystem,
     f: &mut std::fmt::Formatter<'_>,
 ) -> std::fmt::Result {
-    let key = match key {
-        "backspace" if os == OperatingSystem::Mac => '⌫',
-        "up" if os == OperatingSystem::Mac => '↑',
-        "down" if os == OperatingSystem::Mac => '↓',
-        "left" if os == OperatingSystem::Mac => '←',
-        "right" if os == OperatingSystem::Mac => '→',
-        "tab" if os == OperatingSystem::Mac => '⇥',
-        "escape" if os == OperatingSystem::Mac => '⎋',
-        "shift" if os == OperatingSystem::Mac => '⇧',
-        "control" if os == OperatingSystem::Mac => '⌃',
-        "alt" if os == OperatingSystem::Mac => '⌥',
-        "platform" if os == OperatingSystem::Mac => '⌘',
+    if let [byte] = key.as_bytes() {
+        return f.write_char(byte.to_ascii_uppercase() as char);
+    }
+    let key = match (os, key) {
+        (OperatingSystem::Mac, "backspace") => '⌫',
+        (OperatingSystem::Mac, "up") => '↑',
+        (OperatingSystem::Mac, "down") => '↓',
+        (OperatingSystem::Mac, "left") => '←',
+        (OperatingSystem::Mac, "right") => '→',
+        (OperatingSystem::Mac, "tab") => '⇥',
+        (OperatingSystem::Mac, "escape") => '⎋',
+        (OperatingSystem::Mac, "shift") => '⇧',
+        (OperatingSystem::Mac, "control") => '⌃',
+        (OperatingSystem::Mac, "alt") => '⌥',
+        (OperatingSystem::Mac, "platform") => '⌘',
 
-        key => {
+        _ => {
             let mut characters = key.chars();
-            match (characters.next(), characters.next()) {
-                (Some(character), None) => uppercase_letter(character),
+            match characters.next() {
+                Some(character) if characters.as_str().is_empty() => uppercase_letter(character),
                 _ => return f.write_str(key),
             }
         }
@@ -813,10 +816,13 @@ fn display_key(
 }
 
 /// Keeps letters like `ß` and `ı`, whose uppercase form is not the same key.
+#[inline(never)]
 fn uppercase_letter(letter: char) -> char {
     let mut uppercase = letter.to_uppercase();
     match (uppercase.next(), uppercase.next()) {
-        (Some(uppercase), None) if uppercase.to_lowercase().eq([letter]) => uppercase,
+        (Some(uppercase), None) if uppercase != letter && uppercase.to_lowercase().eq([letter]) => {
+            uppercase
+        }
         _ => letter,
     }
 }
