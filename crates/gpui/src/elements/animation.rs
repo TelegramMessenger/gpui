@@ -291,6 +291,7 @@ impl<E> AnimationElement<E> {
 struct AnimationState {
     start: Instant,
     animation_ix: usize,
+    fps_interval: Option<Duration>,
     /// The re-render scheduled for the next step (see [`Animation::with_steps`])
     /// or capped frame (see [`Animation::with_max_fps`]), and when it is due.
     wake: Option<(Instant, Task<()>)>,
@@ -508,6 +509,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             let state = state.get_or_insert_with(|| AnimationState {
                 start: now,
                 animation_ix: 0,
+                fps_interval: None,
                 wake: None,
             });
             let last = self.animations.len() - 1;
@@ -526,6 +528,7 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
+            let previous_fps_interval = state.fps_interval.take();
             self.next_frame = match next {
                 NextFrame::Done if animation.oneshot && animation_ix < last => {
                     state.start = now;
@@ -538,7 +541,12 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     next
                 }
                 NextFrame::At(deadline) => {
-                    if animation.steps.is_some()
+                    let stepped = animation.steps.is_some();
+                    state.fps_interval = (!stepped).then(|| deadline - now);
+                    let lowered_fps = previous_fps_interval
+                        .zip(state.fps_interval)
+                        .is_some_and(|(previous, current)| current > previous);
+                    if (stepped || lowered_fps)
                         && let Some((due, _)) = &state.wake
                         && *due < deadline
                     {
@@ -1443,6 +1451,36 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.375, 0.5]);
+    }
+
+    #[gpui::test]
+    fn slower_cap_replaces_the_pending_animation_wake(cx: &mut TestAppContext) {
+        let capped = one_second().repeat().with_max_fps(10.0);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert_eq!(deltas.borrow().len(), 1);
+
+        let executor = cx.executor();
+        executor.advance_clock(Duration::from_millis(50));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations[0].max_fps = Some(4.0);
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(deltas.borrow().len(), 2);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        executor.advance_clock(Duration::from_millis(225));
+        cx.run_until_parked();
+        assert_eq!(deltas.borrow().len(), 2, "old wake redrew the view");
+
+        executor.advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        let deltas = deltas.borrow();
+        assert_eq!(deltas.len(), 3);
+        assert!((deltas[2] - 0.30).abs() < 0.01, "deltas: {deltas:?}");
     }
 
     #[gpui::test]
