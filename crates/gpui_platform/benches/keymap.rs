@@ -1,8 +1,12 @@
-use std::{hint::black_box, time::Duration};
+use std::{cell::Cell, hint::black_box, rc::Rc, time::Duration};
 
 use bench_metrics::MetricReport;
 use criterion::{BenchmarkId, Criterion};
-use gpui::{Action, BenchMeasurement, KeyBinding, KeyContext, Keymap, Keystroke};
+use gpui::{
+    Action, App, BenchAppContext, BenchMeasurement, Context, FocusHandle, InteractiveElement as _,
+    IntoElement, KeyBinding, KeyContext, KeyDownEvent, KeyUpEvent, Keymap, Keystroke,
+    PlatformInput, Render, Window, div,
+};
 
 gpui::actions!(keymap_bench, [OpenFile, SelectSymbol, SendCharacter, Other]);
 
@@ -238,6 +242,64 @@ fn menu_shortcut(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+struct Terminal(FocusHandle);
+
+impl Render for Terminal {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().key_context("Terminal").track_focus(&self.0)
+    }
+}
+
+#[gpui::bench(inputs = [0usize, 1, 8], input_name = "interceptors", group = "KeyDispatch")]
+fn key_dispatch(count: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.update(|window, cx| {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        window.replace_root(cx, |_, _| Terminal(focus));
+    });
+    cx.run_until_idle();
+    let calls = Rc::new(Cell::new(0usize));
+    let _subscriptions = (0..*count)
+        .map(|_| {
+            let calls = calls.clone();
+            cx.update(|cx| {
+                cx.intercept_keystrokes(move |event, _, _| {
+                    black_box(&event.context_stack);
+                    calls.set(calls.get() + 1);
+                })
+            })
+        })
+        .collect::<Vec<_>>();
+    let key = Keystroke::parse("a").expect("valid keystroke");
+    let pair = |window: &mut Window, cx: &mut App| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke: key.clone(),
+            }),
+            cx,
+        );
+    };
+    assert_eq!(window.update(|window, _| window.context_stack()).len(), 1);
+    window.update(&pair);
+    assert_eq!(calls.replace(0), *count);
+    let mut pairs = 0;
+    cx.bench_iter(|_| {
+        window.update(&pair);
+        pairs += 1;
+    });
+    assert!(pairs > 0);
+    assert_eq!(calls.get(), pairs * count);
+}
+
 gpui::bench_group! {
     name = benches;
     config = Criterion::default()
@@ -245,6 +307,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = keymap_input, chord_hints, menu_shortcut
+    targets = keymap_input, chord_hints, menu_shortcut, key_dispatch
 }
 gpui::bench_main!(benches);

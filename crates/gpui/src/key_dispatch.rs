@@ -2736,10 +2736,19 @@ mod tests {
             })
         });
 
+        let contexts = Rc::new(RefCell::new(Vec::new()));
+        let _second = cx.update(|_, cx| {
+            let contexts = contexts.clone();
+            cx.intercept_keystrokes(move |event, _, _| {
+                contexts.borrow_mut().push(event.context_stack.clone());
+            })
+        });
+
         cx.simulate_keystrokes("enter");
         assert_eq!(actions.get(), 0);
         cx.simulate_keystrokes("enter");
         assert_eq!(actions.get(), 1);
+        assert_eq!(*contexts.borrow(), [vec![terminal_context()], vec![]]);
     }
 
     #[crate::test]

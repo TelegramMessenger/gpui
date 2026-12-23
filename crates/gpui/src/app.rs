@@ -3307,20 +3307,17 @@ impl App {
         &mut self,
         keystroke: &Keystroke,
         input_preference: InputPreference,
-        context_stack: Vec<KeyContext>,
         window: &mut Window,
     ) {
+        let mut event = None;
         self.keystroke_interceptors.clone().retain(|callback| {
-            callback(
-                &KeystrokeEvent {
-                    keystroke: keystroke.clone(),
-                    input_preference,
-                    action: None,
-                    context_stack: context_stack.clone(),
-                },
-                window,
-                self,
-            )
+            let event = event.get_or_insert_with(|| KeystrokeEvent {
+                keystroke: keystroke.clone(),
+                input_preference,
+                action: None,
+                context_stack: window.context_stack(),
+            });
+            callback(event, window, self)
         });
     }
 

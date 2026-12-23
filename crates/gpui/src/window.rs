@@ -8843,7 +8843,7 @@ impl Window {
                 None,
                 InputPreference::KeyBindings,
                 self.rendered_frame.dispatch_tree.dispatch_path(node_id),
-                self.context_stack(),
+                Vec::new(),
                 cx,
             );
             return;
@@ -8854,12 +8854,7 @@ impl Window {
         let input_preference = self.input_preference(prefer_character_input, cx);
 
         cx.propagate();
-        cx.dispatch_keystroke_interceptors(
-            &keystroke,
-            input_preference,
-            self.context_stack(),
-            self,
-        );
+        cx.dispatch_keystroke_interceptors(&keystroke, input_preference, self);
         if !cx.is_propagating() {
             // The tap was consumed, but listeners still track which modifiers are held.
             let node_id = self.focus_node_id_in_rendered_frame(self.focus);
