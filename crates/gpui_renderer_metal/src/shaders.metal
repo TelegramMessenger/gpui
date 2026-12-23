@@ -355,7 +355,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
           }
         } else {
           // Straight borders
-          bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
+          // Choose the side the pixel is deeper in so a missing side cannot win.
+          bool is_horizontal =
+              straight_border_inner_corner_to_point.x < straight_border_inner_corner_to_point.y;
           if (is_horizontal) {
             if (from_start.y) {
               dash_velocity = dv_t;
