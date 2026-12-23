@@ -19,12 +19,38 @@ pub(super) struct TestClient {
     _event_loop: EventLoop<'static, ()>,
 }
 
+/// What the compositor tells about its globals. The name of a global is a number.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum RegistryEvent {
+    Global(u32, &'static str, u32),
+    GlobalRemove(u32),
+}
+
+pub(super) const FIRST_SEAT: u32 = 3;
+
+const GLOBALS: [RegistryEvent; 5] = [
+    RegistryEvent::Global(1, "wl_compositor", 6),
+    RegistryEvent::Global(2, "wl_shm", 1),
+    RegistryEvent::Global(FIRST_SEAT, "wl_seat", 7),
+    RegistryEvent::Global(4, "wl_output", 4),
+    RegistryEvent::Global(5, "xdg_wm_base", 6),
+];
+
 impl TestClient {
     pub(super) fn connect() -> Self {
+        Self::connect_with(&[], &[])
+    }
+
+    /// Connects to a compositor that announces more globals `at_start`, and sends the events in
+    /// `later` once the client has bound the globals.
+    pub(super) fn connect_with(
+        at_start: &'static [RegistryEvent],
+        later: &'static [RegistryEvent],
+    ) -> Self {
         let event_loop = EventLoop::try_new().expect("event loop");
         let (common, _, _) = LinuxCommon::new(event_loop.get_signal());
         let (client, server) = UnixStream::pair().expect("socket pair");
-        std::thread::spawn(move || announce_globals(server));
+        std::thread::spawn(move || announce_globals(server, at_start, later));
         let wayland = WaylandConnection::attach(
             event_loop.handle(),
             Rc::new(RefCell::new(common)),
@@ -67,11 +93,17 @@ impl TestClient {
 }
 
 /// Answers `wl_display.get_registry` and `wl_display.sync` until the client disconnects.
-fn announce_globals(mut socket: UnixStream) -> io::Result<()> {
+fn announce_globals(
+    mut socket: UnixStream,
+    at_start: &[RegistryEvent],
+    later: &[RegistryEvent],
+) -> io::Result<()> {
     const DISPLAY: u32 = 1;
     const SYNC: u32 = 0;
     const GET_REGISTRY: u32 = 1;
 
+    let mut registry = 0;
+    let mut syncs = 0;
     loop {
         let object = read_word(&mut socket)?;
         let size_and_opcode = read_word(&mut socket)?;
@@ -83,28 +115,47 @@ fn announce_globals(mut socket: UnixStream) -> io::Result<()> {
         let new_object =
             u32::from_ne_bytes([arguments[0], arguments[1], arguments[2], arguments[3]]);
         match size_and_opcode & 0xffff {
-            SYNC => send_first_event(&mut socket, new_object, &0u32.to_ne_bytes())?,
-            GET_REGISTRY => {
-                for (name, (interface, version)) in (1u32..).zip([
-                    ("wl_compositor", 6u32),
-                    ("wl_shm", 1),
-                    ("wl_seat", 7),
-                    ("wl_output", 4),
-                    ("xdg_wm_base", 6),
-                ]) {
-                    let mut global = name.to_ne_bytes().to_vec();
-                    global.extend((interface.len() as u32 + 1).to_ne_bytes());
-                    global.extend(interface.as_bytes());
-                    // The terminating NUL, then padding to a whole word.
-                    global.push(0);
-                    global.resize(global.len().next_multiple_of(4), 0);
-                    global.extend(version.to_ne_bytes());
-                    send_first_event(&mut socket, new_object, &global)?;
+            SYNC => {
+                // The client syncs first to receive the globals, and again after it bound them.
+                syncs += 1;
+                if syncs == 2 {
+                    send_registry_events(&mut socket, registry, later)?;
                 }
+                send_event(&mut socket, new_object, 0, &0u32.to_ne_bytes())?;
+            }
+            GET_REGISTRY => {
+                registry = new_object;
+                send_registry_events(&mut socket, registry, &GLOBALS)?;
+                send_registry_events(&mut socket, registry, at_start)?;
             }
             _ => {}
         }
     }
+}
+
+fn send_registry_events(
+    socket: &mut UnixStream,
+    registry: u32,
+    events: &[RegistryEvent],
+) -> io::Result<()> {
+    for event in events {
+        match *event {
+            RegistryEvent::Global(name, interface, version) => {
+                let mut global = name.to_ne_bytes().to_vec();
+                global.extend((interface.len() as u32 + 1).to_ne_bytes());
+                global.extend(interface.as_bytes());
+                // The terminating NUL, then padding to a whole word.
+                global.push(0);
+                global.resize(global.len().next_multiple_of(4), 0);
+                global.extend(version.to_ne_bytes());
+                send_event(socket, registry, 0, &global)?;
+            }
+            RegistryEvent::GlobalRemove(name) => {
+                send_event(socket, registry, 1, &name.to_ne_bytes())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_word(socket: &mut UnixStream) -> io::Result<u32> {
@@ -113,10 +164,14 @@ fn read_word(socket: &mut UnixStream) -> io::Result<u32> {
     Ok(u32::from_ne_bytes(word))
 }
 
-/// Sends the event with opcode 0: `wl_callback.done` or `wl_registry.global`.
-fn send_first_event(socket: &mut UnixStream, object: u32, arguments: &[u8]) -> io::Result<()> {
+fn send_event(
+    socket: &mut UnixStream,
+    object: u32,
+    opcode: u32,
+    arguments: &[u8],
+) -> io::Result<()> {
     let mut message = object.to_ne_bytes().to_vec();
-    message.extend(((arguments.len() as u32 + 8) << 16).to_ne_bytes());
+    message.extend((((arguments.len() as u32 + 8) << 16) | opcode).to_ne_bytes());
     message.extend(arguments);
     socket.write_all(&message)
 }

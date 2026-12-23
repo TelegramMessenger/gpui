@@ -441,6 +441,8 @@ pub(crate) struct WaylandClientState {
     pub(super) gpu_context: GpuContext,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    // Registry global name of `wl_seat`, until the compositor removes it.
+    wl_seat_global: Option<u32>,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
@@ -1064,6 +1066,28 @@ impl WaylandClientStatePtr {
 }
 
 impl WaylandClientState {
+    fn replace_seat(
+        &mut self,
+        registry: &wl_registry::WlRegistry,
+        name: u32,
+        version: u32,
+        qh: &QueueHandle<WaylandClientStatePtr>,
+    ) {
+        let Ok(version) = wl_seat_version(version) else {
+            log::error!("ignoring wl_seat below the required version");
+            return;
+        };
+        if let Some(wl_pointer) = self.wl_pointer.take() {
+            wl_pointer.release();
+        }
+        if let Some(wl_keyboard) = self.wl_keyboard.take() {
+            wl_keyboard.release();
+        }
+        self.wl_seat.release();
+        self.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+        self.wl_seat_global = Some(name);
+    }
+
     fn hide_cursor_until_mouse_moves(&mut self) {
         if self.cursor_hidden_window.is_some() {
             return;
@@ -1238,7 +1262,7 @@ impl WaylandConnection {
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
 
-        let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat: Option<(u32, wl_seat::WlSeat)> = None;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1247,13 +1271,16 @@ impl WaylandConnection {
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
                 match &global.interface[..] {
-                    "wl_seat" => {
-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
+                    // Compositors announce the user's seat first. Others may belong to a tool
+                    // that controls the desktop.
+                    "wl_seat" if seat.is_none() => {
+                        let wl_seat = globals.registry().bind::<wl_seat::WlSeat, _, _>(
                             global.name,
                             wl_seat_version(global.version)?,
                             &qh,
                             (),
-                        ));
+                        );
+                        seat = Some((global.name, wl_seat));
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1277,7 +1304,7 @@ impl WaylandConnection {
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
+        let (seat_global, seat) = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = foreground_executor.background_executor();
         let globals = Globals::new(
@@ -1307,6 +1334,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            wl_seat_global: Some(seat_global),
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1885,7 +1913,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
         this: &mut Self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
-        _: &GlobalListContents,
+        globals: &GlobalListContents,
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
@@ -1898,19 +1926,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 interface,
                 version,
             } => match &interface[..] {
-                "wl_seat" => {
-                    let Ok(version) = wl_seat_version(version) else {
-                        log::error!("ignoring wl_seat below the required version");
-                        return;
-                    };
-                    if let Some(wl_pointer) = state.wl_pointer.take() {
-                        wl_pointer.release();
-                    }
-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                        wl_keyboard.release();
-                    }
-                    state.wl_seat.release();
-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                "wl_seat" if state.wl_seat_global.is_none() => {
+                    state.replace_seat(registry, name, version, qh);
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -1927,6 +1944,18 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 }
                 _ => {}
             },
+            wl_registry::Event::GlobalRemove { name } if state.wl_seat_global == Some(name) => {
+                state.wl_seat_global = None;
+                let other_seat = globals.with_list(|globals| {
+                    globals
+                        .iter()
+                        .find(|global| global.interface == "wl_seat")
+                        .map(|global| (global.name, global.version))
+                });
+                if let Some((name, version)) = other_seat {
+                    state.replace_seat(registry, name, version, qh);
+                }
+            }
             wl_registry::Event::GlobalRemove { name } => {
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
@@ -3585,7 +3614,10 @@ mod test_client;
 mod tests {
     use std::{cell::Cell, fs::OpenOptions, io::Write as _};
 
-    use super::{test_client::TestClient, *};
+    use super::{
+        test_client::{FIRST_SEAT, RegistryEvent, TestClient},
+        *,
+    };
 
     #[test]
     fn stale_ime_events_precede_the_session() {
@@ -3708,6 +3740,29 @@ mod tests {
         );
         assert_eq!(devices_with(Capability::Keyboard), (keyboard, None));
         assert_eq!(devices_with(Capability::empty()), (None, None));
+    }
+
+    #[test]
+    fn an_extra_seat_does_not_replace_the_one_in_use() {
+        // The seats differ in their version, which tells which one the client listens to.
+        const EXTRA_SEAT: RegistryEvent = RegistryEvent::Global(100, "wl_seat", 6);
+        const REMOVE_FIRST_SEAT: RegistryEvent = RegistryEvent::GlobalRemove(FIRST_SEAT);
+
+        for (at_start, later, version) in [
+            (&[][..], &[][..], 7),
+            (&[EXTRA_SEAT], &[], 7),
+            (&[], &[EXTRA_SEAT], 7),
+            // Without the first seat, the other one takes over.
+            (&[EXTRA_SEAT], &[REMOVE_FIRST_SEAT], 6),
+            (&[], &[REMOVE_FIRST_SEAT, EXTRA_SEAT], 6),
+        ] {
+            let client = TestClient::connect_with(at_start, later);
+            assert_eq!(
+                client.state().wl_seat.version(),
+                version,
+                "at start: {at_start:?}, later: {later:?}"
+            );
+        }
     }
 
     #[test]
