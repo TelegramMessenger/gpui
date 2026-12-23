@@ -11,6 +11,7 @@ use std::{
 };
 
 const COMPACT_REMOVE_LIMIT: usize = 32;
+const MIN_EMITTER_MAP_CAPACITY: usize = 64;
 
 /// Stores subscriptions for a single emitter.
 pub(crate) struct SingleSubscriberSet<Callback>(Rc<Registry<SubscriberList<Callback>>>);
@@ -108,6 +109,17 @@ struct RegistryState<S, K> {
     subscribers: S,
     retain: RetainState,
     removed_before: FxHashMap<K, usize>,
+}
+
+impl<K: Eq + Hash, Callback> RegistryState<FxHashMap<K, SubscriberList<Callback>>, K> {
+    fn remove_emitter(&mut self, emitter: &K) -> Option<SubscriberList<Callback>> {
+        let removed = self.subscribers.remove(emitter)?;
+        let target = (2 * self.subscribers.len()).max(MIN_EMITTER_MAP_CAPACITY);
+        if target <= self.subscribers.capacity() / 4 {
+            self.subscribers.shrink_to(target);
+        }
+        Some(removed)
+    }
 }
 
 impl<S, K: Eq + Hash> RegistryState<S, K> {
@@ -408,7 +420,7 @@ where
                 let removed = if let Some(subscribers) = lock.subscribers.get_mut(&emitter_key) {
                     let removed = subscribers.remove_by_id(subscriber_id);
                     if removed.is_some() && subscribers.is_empty() {
-                        lock.subscribers.remove(&emitter_key);
+                        lock.remove_emitter(&emitter_key);
                     }
                     removed
                 } else {
@@ -434,7 +446,7 @@ where
             if lock.subscribers.is_empty() {
                 None
             } else {
-                lock.subscribers.remove(emitter)
+                lock.remove_emitter(emitter)
             }
         };
         subscribers
@@ -483,7 +495,7 @@ where
                     .get(emitter)
                     .is_some_and(SubscriberList::is_empty)
                 {
-                    lock.subscribers.remove(emitter);
+                    lock.remove_emitter(emitter);
                 }
             } else if let Some(slot) = lock.subscribers.get_mut(emitter) {
                 slot.prepend_older(subscribers);
@@ -663,6 +675,55 @@ impl std::fmt::Debug for Subscription {
 mod tests {
     use super::*;
     use crate::{EmptyView, Global, TestApp, TestAppContext};
+
+    #[test]
+    fn emitter_map_releases_capacity_after_subscription_churn() {
+        let set = SubscriberSet::new();
+        let _first = set.insert(0, 'A');
+        let (pending, activate) = set.insert_pending(0, 'B');
+        let _last = set.insert(0, 'C');
+        let mut visited = Vec::new();
+
+        for removal in 0..3 {
+            let subscriptions: Vec<_> = (1..=2048).map(|key| set.insert(key, 'X')).collect();
+            let peak = set.0.state.borrow().subscribers.capacity();
+            match removal {
+                0 => drop(subscriptions),
+                1 => {
+                    for key in 1..=2048 {
+                        assert!(set.remove(&key).into_iter().eq(['X']));
+                    }
+                }
+                _ => {
+                    for key in 1..=2048 {
+                        set.retain(&key, |_| false);
+                    }
+                }
+            }
+            let state = set.0.state.borrow();
+            assert_eq!(state.subscribers.len(), 1);
+            assert!(
+                state.subscribers.capacity() < peak / 4,
+                "emitter map still has capacity {} after peaking at {peak}",
+                state.subscribers.capacity()
+            );
+            drop(state);
+
+            set.retain(&0, |value| {
+                visited.push(*value);
+                true
+            });
+        }
+
+        activate();
+        set.retain(&0, |value| {
+            visited.push(*value);
+            true
+        });
+        drop(pending);
+        assert_eq!(visited, ['A', 'C', 'A', 'C', 'A', 'C', 'A', 'B', 'C']);
+        assert!(set.remove(&0).into_iter().eq(['A', 'C']));
+    }
 
     #[test]
     fn remove_skips_subscribers_dropped_by_an_earlier_callback() {
