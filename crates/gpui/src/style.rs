@@ -762,9 +762,20 @@ impl HighlightStyle {
     /// Non-continuous properties, like font_weight and font_style, are overwritten.
     #[must_use]
     pub fn highlight(self, other: HighlightStyle) -> Self {
+        let mut overlay_color = other.color;
+        let mut earlier_fade = self.fade_out;
+        if let (Some(color), Some(fade)) = (overlay_color, earlier_fade)
+            && color.a > 0.
+            && fade > 0.
+        {
+            let overlay_alpha = color.a.min(1.);
+            let opacity = overlay_alpha + (1. - overlay_alpha) * (1. - fade.min(1.));
+            overlay_color = Some(color.alpha(overlay_alpha / opacity));
+            earlier_fade = Some(1. - opacity);
+        }
+
         Self {
-            color: other
-                .color
+            color: overlay_color
                 .map(|other_color| {
                     if let Some(color) = self.color {
                         color.blend(other_color)
@@ -781,13 +792,13 @@ impl HighlightStyle {
             fade_out: other
                 .fade_out
                 .map(|source_fade| {
-                    self.fade_out
+                    earlier_fade
                         .map(|dest_fade| {
                             1. - (1. - dest_fade.clamp(0., 1.)) * (1. - source_fade.clamp(0., 1.))
                         })
                         .unwrap_or(source_fade)
                 })
-                .or(self.fade_out),
+                .or(earlier_fade),
         }
     }
 }
@@ -1477,6 +1488,90 @@ mod tests {
         assert_eq!(result[8], (8..10, base.highlight(overlay)));
         assert_eq!(result[9], (10..11, base.highlight(overlay)));
         assert_eq!(result[10], (11..12, base));
+    }
+
+    #[test]
+    fn combine_highlights_preserves_order_of_colors_and_fades() {
+        let default = TextStyle {
+            color: green().alpha(0.75),
+            ..Default::default()
+        };
+        let muted = HighlightStyle {
+            color: Some(red()),
+            fade_out: Some(0.5),
+            ..Default::default()
+        };
+        let syntax = HighlightStyle {
+            font_weight: Some(FontWeight::BOLD),
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(yellow()),
+                wavy: true,
+            }),
+            ..Default::default()
+        };
+        let selected = HighlightStyle {
+            color: Some(blue()),
+            font_weight: Some(FontWeight::NORMAL),
+            background_color: Some(yellow()),
+            ..Default::default()
+        };
+        let found = HighlightStyle {
+            color: Some(blue().alpha(0.5)),
+            font_style: Some(FontStyle::Italic),
+            fade_out: Some(0.25),
+            ..Default::default()
+        };
+        let empty = HighlightStyle {
+            color: Some(yellow()),
+            fade_out: Some(1.),
+            ..Default::default()
+        };
+
+        let text = "élet ? !";
+        let to_run = |range: Range<usize>, style: TextStyle| {
+            let fragment = &text[range];
+            let color = u32::from(style.color.to_rgb());
+            let mut run = style.to_run(fragment.len());
+            run.color = crate::rgba(color).into();
+            (fragment, run)
+        };
+        let actual = combine_highlights(
+            [(2..7, muted), (0..8, syntax)],
+            [
+                (4..8, found),
+                (2..4, selected),
+                (3..3, empty),
+                (8..8, empty),
+                (Range { start: 5, end: 4 }, empty),
+            ],
+        )
+        .map(|(range, style)| to_run(range, default.clone().highlight(style)))
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            actual,
+            [
+                to_run(0..2, default.clone().highlight(syntax)),
+                to_run(
+                    2..4,
+                    default
+                        .clone()
+                        .highlight(muted)
+                        .highlight(syntax)
+                        .highlight(selected)
+                ),
+                to_run(
+                    4..7,
+                    default
+                        .clone()
+                        .highlight(muted)
+                        .highlight(syntax)
+                        .highlight(found)
+                ),
+                to_run(7..8, default.highlight(syntax).highlight(found)),
+            ]
+        );
     }
 
     #[test]
