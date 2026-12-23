@@ -404,6 +404,24 @@ struct LineCluster {
     left: Pixels,
 }
 
+impl LineCluster {
+    fn order(&self) -> GlyphIndexOrder {
+        match self.placement {
+            Some((_, WritingDirection::LeftToRight)) => GlyphIndexOrder::Ascending,
+            Some((_, WritingDirection::RightToLeft)) => GlyphIndexOrder::Descending,
+            None => GlyphIndexOrder::Constant,
+        }
+    }
+
+    fn continues(&self, previous: &Self) -> bool {
+        self.placement == previous.placement
+            && self
+                .order()
+                .combine(GlyphIndexOrder::between(previous.index, self.index))
+                != GlyphIndexOrder::Unordered
+    }
+}
+
 impl LineLayout {
     fn glyph_for_index(&self, index: usize) -> Option<WrapBoundary> {
         let mut best = None;
@@ -1173,24 +1191,52 @@ impl LineLayout {
         clusters
     }
 
+    fn with_single_glyph_clusters(&self, clusters: &[LineCluster]) -> Self {
+        let mut runs = Vec::new();
+        let mut width = Pixels::ZERO;
+        let font = |cluster: &LineCluster| self.runs[cluster.start.run_ix].font_id;
+        for group in clusters.chunk_by(|a, b| b.continues(a) && font(a) == font(b)) {
+            let mut glyphs = ShapedGlyphs::with_capacity(group.len());
+            glyphs.order = group[0].order();
+            for cluster in group {
+                let mut glyph = self.glyph(cluster.start).clone();
+                glyph.position.x -= cluster.left;
+                glyph.position.x += width;
+                glyphs.push(glyph);
+                width += cluster.advance;
+            }
+            runs.push(ShapedRun {
+                font_id: font(&group[0]),
+                glyphs,
+            });
+        }
+        Self {
+            font_size: self.font_size,
+            width,
+            ascent: self.ascent,
+            descent: self.descent,
+            runs,
+            len: self.len,
+        }
+    }
+
     /// This line with `clusters` painted from left to right. Runs also end with a row and where
     /// the direction changes, so that a run still tells the direction of its clusters.
-    fn with_clusters<'a>(&self, clusters: impl IntoIterator<Item = &'a LineCluster>) -> Self {
+    fn with_clusters(&self, clusters: &[LineCluster]) -> Self {
+        let glyph_count = self.runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
+        if glyph_count == clusters.len() {
+            return self.with_single_glyph_clusters(clusters);
+        }
+
         let mut runs: Vec<ShapedRun> = Vec::new();
         let mut width = Pixels::ZERO;
         let mut previous: Option<&LineCluster> = None;
         for cluster in clusters {
-            let order = match cluster.placement {
-                Some((_, WritingDirection::LeftToRight)) => GlyphIndexOrder::Ascending,
-                Some((_, WritingDirection::RightToLeft)) => GlyphIndexOrder::Descending,
-                None => GlyphIndexOrder::Constant,
-            };
+            let order = cluster.order();
             // Переход между кластерами не должен сбрасывать назначенное направление серии.
-            let mut continues = previous.replace(cluster).is_some_and(|previous| {
-                previous.placement == cluster.placement
-                    && order.combine(GlyphIndexOrder::between(previous.index, cluster.index))
-                        != GlyphIndexOrder::Unordered
-            });
+            let mut continues = previous
+                .replace(cluster)
+                .is_some_and(|prev| cluster.continues(prev));
             let mut start = cluster.start.glyph_ix;
             'cluster: for run in &self.runs[cluster.start.run_ix..] {
                 for original in &run.glyphs[start..] {
@@ -6716,6 +6762,35 @@ mod tests {
                 }),
                 [0, 2, 4, 10, 9, 8, 7, 6, 5]
             );
+        }
+    }
+
+    #[test]
+    fn reordered_rows_store_one_glyph_per_slot_for_single_glyph_clusters() {
+        let text = "a".repeat(36);
+        let indices = std::iter::once(0).chain((1..36).rev()).collect_vec();
+        let layout = wrap_fixture(&text, &indices, 180., None);
+        assert_eq!(layout.source_breaks().collect_vec(), [18]);
+        let painted = layout
+            .runs()
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.index))
+            .collect_vec();
+        let expected = std::iter::once(0)
+            .chain((1..18).rev())
+            .chain((18..36).rev())
+            .collect_vec();
+        assert_eq!(painted, expected);
+        for (i, glyph) in layout
+            .runs()
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .enumerate()
+        {
+            assert_eq!(glyph.position.x, px(i as f32 * 10.));
+        }
+        for run in layout.runs() {
+            assert_eq!(run.glyphs.glyphs.capacity(), run.glyphs.len());
         }
     }
 
