@@ -122,8 +122,9 @@ impl App {
         let Some(drag) = &mut self.drag.active else {
             return false;
         };
-        drag.item.cursor_style = Some(cursor_style);
-        self.refresh_drag_windows(window);
+        if drag.item.cursor_style.replace(cursor_style) != Some(cursor_style) {
+            self.refresh_drag_windows(window);
+        }
         true
     }
 
@@ -367,7 +368,9 @@ impl App {
 mod tests {
     use super::*;
     use crate::{
-        FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
+        Entity, FileDragPaths, FileDropEvent, InteractiveElement, Modifiers, MouseButton,
+        ParentElement, StatefulInteractiveElement, StyleRefinement, Styled, TestAppContext, div,
+        point, px,
     };
     use std::path::PathBuf;
 
@@ -453,5 +456,62 @@ mod tests {
         source.simulate_event(FileDropEvent::Exited);
         target.simulate_event(FileDropEvent::Submit { position });
         target.update(|_, cx| assert_eq!(view.read(cx).0.as_ref(), Some(&paths)));
+    }
+
+    #[gpui::test]
+    fn setting_the_same_drag_cursor_keeps_cached_views(cx: &mut TestAppContext) {
+        struct Content(usize);
+
+        impl Render for Content {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div().size_full()
+            }
+        }
+
+        struct Page(Entity<Content>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("page")
+                    .size_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drag_move::<()>(|event, window, cx| {
+                        let style = if event.event.position.x < px(100.) {
+                            CursorStyle::DragCopy
+                        } else {
+                            CursorStyle::DragLink
+                        };
+                        assert!(cx.set_active_drag_cursor_style(style, window));
+                    })
+                    .child(
+                        self.0
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(50.))),
+                    )
+            }
+        }
+
+        let content = cx.new(|_| Content(0));
+        let (_, cx) = cx.add_window_view(|_, _| Page(content.clone()));
+        let left = MouseButton::Left;
+        cx.simulate_mouse_down(point(px(10.), px(10.)), left, Modifiers::none());
+        let mut drag_to = |x: f32| {
+            cx.simulate_mouse_move(point(px(x), px(10.)), left, Modifiers::none());
+            let cursor = cx.read(|cx| cx.active_drag_cursor_style());
+            (content.read_with(cx, |content, _| content.0), cursor)
+        };
+
+        drag_to(20.);
+        let (renders, cursor) = drag_to(30.);
+        assert_eq!(cursor, Some(CursorStyle::DragCopy));
+        assert_eq!(drag_to(40.), (renders, cursor));
+        assert_eq!(drag_to(50.), (renders, cursor));
+        assert_eq!(
+            drag_to(150.),
+            (renders + 1, Some(CursorStyle::DragLink)),
+            "another cursor redraws the window"
+        );
     }
 }
