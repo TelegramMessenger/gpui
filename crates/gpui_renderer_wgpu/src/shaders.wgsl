@@ -1275,7 +1275,7 @@ struct ShadowVarying {
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) shadow_id: u32,
     @location(2) @interpolate(flat) blur_shape: vec4<f32>,
-    @location(3) @interpolate(flat) blur_r1: vec4<f32>,
+    @location(3) @interpolate(flat) shape_radii: vec4<f32>,
     @location(4) @interpolate(flat) blur_exponent: vec4<f32>,
     @location(5) @interpolate(flat) blur_scale: vec4<f32>,
     // What the fragment stage needs of the instance, so that it doesn't read the
@@ -1284,10 +1284,9 @@ struct ShadowVarying {
     @location(6) @interpolate(flat) bounds: vec4<f32>,
     @location(7) @interpolate(flat) corner_radii: vec4<f32>,
     @location(8) @interpolate(flat) shape_bounds: vec4<f32>,
-    @location(9) @interpolate(flat) shape_corner_radii: vec4<f32>,
     // Whether the shadow is inset, and the corner curve.
-    @location(10) @interpolate(flat) styles: vec2<u32>,
-    @location(11) @interpolate(flat) blur_radius: f32,
+    @location(9) @interpolate(flat) styles: vec2<u32>,
+    @location(10) @interpolate(flat) blur_radius: f32,
 }
 
 struct PreparedBlurredRoundedRect {
@@ -1370,16 +1369,19 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;
-    let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
-                                            shadow.corner_curve, shadow.blur_radius);
-    out.blur_shape = blur.shape;
-    out.blur_r1 = blur.r1;
-    out.blur_exponent = blur.exponent;
-    out.blur_scale = blur.scale;
+    if (shadow.blur_radius == 0.0) {
+        out.shape_radii = corners_to_vec4(shadow.shape_corner_radii);
+    } else {
+        let blur = prepare_blurred_rounded_rect(shadow.shape_bounds.size, shadow.shape_corner_radii,
+                                                shadow.corner_curve, shadow.blur_radius);
+        out.blur_shape = blur.shape;
+        out.shape_radii = blur.r1;
+        out.blur_exponent = blur.exponent;
+        out.blur_scale = blur.scale;
+    }
     out.bounds = vec4<f32>(shadow.bounds.origin, shadow.bounds.size);
     out.corner_radii = corners_to_vec4(shadow.corner_radii);
     out.shape_bounds = vec4<f32>(shadow.shape_bounds.origin, shadow.shape_bounds.size);
-    out.shape_corner_radii = corners_to_vec4(shadow.shape_corner_radii);
     out.styles = vec2<u32>(shadow.inset, shadow.corner_curve);
     out.blur_radius = shadow.blur_radius;
     return out;
@@ -1394,16 +1396,15 @@ fn fs_shadow(input: ShadowVarying) -> @location(0) vec4<f32> {
     shadow.bounds = Bounds(input.bounds.xy, input.bounds.zw);
     shadow.corner_radii = vec4_to_corners(input.corner_radii);
     shadow.shape_bounds = Bounds(input.shape_bounds.xy, input.shape_bounds.zw);
-    shadow.shape_corner_radii = vec4_to_corners(input.shape_corner_radii);
 
     var alpha: f32;
     if (shadow.blur_radius == 0.0) {
-        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii,
+        let distance = quad_sdf(input.position.xy, shadow.shape_bounds, vec4_to_corners(input.shape_radii),
                                 shadow.corner_curve);
         alpha = saturate(0.5 - distance);
     } else {
         let center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.0;
-        let blur = PreparedBlurredRoundedRect(input.blur_shape, input.blur_r1,
+        let blur = PreparedBlurredRoundedRect(input.blur_shape, input.shape_radii,
                                               input.blur_exponent, input.blur_scale);
         alpha = blurred_rounded_rect(input.position.xy - center, blur);
     }
