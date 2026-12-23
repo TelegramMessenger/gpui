@@ -434,9 +434,15 @@ impl ListState {
             && range.contains(&anchor.position.item_ix)
         {
             anchor.pending = match mode {
-                ScrollAnchorMode::Absolute => {
-                    Some(PendingScroll::Absolute(anchor.position.offset_in_item))
-                }
+                ScrollAnchorMode::Absolute => match anchor.pending {
+                    // These already wait for the item's next height.
+                    Some(PendingScroll::FromEnd(_) | PendingScroll::Reveal { .. }) => {
+                        anchor.pending
+                    }
+                    Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)) | None => {
+                        Some(PendingScroll::Absolute(anchor.position.offset_in_item))
+                    }
+                },
                 ScrollAnchorMode::Proportional => {
                     proportional_scroll(&state.items, &anchor.position).or(anchor.pending)
                 }
@@ -3760,6 +3766,38 @@ mod test {
                     .as_slice()
             );
         }
+    }
+
+    #[gpui::test]
+    fn test_remeasuring_the_row_scrolled_into_keeps_the_scroll_distance(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 500., cx);
+        draw(cx);
+        state.scroll_to(list_offset(5, 0.));
+        draw(cx);
+
+        // Row 4 isn't measured yet, so the wheel event waits for its height. Its content
+        // changes before the next paint, as when a message streams in.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(30.))),
+            ..Default::default()
+        });
+        state.remeasure_items(4..5);
+        assert_eq!(draw(cx), [(4, px(-470.), px(30.)), (5, px(30.), px(530.))]);
+    }
+
+    #[gpui::test]
+    fn test_remeasuring_a_revealed_item_keeps_the_minimal_scroll(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state =
+            ListState::new(30, crate::ListAlignment::Top, px(0.)).with_uniform_item_height(px(20.));
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        draw(cx);
+        state.scroll_to_reveal_item(12);
+        state.remeasure_items(12..13);
+        assert_eq!(draw(cx).last().copied(), Some((12, px(80.), px(100.))));
     }
 
     #[gpui::test]
