@@ -743,6 +743,25 @@ fn test_block_with_timeout() {
     });
 }
 
+#[test]
+fn block_with_timeout_does_not_wait_for_a_later_timer() {
+    TestScheduler::many(10, async |scheduler| {
+        scheduler.set_timeout_ticks(1000..=1000);
+        let background = scheduler.background();
+        let foreground = scheduler.foreground();
+        let start = background.now();
+        let timeout = Duration::from_millis(100);
+
+        let late = background.timer(Duration::from_secs(10));
+        assert!(foreground.block_with_timeout(timeout, late).is_err());
+        assert_eq!(background.now() - start, timeout);
+
+        let in_time = background.timer(timeout);
+        assert!(foreground.block_with_timeout(timeout, in_time).is_ok());
+        assert_eq!(background.now() - start, timeout * 2);
+    });
+}
+
 // Regression test for https://github.com/zed-industries/zed/issues/66801.
 // A timed block on the test thread used to lock `rng` and then `state`, while scheduling from
 // another thread locks `state` and then `rng`, so the two could deadlock.
