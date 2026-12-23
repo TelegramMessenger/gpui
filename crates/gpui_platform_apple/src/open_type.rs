@@ -256,7 +256,11 @@ fn generate_fallback_array(
                 continue;
             }
 
-            let name = CFString::from(user_fallback.as_str());
+            // Core Text knows the system UI font only by its own name.
+            let name = CFString::from(gpui::font_name_with_fallbacks(
+                user_fallback.as_str(),
+                ".AppleSystemUIFont",
+            ));
 
             let traits_keys = [kCTFontWeightTrait, kCTFontSlantTrait];
             let weight_value = CFNumber::from(weight);

@@ -1752,6 +1752,26 @@ mod tests {
     }
 
     #[test]
+    fn test_system_ui_font_works_as_a_fallback() {
+        let fonts = AppleTextSystem::new();
+        // Courier lacks these characters.
+        let text = "₽→ы";
+        let shape = |fallback: &str| {
+            let mut primary = font("Courier");
+            primary.fallbacks = Some(FontFallbacks::from_fonts(vec![fallback.into()]));
+            let font_id = fonts.font_id(&primary).unwrap();
+            let len = text.len();
+            fonts
+                .layout_line(text, px(16.), &[FontRun { font_id, len }])
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph.id)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(".SystemUIFont"), shape(".AppleSystemUIFont"));
+    }
+
+    #[test]
     fn test_layout_line_shapes_repeated_runs_like_the_whole_line() {
         const TOKENS: [&str; 20] = [
             "self", ".", "(", ")", " ", "    ", "->", "=>", "!=", "::", "fi", "ffi", "AV", "To",
