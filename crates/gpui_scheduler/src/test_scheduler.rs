@@ -309,7 +309,9 @@ impl TestScheduler {
     /// Check if there are any pending tasks or timers that could run.
     pub fn has_pending_tasks(&self) -> bool {
         let state = self.state.lock();
-        !state.runnables.is_empty() || !state.timers.is_empty() || state.blocking.pending > 0
+        !state.runnables.is_empty()
+            || state.active_timers().next().is_some()
+            || state.blocking.pending > 0
     }
 
     /// Returns counts of (foreground_tasks, background_tasks) currently queued.
@@ -339,10 +341,17 @@ impl TestScheduler {
             let end_ix = state
                 .timers
                 .partition_point(|timer| timer.expiration <= self.clock.now());
-            let elapsed: Vec<_> = state.timers.drain(..end_ix).collect();
-            let count = elapsed.len();
+            let cancelled = state.timers[end_ix..]
+                .iter()
+                .take_while(|timer| timer.notify.is_canceled())
+                .count();
+            let elapsed: Vec<_> = state.timers.drain(..end_ix + cancelled).collect();
             let runnables = state.runnables.len();
             drop(state);
+            let count = elapsed[..end_ix]
+                .iter()
+                .filter(|timer| !timer.notify.is_canceled())
+                .count();
             // Dropping elapsed timers here wakes the waiting futures
             drop(elapsed);
             (count, runnables)
@@ -477,7 +486,7 @@ impl TestScheduler {
     /// Returns whether a timer elapsed.
     fn advance_clock_to_next_timer_before(&self, deadline: Option<Instant>) -> bool {
         let state = self.state.lock();
-        let Some(timer) = state.timers.first() else {
+        let Some(timer) = state.active_timers().next() else {
             return false;
         };
         let target = deadline.map_or(timer.expiration, |deadline| deadline.min(timer.expiration));
@@ -490,7 +499,7 @@ impl TestScheduler {
         let start = self.clock.now();
         let next_now = start + duration;
         if debug {
-            let timer_count = self.state.lock().timers.len();
+            let timer_count = self.state.lock().active_timers().count();
             eprintln!(
                 "[scheduler] advance_clock({:?}) from {:?}, {} pending timers",
                 duration, start, timer_count
@@ -498,7 +507,7 @@ impl TestScheduler {
         }
         loop {
             self.run();
-            if let Some(timer) = self.state.lock().timers.first()
+            if let Some(timer) = self.state.lock().active_timers().next()
                 && timer.expiration <= next_now
             {
                 let advance_to = timer.expiration;
@@ -572,9 +581,9 @@ impl TestScheduler {
                 if self
                     .state
                     .lock()
-                    .timers
-                    .first()
-                    .map_or(false, |t| t.expiration <= self.clock.now())
+                    .active_timers()
+                    .next()
+                    .is_some_and(|timer| timer.expiration <= self.clock.now())
                 {
                     return true;
                 }
@@ -769,7 +778,7 @@ impl Scheduler for TestScheduler {
         if let Some(expiration) = self.clock.now().checked_add(duration) {
             state.timers.push(ScheduledTimer {
                 expiration,
-                _notify: tx,
+                notify: tx,
             });
             state.timers.sort_by_key(|timer| timer.expiration);
         } else {
@@ -872,7 +881,7 @@ impl ScheduledRunnable {
 
 struct ScheduledTimer {
     expiration: Instant,
-    _notify: oneshot::Sender<()>,
+    notify: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -905,6 +914,14 @@ struct SchedulerState {
     parking_allowed_once: bool,
     finished: bool,
     unparked: bool,
+}
+
+impl SchedulerState {
+    fn active_timers(&self) -> impl Iterator<Item = &ScheduledTimer> {
+        self.timers
+            .iter()
+            .filter(|timer| !timer.notify.is_canceled())
+    }
 }
 
 const WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(

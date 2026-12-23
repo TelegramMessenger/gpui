@@ -396,6 +396,37 @@ fn zero_duration_timers_are_ready_without_scheduling() {
 }
 
 #[test]
+fn dropped_timers_do_not_advance_the_clock() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let background = scheduler.background();
+    let start = background.now();
+    drop(background.timer(Duration::from_secs(1)));
+    let timer = background.timer(Duration::from_secs(2));
+    let timeout = background.timer(Duration::from_secs(3));
+
+    assert!(scheduler.advance_clock_to_next_timer());
+    assert_eq!(background.now() - start, Duration::from_secs(2));
+    assert!(scheduler.tick());
+    assert_eq!(timer.now_or_never(), Some(()));
+    drop(timeout);
+    assert!(!scheduler.has_pending_tasks());
+    scheduler.run_with_clock_advancement();
+    assert_eq!(background.now() - start, Duration::from_secs(2));
+}
+
+#[test]
+fn dropped_timers_do_not_count_as_work() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let foreground = scheduler.foreground();
+    let delay = Duration::from_secs(1);
+    let mut timer = foreground.timer(delay);
+    assert!((&mut timer).now_or_never().is_none());
+    drop(timer);
+    scheduler.clock().advance(delay);
+    assert!(!scheduler.tick());
+}
+
+#[test]
 fn timers_past_the_end_of_the_clock_never_elapse() {
     let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
     let background = scheduler.background();
