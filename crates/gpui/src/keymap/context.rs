@@ -480,8 +480,10 @@ impl KeyBindingContextPredicate {
         match other {
             KeyBindingContextPredicate::Descendant(parent, child) => {
                 if let KeyBindingContextPredicate::Descendant(self_parent, self_child) = self
-                    && self_parent.is_superset(parent)
-                    && self_child.is_superset(child)
+                    && ((self_parent.is_superset(parent) && self_child.is_superset(child))
+                        || ((matches!(parent.as_ref(), Self::Descendant(..))
+                            || matches!(child.as_ref(), Self::Descendant(..)))
+                            && self.descendant_chain_is_superset(other)))
                 {
                     return true;
                 }
@@ -507,6 +509,42 @@ impl KeyBindingContextPredicate {
             KeyBindingContextPredicate::NotEqual(_, _) => false,
             KeyBindingContextPredicate::Not(_) => false,
             KeyBindingContextPredicate::Or(_, _) => false,
+        }
+    }
+
+    fn descendant_chain_is_superset(&self, other: &Self) -> bool {
+        let mut self_steps = smallvec::SmallVec::<[&Self; 4]>::new();
+        let mut other_steps = smallvec::SmallVec::<[&Self; 4]>::new();
+        self.push_descendant_steps(&mut self_steps);
+        other.push_descendant_steps(&mut other_steps);
+        if self_steps.len() > other_steps.len() {
+            return false;
+        }
+        let mut matched = smallvec::SmallVec::<[bool; 4]>::from_elem(false, other_steps.len());
+        for (i, step) in self_steps.iter().enumerate() {
+            if step.can_match_in_narrower_scope() {
+                for j in (0..other_steps.len()).rev() {
+                    let prev = if j == 0 { i == 0 } else { matched[j - 1] };
+                    matched[j] = prev && step.is_superset(other_steps[j]);
+                }
+            } else {
+                let mut prev_matched = i == 0;
+                for (slot, other_step) in matched.iter_mut().zip(&other_steps) {
+                    let was_matched = *slot;
+                    *slot = prev_matched && step.is_superset(other_step);
+                    prev_matched |= was_matched;
+                }
+            }
+        }
+        matched.last().copied().unwrap_or(false)
+    }
+
+    fn push_descendant_steps<'a>(&'a self, steps: &mut smallvec::SmallVec<[&'a Self; 4]>) {
+        if let Self::Descendant(parent, child) = self {
+            parent.push_descendant_steps(steps);
+            child.push_descendant_steps(steps);
+        } else {
+            steps.push(self);
         }
     }
 
@@ -902,6 +940,62 @@ mod tests {
             let a = KeyBindingContextPredicate::parse(a).unwrap();
             let b = KeyBindingContextPredicate::parse(b).unwrap();
             assert_eq!(a.is_superset(&b), result, "({a:?}).is_superset({b:?})");
+        }
+    }
+
+    #[test]
+    fn test_is_superset_descendant_chains() {
+        for (a, b, expected) in [
+            ("workspace > editor", "workspace > pane > editor", true),
+            ("workspace > editor", "workspace > (pane > editor)", true),
+            (
+                "workspace > pane > editor",
+                "workspace > (pane > editor)",
+                true,
+            ),
+            (
+                "workspace > (pane > editor)",
+                "workspace > pane > editor",
+                true,
+            ),
+            (
+                "workspace > editor",
+                "workspace > pane > tab > editor",
+                true,
+            ),
+            (
+                "workspace > tab > editor",
+                "workspace > pane > tab > editor",
+                true,
+            ),
+            (
+                "workspace > editor",
+                "workspace > pane > editor && mode == full",
+                true,
+            ),
+            (
+                "workspace > pane > !editor",
+                "workspace > dock > pane > !editor",
+                true,
+            ),
+            (
+                "workspace > pane > !editor",
+                "workspace > pane > pane > !editor",
+                true,
+            ),
+            ("!modal > editor", "!modal > !modal > editor", true),
+            ("workspace > !editor", "workspace > pane > !editor", false),
+            ("!modal > editor", "workspace > !modal > editor", false),
+            (
+                "workspace > !modal > editor",
+                "workspace > dock > !modal > editor",
+                false,
+            ),
+            ("workspace > pane", "workspace > pane > editor", false),
+        ] {
+            let a = KeyBindingContextPredicate::parse(a).unwrap();
+            let b = KeyBindingContextPredicate::parse(b).unwrap();
+            assert_eq!(a.is_superset(&b), expected, "({a}).is_superset({b})");
         }
     }
 
