@@ -679,12 +679,14 @@ impl TextSystem {
             .lock()
             .remove(&FontIdWithSize { font_id, font_size })
             .unwrap_or_default();
-        let wrapper = LineWrapper::new(font_id, font_size, self.clone(), char_widths);
-
         LineWrapperHandle {
-            wrapper: Some(wrapper),
-            text_system: self.clone(),
-            font_generation,
+            wrapper: Some(LineWrapper::new(
+                font_id,
+                font_size,
+                self.clone(),
+                font_generation,
+                char_widths,
+            )),
         }
     }
 
@@ -1284,25 +1286,13 @@ struct FontIdWithSize {
 /// A handle into the text system, which can be used to compute the wrapped layout of text
 pub struct LineWrapperHandle {
     wrapper: Option<LineWrapper>,
-    text_system: Arc<TextSystem>,
-    font_generation: usize,
 }
 
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
-        let wrapper = self.wrapper.take().unwrap();
-        let key = FontIdWithSize {
-            font_id: wrapper.font_id,
-            font_size: wrapper.font_size,
-        };
-        let Some(widths) = wrapper.into_poolable_widths() else {
-            return;
-        };
-        let mut pool = self.text_system.wrapper_pool.lock();
-        if self.font_generation != self.text_system.font_generation.load(Ordering::Acquire) {
-            return;
+        if let Some(wrapper) = self.wrapper.take() {
+            wrapper.return_widths_to_pool();
         }
-        pool.insert(key, widths);
     }
 }
 

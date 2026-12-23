@@ -1,9 +1,15 @@
+use super::FontIdWithSize;
 use crate::{
     FontId, FontRun, LineWrapperHandle, Pixels, SharedString, TextRun, TextSystem, WrappedLine, px,
 };
 use gpui_util::collections::FxHashMap;
 use smallvec::SmallVec;
-use std::{borrow::Cow, iter, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    iter,
+    ops::Range,
+    sync::{Arc, atomic::Ordering},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Determines whether to truncate text from the start or end.
@@ -32,6 +38,9 @@ pub enum IndentAdjustment {
 /// The GPUI line wrapper, used to wrap lines of text to a given width.
 pub struct LineWrapper {
     text_system: Arc<TextSystem>,
+    // DerefMut позволяет обменять обёртки между дескрипторами.
+    // Поколение шрифтов всегда перемещается вместе с кэшем ширин.
+    font_generation: usize,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
     char_widths: Box<CharWidthCache>,
@@ -200,10 +209,12 @@ impl LineWrapper {
         font_id: FontId,
         font_size: Pixels,
         text_system: Arc<TextSystem>,
+        font_generation: usize,
         char_widths: Box<CharWidthCache>,
     ) -> Self {
         Self {
             text_system,
+            font_generation,
             font_id,
             font_size,
             char_widths,
@@ -211,13 +222,24 @@ impl LineWrapper {
         }
     }
 
-    pub(super) fn into_poolable_widths(self) -> Option<Box<CharWidthCache>> {
+    pub(super) fn return_widths_to_pool(self) {
         let CharWidthCache {
             ascii: _,
             other,
             graphemes,
         } = &*self.char_widths;
-        (other.len() + graphemes.len() <= MAX_POOLED_NON_ASCII_WIDTHS).then_some(self.char_widths)
+        if other.len() + graphemes.len() > MAX_POOLED_NON_ASCII_WIDTHS {
+            return;
+        }
+        let mut pool = self.text_system.wrapper_pool.lock();
+        if self.font_generation != self.text_system.font_generation.load(Ordering::Acquire) {
+            return;
+        }
+        let key = FontIdWithSize {
+            font_id: self.font_id,
+            font_size: self.font_size,
+        };
+        pool.insert(key, self.char_widths);
     }
 
     /// Wrap a line of text to the given width with this wrapper's font and font size.
@@ -249,6 +271,7 @@ impl LineWrapper {
             text_system,
             font_id,
             font_size,
+            ..
         } = self;
         text.clear();
         for fragment in fragments {
@@ -1312,6 +1335,34 @@ mod tests {
     }
 
     #[test]
+    fn swapped_wrappers_return_widths_to_their_own_text_system() {
+        let first = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let second = Arc::new(TextSystem::new(Arc::new(StackingTextSystem)));
+        let checkout = |system: &Arc<TextSystem>| system.line_wrapper(font("Lilex"), px(10.));
+        let mut a = checkout(&first);
+        let mut b = checkout(&second);
+        assert_eq!(a.width_for_grapheme("界"), px(6.));
+        assert_eq!(b.width_for_grapheme("界"), px(10.));
+        std::mem::swap(&mut *a, &mut *b);
+        drop((a, b));
+        assert_eq!(checkout(&first).width_for_grapheme("界"), px(6.));
+        assert_eq!(checkout(&second).width_for_grapheme("界"), px(10.));
+    }
+
+    #[test]
+    fn swapped_wrappers_cannot_restore_widths_after_font_installation() {
+        let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let checkout = || system.line_wrapper(font("Lilex"), px(10.));
+        let mut old = checkout();
+        old.char_widths.other.insert('界', px(99.));
+        system.add_fonts(Vec::new()).unwrap();
+        let mut current = checkout();
+        std::mem::swap(&mut *old, &mut *current);
+        drop(current);
+        assert_eq!(checkout().width_for_grapheme("界"), px(6.));
+    }
+
+    #[test]
     fn oversized_width_cache_is_discarded_only_on_return() {
         let system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
         let mut wrapper = system.line_wrapper(font("Lilex"), px(10.));
@@ -1330,7 +1381,9 @@ mod tests {
         let dispatcher = TestDispatcher::new(0);
         let cx = TestAppContext::build(dispatcher, None);
         let id = cx.text_system().resolve_font(&font("Lilex"));
-        LineWrapper::new(id, px(16.), cx.text_system().clone(), Box::default())
+        let system = cx.text_system();
+        let generation = system.font_generation.load(Ordering::Acquire);
+        LineWrapper::new(id, px(16.), system.clone(), generation, Box::default())
     }
 
     /// The no-op shaper advances six pixels per UTF-16 code unit at this size.
@@ -1340,6 +1393,7 @@ mod tests {
             system.resolve_font(&font("Lilex")),
             px(10.),
             system.clone(),
+            system.font_generation.load(Ordering::Acquire),
             Box::default(),
         );
         (wrapper, WindowTextSystem::new(system))
