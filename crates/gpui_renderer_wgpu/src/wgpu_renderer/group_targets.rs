@@ -56,7 +56,7 @@ impl GroupTargetPool {
             self.free.append(&mut self.live);
         }
         self.last_frame.clear();
-        let mut available = self.free.len();
+        let mut reserved = 0;
         for group in groups {
             if group.hidden {
                 continue;
@@ -65,20 +65,28 @@ impl GroupTargetPool {
             else {
                 continue;
             };
-            let id = if let Some(index) = self.free[..available].iter().position(|target| {
+            let available = &mut self.free[reserved..];
+            let id = if let Some(index) = available.iter().position(|target| {
                 target.texture.width() == width
                     && target.texture.height() == height
                     && target.texture.format() == format
             }) {
-                available -= 1;
-                self.free.swap(index, available);
-                self.free[available].id
+                if index != 0 {
+                    available.swap(0, index);
+                }
+                reserved += 1;
+                available[0].id
             } else {
                 0
             };
             self.last_frame.push(GroupTargetFrame { id, width, height });
         }
-        self.free.drain(..available);
+        self.free.truncate(reserved);
+        if reserved != 0 && reserved == self.last_frame.len() {
+            std::mem::swap(&mut self.live, &mut self.free);
+            return Ok(());
+        }
+        self.free.reverse();
         for index in 0..self.last_frame.len() {
             let frame = self.last_frame[index];
             let target = if frame.id == 0 {
