@@ -223,7 +223,9 @@ impl Platform for VisualTestPlatform {
         self.platform.keyboard_layout()
     }
 
-    fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+        self.platform.on_keyboard_layout_change(callback)
+    }
 
     fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
         ActivityGuard::noop()
