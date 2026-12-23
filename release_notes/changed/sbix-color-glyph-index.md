@@ -1,0 +1,1 @@
+gpui_platform_apple: Find the color glyphs of a font with `sbix` images without reading every image in it. The first emoji after a cold start no longer blocks the main thread until 77 MB of Apple Color Emoji is read from disk. Glyphs with JPEG and TIFF images are now drawn in color too.

@@ -34,8 +34,8 @@ pub enum ColrSupport {
 pub enum ColorBitmapSupport {
     /// Color images are drawn, so glyphs with one are color glyphs.
     Drawn,
-    /// Color images are drawn, also mirrored for the glyphs whose `flip` record in `sbix` names
-    /// the glyph with the image.
+    /// Color images are drawn, from `sbix` in every format it allows, and also mirrored for the
+    /// glyphs whose `flip` record names the glyph with the image.
     DrawnAndMirrored,
     /// Color images are not drawn, so glyphs with one are drawn from their outlines, as text.
     NotDrawn,
@@ -204,11 +204,19 @@ fn has_sbix_image(
         let Ok(Some(image)) = strike.glyph_data(glyph) else {
             return false;
         };
-        if image.graphic_type() == Tag::new(b"png ") {
+        let [hi, lo] = image.data() else {
             // An sbix PNG must at least contain the IHDR dimensions.
-            return image.data().len() >= 24 && image.data().starts_with(b"\x89PNG\r\n\x1a\n");
-        }
-        let [hi, lo] = image.data() else { return false };
+            return image.data().len() >= 24
+                && match bitmaps {
+                    // The images are most of an emoji font. Looking into each of them would load
+                    // them all into memory, so this reads only where they are.
+                    ColorBitmapSupport::DrawnAndMirrored => true,
+                    ColorBitmapSupport::Drawn | ColorBitmapSupport::NotDrawn => {
+                        image.graphic_type() == Tag::new(b"png ")
+                            && image.data().starts_with(b"\x89PNG\r\n\x1a\n")
+                    }
+                };
+        };
         let is_drawn = match &image.graphic_type().to_be_bytes() {
             b"dupe" => true,
             b"flip" => bitmaps == ColorBitmapSupport::DrawnAndMirrored,
@@ -435,6 +443,38 @@ mod tests {
                     has_sbix_image(&strike, skrifa::GlyphId::new(id), support),
                     has_image,
                     "glyph {id}, {support:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sbix_images_are_found_without_reading_them_where_every_format_is_drawn() {
+        for (graphic_type, image, drawn, drawn_in_every_format) in [
+            (b"png ", PNG_HEADER, true, true),
+            (b"png ", &PNG_HEADER[..23], false, false),
+            (b"jpg ", &[0xff; 24], false, true),
+            // The record is all zeros, so its own type and signature say that it has no image.
+            (&[0; 4], &[0; 24], false, true),
+            (b"png ", &[], false, false),
+        ] {
+            let mut bytes = vec![0, 16, 0, 72];
+            for offset in [12, 20 + image.len() as u32] {
+                bytes.extend(offset.to_be_bytes());
+            }
+            bytes.extend([0; 4]);
+            bytes.extend(graphic_type);
+            bytes.extend(image);
+            let strike = Strike::read(bytes.as_slice().into(), 1).unwrap();
+            for (support, has_image) in [
+                (ColorBitmapSupport::Drawn, drawn),
+                (ColorBitmapSupport::DrawnAndMirrored, drawn_in_every_format),
+            ] {
+                assert_eq!(
+                    has_sbix_image(&strike, skrifa::GlyphId::new(0), support),
+                    has_image,
+                    "{graphic_type:?}, {} bytes, {support:?}",
+                    image.len()
                 );
             }
         }
