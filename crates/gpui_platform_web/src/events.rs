@@ -611,10 +611,18 @@ impl WebWindowInner {
             return;
         };
         self.held_buttons.set(buttons);
-        self.pressed_button
-            .set(crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui));
+        let action = crate::event_translation::chorded_button(
+            pressed,
+            dom_mouse_button_to_gpui(event.button()),
+            crate::event_translation::held_button(buttons).map(dom_mouse_button_to_gpui),
+            self.pressed_button.get(),
+            modifiers,
+            self.is_mac,
+        );
+        self.pressed_button.set(action.held);
 
-        let button = dom_mouse_button_to_gpui(event.button());
+        let button = action.button;
+        let modifiers = action.modifiers;
         if pressed {
             let click_count =
                 self.click_state

@@ -396,6 +396,38 @@ pub(crate) fn held_button(buttons: u16) -> Option<i16> {
         .find_map(|(button, bit)| (buttons & bit != 0).then_some(button))
 }
 
+pub(crate) struct ChordedButton {
+    pub(crate) button: MouseButton,
+    pub(crate) modifiers: Modifiers,
+    pub(crate) held: Option<MouseButton>,
+}
+
+pub(crate) fn chorded_button(
+    pressed: bool,
+    physical: MouseButton,
+    held: Option<MouseButton>,
+    previous: Option<MouseButton>,
+    modifiers: Modifiers,
+    is_mac: bool,
+) -> ChordedButton {
+    let (button, modifiers) = if pressed {
+        mouse_press(physical, modifiers, is_mac)
+    } else {
+        mouse_release(previous, physical, modifiers, is_mac)
+    };
+    // В DOM остаётся физическая левая кнопка, даже если GPUI уже получил правую.
+    let held = match held {
+        Some(MouseButton::Left) if physical == MouseButton::Left => Some(button),
+        Some(MouseButton::Left) => previous.or(held),
+        _ => held,
+    };
+    ChordedButton {
+        button,
+        modifiers,
+        held,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -833,6 +865,59 @@ mod tests {
         // A caret that is scrolled out of view leaves the element inside the canvas.
         assert_eq!(placed(-50., 700.).origin, point(px(10.), px(602.)));
         assert_eq!(placed(900., -30.).origin, point(px(810.), px(20.)));
+    }
+
+    #[test]
+    fn control_click_stays_right_when_another_mouse_button_changes() {
+        let none = Modifiers::none();
+        let left = Some(MouseButton::Left);
+        let right = Some(MouseButton::Right);
+        let middle = Some(MouseButton::Middle);
+        let middle_down = chorded_button(true, MouseButton::Middle, left, right, none, true);
+        assert_eq!(middle_down.button, MouseButton::Middle);
+        assert_eq!(middle_down.held, right);
+
+        let middle_up = chorded_button(
+            false,
+            MouseButton::Middle,
+            left,
+            middle_down.held,
+            none,
+            true,
+        );
+        assert_eq!(middle_up.button, MouseButton::Middle);
+        assert_eq!(middle_up.held, right);
+        assert_eq!(
+            mouse_release(middle_up.held, MouseButton::Left, none, true),
+            (MouseButton::Right, none)
+        );
+
+        let left_up = chorded_button(
+            false,
+            MouseButton::Left,
+            middle,
+            middle_down.held,
+            none,
+            true,
+        );
+        assert_eq!(left_up.button, MouseButton::Right);
+        assert_eq!(left_up.held, middle);
+    }
+
+    #[test]
+    fn control_click_can_join_another_held_button() {
+        let control = Modifiers::control();
+        let left = Some(MouseButton::Left);
+        let middle = Some(MouseButton::Middle);
+        let mac = chorded_button(true, MouseButton::Left, left, middle, control, true);
+        assert_eq!(mac.button, MouseButton::Right);
+        assert_eq!(mac.modifiers, Modifiers::none());
+        assert_eq!(mac.held, Some(MouseButton::Right));
+
+        let other = chorded_button(true, MouseButton::Left, left, middle, control, false);
+        assert_eq!(other.button, MouseButton::Left);
+        assert_eq!(other.modifiers, control);
+        assert_eq!(other.held, left);
     }
 
     #[test]
