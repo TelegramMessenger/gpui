@@ -873,8 +873,7 @@ impl Platform for WindowsPlatform {
         self.foreground_executor
             .background_executor()
             .spawn(async move {
-                shell_path(&path)
-                    .and_then(open_target)
+                open_path(&path)
                     .with_context(|| format!("Opening {} with system", path.display()))
                     .log_err();
             })
@@ -1735,6 +1734,19 @@ fn open_target(target: impl AsRef<OsStr>) -> Result<()> {
     }
 }
 
+fn open_path(path: &Path) -> Result<()> {
+    let mut path = shell_path(path)?;
+    let has_shell_extension = path.file_name().is_some_and(|name| {
+        name.to_string_lossy()
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| !extension.contains(' '))
+    });
+    if !has_shell_extension {
+        path.push("");
+    }
+    open_target(path)
+}
+
 fn open_target_in_explorer(target: &Path) -> Result<()> {
     let (dir, item) = parse_reveal_target(target)?;
     // SAFETY: With no child array, the shell selects this absolute item in its parent.
@@ -1744,7 +1756,7 @@ fn open_target_in_explorer(target: &Path) -> Result<()> {
             // On some systems, the above call mysteriously fails with "file not
             // found" even though the file is there.  In these cases, ShellExecute()
             // seems to work as a fallback (although it won't select the file).
-            open_target(&dir).context("Opening target parent folder")
+            open_path(&dir).context("Opening target parent folder")
         } else {
             Err(anyhow::anyhow!("Can not open target path: {}", err))
         }
@@ -2721,6 +2733,28 @@ mod tests {
             .any(|path| std::fs::remove_file(path).is_ok());
         std::fs::remove_file(document)?;
         assert!(added, "the document is not in the recent items");
+        Ok(())
+    }
+
+    #[test]
+    fn open_path_runs_no_script_beside_a_name_without_an_extension() -> anyhow::Result<()> {
+        use gpui_util::ResultExt as _;
+
+        let folder = std::env::temp_dir().join(format!("gpui-exact-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let _cleanup = gpui_util::defer(|| {
+            std::fs::remove_dir_all(&folder).log_err();
+        });
+        let names = ["build", "release 1.2 final"];
+        for name in names {
+            std::fs::write(folder.join(format!("{name}.bat")), "@exit\r\n")?;
+        }
+
+        let started: Vec<_> = names
+            .into_iter()
+            .filter(|name| super::open_path(&folder.join(name)).is_ok())
+            .collect();
+        assert!(started.is_empty(), "a script ran for {started:?}");
         Ok(())
     }
 
