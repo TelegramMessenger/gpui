@@ -91,6 +91,39 @@ struct FocusedItem {
     index: Option<usize>,
 }
 
+impl FocusedItem {
+    fn contains(&self, focus_handle: Option<&FocusHandle>) -> bool {
+        focus_handle.is_some_and(|handle| self.containers.contains(&handle.id))
+    }
+
+    fn splice(
+        &mut self,
+        old_range: Range<usize>,
+        new_count: usize,
+        first_new: Option<usize>,
+        old_item_count: usize,
+    ) {
+        if old_range.start > old_range.end || old_range.end > old_item_count {
+            self.containers.clear();
+            return;
+        }
+        let first_new = first_new.map(|ix| old_range.start + ix);
+        self.index = match self.index {
+            Some(index) if index < old_range.start => Some(index),
+            Some(index) if index >= old_range.end => {
+                first_new.or(Some(index - old_range.len() + new_count))
+            }
+            Some(_) => {
+                if first_new.is_none() {
+                    self.containers.clear();
+                }
+                first_new
+            }
+            None => first_new,
+        };
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct ScrollAnchor {
     position: ListOffset,
@@ -545,16 +578,21 @@ impl ListState {
     ) {
         let state = &mut *self.0.borrow_mut();
 
+        let old_item_count = state.items.summary().count;
+        let focused_item = state.focused_item.get_mut();
         let mut spliced_count = 0;
+        let mut first_focused = None;
         let replacements = focus_handles.into_iter().map(|focus_handle| {
+            if first_focused.is_none() && focused_item.contains(focus_handle.as_ref()) {
+                first_focused = Some(spliced_count);
+            }
             spliced_count += 1;
             ListItem::Unmeasured {
                 size_hint: state.item_height_hint.map(|height| size(px(0.), height)),
                 focus_handle: focus_handle.map(Rc::new),
             }
         });
-        state.focused_item.get_mut().containers.clear();
-        if old_range.len() == 1 && old_range.end <= state.items.summary().count {
+        if old_range.len() == 1 && old_range.end <= old_item_count {
             match replacements.fuse().exactly_one() {
                 Ok(item) => replace_item(&mut state.items, old_range.start, item),
                 Err(items) => {
@@ -564,6 +602,12 @@ impl ListState {
         } else {
             state.items = replace_item_range(&state.items, old_range.clone(), replacements);
         }
+        state.focused_item.get_mut().splice(
+            old_range.clone(),
+            spliced_count,
+            first_focused,
+            old_item_count,
+        );
         let overdraw_text = state.overdraw_text.get_mut();
         if old_range.len() == 1 && spliced_count == 1 {
             overdraw_text.remove(&old_range.start);
@@ -1439,18 +1483,21 @@ impl StateInner {
             return cached.index;
         }
 
+        cached.containers.clear();
+        cached.containers.extend(focused.containers(window));
         let mut cursor = self
             .items
             .filter::<_, Count>((), |summary| summary.has_focus_handles);
         cursor.next();
-        while let Some(item) = cursor.item() {
-            if item.contains_focused(window, cx) {
+        while let Some(
+            ListItem::Unmeasured { focus_handle, .. } | ListItem::Measured { focus_handle, .. },
+        ) = cursor.item()
+        {
+            if cached.contains(focus_handle.as_deref()) {
                 break;
             }
             cursor.next();
         }
-        cached.containers.clear();
-        cached.containers.extend(focused.containers(window));
         cached.index = cursor.item().map(|_| cursor.start().0);
         cached.index
     }
@@ -5842,6 +5889,62 @@ mod test {
 
         state.reset(12);
         assert!(draw_offscreen_rows(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn splices_keep_the_focused_row_without_searching_again(cx: &mut TestAppContext) {
+        let (row, composer) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
+        let state = ListState::new(10, crate::ListAlignment::Top, px(0.));
+        state.splice_focusable(8..9, [Some(row.clone())]);
+        let cx = cx.add_empty_window();
+        let draw = |cx: &mut VisualTestContext| {
+            draw_list(&state, 60., |_| div().h(px(20.)).into_any(), cx);
+        };
+        let cached = || {
+            let state = state.0.borrow();
+            let focused_item = state.focused_item.borrow();
+            (!focused_item.containers.is_empty()).then_some(focused_item.index)
+        };
+        let assert_kept = |expected: Option<usize>, cx: &mut VisualTestContext| {
+            assert_eq!(cached(), Some(expected));
+            state
+                .0
+                .borrow()
+                .focused_item
+                .borrow_mut()
+                .containers
+                .clear();
+            draw(cx);
+            assert_eq!(cached(), Some(expected), "a full search disagrees");
+        };
+
+        cx.update(|window, cx| window.focus(&row, cx));
+        draw(cx);
+        assert_eq!(cached(), Some(Some(8)));
+
+        state.splice(0..0, 2);
+        assert_kept(Some(10), cx);
+        state.splice(11..12, 1);
+        assert_kept(Some(10), cx);
+        state.splice(0..3, 1);
+        assert_kept(Some(8), cx);
+        state.splice_focusable(2..2, [None, Some(row.clone())]);
+        assert_kept(Some(3), cx);
+        state.splice_focusable(3..4, [Some(row.clone())]);
+        assert_kept(Some(3), cx);
+
+        state.splice(3..4, 1);
+        assert_eq!(cached(), None);
+        draw(cx);
+        assert_eq!(cached(), Some(Some(10)));
+
+        cx.update(|window, cx| window.focus(&composer, cx));
+        draw(cx);
+        assert_eq!(cached(), Some(None));
+        state.splice(11..12, 1);
+        assert_kept(None, cx);
+        state.splice_focusable(5..5, [Some(composer.clone())]);
+        assert_kept(Some(5), cx);
     }
 
     #[gpui::test]
