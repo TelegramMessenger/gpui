@@ -19,6 +19,7 @@ use crate::{
     App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
     Window, WindowControlArea,
     element::PathHash,
+    elements::GroupHitbox,
     key_dispatch::DispatchNodeId,
     scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
@@ -44,6 +45,12 @@ pub(super) struct DragOverHoverBinding {
     pub(super) was_hovered: bool,
 }
 
+pub(super) struct HoverStyleBinding {
+    pub(super) owner: EntityId,
+    pub(super) hitbox: GroupHitbox,
+    pub(super) was_hovered: bool,
+}
+
 /// Compares an `on_hover` listener with the hit test of a frame that doesn't paint it.
 pub(super) type HoverListener = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -51,6 +58,7 @@ pub(super) type HoverListener = Rc<dyn Fn(&mut Window, &mut App)>;
 pub(super) struct DragOverHoverBindings {
     paint_generation: u64,
     pub(super) hitboxes: SmallVec<[DragOverHoverBinding; 1]>,
+    pub(super) hover_styles: SmallVec<[HoverStyleBinding; 1]>,
     pub(super) hover_listeners: SmallVec<[HoverListener; 1]>,
 }
 
@@ -784,6 +792,12 @@ impl FrameRecords {
         let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
         bindings.paint_generation = self.frame_generation;
         bindings.hitboxes.push(hitbox);
+    }
+
+    pub(super) fn record_hover_style(&mut self, style: HoverStyleBinding) {
+        let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
+        bindings.paint_generation = self.frame_generation;
+        bindings.hover_styles.push(style);
     }
 
     pub(super) fn record_hover_listener(&mut self, listener: HoverListener) {

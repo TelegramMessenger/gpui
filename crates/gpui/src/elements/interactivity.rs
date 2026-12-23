@@ -3094,12 +3094,14 @@ impl Interactivity {
         if has_hover_style {
             // Content can move under a still pointer, which changes what is painted but not the state.
             painted_hover.element = painted_hovered;
+            window.record_hover_style(GroupHitbox::Static(hitbox.id));
         }
         let painted_group_hovered = group_hover_hitbox
             .as_ref()
             .is_some_and(|group_hitbox| group_hitbox.is_hovered(window));
-        if group_hover_hitbox.is_some() {
+        if let Some(group_hitbox) = &group_hover_hitbox {
             painted_hover.group = painted_group_hovered;
+            window.record_hover_style(group_hitbox.clone());
         }
 
         let merged_hover_listener = if drag_listener.is_none()
@@ -3834,6 +3836,7 @@ impl Interactivity {
         };
         if let Some(group_hitbox) = self.styling_group(&group_hover.group, hitbox, window, cx) {
             let was_hovered = group_hitbox.is_hovered(window);
+            window.record_hover_style(group_hitbox.clone());
             let current_view = window.current_view();
             window.on_hover_input(move |window, cx| {
                 let hovered = group_hitbox.is_hovered(window);
@@ -4346,13 +4349,13 @@ pub struct ElementHoverState {
 }
 
 #[derive(Clone)]
-enum GroupHitbox {
+pub(crate) enum GroupHitbox {
     Static(HitboxId),
     Dynamic(Rc<Cell<HitboxId>>),
 }
 
 impl GroupHitbox {
-    fn is_hovered(&self, window: &Window) -> bool {
+    pub(crate) fn is_hovered(&self, window: &Window) -> bool {
         match self {
             Self::Static(id) => id.is_hovered(window),
             Self::Dynamic(cell) => cell.get().is_hovered(window),
@@ -7032,8 +7035,6 @@ mod tests {
         cx.simulate_mouse_move(point(px(150.), px(50.)), None, Modifiers::none());
         cx.run_until_parked();
         assert_eq!(*transitions.borrow(), [true]);
-        // Изменение стиля при входе может перерисовать цель до появления перекрытия.
-        let renders_on_enter = renders.get();
 
         for (covered, expected) in [(true, &[true, false][..]), (false, &[true, false, true])] {
             root.update(cx, |root, cx| {
@@ -7043,8 +7044,88 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(*transitions.borrow(), expected);
         }
-        assert_eq!(renders.get(), renders_on_enter);
-        renders_on_enter
+        renders.get()
+    }
+
+    #[gpui::test]
+    fn hover_styles_in_a_cached_view_follow_an_overlay_under_a_still_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        struct Target(Box<dyn Fn() -> Div>);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                (self.0)()
+            }
+        }
+
+        struct Root {
+            target: Entity<Target>,
+            covered: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let full_size = StyleRefinement::default().size_full();
+                div()
+                    .size(px(100.))
+                    .child(self.target.clone().cached(full_size))
+                    .when(self.covered, |this| {
+                        this.child(div().absolute().inset_0().occlude())
+                    })
+            }
+        }
+
+        let highlight = || {
+            div()
+                .size_full()
+                .group_hover("row", |style| style.bg(crate::red()))
+        };
+        let nested = cx.new(|_| Target(Box::new(highlight)));
+        let targets: [Box<dyn Fn() -> Div>; 4] = [
+            Box::new(|| div().size_full().hover(|style| style.bg(crate::red()))),
+            Box::new(move || div().group("row").size_full().child(highlight())),
+            Box::new(|| {
+                let shown_on_hover = div()
+                    .size_full()
+                    .bg(crate::red())
+                    .invisible()
+                    .group_hover("row", |style| style.visible());
+                div().group("row").size_full().child(shown_on_hover)
+            }),
+            Box::new(move || {
+                let full_size = StyleRefinement::default().size_full();
+                div()
+                    .group("row")
+                    .size_full()
+                    .child(nested.clone().cached(full_size))
+            }),
+        ];
+        for (ix, target) in targets.into_iter().enumerate() {
+            let (root, cx) = cx.add_window_view(|_, cx| Root {
+                target: cx.new(|_| Target(target)),
+                covered: false,
+            });
+            let highlighted = |cx: &mut VisualTestContext| {
+                cx.update(|window, _| {
+                    window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(crate::red()))
+                })
+            };
+            cx.simulate_mouse_move(point(px(50.), px(50.)), None, Modifiers::none());
+            assert!(highlighted(cx), "target {ix}");
+
+            for covered in [true, false] {
+                root.update(cx, |root, cx| {
+                    root.covered = covered;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                assert_eq!(highlighted(cx), !covered, "target {ix}");
+            }
+        }
     }
 
     #[gpui::test]

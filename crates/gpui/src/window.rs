@@ -29,7 +29,7 @@ use crate::{
     app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
-    elements::{EnclosingGroup, GroupHitboxes},
+    elements::{EnclosingGroup, GroupHitbox, GroupHitboxes},
     key_dispatch::{DispatchNodeId, DispatchResult, DispatchTree, Replay},
     point,
     prelude::*,
@@ -96,7 +96,7 @@ pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
-    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
+    FrameRecords, FrameRecordsCheckpoint, FreedRecords, HoverStyleBinding,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -4934,6 +4934,10 @@ impl Window {
         for listener in hover_listeners {
             listener(self, cx);
         }
+        // A drag hides hover styles, and its end redraws them all.
+        if !cx.has_active_drag() {
+            self.update_reused_hover_styles(cx);
+        }
 
         let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
@@ -5866,6 +5870,36 @@ impl Window {
         if !self.rendered_frame.records.is_at_root() {
             let listener = Rc::new(listener);
             self.rendered_frame.records.record_hover_listener(listener);
+        }
+    }
+
+    /// Remembers whether a hover style of the current view was painted, to draw the view again if
+    /// a later frame reuses it while the hover has changed.
+    pub(crate) fn record_hover_style(&mut self, hitbox: GroupHitbox) {
+        if !self.rendered_frame.records.is_at_root() {
+            let was_hovered = hitbox.is_hovered(self);
+            let owner = self.current_view();
+            self.rendered_frame
+                .records
+                .record_hover_style(HoverStyleBinding {
+                    owner,
+                    hitbox,
+                    was_hovered,
+                });
+        }
+    }
+
+    fn update_reused_hover_styles(&self, cx: &mut App) {
+        for style in self
+            .rendered_frame
+            .records
+            .reused_hover_bindings()
+            .flat_map(|bindings| &bindings.hover_styles)
+        {
+            if style.hitbox.is_hovered(self) != style.was_hovered {
+                let owner = style.owner;
+                self.defer(cx, move |_, cx| cx.notify(owner));
+            }
         }
     }
 

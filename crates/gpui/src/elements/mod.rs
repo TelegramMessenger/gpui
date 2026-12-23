@@ -22,7 +22,7 @@ pub use div::*;
 pub use image_cache::*;
 pub use img::*;
 pub use interactivity::*;
-pub(crate) use interactivity::{EnclosingGroup, GroupHitboxes};
+pub(crate) use interactivity::{EnclosingGroup, GroupHitbox, GroupHitboxes};
 pub use list::*;
 pub use surface::*;
 pub use svg::*;
