@@ -579,17 +579,47 @@ mod tests {
                 KeyBinding::new("shift-tab", TabPrev, None),
             ]);
             let buttons = buttons.clone();
-            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
-                let prompt = cx.new(|cx| TabbingPrompt {
-                    focus_handle: cx.focus_handle(),
-                    buttons: buttons.clone(),
-                });
+            let first = cx.new(|cx| TabbingPrompt {
+                focus_handle: cx.focus_handle(),
+                buttons: buttons.clone(),
+            });
+            cx.set_prompt_builder(move |_, message, _, _, handle, window, cx| {
+                let prompt = if message == "first" {
+                    first.clone()
+                } else {
+                    cx.new(|cx| TabbingPrompt {
+                        focus_handle: cx.focus_handle(),
+                        buttons: buttons.clone(),
+                    })
+                };
                 handle.with_view(prompt, window, cx)
             });
         });
         let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
-        let _answer =
-            cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+        let open = |window: &mut Window, cx: &mut App, message: &str| {
+            let answer = window.prompt(PromptLevel::Info, message, None, &["Ok"], cx);
+            let root = window.focused(cx).unwrap();
+            window.focus_next(cx);
+            let next = window.focused(cx);
+            window.focus(&root, cx);
+            let frame = &mut window.rendered_frame;
+            frame.records.replay_tab_stops(&mut frame.tab_stops);
+            window.focus_prev(cx);
+            assert_eq!((next, window.focused(cx)), (Some(root.clone()), Some(root)));
+            answer
+        };
+        let _first = cx.update(|window, cx| open(window, cx, "first"));
+        cx.run_until_parked();
+
+        let _second = cx.update(|window, cx| {
+            let _reused = window.prompt(PromptLevel::Info, "first", None, &["Ok"], cx);
+            window.focus_next(cx);
+            assert!(buttons[0].is_focused(window));
+            window.focus_prev(cx);
+            assert!(buttons[1].is_focused(window));
+
+            open(window, cx, "second")
+        });
         cx.run_until_parked();
 
         for (keystroke, button) in [

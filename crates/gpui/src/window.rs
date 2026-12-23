@@ -1281,6 +1281,7 @@ impl<K: CompactSlotKey, V> IndexMut<K> for CompactSlotMap<K, V> {
 }
 
 pub(crate) struct Frame {
+    tab_stop_prompt: Option<EntityId>,
     focus: Option<FocusId>,
     window_active: bool,
     pub(crate) element_states: CompactSlotMap<ElementStateId, ElementStateSlot>,
@@ -1445,6 +1446,7 @@ impl Frame {
 
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            tab_stop_prompt: None,
             focus: None,
             window_active: false,
             element_states: CompactSlotMap::new(),
@@ -5334,6 +5336,7 @@ impl Window {
         self.prepaint_deferred_draws(0, cx);
 
         let overlay_deferred_start = self.rendered_frame.active_deferred_draws.len();
+        let tab_stop_prompt = self.prompt.as_ref().map(|prompt| prompt.view.entity_id());
         let mut prompt_element = None;
         let mut active_drag_element = None;
         let mut tooltip_element = None;
@@ -5411,6 +5414,7 @@ impl Window {
 
         drop(previous_path_tiles);
 
+        self.rendered_frame.tab_stop_prompt = tab_stop_prompt;
         self.rendered_frame
             .records
             .replay_tab_stops(&mut self.rendered_frame.tab_stops);

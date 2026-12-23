@@ -263,6 +263,14 @@ impl Window {
         });
     }
 
+    fn can_navigate_tab_stops(&self) -> bool {
+        // A new prompt takes focus before its tab stops replace the previous frame's.
+        self.focus_enabled
+            && self.prompt.as_ref().is_none_or(|prompt| {
+                self.rendered_frame.tab_stop_prompt == Some(prompt.view.entity_id())
+            })
+    }
+
     /// Blur the window and don't allow anything in it to be focused again.
     pub fn disable_focus(&mut self, cx: &mut App) {
         self.blur(cx);
@@ -271,7 +279,7 @@ impl Window {
 
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self, cx: &mut App) {
-        if !self.focus_enabled {
+        if !self.can_navigate_tab_stops() {
             return;
         }
 
@@ -282,7 +290,7 @@ impl Window {
 
     /// Move focus to previous tab stop.
     pub fn focus_prev(&mut self, cx: &mut App) {
-        if !self.focus_enabled {
+        if !self.can_navigate_tab_stops() {
             return;
         }
 
