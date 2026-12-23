@@ -664,21 +664,13 @@ impl LineLayout {
             }
             return match direction {
                 VisualCaretDirection::Right => None,
-                VisualCaretDirection::Left => {
-                    let (mut run_ix, last_run) = self
-                        .runs
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, run)| !run.glyphs.is_empty())?;
-                    let mut glyph_ix = last_run.glyphs.len() - 1;
-                    let mut current = last_run.glyphs[glyph_ix].index;
-                    for _ in 1..count {
-                        (run_ix, glyph_ix, current) =
-                            prev_ltr_cluster(&self.runs, run_ix, glyph_ix, current)?;
-                    }
-                    Some(current)
-                }
+                VisualCaretDirection::Left => self
+                    .runs
+                    .iter()
+                    .rev()
+                    .flat_map(|run| run.glyphs.iter().rev())
+                    .map(|glyph| glyph.index)
+                    .find(nth_ltr_cluster(index, count)),
             };
         }
 
@@ -695,7 +687,7 @@ impl LineLayout {
                 break;
             }
         }
-        let (mut run_ix, mut glyph_ix, mut current) = match target_run {
+        let (run_ix, glyph_ix, current) = match target_run {
             Some(run_ix) => {
                 let glyphs = &self.runs[run_ix].glyphs;
                 let pos = if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
@@ -715,25 +707,32 @@ impl LineLayout {
         if count == 0 {
             return Some(current);
         }
+        let glyphs = &self.runs[run_ix].glyphs;
         match direction {
-            VisualCaretDirection::Left => {
-                for _ in 0..count {
-                    (run_ix, glyph_ix, current) =
-                        prev_ltr_cluster(&self.runs, run_ix, glyph_ix, current)?;
-                }
-                Some(current)
-            }
+            VisualCaretDirection::Left => glyphs[..glyph_ix]
+                .iter()
+                .rev()
+                .chain(
+                    self.runs[..run_ix]
+                        .iter()
+                        .rev()
+                        .flat_map(|run| run.glyphs.iter().rev()),
+                )
+                .map(|glyph| glyph.index)
+                .find(nth_ltr_cluster(current, count)),
             VisualCaretDirection::Right => {
-                for step in 0..count {
-                    if let Some(next) = next_ltr_cluster(&self.runs, run_ix, glyph_ix, current) {
-                        (run_ix, glyph_ix, current) = next;
-                    } else if step + 1 == count {
-                        return Some(self.len);
-                    } else {
-                        return None;
+                let mut reached = nth_ltr_cluster(current, count);
+                let mut rest = &glyphs[glyph_ix + 1..];
+                let mut runs = self.runs[run_ix + 1..].iter();
+                loop {
+                    if let Some(index) = rest.iter().map(|glyph| glyph.index).find(&mut reached) {
+                        return Some(index);
                     }
+                    let Some(run) = runs.next() else {
+                        return reached(&self.len).then_some(self.len);
+                    };
+                    rest = &run.glyphs;
                 }
-                Some(current)
             }
         }
     }
@@ -2002,49 +2001,13 @@ pub enum VisualCaretDirection {
     Right,
 }
 
-fn prev_ltr_cluster(
-    runs: &[ShapedRun],
-    mut run_ix: usize,
-    mut glyph_ix: usize,
-    current: usize,
-) -> Option<(usize, usize, usize)> {
-    loop {
-        while glyph_ix > 0 {
-            glyph_ix -= 1;
-            let idx = runs[run_ix].glyphs[glyph_ix].index;
-            if idx < current {
-                return Some((run_ix, glyph_ix, idx));
-            }
+fn nth_ltr_cluster(mut current: usize, mut count: usize) -> impl FnMut(&usize) -> bool {
+    move |&index| {
+        if index != current {
+            current = index;
+            count -= 1;
         }
-        if run_ix == 0 {
-            return None;
-        }
-        run_ix -= 1;
-        glyph_ix = runs[run_ix].glyphs.len();
-    }
-}
-
-fn next_ltr_cluster(
-    runs: &[ShapedRun],
-    mut run_ix: usize,
-    mut glyph_ix: usize,
-    current: usize,
-) -> Option<(usize, usize, usize)> {
-    glyph_ix += 1;
-    loop {
-        let glyphs = &runs[run_ix].glyphs;
-        while glyph_ix < glyphs.len() {
-            let idx = glyphs[glyph_ix].index;
-            if idx > current {
-                return Some((run_ix, glyph_ix, idx));
-            }
-            glyph_ix += 1;
-        }
-        run_ix += 1;
-        if run_ix >= runs.len() {
-            return None;
-        }
-        glyph_ix = 0;
+        count == 0
     }
 }
 
