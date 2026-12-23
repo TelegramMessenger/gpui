@@ -6020,10 +6020,12 @@ impl Window {
             return Ok(());
         }
 
-        let svg_bounds = data.svg.is_some().then(|| self.snap_bounds(image_bounds));
-        let visible_bounds_snapped = match svg_bounds {
-            Some(svg_bounds) => self.snap_bounds(bounds).intersect(&svg_bounds),
-            None => self.snap_bounds(visible_bounds),
+        let cropped = visible_bounds != image_bounds;
+        let image_bounds_snapped = self.snap_bounds(image_bounds);
+        let visible_bounds_snapped = if cropped {
+            self.snap_bounds(bounds).intersect(&image_bounds_snapped)
+        } else {
+            image_bounds_snapped
         };
         let content_mask = self.snapped_content_mask();
         if visible_bounds_snapped
@@ -6033,20 +6035,21 @@ impl Window {
             return Ok(());
         }
 
-        let svg_size = svg_bounds.map(|bounds| bounds.size.map(DevicePixels::from));
+        let svg_size = data
+            .svg
+            .as_ref()
+            .map(|_| image_bounds_snapped.size.map(DevicePixels::from));
         let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
             return Ok(());
         };
 
-        let sub_tile = if visible_bounds == image_bounds {
+        let sub_tile = if !cropped {
             tile
-        } else if let Some(svg_bounds) = svg_bounds
-            && tile.bounds.size == svg_bounds.size.map(DevicePixels::from)
-        {
+        } else if tile.bounds.size == image_bounds_snapped.size.map(DevicePixels::from) {
             // Crop at the device-pixel edges the sprite is drawn at, so the raster stays
             // texel for texel instead of stretching by a pixel.
-            let offset =
-                (visible_bounds_snapped.origin - svg_bounds.origin).map(DevicePixels::from);
+            let offset = (visible_bounds_snapped.origin - image_bounds_snapped.origin)
+                .map(DevicePixels::from);
             AtlasTile {
                 bounds: Bounds {
                     origin: tile.bounds.origin + offset,

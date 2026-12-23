@@ -762,6 +762,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cover_keeps_bitmap_texels_aligned_at_fractional_scale(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let scale = 1.5;
+        window.simulate_scale_factor_change(scale);
+        let image = test_image_with_size(24, 24);
+        let mut paint = |x, y, width, height| {
+            window.draw(
+                point(px(x / scale), px(y / scale)),
+                size(px(width / scale), px(height / scale)),
+                |_, _| {
+                    img(ImageSource::Render(image.clone()))
+                        .size_full()
+                        .aspect_ratio(width / height)
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                },
+            );
+            let sprite =
+                window.update(|window, _| window.rendered_frame.scene.polychrome_sprites[0]);
+            assert_eq!(
+                sprite.bounds.size.map(DevicePixels::from),
+                size(DevicePixels(width as i32), DevicePixels(height as i32))
+            );
+            sprite
+        };
+        let full = paint(13., 13., 24., 24.);
+        assert_eq!(
+            full.bounds.size.map(DevicePixels::from),
+            full.tile.bounds.size
+        );
+        // Cover centers the 24-pixel bitmap in a 23-pixel box, putting an edge at 13.5.
+        for crop in [paint(14., 13., 23., 24.), paint(13., 14., 24., 23.)] {
+            let offset = (crop.bounds.origin - full.bounds.origin).map(DevicePixels::from);
+            assert_eq!(crop.tile.bounds.origin, full.tile.bounds.origin + offset);
+            assert_eq!(
+                crop.tile.bounds.size,
+                crop.bounds.size.map(DevicePixels::from)
+            );
+        }
+    }
+
+    #[gpui::test]
     fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);
