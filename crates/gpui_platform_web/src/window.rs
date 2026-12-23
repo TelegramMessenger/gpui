@@ -85,6 +85,8 @@ pub(crate) struct WebWindowInner {
     /// flickers the keyboard and drags the caret around.
     pub(crate) touch_tap_candidate: Cell<Option<(i32, Point<Pixels>)>>,
     mql_handle: RefCell<Option<MqlHandle>>,
+    /// The `devicePixelRatio` that `watch_dpr_changes` saw last.
+    watched_dpr: Cell<f64>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     /// The next animation frame has to draw, even if GPUI has nothing new to show.
     /// Set when the renderer dropped its GPU state, so the next frame rebuilds the scene.
@@ -228,14 +230,12 @@ impl WebWindow {
             gesture_start_visual_viewport_height: Cell::new(0.0),
             touch_tap_candidate: Cell::new(None),
             mql_handle: RefCell::new(None),
+            watched_dpr: Cell::new(0.0),
             pending_physical_size: Cell::new(None),
             redraw_requested: Cell::new(false),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
-
-        let raf_closure = inner.create_raf_closure();
-        inner.wake_frame_loop();
 
         let resize_observer_closure = Self::create_resize_observer_closure(Rc::clone(&inner));
         let resize_observer =
@@ -245,6 +245,9 @@ impl WebWindow {
             inner.observe_canvas(observer);
             inner.watch_dpr_changes(observer);
         }
+
+        let raf_closure = inner.create_raf_closure(resize_observer.clone());
+        inner.wake_frame_loop();
 
         let event_listeners = inner.register_event_listeners();
         let safe_area_observer_closure = Closure::wrap(Box::new({
@@ -299,18 +302,12 @@ impl WebWindow {
             let dpr_f32 = dpr as f32;
 
             let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
+                if let Some((pw, ph)) = inner.device_pixel_size(&entry, dpr) {
                     let lw = pw as f64 / dpr;
                     let lh = ph as f64 / dpr;
                     (pw, ph, lw as f32, lh as f32)
                 } else {
-                    // Safari fallback: use contentRect (always CSS px).
+                    // Fallback: use contentRect (always CSS px).
                     let rect = entry.content_rect();
                     let lw = rect.width() as f32;
                     let lh = rect.height() as f32;
@@ -406,6 +403,30 @@ impl WebWindow {
 }
 
 impl WebWindowInner {
+    /// The canvas size that the browser measured in device pixels.
+    ///
+    /// `None` in Safari, which has no such size, and if the size doesn't belong to `dpr`: the
+    /// device mode of DevTools and Firefox's protection against fingerprinting change only
+    /// `devicePixelRatio`.
+    fn device_pixel_size(
+        &self,
+        entry: &web_sys::ResizeObserverEntry,
+        dpr: f64,
+    ) -> Option<(u32, u32)> {
+        if !self.has_device_pixel_support {
+            return None;
+        }
+        let size: web_sys::ResizeObserverSize = entry
+            .device_pixel_content_box_size()
+            .get(0)
+            .unchecked_into();
+        let (width, height) = (size.inline_size(), size.block_size());
+        let rect = self.canvas.get_bounding_client_rect();
+        // The browser moves both edges to whole pixels, which changes a size by less than one.
+        ((width - rect.width() * dpr).abs() < 1. && (height - rect.height() * dpr).abs() < 1.)
+            .then_some((width as u32, height as u32))
+    }
+
     fn sample_viewport(&self) -> bool {
         match self
             .viewport
@@ -462,7 +483,10 @@ impl WebWindowInner {
         ReentrantSlot::set_in(&self.callbacks, select, callback);
     }
 
-    fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
+    fn create_raf_closure(
+        self: &Rc<Self>,
+        resize_observer: Option<web_sys::ResizeObserver>,
+    ) -> Closure<dyn FnMut()> {
         let this = Rc::clone(self);
         let closure = Closure::new(move || {
             // The request that fired is no longer pending; clear it before
@@ -470,6 +494,13 @@ impl WebWindowInner {
             // (e.g. views invalidated during draw) schedule the next request
             // instead of being swallowed.
             this.raf_id.set(None);
+            // The device mode of Chrome changes `devicePixelRatio` without an event, often in the
+            // frame after a new size.
+            if let Some(observer) = &resize_observer
+                && this.browser_window.device_pixel_ratio() != this.watched_dpr.get()
+            {
+                this.handle_dpr_change(observer);
+            }
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
@@ -512,8 +543,15 @@ impl WebWindowInner {
         }
     }
 
+    fn handle_dpr_change(self: &Rc<Self>, observer: &web_sys::ResizeObserver) {
+        self.notify_scale.set(true);
+        self.observe_canvas(observer);
+        self.watch_dpr_changes(observer);
+    }
+
     fn watch_dpr_changes(self: &Rc<Self>, observer: &web_sys::ResizeObserver) {
         let current_dpr = self.browser_window.device_pixel_ratio();
+        self.watched_dpr.set(current_dpr);
         let media_query =
             format!("(resolution: {current_dpr}dppx), (-webkit-device-pixel-ratio: {current_dpr})");
         let Some(mql) = self.browser_window.match_media(&media_query).ok().flatten() else {
@@ -524,9 +562,7 @@ impl WebWindowInner {
         let observer = observer.clone();
 
         let closure = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
-            this.notify_scale.set(true);
-            this.observe_canvas(&observer);
-            this.watch_dpr_changes(&observer);
+            this.handle_dpr_change(&observer);
         });
 
         mql.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref())

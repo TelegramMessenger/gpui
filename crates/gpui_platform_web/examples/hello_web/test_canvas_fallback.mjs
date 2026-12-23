@@ -117,6 +117,44 @@ try {
     })()`);
     await evaluate("canvasCalls.length = 0");
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+    // The device mode changes `devicePixelRatio`, but not the size that the browser measures in device pixels.
+    const emulate = (width, height, deviceScaleFactor) =>
+        call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile: false });
+    const waitForCanvas = async (width, height) => {
+        let size;
+        for (let attempt = 0; attempt < 50; attempt++) {
+            size = await evaluate('(canvas => [canvas.width, canvas.height])(document.querySelector("canvas"))');
+            if (size[0] === width && size[1] === height) return;
+            await delay(50);
+        }
+        assert.deepEqual(size, [width, height], "The canvas should follow devicePixelRatio");
+    };
+    // When the device mode starts, the ratio often changes after the size.
+    for (let attempt = 0; attempt < 3; attempt++) {
+        await call("Emulation.clearDeviceMetricsOverride");
+        await delay(300);
+        await emulate(600, 400, 2);
+        await waitForCanvas(1200, 800);
+    }
+    // The browser sends no event if only the ratio changes. The app sees it in its next frame,
+    // for example when the pointer enters the page.
+    const changeRatio = async (width, height, deviceScaleFactor) => {
+        await emulate(width, height, deviceScaleFactor);
+        for (const x of [-10, width / 2]) {
+            await call("Input.dispatchMouseEvent", { type: "mouseMoved", x, y: height / 2 });
+        }
+    };
+    await changeRatio(600, 400, 3);
+    await waitForCanvas(1800, 1200);
+    await changeRatio(600, 400, 1);
+    await waitForCanvas(600, 400);
+    // One of the two sizes is nearly the same at both scales.
+    await emulate(1, 700, 2);
+    await waitForCanvas(2, 1400);
+    await emulate(300, 2000, 1.003);
+    await waitForCanvas(301, 2006);
+    await emulate(1280, 900, 1);
+    await waitForCanvas(1280, 900);
     // Read GPUI's buffer through its Copy action without changing the system clipboard.
     await evaluate(`
         window.copiedText = "";
