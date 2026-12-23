@@ -9,8 +9,8 @@ use objc2_metal::{
 };
 
 pub(super) struct GroupTarget {
-    id: u64,
-    texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    frame: GroupTargetFrame,
+    _texture: Retained<ProtocolObject<dyn MTLTexture>>,
 }
 
 struct RetiredGroupTargets {
@@ -62,39 +62,58 @@ impl GroupTargetPool {
             self.free.append(&mut self.live);
         }
         self.last_frame.clear();
+        if groups.is_empty() {
+            self.free.clear();
+            return Ok(());
+        }
         let max_texture_size = MAX_TEXTURE_SIZE.width.0 as u32;
+        let extent = |target: &GroupTarget| (target.frame.width, target.frame.height);
         let mut pending = Vec::new();
         for group in groups {
             if group.hidden {
                 continue;
             }
-            let Some((width, height)) = group_target_extent(group.visible_bounds, max_texture_size)
-            else {
+            let Some(size) = group_target_extent(group.visible_bounds, max_texture_size) else {
                 continue;
             };
-            let target = self
-                .free
-                .iter()
-                .position(|target| {
-                    target.texture.width() == width as usize
-                        && target.texture.height() == height as usize
-                })
-                .map(|index| self.free.swap_remove(index));
-            pending.push((width, height, target));
+            // Keep short reorders in place without scanning the whole pool.
+            let matched = self.last_frame.len();
+            if pending.is_empty()
+                && let Some(offset) = self.free[matched..]
+                    .iter()
+                    .take(8)
+                    .position(|target| extent(target) == size)
+            {
+                self.free.swap(matched, matched + offset);
+                self.last_frame.push(self.free[matched].frame);
+            } else {
+                pending.push((size, None));
+            }
+        }
+
+        // Match the changed suffix by size, keeping the requests in group order.
+        let matched = self.last_frame.len();
+        if !pending.is_empty() && matched < self.free.len() {
+            self.free[matched..].sort_unstable_by_key(extent);
+            let mut by_size: Vec<_> = pending.iter_mut().collect();
+            by_size.sort_unstable_by_key(|request| request.0);
+            let mut available = self.free.drain(matched..).peekable();
+            for (size, slot) in by_size {
+                while available.next_if(|target| extent(target) < *size).is_some() {}
+                *slot = available.next_if(|target| extent(target) == *size);
+            }
         }
 
         // Drop unused textures before allocating any replacements.
-        self.free.clear();
-        for (width, height, target) in pending {
+        self.free.truncate(matched);
+        std::mem::swap(&mut self.live, &mut self.free);
+        self.live.reserve(pending.len());
+        for ((width, height), target) in pending {
             let target = match target {
                 Some(target) => target,
                 None => self.create_target(device, width, height)?,
             };
-            self.last_frame.push(GroupTargetFrame {
-                id: target.id,
-                width,
-                height,
-            });
+            self.last_frame.push(target.frame);
             self.live.push(target);
         }
         Ok(())
@@ -116,13 +135,14 @@ impl GroupTargetPool {
     }
 
     pub(super) fn reclaim(&mut self, wait: bool) {
-        let mut pending = Vec::new();
-        for batch in self.retired.drain(..) {
-            let status = batch.command_buffer.status();
+        self.retired.retain_mut(|batch| {
             if wait
-                && status != MTLCommandBufferStatus::NotEnqueued
-                && status != MTLCommandBufferStatus::Completed
-                && status != MTLCommandBufferStatus::Error
+                && !matches!(
+                    batch.command_buffer.status(),
+                    MTLCommandBufferStatus::NotEnqueued
+                        | MTLCommandBufferStatus::Completed
+                        | MTLCommandBufferStatus::Error
+                )
             {
                 batch.command_buffer.waitUntilCompleted();
             }
@@ -130,12 +150,16 @@ impl GroupTargetPool {
                 batch.command_buffer.status(),
                 MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
             ) {
-                self.free.extend(batch.targets);
+                if self.free.is_empty() {
+                    self.free = std::mem::take(&mut batch.targets);
+                } else {
+                    self.free.append(&mut batch.targets);
+                }
+                false
             } else {
-                pending.push(batch);
+                true
             }
-        }
-        self.retired = pending;
+        });
         if wait {
             self.hold_retirement = false;
         }
@@ -182,7 +206,10 @@ impl GroupTargetPool {
             .ok_or_else(|| anyhow::anyhow!("allocating Metal composite group target"))?;
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        Ok(GroupTarget { id, texture })
+        Ok(GroupTarget {
+            frame: GroupTargetFrame { id, width, height },
+            _texture: texture,
+        })
     }
 }
 
@@ -243,13 +270,13 @@ mod tests {
         pool.prepare(&device, &[group(9., 8.), same])?;
 
         assert_eq!(pool.live.len(), 2);
-        assert_ne!(pool.live[0].id, first.id);
-        assert_eq!(pool.live[1].id, second.id);
+        assert_ne!(pool.live[0].frame.id, first.id);
+        assert_eq!(pool.live[1].frame.id, second.id);
         assert_eq!(
             pool.last_frame(),
             &[
                 GroupTargetFrame {
-                    id: pool.live[0].id,
+                    id: pool.live[0].frame.id,
                     width: 9,
                     height: 8,
                 },
