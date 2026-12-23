@@ -134,6 +134,7 @@ impl std::error::Error for WebWindowError {}
 
 #[derive(Default)]
 struct WebPlatformCallbacks {
+    display_change_listener: Option<EventListenerHandle>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     quit: Option<Box<dyn FnMut() -> bool>>,
     reopen: Option<Box<dyn FnMut()>>,
@@ -359,8 +360,13 @@ impl Platform for WebPlatform {
         Some(self.active_display.clone())
     }
 
-    // The browser is the only display, and it never changes.
-    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_displays_changed(&self, mut callback: Box<dyn FnMut()>) {
+        self.callbacks.borrow_mut().display_change_listener = Some(EventListenerHandle::add(
+            self.browser_window.as_ref(),
+            "resize",
+            move |_| callback(),
+        ));
+    }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
         *self.active_window.borrow()
