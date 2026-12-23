@@ -3320,6 +3320,13 @@ fn normalize_control_click(event: &mut PlatformInput, left_mouse_down_control: &
                 event.click_count = 1;
             }
         }
+        PlatformInput::MouseMove(event)
+            if event.pressed_button == Some(MouseButton::Left)
+                && *left_mouse_down_control == Some(true) =>
+        {
+            event.pressed_button = Some(MouseButton::Right);
+            event.modifiers.control = false;
+        }
         PlatformInput::MouseUp(event) if event.button == MouseButton::Left => {
             // Логическая кнопка определяется состоянием Ctrl в момент MouseDown.
             let control_click = left_mouse_down_control
@@ -3415,6 +3422,11 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             lock.cursor_visible.store(true, Ordering::Relaxed);
         }
 
+        // AppKit reports physical buttons when we check whether to replay the drag.
+        let physical_button = match &event {
+            PlatformInput::MouseMove(event) => event.pressed_button,
+            _ => None,
+        };
         normalize_control_click(&mut event, &mut lock.left_mouse_down_control);
         if let PlatformInput::MouseDown(event) = &mut event
             && event.button == MouseButton::Left
@@ -3466,6 +3478,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
                         .spawn(synthetic_drag(
                             weak_window_state,
                             lock.synthetic_drag_counter,
+                            physical_button,
                             event.clone(),
                             executor.background_executor(),
                         ))
@@ -4410,6 +4423,7 @@ fn synthetic_drag_button_is_pressed(button: Option<MouseButton>, pressed: NSUInt
 async fn synthetic_drag(
     window_state: Weak<Mutex<MacWindowState>>,
     drag_id: usize,
+    physical_button: Option<MouseButton>,
     event: MouseMoveEvent,
     executor: BackgroundExecutor,
 ) {
@@ -4425,7 +4439,7 @@ async fn synthetic_drag(
         // Native menu tracking can consume mouse-up, leaving stale drag events replaying.
         // Check whether the original mouse button is still physically pressed before replaying.
         let pressed: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
-        if !synthetic_drag_button_is_pressed(event.pressed_button, pressed) {
+        if !synthetic_drag_button_is_pressed(physical_button, pressed) {
             lock.synthetic_drag_counter += 1;
             break;
         }
@@ -4741,7 +4755,7 @@ mod tests {
     }
 
     #[test]
-    fn control_click_uses_the_same_button_for_press_and_release() {
+    fn control_click_uses_the_same_button_for_press_drag_and_release() {
         use gpui::MouseDownEvent;
 
         for (down_control, up_control, expected_button) in [
@@ -4767,6 +4781,33 @@ mod tests {
             assert_eq!(down.button, expected_button);
             assert!(!down.modifiers.control);
             assert_eq!(down.click_count, if down_control { 1 } else { 2 });
+
+            for pressed in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+                let mut movement = PlatformInput::MouseMove(MouseMoveEvent {
+                    pressed_button: Some(pressed),
+                    modifiers: Modifiers {
+                        control: up_control,
+                        shift: true,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                normalize_control_click(&mut movement, &mut left_mouse_down_control);
+                let PlatformInput::MouseMove(moved) = movement else {
+                    panic!("expected a mouse move");
+                };
+                let left = pressed == MouseButton::Left;
+                assert_eq!(
+                    moved.pressed_button,
+                    Some(if left { expected_button } else { pressed })
+                );
+                assert_eq!(
+                    moved.modifiers.control,
+                    up_control && !(left && down_control)
+                );
+                assert!(moved.modifiers.shift);
+                assert_eq!(left_mouse_down_control, Some(down_control));
+            }
 
             let mut right_up = PlatformInput::MouseUp(MouseUpEvent {
                 button: MouseButton::Right,
