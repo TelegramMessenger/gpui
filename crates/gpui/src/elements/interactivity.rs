@@ -300,9 +300,11 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MouseDownEvent>(
                 move |event, phase, hitbox, window, cx| {
+                    let position = window.mouse_position();
                     if phase == DispatchPhase::Capture
                         && !window.has_active_prompt()
-                        && !hitbox.contains(&window.mouse_position())
+                        && !(hitbox.contains(&position)
+                            && hitbox.content_mask.bounds.contains(&position))
                     {
                         (listener)(event, window, cx)
                     }
@@ -8163,6 +8165,41 @@ mod tests {
         cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
         cx.run_until_parked();
         assert!(cx.debug_bounds("tooltip").is_some());
+    }
+
+    #[gpui::test]
+    fn mouse_down_out_fires_on_the_clipped_part_of_an_element(cx: &mut TestAppContext) {
+        struct Clipped(Rc<Cell<usize>>);
+
+        impl Render for Clipped {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let count = self.0.clone();
+                div().h(px(50.)).w(px(50.)).overflow_hidden().child(
+                    div()
+                        .h(px(100.))
+                        .on_mouse_down_out(move |_, _, _| count.set(count.get() + 1)),
+                )
+            }
+        }
+
+        let count = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let count = count.clone();
+            move |_, _| Clipped(count)
+        });
+
+        cx.simulate_mouse_down(
+            point(px(25.), px(25.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(count.get(), 0);
+        cx.simulate_mouse_down(
+            point(px(25.), px(75.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(count.get(), 1);
     }
 
     struct MouseDownOutOwner {
