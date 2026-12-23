@@ -5819,6 +5819,240 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn webgl_texture_decoders_match_storage_across_all_primitives_and_rows() -> anyhow::Result<()> {
+        use gpui::{FillOptions, FillRule, PathStyle, TransformationMatrix};
+
+        let viewport = device_size(128, 128);
+        let full_mask = ContentMask {
+            bounds: scaled_bounds(0.0, 0.0, 128.0, 128.0),
+        };
+        let px_mask = ContentMask {
+            bounds: gpui::Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(128.0)),
+            },
+        };
+
+        let mut storage =
+            WgpuHeadlessRenderer::new_for_test(false, wgpu::CompositeAlphaMode::Opaque)?;
+        let mut texture =
+            WgpuHeadlessRenderer::new_for_test(true, wgpu::CompositeAlphaMode::Opaque)?;
+        let max_dim = texture
+            .core
+            .resources
+            .device
+            .limits()
+            .max_texture_dimension_2d;
+        // `boundary_quad * 10` lands inside row 0 and wraps into row 1 for every power-of-two width.
+        let boundary_quad = max_dim / 10;
+
+        let build_scene = |atlas: &WgpuAtlas| -> anyhow::Result<Scene> {
+            let (mono_tile, subpixel_tile) = insert_test_glyph_tiles(atlas)?;
+            let poly_tile = insert_test_image_tile(atlas, 41, 40, 4)?;
+            let mut scene = Scene::default();
+
+            let mut filler = test_quad(0.0, 126.0, 2.0, 2.0, gpui::hsla(0.1, 0.5, 0.3, 1.0));
+            for idx in 0..=boundary_quad + 2 {
+                if idx == 0 {
+                    let mut q = test_quad(4.0, 4.0, 24.0, 18.0, gpui::white());
+                    q.background = linear_gradient(
+                        35.0,
+                        linear_color_stop(gpui::hsla(0.55, 0.85, 0.5, 1.0), 0.1),
+                        linear_color_stop(gpui::hsla(0.85, 0.85, 0.55, 1.0), 0.9),
+                    )
+                    .color_space(ColorSpace::Srgb);
+                    q.corner_radii = Corners::all(5.0.into());
+                    q.border_widths = Edges::all(1.5.into());
+                    q.border_color = gpui::white();
+                    scene.insert_primitive(q);
+                } else if idx == boundary_quad {
+                    let mut q = test_quad(36.0, 4.0, 24.0, 18.0, gpui::white());
+                    q.background = linear_gradient(
+                        140.0,
+                        linear_color_stop(gpui::hsla(0.3, 0.8, 0.45, 0.9), 0.0),
+                        linear_color_stop(gpui::hsla(0.65, 0.9, 0.6, 0.9), 1.0),
+                    )
+                    .color_space(ColorSpace::Oklab);
+                    q.border_style = BorderStyle::Dashed;
+                    q.corner_curve = gpui::CornerCurve::Continuous;
+                    q.corner_radii = Corners::all(6.0.into());
+                    q.border_widths = Edges::all(2.0.into());
+                    q.border_color = gpui::hsla(0.0, 0.0, 0.95, 0.85);
+                    scene.insert_primitive(q);
+                } else if idx == boundary_quad + 1 {
+                    let mut q = test_quad(68.0, 4.0, 24.0, 18.0, gpui::white());
+                    q.background = gpui::checkerboard(gpui::hsla(0.12, 0.9, 0.55, 0.95), 4.0);
+                    q.corner_radii = Corners::all(3.0.into());
+                    scene.insert_primitive(q);
+                } else if idx == boundary_quad + 2 {
+                    let mut q =
+                        test_quad(100.0, 4.0, 24.0, 18.0, gpui::hsla(0.92, 0.85, 0.55, 1.0));
+                    q.corner_radii = Corners::all(4.0.into());
+                    q.border_widths = Edges::all(1.5.into());
+                    q.border_color = gpui::white();
+                    scene.insert_primitive(q);
+                } else {
+                    filler.background = gpui::hsla((idx % 16) as f32 / 16.0, 0.5, 0.3, 1.0).into();
+                    scene.insert_primitive(filler);
+                }
+            }
+
+            for (i, inset) in [false, true].into_iter().enumerate() {
+                let x = 8.0 + i as f32 * 36.0;
+                scene.insert_primitive(Shadow {
+                    order: 0,
+                    blur_radius: 4.0.into(),
+                    bounds: scaled_bounds(x, 26.0, 28.0, 22.0),
+                    shape_bounds: scaled_bounds(x + 3.0, 29.0, 22.0, 16.0),
+                    content_mask: full_mask,
+                    color: gpui::hsla(0.65, 0.7, 0.65, 0.8),
+                    corner_radii: Corners::all(4.0.into()),
+                    shape_corner_radii: Corners::all(3.0.into()),
+                    inset: inset.into(),
+                    corner_curve: gpui::CornerCurve::Continuous,
+                    pad: 0,
+                });
+            }
+
+            let path_specs = [
+                (
+                    8.0f32,
+                    FillRule::NonZero,
+                    gpui::Background::from(gpui::hsla(0.35, 0.85, 0.5, 1.0)),
+                ),
+                (
+                    44.0,
+                    FillRule::EvenOdd,
+                    linear_gradient(
+                        45.0,
+                        linear_color_stop(gpui::hsla(0.0, 0.9, 0.55, 1.0), 0.0),
+                        linear_color_stop(gpui::hsla(0.55, 0.9, 0.55, 1.0), 1.0),
+                    ),
+                ),
+                (
+                    80.0,
+                    FillRule::NonZero,
+                    gpui::checkerboard(gpui::hsla(0.8, 0.85, 0.6, 1.0), 5.0),
+                ),
+            ];
+            for (x, fill_rule, bg) in path_specs {
+                let y = 54.0f32;
+                let mut builder = gpui::PathBuilder::fill()
+                    .with_style(PathStyle::Fill(FillOptions { fill_rule }));
+                builder.move_to(gpui::point(gpui::px(x + 14.0), gpui::px(y)));
+                builder.curve_to(
+                    gpui::point(gpui::px(x + 28.0), gpui::px(y + 14.0)),
+                    gpui::point(gpui::px(x + 28.0), gpui::px(y)),
+                );
+                builder.curve_to(
+                    gpui::point(gpui::px(x + 14.0), gpui::px(y + 28.0)),
+                    gpui::point(gpui::px(x + 28.0), gpui::px(y + 28.0)),
+                );
+                builder.curve_to(
+                    gpui::point(gpui::px(x), gpui::px(y + 14.0)),
+                    gpui::point(gpui::px(x), gpui::px(y + 28.0)),
+                );
+                builder.curve_to(
+                    gpui::point(gpui::px(x + 14.0), gpui::px(y)),
+                    gpui::point(gpui::px(x), gpui::px(y)),
+                );
+                builder.close();
+                if matches!(fill_rule, FillRule::EvenOdd) {
+                    builder.move_to(gpui::point(gpui::px(x + 8.0), gpui::px(y + 8.0)));
+                    builder.line_to(gpui::point(gpui::px(x + 20.0), gpui::px(y + 8.0)));
+                    builder.line_to(gpui::point(gpui::px(x + 20.0), gpui::px(y + 20.0)));
+                    builder.line_to(gpui::point(gpui::px(x + 8.0), gpui::px(y + 20.0)));
+                    builder.close();
+                }
+                scene.insert_primitive(PaintedPath::new(builder.build()?, 1.0, px_mask, bg));
+            }
+
+            for (i, wavy) in [false, true].into_iter().enumerate() {
+                scene.insert_primitive(Underline {
+                    order: 0,
+                    wave_thickness: 2.0.into(),
+                    bounds: scaled_bounds(8.0 + i as f32 * 56.0, 90.0, 48.0, 6.0),
+                    content_mask: full_mask,
+                    color: gpui::hsla(0.1 + i as f32 * 0.4, 0.9, 0.6, 1.0),
+                    thickness: 2.0.into(),
+                    wavy: wavy.into(),
+                });
+            }
+
+            let tilted = TransformationMatrix {
+                rotation_scale: [[1.0, 0.15], [-0.15, 1.0]],
+                translation: [2.0, -1.0],
+            };
+            for (i, transformation) in [TransformationMatrix::unit(), tilted]
+                .into_iter()
+                .enumerate()
+            {
+                let x = 8.0 + i as f32 * 18.0;
+                scene.insert_primitive(MonochromeSprite {
+                    order: 0,
+                    animation: Default::default(),
+                    bounds: scaled_bounds(x, 102.0, 14.0, 14.0),
+                    content_mask: full_mask,
+                    color: gpui::hsla(0.55, 0.9, 0.75, 1.0),
+                    tile: mono_tile,
+                    transformation,
+                });
+                scene.insert_primitive(SubpixelSprite {
+                    order: 0,
+                    pad: 0,
+                    bounds: scaled_bounds(x + 38.0, 102.0, 14.0, 14.0),
+                    content_mask: full_mask,
+                    color: gpui::hsla(0.15, 0.85, 0.75, 1.0),
+                    tile: subpixel_tile,
+                    transformation,
+                });
+                scene.insert_primitive(PolychromeSprite {
+                    order: 0,
+                    corner_curve: if i == 0 {
+                        gpui::CornerCurve::Circular
+                    } else {
+                        gpui::CornerCurve::Continuous
+                    },
+                    pad: 0,
+                    bounds: scaled_bounds(x + 76.0, 102.0, 14.0, 14.0),
+                    content_mask: full_mask,
+                    tile: poly_tile,
+                    grayscale: (i == 1).into(),
+                    opacity: if i == 0 { 1.0 } else { 0.75 },
+                    corner_radii: if i == 0 {
+                        Corners::default()
+                    } else {
+                        Corners::all(4.0.into())
+                    },
+                });
+            }
+
+            scene.finish();
+            Ok(scene)
+        };
+
+        let storage_scene = build_scene(&storage.core.atlas)?;
+        let texture_scene = build_scene(&texture.core.atlas)?;
+
+        let storage_image = storage.render_scene_to_image(&storage_scene, viewport)?;
+        let texture_image = texture.render_scene_to_image(&texture_scene, viewport)?;
+
+        let InstanceData::Texture { width, height, .. } = texture.core.resources.instance_data
+        else {
+            panic!("expected texture-backed instance data");
+        };
+        assert_eq!(width, max_dim);
+        assert!(
+            height >= 2,
+            "expected multi-row instance texture (width={width}, height={height})"
+        );
+        assert!(storage_image.pixels().iter().any(|p| *p != [0, 0, 0, 255]));
+        assert_eq!(texture_image.as_bytes(), storage_image.as_bytes());
+        Ok(())
+    }
+
     #[test]
     fn surface_formats_prefer_8_bit_non_srgb_formats() {
         use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgb10a2Unorm, Rgba8Unorm};
@@ -6817,13 +7051,102 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn insert_test_glyph_tiles(
+        atlas: &WgpuAtlas,
+    ) -> anyhow::Result<(gpui::AtlasTile, gpui::AtlasTile)> {
+        use gpui::{AtlasKey, FontId, GlyphId, Pixels, PlatformAtlas as _, RenderGlyphParams};
+
+        let mono_tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(11),
+                    font_size: Pixels::from(14.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                }),
+                &mut || {
+                    Ok(Some((
+                        device_size(4, 4),
+                        vec![
+                            64, 192, 255, 128, 255, 96, 160, 224, 128, 255, 64, 192, 224, 160, 96,
+                            255,
+                        ]
+                        .into(),
+                    )))
+                },
+            )?
+            .context("missing monochrome glyph tile")?;
+        let subpixel_tile = atlas
+            .get_or_insert_with(
+                AtlasKey::Glyph(RenderGlyphParams {
+                    font_id: FontId(0),
+                    glyph_id: GlyphId(12),
+                    font_size: Pixels::from(14.0),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.0,
+                    is_emoji: false,
+                    subpixel_rendering: true,
+                    dilation: 0,
+                }),
+                &mut || {
+                    let mut bytes = Vec::with_capacity(4 * 4 * 4);
+                    for i in 0..16u8 {
+                        bytes.extend([
+                            64 + i.wrapping_mul(11),
+                            96 + i.wrapping_mul(7),
+                            128 + i.wrapping_mul(5),
+                            255,
+                        ]);
+                    }
+                    Ok(Some((device_size(4, 4), bytes.into())))
+                },
+            )?
+            .context("missing subpixel glyph tile")?;
+        Ok((mono_tile, subpixel_tile))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn insert_test_image_tile(
+        atlas: &WgpuAtlas,
+        id: usize,
+        seed: u8,
+        width: i32,
+    ) -> anyhow::Result<gpui::AtlasTile> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        atlas
+            .get_or_insert_with(
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                }),
+                &mut || {
+                    let mut bytes = Vec::with_capacity(width as usize * 4 * 4);
+                    for y in 0..4u8 {
+                        for x in 0..width as usize {
+                            bytes.extend([
+                                seed.wrapping_add((x as u8).wrapping_mul(3)),
+                                seed.wrapping_add(y.wrapping_mul(41)),
+                                255u8.wrapping_sub(seed),
+                                255,
+                            ]);
+                        }
+                    }
+                    Ok(Some((device_size(width, 4), bytes.into())))
+                },
+            )?
+            .context("missing polychrome image tile")
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wgpu_partial_redraw_compacts_non_quad_instances_and_matches_full_redraw()
     -> anyhow::Result<()> {
-        use gpui::{
-            AtlasKey, FontId, GlyphId, ImageId, Pixels, PlatformAtlas as _, RenderGlyphParams,
-            RenderImageParams, TransformationMatrix, test_effects,
-        };
+        use gpui::{TransformationMatrix, test_effects};
 
         let viewport = device_size(160, 96);
         let full_mask = ContentMask {
@@ -6845,88 +7168,9 @@ mod tests {
         for uses_texture in [false, true] {
             let mut renderer =
                 WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
-            let mono_tile = renderer
-                .core
-                .atlas
-                .get_or_insert_with(
-                    AtlasKey::Glyph(RenderGlyphParams {
-                        font_id: FontId(0),
-                        glyph_id: GlyphId(11),
-                        font_size: Pixels::from(14.0),
-                        subpixel_variant: Point::default(),
-                        scale_factor: 1.0,
-                        is_emoji: false,
-                        subpixel_rendering: false,
-                        dilation: 0,
-                    }),
-                    &mut || {
-                        Ok(Some((
-                            device_size(4, 4),
-                            vec![
-                                64, 192, 255, 128, 255, 96, 160, 224, 128, 255, 64, 192, 224, 160,
-                                96, 255,
-                            ]
-                            .into(),
-                        )))
-                    },
-                )?
-                .context("missing monochrome glyph tile")?;
-            let subpixel_tile = renderer
-                .core
-                .atlas
-                .get_or_insert_with(
-                    AtlasKey::Glyph(RenderGlyphParams {
-                        font_id: FontId(0),
-                        glyph_id: GlyphId(12),
-                        font_size: Pixels::from(14.0),
-                        subpixel_variant: Point::default(),
-                        scale_factor: 1.0,
-                        is_emoji: false,
-                        subpixel_rendering: true,
-                        dilation: 0,
-                    }),
-                    &mut || {
-                        let mut bytes = Vec::with_capacity(4 * 4 * 4);
-                        for i in 0..16u8 {
-                            bytes.extend([
-                                64 + i.wrapping_mul(11),
-                                96 + i.wrapping_mul(7),
-                                128 + i.wrapping_mul(5),
-                                255,
-                            ]);
-                        }
-                        Ok(Some((device_size(4, 4), bytes.into())))
-                    },
-                )?
-                .context("missing subpixel glyph tile")?;
-            let insert_poly = |id: usize, seed: u8| -> anyhow::Result<gpui::AtlasTile> {
-                renderer
-                    .core
-                    .atlas
-                    .get_or_insert_with(
-                        AtlasKey::Image(RenderImageParams {
-                            image_id: ImageId(id),
-                            frame_index: 0,
-                        }),
-                        &mut || {
-                            let mut bytes = Vec::with_capacity(513 * 4 * 4);
-                            for y in 0..4u8 {
-                                for x in 0..513usize {
-                                    bytes.extend([
-                                        seed.wrapping_add((x as u8).wrapping_mul(3)),
-                                        seed.wrapping_add(y.wrapping_mul(41)),
-                                        255u8.wrapping_sub(seed),
-                                        255,
-                                    ]);
-                                }
-                            }
-                            Ok(Some((device_size(513, 4), bytes.into())))
-                        },
-                    )?
-                    .context("missing polychrome image tile")
-            };
-            let poly_tile_a = insert_poly(201, 40)?;
-            let poly_tile_b = insert_poly(202, 175)?;
+            let (mono_tile, subpixel_tile) = insert_test_glyph_tiles(&renderer.core.atlas)?;
+            let poly_tile_a = insert_test_image_tile(&renderer.core.atlas, 201, 40, 513)?;
+            let poly_tile_b = insert_test_image_tile(&renderer.core.atlas, 202, 175, 513)?;
             assert_ne!(poly_tile_a.texture_id, poly_tile_b.texture_id);
 
             let make_scene = |left_color: u32, right_color: u32, with_backdrop: bool| {
