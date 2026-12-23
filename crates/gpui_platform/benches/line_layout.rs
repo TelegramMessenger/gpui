@@ -77,6 +77,63 @@ fn cache_hits(case: &&str, cx: &mut BenchAppContext) {
     cx.bench_iter(|_| batch());
 }
 
+#[gpui::bench(inputs = [1usize, 8, 64, 256], input_name = "changing_styles", group = "LineLayout")]
+fn changing_styles(span_count: &usize, cx: &mut BenchAppContext) {
+    let platform = gpui_platform::current_text_system();
+    let [regular_id, italic_id] = styled_fonts(platform.as_ref());
+    assert_ne!(regular_id, italic_id);
+    let system = WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)));
+    let words = ["Build ", "résumé ", "updated ", "сегодня "];
+    let text: SharedString = (0..*span_count)
+        .map(|index| words[index % words.len()])
+        .collect::<String>()
+        .into();
+    let regular = font("IBM Plex Sans");
+    let italic = regular.clone().italic();
+    let variants: Vec<_> = (0..4)
+        .map(|selection| {
+            (0..*span_count)
+                .map(|index| TextRun {
+                    len: words[index % words.len()].len(),
+                    font: if index % 4 == 1 {
+                        italic.clone()
+                    } else {
+                        regular.clone()
+                    },
+                    color: rgb(if index % 4 == 1 { 0x3558ae } else { 0x252525 }).into(),
+                    background_color: (index % 4 == selection).then(|| rgb(0xdde8ff).into()),
+                    underline: (index % 4 == 2).then(|| UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    strikethrough: None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let shape = |runs: &[TextRun]| {
+        system
+            .shape_text(text.clone(), px(14.), runs, Some(px(480.)), None)
+            .unwrap()
+    };
+
+    let reference = shape(&variants[0]);
+    assert_eq!(reference.len(), 1);
+    assert_eq!(reference[0].len(), text.len());
+    let expected_layout = system.layout_line(&text, px(14.), &variants[0], None);
+    for runs in &variants {
+        let lines = shape(runs);
+        assert!(Arc::ptr_eq(&lines[0].unwrapped_layout, &expected_layout));
+        assert_eq!(lines[0].wrap_boundaries(), reference[0].wrap_boundaries());
+    }
+
+    let mut variant = 0;
+    cx.bench_iter(|_| {
+        black_box(shape(black_box(&variants[variant])));
+        variant = (variant + 1) % variants.len();
+    });
+}
+
 /// Shapes a text whose hard lines are all cached, as when an element measures it again.
 #[gpui::bench(inputs = [16usize, 256], input_name = "hard_lines", group = "LineLayout")]
 fn hard_lines(count: &usize, cx: &mut BenchAppContext) {
@@ -1210,6 +1267,7 @@ fn wrapped_mixed_caret(case: &WrappedMixedCaretCase, cx: &mut BenchAppContext) {
 
 gpui::bench_group!(
     benches,
+    changing_styles,
     cache_hits,
     hard_lines,
     growing,

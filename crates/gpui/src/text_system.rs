@@ -28,7 +28,7 @@ use gpui_util::{
     collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
 use hashlink::LruCache;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -1029,8 +1029,37 @@ impl WindowTextSystem {
                 decoration_runs: SmallVec::from_buf([run.decoration(run.len)]),
             }]));
         }
-        let mut lines = match (split, line_clamp) {
-            (Some((_, rest)), None) => {
+        let Some((first, rest)) = split else {
+            let mut font_runs = self.font_runs_buffer.take();
+            font_runs.clear();
+            let mut decoration_runs = SmallVec::new();
+            let mut remaining = text.len();
+            for run in runs {
+                if remaining == 0 {
+                    break;
+                }
+                let len = run.len.min(remaining);
+                if len != 0 {
+                    self.append_run(run, len, &mut font_runs, &mut decoration_runs);
+                    remaining -= len;
+                }
+            }
+            if remaining != 0 {
+                log::warn!("`TextRun`s do not cover the entire to be shaped text");
+            }
+            self.track_font_runs(font_runs.len());
+            let layout = self
+                .line_layout_cache
+                .layout_wrapped_line(&text, font_size, &font_runs, wrap_width, line_clamp);
+            self.font_runs_buffer.set(font_runs);
+            return Ok(SmallVec::from_buf([WrappedLine {
+                text,
+                layout,
+                decoration_runs,
+            }]));
+        };
+        let mut lines = match line_clamp {
+            None => {
                 let remaining_breaks = rest.matches('\n').count();
                 SmallVec::with_capacity(2 + remaining_breaks)
             }
@@ -1038,8 +1067,7 @@ impl WindowTextSystem {
         };
         let mut remaining = line_clamp;
 
-        if let Some((first, rest)) = split
-            && let [run] = runs
+        if let [run] = runs
             && run.len == text.len()
         {
             for part in std::iter::once(first).chain(rest.split('\n')) {
@@ -1077,73 +1105,37 @@ impl WindowTextSystem {
         let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
         let mut font_runs = self.font_runs_buffer.take();
 
-        let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
+        let mut process_line = |line_text: &str| {
             font_runs.clear();
 
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
-            let mut run_start = line_start;
-            while run_start < line_end {
+            let mut line_remaining = line_text.len();
+            while line_remaining != 0 {
                 let Some((run, run_remaining)) = current_run.as_mut() else {
                     log::warn!("`TextRun`s do not cover the entire to be shaped text");
                     break;
                 };
 
-                let run_len_within_line = cmp::min(line_end - run_start, *run_remaining);
-
-                // A background doesn't affect glyphs, so it splits decorations but not
-                // shaping, as in `font_runs`.
-                let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
-                    last_run.color != run.color
-                        || last_run.underline != run.underline
-                        || last_run.strikethrough != run.strikethrough
-                });
-                if !decoration_changed
-                    && let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.background_color == run.background_color
-                {
-                    last_run.len += run_len_within_line as u32;
-                } else {
-                    decoration_runs.push(run.decoration(run_len_within_line));
-                }
-
-                let font_id = self.resolve_font(&run.font);
-                if let Some(font_run) = font_runs.last_mut()
-                    && font_id == font_run.font_id
-                    && !decoration_changed
-                {
-                    font_run.len += run_len_within_line;
-                } else {
-                    font_runs.push(FontRun {
-                        len: run_len_within_line,
-                        font_id,
-                    });
-                }
+                let len = line_remaining.min(*run_remaining);
+                self.append_run(run, len, &mut font_runs, &mut decoration_runs);
 
                 // Preserve the remainder of the run for the next line
-                *run_remaining -= run_len_within_line;
+                *run_remaining -= len;
                 if *run_remaining == 0 {
                     current_run = runs.next().map(|next| (next, next.len));
                 }
-                run_start += run_len_within_line;
+                line_remaining -= len;
             }
 
             self.track_font_runs(font_runs.len());
-            let cache = &self.line_layout_cache;
-            let (layout, text) = match line_text {
-                Either::Left(text) => (
-                    cache.layout_wrapped_line(&text, font_size, &font_runs, wrap_width, remaining),
-                    text,
-                ),
-                // Share the cached copy of a slice, so that a cache hit doesn't copy it again.
-                Either::Right(text) => cache.layout_wrapped_line_and_text(
-                    text,
-                    font_size,
-                    &font_runs,
-                    wrap_width,
-                    remaining,
-                    SharedString::clone,
-                ),
-            };
+            let (layout, text) = self.line_layout_cache.layout_wrapped_line_and_text(
+                line_text,
+                font_size,
+                &font_runs,
+                wrap_width,
+                remaining,
+                SharedString::clone,
+            );
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1162,23 +1154,47 @@ impl WindowTextSystem {
             remaining != Some(0)
         };
 
-        if let Some((first, rest)) = split {
-            let mut line_start = 0;
-            for line_text in std::iter::once(first).chain(rest.split('\n')) {
-                let line_end = line_start + line_text.len();
-                if !process_line(Either::Right(line_text), line_start, line_end) {
-                    break;
-                }
-                line_start = line_end + 1;
+        for line_text in std::iter::once(first).chain(rest.split('\n')) {
+            if !process_line(line_text) {
+                break;
             }
-        } else {
-            let end = text.len();
-            process_line(Either::Left(text), 0, end);
         }
 
         self.font_runs_buffer.set(font_runs);
 
         Ok(lines)
+    }
+
+    fn append_run(
+        &self,
+        run: &TextRun,
+        len: usize,
+        font_runs: &mut Vec<FontRun>,
+        decoration_runs: &mut SmallVec<[DecorationRun; 1]>,
+    ) {
+        let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
+            last_run.color != run.color
+                || last_run.underline != run.underline
+                || last_run.strikethrough != run.strikethrough
+        });
+        if !decoration_changed
+            && let Some(last_run) = decoration_runs.last_mut()
+            && last_run.background_color == run.background_color
+        {
+            last_run.len += len as u32;
+        } else {
+            decoration_runs.push(run.decoration(len));
+        }
+
+        let font_id = self.resolve_font(&run.font);
+        if let Some(font_run) = font_runs.last_mut()
+            && font_id == font_run.font_id
+            && !decoration_changed
+        {
+            font_run.len += len;
+        } else {
+            font_runs.push(FontRun { len, font_id });
+        }
     }
 
     // A short final line can follow a large one in the same frame.
@@ -2394,6 +2410,73 @@ mod window_font_cache_tests {
             assert_eq!(actual, parts[..limit.min(parts.len())]);
         }
         assert_eq!(first.capacity(), parts.len());
+    }
+
+    #[test]
+    fn shape_text_keeps_decoration_and_font_runs_aligned_on_a_single_line() {
+        let window =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let text = SharedString::from("AéBcД");
+        let plain = TextRun {
+            len: 1,
+            font: font("Menlo"),
+            ..Default::default()
+        };
+        let selected = TextRun {
+            len: 2,
+            background_color: Some(crate::white()),
+            ..plain.clone()
+        };
+        let underlined = TextRun {
+            len: 3,
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..selected.clone()
+        };
+        let runs = [
+            plain.clone(),
+            selected.clone(),
+            TextRun {
+                len: 0,
+                color: crate::white(),
+                ..plain.clone()
+            },
+            TextRun {
+                len: 1,
+                ..selected.clone()
+            },
+            TextRun {
+                len: 12,
+                ..underlined.clone()
+            },
+        ];
+        let lines = window
+            .shape_text(text.clone(), px(14.), &runs, None, Some(1))
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, text);
+        let decorations: Vec<_> = lines[0]
+            .decoration_runs
+            .iter()
+            .map(|run| (run.len, run.background_color, run.underline))
+            .collect();
+        assert_eq!(
+            decorations,
+            [
+                (1, None, None),
+                (3, selected.background_color, None),
+                (3, underlined.background_color, underlined.underline),
+            ]
+        );
+        let layout = window.layout_line(
+            &text,
+            px(14.),
+            &[TextRun { len: 4, ..plain }, underlined],
+            None,
+        );
+        assert!(Arc::ptr_eq(&lines[0].unwrapped_layout, &layout));
     }
 
     #[test]
