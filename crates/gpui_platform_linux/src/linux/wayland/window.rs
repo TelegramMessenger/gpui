@@ -1711,6 +1711,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_hovered(&self, focus: bool) {
+        self.state.borrow_mut().hovered = focus;
         let callback = self.callbacks.borrow_mut().hover_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);

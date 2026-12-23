@@ -4309,6 +4309,33 @@ mod tests {
     }
 
     #[test]
+    fn pointer_enter_and_leave_update_window_hover_state() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        assert!(window.is_hovered());
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Leave {
+                serial: 2,
+                surface: window.0.surface(),
+            },
+        );
+        assert!(!window.is_hovered());
+    }
+
+    #[test]
     fn scrolling_without_an_axis_source_is_not_taken_for_a_wheel() {
         let client = TestClient::connect();
         let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
