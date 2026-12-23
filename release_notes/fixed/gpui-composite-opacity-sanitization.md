@@ -1,0 +1,1 @@
+gpui: Clamp and sanitize element and composite layer opacity in `[0.0, 1.0]` so negative, `> 1.0`, infinite, and `NaN` values cannot amplify translucent parents, flip hidden layers visible, skew occlusion culling, or break `PaintedFrame::matches`.

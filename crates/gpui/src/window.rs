@@ -1021,8 +1021,9 @@ enum DeferredOpacityValue {
 
 impl DeferredOpacityScope {
     pub(crate) fn set_painted(&self, opacity: Option<f32>) {
-        self.value
-            .set(DeferredOpacityValue::Painted(opacity.unwrap_or(1.0)));
+        self.value.set(DeferredOpacityValue::Painted(
+            opacity.map_or(1.0, Scene::clamp_opacity),
+        ));
     }
 
     fn resolve(&self) -> Option<f32> {
@@ -6058,6 +6059,7 @@ impl Window {
             return f(self);
         };
 
+        let opacity = Scene::clamp_opacity(opacity);
         let previous_opacity = self.element_opacity;
         self.element_opacity = previous_opacity * opacity;
         let previous_deferred_factor = self.deferred_drag_opacity.as_mut().map(|deferred| {

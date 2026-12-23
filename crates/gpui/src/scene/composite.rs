@@ -189,17 +189,12 @@ impl CompositeState {
     }
 
     pub(super) fn multiply_open_opacity(&mut self, opacity: f32) {
-        if let Some(group) = self.open_groups.last_mut() {
-            group.opacity *= opacity;
-            if let Some(finished) = self.groups.get_mut(group.index) {
-                finished.opacity = group.opacity;
-            }
-        } else {
-            self.root_opacity *= opacity;
-        }
+        let opacity = Scene::clamp_opacity(opacity);
+        self.replace_open_opacity(self.current_opacity() * opacity);
     }
 
     pub(super) fn replace_open_opacity(&mut self, opacity: f32) {
+        let opacity = Scene::clamp_opacity(opacity);
         if let Some(group) = self.open_groups.last_mut() {
             group.opacity = opacity;
             if let Some(finished) = self.groups.get_mut(group.index) {
@@ -316,6 +311,14 @@ impl Scene {
     /// their parents.
     pub fn set_open_layer_clip(&mut self, clip: ContentMask<ScaledPixels>) {
         self.composite.intersect_open_clip(clip.bounds);
+    }
+
+    pub(crate) fn clamp_opacity(opacity: f32) -> f32 {
+        if opacity.is_nan() || opacity <= 0.0 {
+            0.0
+        } else {
+            opacity.min(1.0)
+        }
     }
 
     /// Multiplies the open layer's opacity by `opacity`.
@@ -1398,5 +1401,275 @@ mod tests {
                 assert!(scene.composite_groups().iter().any(|group| group.hidden));
             }
         }
+    }
+
+    #[test]
+    fn composite_opacity_sanitization_clamps_groups_root_and_occlusion() {
+        let full_viewport = viewport_bounds(128, 128);
+        let full_mask = mask(0., 0., 128., 128.);
+        let opaque = Hsla {
+            h: 0.0,
+            s: 0.8,
+            l: 0.5,
+            a: 1.0,
+        };
+        let base = quad(10., 10., 20., 20., opaque, full_mask);
+        let cover = quad(0., 0., 100., 100., opaque, full_mask);
+
+        let run = |path: CompositePath, layers: &[&[f32]], replace_last: Option<f32>| {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_composite_path(path);
+            scene.set_viewport(full_viewport);
+            scene.insert_primitive(base);
+            for factors in layers {
+                scene.push_layer();
+                for &factor in *factors {
+                    scene.set_open_layer_opacity(factor);
+                }
+            }
+            if let Some(value) = replace_last {
+                scene.replace_open_layer_opacity(value);
+            }
+            scene.insert_primitive(cover);
+            for _ in layers {
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene
+        };
+        let assert_hidden_base_preserved = |scene: &Scene, path: CompositePath| {
+            assert!(scene.composite_groups().iter().all(|group| {
+                group.opacity.to_bits() == 0.0_f32.to_bits()
+                    && group.hidden
+                    && group.visible_bounds.is_empty()
+            }));
+            let culled = usize::from(path == CompositePath::Optimized);
+            assert_eq!(scene.culled_primitives(), culled);
+            assert_eq!(scene.quads.len(), 2 - culled);
+            assert_eq!(scene.quads[0].bounds, base.bounds);
+        };
+
+        // Translucent 0.5 with > 1.0 or +inf stays 0.5 (nested and same-group) without occluding.
+        for child in [2.0_f32, f32::INFINITY] {
+            for layers in [&[&[0.5][..], &[child][..]][..], &[&[0.5, child][..]][..]] {
+                let scene = run(CompositePath::Optimized, layers, None);
+                assert!(
+                    scene
+                        .composite_groups()
+                        .iter()
+                        .all(|g| { g.opacity == 0.5 && !g.hidden && !g.visible_bounds.is_empty() })
+                );
+                assert_eq!(scene.culled_primitives(), 0);
+                assert_eq!(scene.quads.len(), 2);
+            }
+        }
+
+        // 0.0 * +inf sanitizes to 0.0 on both paths; double negation stays 0.0 and hidden.
+        for path in [CompositePath::Optimized, CompositePath::Reference] {
+            for layers in [
+                &[&[0.0][..], &[f32::INFINITY][..]][..],
+                &[&[0.0, f32::INFINITY][..]][..],
+            ] {
+                assert_hidden_base_preserved(&run(path, layers, None), path);
+            }
+        }
+        for factor in [-0.5_f32, -2.0] {
+            for layers in [
+                &[&[factor][..], &[factor][..]][..],
+                &[&[factor, factor][..]][..],
+            ] {
+                let scene = run(CompositePath::Optimized, layers, None);
+                assert_hidden_base_preserved(&scene, CompositePath::Optimized);
+            }
+        }
+
+        // Multi-step root_opacity combinations and inheritance into pushed groups.
+        for (first, second, expected) in [
+            (0.5_f32, 2.0_f32, 0.5_f32),
+            (0.5, f32::INFINITY, 0.5),
+            (0.0, f32::INFINITY, 0.0),
+            (-0.5, -0.5, 0.0),
+            (-2.0, -2.0, 0.0),
+        ] {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_open_layer_opacity(first);
+            scene.set_open_layer_opacity(second);
+            assert_eq!(scene.composite.root_opacity.to_bits(), expected.to_bits());
+            scene.push_layer();
+            scene.insert_primitive(cover);
+            scene.pop_layer();
+            scene.finish();
+            assert_eq!(
+                scene.composite_groups()[0].opacity.to_bits(),
+                expected.to_bits()
+            );
+        }
+
+        // Out-of-range and NaN inputs for multiply_open_opacity and replace_open_opacity.
+        for (input, expected, hidden) in [
+            (-0.5_f32, 0.0_f32, true),
+            (f32::NEG_INFINITY, 0.0, true),
+            (f32::NAN, 0.0, true),
+            (2.0, 1.0, false),
+            (f32::INFINITY, 1.0, false),
+        ] {
+            for replace in [false, true] {
+                let scene = if replace {
+                    run(CompositePath::Optimized, &[&[0.5]], Some(input))
+                } else {
+                    run(CompositePath::Optimized, &[&[input]], None)
+                };
+                let group = &scene.composite_groups()[0];
+                assert_eq!(group.opacity.to_bits(), expected.to_bits());
+                assert_eq!(group.hidden, hidden);
+                assert_eq!(group.visible_bounds.is_empty(), hidden);
+                assert_eq!(scene.culled_primitives(), 1);
+                assert_eq!(scene.quads.len(), 1);
+                assert_eq!(
+                    scene.quads[0].bounds,
+                    if hidden { base.bounds } else { cover.bounds }
+                );
+
+                let mut root = Scene::default();
+                root.set_composite_recording(true);
+                if replace {
+                    root.replace_open_layer_opacity(input);
+                } else {
+                    root.set_open_layer_opacity(input);
+                }
+                assert_eq!(root.composite.root_opacity.to_bits(), expected.to_bits());
+            }
+        }
+
+        // PaintedFrame::matches stays consistent across sanitized NaN, negative, and > 1.0 values.
+        let frame = |root_alpha: f32, group_alpha: f32| {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            scene.set_viewport(full_viewport);
+            scene.set_open_layer_opacity(root_alpha);
+            scene.push_layer();
+            scene.set_open_layer_opacity(group_alpha);
+            scene.insert_primitive(base);
+            scene.pop_layer();
+            scene.finish();
+            scene
+        };
+        let mut painted = crate::PaintedFrame::default();
+        assert!(painted.record(&frame(1.0, 0.0)));
+        assert!(painted.matches(&frame(2.0, f32::NAN)));
+        assert!(painted.matches(&frame(f32::INFINITY, -0.5)));
+        let nan_root = frame(f32::NAN, 0.5);
+        assert!(painted.record(&nan_root));
+        assert!(painted.matches(&nan_root));
+        assert!(painted.matches(&frame(0.0, 0.5)));
+    }
+
+    #[gpui::test]
+    fn composite_opacity_sanitization_through_div_and_paint_layer(cx: &mut crate::TestAppContext) {
+        use crate::{
+            AppContext as _, IntoElement, ParentElement as _, Styled as _, canvas, div, px,
+        };
+
+        struct OpacityView;
+        impl crate::Render for OpacityView {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl IntoElement {
+                let layer_box = |insert_raw_quad: bool| {
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            window.paint_layer(|window| {
+                                window.paint_quad(crate::fill(bounds, crate::green()));
+                                if insert_raw_quad {
+                                    window.rendered_frame.scene.insert_primitive(quad(
+                                        0.,
+                                        0.,
+                                        16.,
+                                        16.,
+                                        Hsla {
+                                            h: 0.0,
+                                            s: 0.8,
+                                            l: 0.5,
+                                            a: 1.0,
+                                        },
+                                        mask(0., 0., 64., 64.),
+                                    ));
+                                }
+                            });
+                        },
+                    )
+                    .size_full()
+                };
+                let nested = |outer: f32, inner: f32, raw: bool| {
+                    div()
+                        .size(px(16.))
+                        .bg(crate::red())
+                        .opacity(outer)
+                        .child(div().size(px(16.)).opacity(inner).child(layer_box(raw)))
+                };
+                let single =
+                    |alpha: f32| div().size(px(16.)).opacity(alpha).child(layer_box(false));
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .child(nested(0.5, 2.0, false))
+                    .child(nested(0.5, f32::INFINITY, false))
+                    .child(nested(-0.5, -0.5, true))
+                    .child(single(f32::NAN).bg(crate::red()))
+                    .child(single(2.0))
+                    .child(single(-0.5))
+            }
+        }
+
+        let window = cx.add_window(|_, _| OpacityView);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.rendered_frame.scene.set_composite_recording(true);
+            window.draw(cx).clear(cx);
+            let scene = &window.rendered_frame.scene;
+            let groups = scene.composite_groups();
+            let expected: [(f32, bool); 15] = [
+                (0.5, false),
+                (0.5, false),
+                (0.5, false),
+                (0.5, false),
+                (0.5, false),
+                (0.5, false),
+                (0.0, true),
+                (0.0, true),
+                (0.0, true),
+                (0.0, true),
+                (0.0, true),
+                (1.0, false),
+                (1.0, false),
+                (0.0, true),
+                (0.0, true),
+            ];
+            assert_eq!(groups.len(), expected.len(), "{groups:?}");
+            for (index, (opacity, hidden)) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    groups[index].opacity.to_bits(),
+                    opacity.to_bits(),
+                    "group {index}: {groups:?}"
+                );
+                assert_eq!(groups[index].hidden, hidden, "group {index}: {groups:?}");
+                assert_eq!(
+                    groups[index].visible_bounds.is_empty(),
+                    hidden,
+                    "group {index}: {groups:?}"
+                );
+            }
+            assert_eq!(scene.culled_primitives(), 1);
+            assert_eq!(scene.quads.len(), 5);
+            assert_eq!(scene.quads[1].background.as_solid().unwrap().a, 0.5);
+            assert_eq!(scene.quads[3].background.as_solid().unwrap().a, 0.5);
+        })
+        .unwrap();
     }
 }
