@@ -704,20 +704,28 @@ impl From<Rgba> for Hsla {
         let max = r.max(g.max(b));
         let min = r.min(g.min(b));
         let delta = max - min;
-
         let l = (max + min) / 2.0;
-        let s = if l == 0.0 || l == 1.0 {
-            0.0
-        } else if l < 0.5 {
-            delta / (max + min)
+
+        // Check chroma rather than rounded lightness so near-black and near-white
+        // colors whose lightness rounds to 0 or 1 keep their saturation.
+        if delta == 0.0 {
+            return Hsla {
+                h: 0.0,
+                s: 0.0,
+                l,
+                a: color.a,
+            };
+        }
+
+        let denom = if l < 0.5 {
+            max + min
         } else {
             // Avoid deriving the denominator from rounded lightness near white.
-            delta / ((1.0 - max) + (1.0 - min))
+            (1.0 - max) + (1.0 - min)
         };
+        let s = if denom == 0.0 { 0.0 } else { delta / denom };
 
-        let h = if delta == 0.0 {
-            0.0
-        } else if max == r {
+        let h = if max == r {
             ((g - b) / delta).rem_euclid(6.0) / 6.0
         } else if max == g {
             ((b - r) / delta + 2.0) / 6.0
@@ -1315,6 +1323,48 @@ mod tests {
                 assert_eq!(color.s, 1.0, "RGB {rgb:?}");
                 assert_rgba_close(color.to_rgb(), [r, g, b, 0.5]);
             }
+        }
+    }
+
+    #[test]
+    fn test_rgba_to_hsla_preserves_saturation_when_lightness_rounds_to_extrema() {
+        let near_one = f32::from_bits(1.0_f32.to_bits() - 1);
+        let min_subnormal = f32::from_bits(1);
+        for (rgb, expected_h, expected_l) in [
+            ([1.0, near_one, near_one], 0.0, 1.0),
+            ([near_one, 1.0, near_one], 2.0 / 6.0, 1.0),
+            ([near_one, near_one, 1.0], 4.0 / 6.0, 1.0),
+            ([min_subnormal, 0.0, 0.0], 0.0, 0.0),
+            ([min_subnormal, -0.0, -0.0], 0.0, 0.0),
+            ([0.0, min_subnormal, 0.0], 2.0 / 6.0, 0.0),
+            ([0.0, 0.0, min_subnormal], 4.0 / 6.0, 0.0),
+        ] {
+            let [r, g, b] = rgb;
+            let color = Hsla::from(Rgba { r, g, b, a: 0.5 });
+            assert_eq!(color.h, expected_h, "RGB {rgb:?}");
+            assert_eq!(color.s, 1.0, "RGB {rgb:?}");
+            assert_eq!(color.l, expected_l, "RGB {rgb:?}");
+            assert_eq!(color.a, 0.5, "RGB {rgb:?}");
+        }
+    }
+
+    #[test]
+    fn test_rgba_to_hsla_zero_saturation_for_grays_and_zero_denominator() {
+        for gray in [0.0, -0.0, 0.5, 1.0] {
+            let color = Hsla::from(Rgba {
+                r: gray,
+                g: gray,
+                b: gray,
+                a: 0.25,
+            });
+            assert_eq!(color, hsla(0.0, 0.0, gray, 0.25));
+        }
+
+        // Out-of-gamut channels whose denominator cancels to zero keep finite zero saturation.
+        for rgb in [[0.5, -0.5, 0.0], [1.25, 0.75, 1.0]] {
+            let [r, g, b] = rgb;
+            let color = Hsla::from(Rgba { r, g, b, a: 1.0 });
+            assert_eq!(color.s, 0.0, "RGB {rgb:?}");
         }
     }
 
