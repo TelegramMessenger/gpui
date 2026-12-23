@@ -475,7 +475,7 @@ impl MacPlatform {
                     match menu_type {
                         SystemMenuType::Services => {
                             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-                            let _: () = msg_send![app, setServicesMenu: &*item];
+                            let _: () = msg_send![app, setServicesMenu: &*submenu];
                         }
                     }
 
