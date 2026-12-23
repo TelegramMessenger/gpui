@@ -528,9 +528,11 @@ fn rasterize_tree(
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
         .ok_or(usvg::Error::InvalidSize)?;
 
+    // A fractional scale can leave the requested size just beyond the last pixel.
+    // Fit the entire document into the raster we actually allocated.
     let transform = resvg::tiny_skia::Transform::from_scale(
-        width / svg_size.width(),
-        height / svg_size.height(),
+        pixmap.width() as f32 / svg_size.width(),
+        pixmap.height() as f32 / svg_size.height(),
     );
 
     resvg::render(tree, transform, &mut pixmap.as_mut());
@@ -820,6 +822,26 @@ mod tests {
 
         assert_eq!(image.size(0), size(DevicePixels(12), DevicePixels(7)));
         assert_eq!(image.render_size(0), size(crate::px(6.), crate::px(3.5)));
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_svg_scale_keeps_the_last_row_and_column() -> Result<()> {
+        let renderer = test_renderer();
+        let svg = renderer.parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="13">
+                <rect x="16" width="1" height="13"/>
+                <rect y="12" width="17" height="1"/>
+            </svg>"#,
+        )?;
+        // At 2x supersampling the edges land at 12.75 and 9.75 pixels.
+        let image = renderer.render_parsed(&svg, 0.375)?;
+        assert_eq!(image.size(0), size(DevicePixels(12), DevicePixels(9)));
+        let pixels = image.as_bytes(0).unwrap();
+        let alpha = |x: usize, y: usize| pixels[(y * 12 + x) * 4 + 3];
+        let right = alpha(11, 0);
+        let bottom = alpha(0, 8);
+        assert!(right > 0 && bottom > 0, "right: {right}, bottom: {bottom}");
         Ok(())
     }
 
