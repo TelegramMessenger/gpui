@@ -1744,7 +1744,7 @@ impl X11Client {
                     position,
                     delta: 0.0,
                     modifiers,
-                    phase: gpui::TouchPhase::Ended,
+                    phase: pinch_end_phase(event.flags),
                 }));
             }
             _ => {}
@@ -2729,6 +2729,14 @@ fn handle_visibility_changed(mut state: RefMut<'_, X11ClientState>, x_window: xp
     window.set_visibility(visibility);
 }
 
+fn pinch_end_phase(flags: xinput::GesturePinchEventFlags) -> gpui::TouchPhase {
+    if flags.contains(xinput::GesturePinchEventFlags::GESTURE_PINCH_CANCELLED) {
+        gpui::TouchPhase::Cancelled
+    } else {
+        gpui::TouchPhase::Ended
+    }
+}
+
 fn xinput_event_position(x: xinput::Fp1616, y: xinput::Fp1616, scale_factor: f32) -> Point<Pixels> {
     const FP1616_DIVISOR: f32 = (1_u32 << 16) as f32;
     point(
@@ -3424,6 +3432,16 @@ mod tests {
     fn xinput_event_position_decodes_scaled_signed_fractions() {
         let position = xinput_event_position(-(3 << 15), 5 << 15, 2.0);
         assert_eq!(position, point(px(-0.75), px(1.25)));
+    }
+
+    #[test]
+    fn pinch_end_reports_whether_the_gesture_was_cancelled() {
+        let cancelled = xinput::GesturePinchEventFlags::GESTURE_PINCH_CANCELLED;
+        assert_eq!(pinch_end_phase(cancelled), gpui::TouchPhase::Cancelled);
+        assert_eq!(
+            pinch_end_phase(xinput::GesturePinchEventFlags::default()),
+            gpui::TouchPhase::Ended
+        );
     }
 
     #[test]
