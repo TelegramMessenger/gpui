@@ -3668,7 +3668,9 @@ impl DefiniteLength {
             DefiniteLength::Absolute(size) => size.to_pixels(rem_size),
             DefiniteLength::Fraction(fraction) => match base_size {
                 AbsoluteLength::Pixels(px) => px * fraction,
-                AbsoluteLength::Rems(rems) => rems * rem_size * fraction,
+                AbsoluteLength::Rems(rems) => {
+                    Pixels::from(f64::from(rems.0) * rem_size.to_f64() * f64::from(fraction))
+                }
             },
         }
     }
@@ -4152,6 +4154,12 @@ mod tests {
         assert_eq!(gradians(-100.), -QUARTER);
         assert_eq!(turns(-0.25), -QUARTER);
         assert_eq!(turns(2.5), radians(2.5 * std::f32::consts::TAU));
+    }
+
+    #[test]
+    fn fractional_rem_base_keeps_whole_pixels() {
+        let length = relative(0.625).to_pixels(rems(7.2).into(), px(14.));
+        assert_eq!(length, px(63.));
     }
 
     #[test]
