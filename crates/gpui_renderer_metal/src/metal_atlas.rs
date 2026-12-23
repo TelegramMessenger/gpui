@@ -200,39 +200,32 @@ impl AtlasBackend for MetalAtlasTextures {
             return;
         };
 
-        let mut dropped_generation = None;
-        let mut deferred_deallocation = None;
-
-        if let Some(mut texture) = texture_slot.take() {
-            if texture.id != id {
-                *texture_slot = Some(texture);
-                return;
-            }
-            texture.decrement_ref_count();
-            if texture.is_unreferenced() {
-                textures.free_list.push(id.index as usize);
-                dropped_generation = Some(texture.generation);
-            } else {
-                let required_frame = self.in_flight_frames.lock().last().copied();
-                if let Some(required_frame) = required_frame {
-                    deferred_deallocation = Some(PendingTileDeallocation {
-                        required_frame,
-                        texture_id: id,
-                        texture_generation: texture.generation,
-                        tile_id: tile.tile_id,
-                    });
-                } else {
-                    texture.deallocate_tile(tile.tile_id);
-                }
-                *texture_slot = Some(texture);
-            }
+        let Some(texture) = texture_slot.as_mut() else {
+            return;
+        };
+        if texture.id != id {
+            return;
         }
-
-        if let Some(generation) = dropped_generation {
+        texture.decrement_ref_count();
+        if texture.is_unreferenced() {
+            let generation = texture.generation;
+            *texture_slot = None;
+            textures.free_list.push(id.index as usize);
             self.pending_deallocations
                 .retain(|entry| entry.texture_id != id || entry.texture_generation != generation);
-        } else if let Some(entry) = deferred_deallocation {
-            self.pending_deallocations.push(entry);
+            return;
+        }
+
+        let required_frame = self.in_flight_frames.lock().last().copied();
+        if let Some(required_frame) = required_frame {
+            self.pending_deallocations.push(PendingTileDeallocation {
+                required_frame,
+                texture_id: id,
+                texture_generation: texture.generation,
+                tile_id: tile.tile_id,
+            });
+        } else {
+            texture.deallocate_tile(tile.tile_id);
         }
     }
 
@@ -540,6 +533,30 @@ mod tests {
     use gpui::{PlatformAtlas, point, size};
     use objc2_metal::{MTLCreateSystemDefaultDevice, MTLGPUFamily};
     use std::borrow::Cow;
+
+    #[test]
+    fn dropping_last_key_discards_deferred_tiles_before_slot_reuse() {
+        let atlas = create_atlas();
+        let small = size(DevicePixels(32), DevicePixels(32));
+        let first = make_image_key(1, 0);
+        let last = make_image_key(2, 0);
+        let tile = insert_tile(&atlas, first.clone(), small);
+        insert_tile(&atlas, last.clone(), small);
+
+        let frame = atlas.begin_frame();
+        atlas.remove(&first);
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 1);
+        atlas.remove(&last);
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 0);
+
+        let replacement = insert_tile(&atlas, make_image_key(3, 0), small);
+        assert_eq!(replacement.texture_id, tile.texture_id);
+        drop(frame);
+        let _next_frame = atlas.begin_frame();
+        let neighbor = insert_tile(&atlas, make_image_key(4, 0), small);
+        assert_eq!(neighbor.texture_id, replacement.texture_id);
+        assert_ne!(neighbor.bounds.origin, replacement.bounds.origin);
+    }
 
     #[test]
     fn test_remove_clears_stale_keys_from_tiles_by_key() {
