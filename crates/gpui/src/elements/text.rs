@@ -825,6 +825,50 @@ impl TextMeasure {
             }
         };
 
+        // Hard breaks past the clamp hide text whatever the width is, so text measured without
+        // one needs room for the affix too. Use the rows as they are if they fit once shaped.
+        let rows_before_hidden_breaks = match (text_style.white_space, &text_style.text_overflow) {
+            (
+                WhiteSpace::Normal,
+                Some(TextOverflow::Truncate(_) | TextOverflow::TruncateStart(_)),
+            ) => text_style
+                .line_clamp
+                .filter(|&rows| rows > 0 && text.split('\n').nth(rows).is_some()),
+            (WhiteSpace::Normal, Some(TextOverflow::TruncateMiddle(_)) | None)
+            | (WhiteSpace::Nowrap, _) => None,
+        };
+        let whole_rows = rows_before_hidden_breaks
+            .map(|max_lines| {
+                cx.text_system()
+                    .line_wrapper(text_style.font(), font_size)
+                    .truncate_wrapped_line_with_cuts(
+                        text.clone(),
+                        Pixels::MAX,
+                        max_lines,
+                        truncation_affix,
+                        runs,
+                        truncate_from,
+                    )
+            })
+            .filter(|(visible, runs, _)| {
+                wrap_width.is_none_or(|wrap_width| {
+                    window
+                        .text_system()
+                        .shape_text(
+                            visible.clone(),
+                            font_size,
+                            runs,
+                            Some(wrap_width),
+                            text_style.line_clamp,
+                        )
+                        .log_err()
+                        .is_some_and(|lines| {
+                            lines.len() == visible.split('\n').count()
+                                && lines.iter().all(|line| line.content_width() <= wrap_width)
+                        })
+                })
+            });
+
         let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
             (
                 SharedString::default(),
@@ -835,32 +879,42 @@ impl TextMeasure {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             // As with wrapped text, blank lines past the clamp are dropped without an
             // affix, unless the last visible row overflows.
-            let fitting = text[hard_line_end..]
-                .trim()
-                .is_empty()
-                .then(|| line_wrapper.truncate_at_hard_break(text, hard_line_end, None, "", runs))
-                .filter(|(visible, runs)| {
-                    truncate_width.is_none_or(|truncate_width| {
-                        window
-                            .text_system()
-                            .shape_text(visible.clone(), font_size, runs, None, None)
-                            .log_err()
-                            .and_then(|lines| lines.last().map(|line| line.width()))
-                            .is_some_and(|width| width <= truncate_width)
-                    })
-                });
-            let (text, runs, mut cuts) = if let Some((text, runs)) = fitting {
-                (text, runs, SmallVec::new())
-            } else {
-                let (text, runs) = line_wrapper.truncate_at_hard_break(
-                    text,
-                    hard_line_end,
-                    truncate_width,
-                    truncation_affix,
-                    runs,
-                );
-                let removed = text.len() - truncation_affix.len()..source.len();
-                (text, runs, SmallVec::from_buf([removed]))
+            let hides_text = !text[hard_line_end..].trim().is_empty();
+            let row_affix = if hides_text { truncation_affix } else { "" };
+            // Cutting the row sums per-character advances, so first check whether it fits
+            // as it is once shaped.
+            let whole_row = Some(line_wrapper.truncate_at_hard_break(
+                text,
+                hard_line_end,
+                None,
+                row_affix,
+                runs,
+            ))
+            .filter(|(visible, runs)| {
+                truncate_width.is_none_or(|truncate_width| {
+                    window
+                        .text_system()
+                        .shape_text(visible.clone(), font_size, runs, None, None)
+                        .log_err()
+                        .and_then(|lines| lines.last().map(|line| line.width()))
+                        .is_some_and(|width| width <= truncate_width)
+                })
+            });
+            let (text, runs, mut cuts) = match whole_row {
+                Some((text, runs)) if !hides_text => (text, runs, SmallVec::new()),
+                whole_row => {
+                    let (text, runs) = whole_row.unwrap_or_else(|| {
+                        line_wrapper.truncate_at_hard_break(
+                            text,
+                            hard_line_end,
+                            truncate_width,
+                            truncation_affix,
+                            runs,
+                        )
+                    });
+                    let removed = text.len() - truncation_affix.len()..source.len();
+                    (text, runs, SmallVec::from_buf([removed]))
+                }
             };
             // The lines above the last visible one are cut on their own, as without a clamp.
             if let Some(truncate_width) = truncate_width
@@ -885,6 +939,8 @@ impl TextMeasure {
             } else {
                 (text, Cow::Owned(runs), cuts)
             }
+        } else if let Some(whole_rows) = whole_rows {
+            whole_rows
         } else if truncate_width.is_some()
             && let Some(max_lines) = text_style.line_clamp
             && let Some(wrap_width) = wrap_width
@@ -1970,6 +2026,46 @@ mod tests {
                 assert_eq!(layout.text(), expected, "clamp {max_lines}");
             }
         }
+    }
+
+    #[crate::test]
+    fn text_layout_keeps_a_clamped_row_that_fits_with_its_ellipsis(cx: &mut TestAppContext) {
+        // At 20px a character is 12px wide, less half a pixel of kerning.
+        let text_system = Arc::new(TestTextSystem {
+            kerning: px(0.5),
+            ..Default::default()
+        });
+        let mut cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, text_system);
+        let window = cx.add_empty_window();
+        let end = TextOverflow::Truncate("…".into());
+        let start = TextOverflow::TruncateStart("…".into());
+        let shown = [
+            (WhiteSpace::Nowrap, &end, 1, "title\nbody"),
+            (WhiteSpace::Nowrap, &end, 2, "a\ntitle\nbody"),
+            (WhiteSpace::Normal, &end, 1, "title\nbody"),
+            (WhiteSpace::Normal, &end, 2, "a\nthe title\nbody"),
+            (WhiteSpace::Normal, &start, 1, "body\nthe end"),
+        ]
+        .map(|(white_space, overflow, max_lines, source)| {
+            let text = StyledText::new(source);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(400.), px(100.)), |_, _| {
+                let mut row = div()
+                    .text_size(px(20.))
+                    .text_overflow(overflow.clone())
+                    .line_clamp(max_lines);
+                row.text_style().white_space = Some(white_space);
+                // The row is as wide as its text, with room left beside it.
+                div().flex().child(row.child(text))
+            });
+            layout.text()
+        });
+        assert_eq!(
+            shown,
+            ["title…", "a\ntitle…", "title…", "a\nthe title…", "…the end"]
+        );
+        cx.quit();
     }
 
     #[crate::test]
