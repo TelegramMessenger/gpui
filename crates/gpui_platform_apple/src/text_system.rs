@@ -15,7 +15,7 @@ use core_graphics::{
     base::{CGFloat, CGGlyph, kCGImageAlphaPremultipliedLast},
     color_space::CGColorSpace,
     context::{CGContext, CGTextDrawingMode},
-    geometry::CGPoint,
+    geometry::{CGPoint, CGRect, CGSize},
 };
 use core_text::{
     font::{CTFont, CTFontNameSpecifier},
@@ -58,7 +58,8 @@ use {
 };
 
 use crate::open_type::{
-    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, serialize_face,
+    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, normalized_weight,
+    serialize_face,
 };
 
 #[allow(non_upper_case_globals)]
@@ -260,7 +261,7 @@ impl PlatformTextSystem for AppleTextSystem {
 
             let candidate_properties = candidates
                 .iter()
-                .map(|font_id| lock.fonts[font_id.0].font.properties())
+                .map(|font_id| font_properties(&lock.fonts[font_id.0].font))
                 .collect::<SmallVec<[_; 4]>>();
 
             let ix = font_kit::matching::find_best_match(
@@ -632,6 +633,7 @@ impl AppleTextSystem {
         // Core Text's y axis points up. Flip it, round outward in device pixels,
         // and leave one pixel on each side for antialiasing.
         let scale = CGFloat::from(params.scale_factor);
+        let rect = self.include_color_layers(rect, params);
         let left = rect.origin.x * scale;
         let top = -(rect.origin.y + rect.size.height) * scale;
         let right = (rect.origin.x + rect.size.width) * scale;
@@ -647,6 +649,29 @@ impl AppleTextSystem {
             ),
         )
         .dilate(DevicePixels(1))
+    }
+
+    /// Core Text measures only the base glyph of a `COLR` glyph, which its color layers can extend
+    /// past, so take the bounds of the whole font.
+    fn include_color_layers(&self, rect: CGRect, params: &RenderGlyphParams) -> CGRect {
+        if !params.is_emoji {
+            return rect;
+        }
+        let font = self.sized_fonts.get(params.font_id, params.font_size, || {
+            self.state.read().fonts[params.font_id.0].font.native_font()
+        });
+        if font.get_font_table(u32::from_be_bytes(*b"COLR")).is_none() {
+            return rect;
+        }
+        let all = font.bounding_box();
+        let left = rect.origin.x.min(all.origin.x);
+        let bottom = rect.origin.y.min(all.origin.y);
+        let right = (rect.origin.x + rect.size.width).max(all.origin.x + all.size.width);
+        let top = (rect.origin.y + rect.size.height).max(all.origin.y + all.size.height);
+        CGRect::new(
+            &CGPoint::new(left, bottom),
+            &CGSize::new(right - left, top - bottom),
+        )
     }
 
     fn draw_glyph(
@@ -772,6 +797,14 @@ impl AppleTextSystemState {
         font_runs: &[FontRun],
         sized_fonts: &SizedFonts,
     ) -> LineLayout {
+        // Core Text would shape the text at the size its base font was loaded with.
+        if font_size <= Pixels::ZERO {
+            return LineLayout {
+                font_size,
+                len: text.len(),
+                ..Default::default()
+            };
+        }
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
@@ -1078,6 +1111,19 @@ fn bounds_from_rect(rect: RectF) -> Bounds<f32> {
 
 fn size_from_vector2f(vec: Vector2F) -> Size<f32> {
     size(vec.x(), vec.y())
+}
+
+/// The properties of a face with the CSS weight of Apple's Medium, Heavy and Black. font-kit reads
+/// them as 530, 780 and 810, so asking for 500 or 800 would select Regular or Black.
+fn font_properties(font: &FontKitFont) -> font_kit::properties::Properties {
+    let mut properties = font.properties();
+    let weight = normalized_weight(&font.native_font());
+    for (apple_weight, css_weight) in [(0.23, 500.), (0.56, 800.), (0.62, 900.)] {
+        if (weight - apple_weight).abs() < 0.005 {
+            properties.weight = FontkitWeight(css_weight);
+        }
+    }
+    properties
 }
 
 fn fontkit_weight(value: FontWeight) -> FontkitWeight {
@@ -1388,6 +1434,71 @@ mod tests {
                 }
                 assert!(padded == wide_bitmap, "{label}: clipped or shifted glyph");
             }
+        }
+    }
+
+    #[test]
+    fn test_named_weights_select_their_faces() {
+        let fonts = AppleTextSystem::new();
+        for (family, weight, face) in [
+            (".SystemUIFont", FontWeight::NORMAL, "Regular"),
+            (".SystemUIFont", FontWeight::MEDIUM, "Medium"),
+            (".SystemUIFont", FontWeight::SEMIBOLD, "Semibold"),
+            (".SystemUIFont", FontWeight::BOLD, "Bold"),
+            (".SystemUIFont", FontWeight::EXTRA_BOLD, "Heavy"),
+            (".SystemUIFont", FontWeight::BLACK, "Black"),
+            ("Helvetica Neue", FontWeight::MEDIUM, "Medium"),
+            ("Avenir Next", FontWeight::MEDIUM, "Medium"),
+        ] {
+            let mut font = font(family);
+            font.weight = weight;
+            let id = fonts.font_id(&font).unwrap();
+            let name = fonts.state.read().fonts[id.0].font.postscript_name();
+            let name = name.unwrap();
+            assert!(name.ends_with(&format!("-{face}")), "{weight:?}: {name}");
+        }
+    }
+
+    #[test]
+    fn test_text_with_a_font_size_of_zero_takes_no_space() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        for lengths in [&[5][..], &[2, 3]] {
+            let runs: Vec<_> = lengths
+                .iter()
+                .map(|&len| FontRun { font_id, len })
+                .collect();
+            let layout = fonts.layout_line("a\tbcd", px(0.), &runs);
+            assert_eq!((layout.width, layout.len), (px(0.), 5));
+            assert!(layout.runs.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_color_layers_fit_their_raster_bounds() {
+        let color: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+        let color_v1: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColorV1.ttf");
+        for (family, data) in [("GpuiTestColor", color), ("GpuiTestColorV1", color_v1)] {
+            let fonts = AppleTextSystem::new();
+            fonts.add_fonts(vec![Cow::Borrowed(data)]).unwrap();
+            let font_id = fonts.font_id(&font(family)).unwrap();
+            let params = RenderGlyphParams {
+                font_id,
+                glyph_id: fonts.glyph_for_char(font_id, 'A').unwrap(),
+                font_size: px(48.),
+                subpixel_variant: point(0, 0),
+                scale_factor: 2.,
+                is_emoji: true,
+                subpixel_rendering: false,
+                dilation: 0,
+            };
+            let ink = |bounds| {
+                let (_, pixels) = fonts.rasterize_glyph(&params, bounds).unwrap();
+                pixels.chunks_exact(4).filter(|pixel| pixel[3] > 0).count()
+            };
+            let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+            let all = ink(bounds.dilate(DevicePixels(200)));
+            assert_eq!(ink(bounds), all, "{family}: clipped glyph");
         }
     }
 }

@@ -8,6 +8,7 @@ use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
 use objc2_app_kit::{NSApplication, NSCursor, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{cell::RefCell, rc::Rc};
 
 pub(crate) fn native_view(window: &Window) -> objc2::rc::Retained<NSView> {
     let RawWindowHandle::AppKit(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
@@ -117,6 +118,35 @@ async fn window_reports_metal_device(cx: &mut AsyncApp) {
     assert!(!specs.device_name.is_empty());
     assert_eq!(specs.driver_name, "Metal");
     assert!(!specs.driver_info.is_empty());
+}
+
+#[test]
+async fn should_close_handler_can_replace_itself(cx: &mut AsyncApp) {
+    let handle = open_window(false, cx).await;
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let native = handle
+        .update(cx, |_, window, cx| {
+            window.on_window_should_close(cx, {
+                let calls = calls.clone();
+                move |window, cx| {
+                    calls.borrow_mut().push("first");
+                    let calls = calls.clone();
+                    window.on_window_should_close(cx, move |_, _| {
+                        calls.borrow_mut().push("second");
+                        false
+                    });
+                    false
+                }
+            });
+            native_view(window).window().unwrap()
+        })
+        .unwrap();
+
+    // AppKit asks the handler synchronously, so the app must not be borrowed.
+    for _ in 0..3 {
+        native.performClose(None);
+    }
+    assert_eq!(*calls.borrow(), ["first", "second", "second"]);
 }
 
 #[test]

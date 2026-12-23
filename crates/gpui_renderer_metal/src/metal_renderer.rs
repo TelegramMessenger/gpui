@@ -1238,7 +1238,7 @@ impl MetalRenderer {
                 "unsupported surface pixel format: {pixel_format:#x}"
             );
 
-            let plane_texture = |plane, format| -> Result<CFRetained<CVMetalTexture>> {
+            let plane_texture = |plane, format| -> Result<Option<CFRetained<CVMetalTexture>>> {
                 let width = CVPixelBufferGetWidthOfPlane(image_buffer, plane);
                 let height = CVPixelBufferGetHeightOfPlane(image_buffer, plane);
                 let mut texture = ptr::null_mut();
@@ -1256,17 +1256,23 @@ impl MetalRenderer {
                         ptr::NonNull::from(&mut texture),
                     )
                 };
-                anyhow::ensure!(
-                    status == kCVReturnSuccess,
-                    "creating CoreVideo Metal texture for plane {plane}: status {status}"
-                );
+                if status != kCVReturnSuccess {
+                    log::error!(
+                        "creating CoreVideo Metal texture for plane {plane}: status {status}"
+                    );
+                    return Ok(None);
+                }
                 let texture =
                     ptr::NonNull::new(texture).context("retrieving CoreVideo Metal texture")?;
                 // SAFETY: The successful create call transfers ownership of this non-null texture.
-                Ok(unsafe { CFRetained::from_raw(texture) })
+                Ok(Some(unsafe { CFRetained::from_raw(texture) }))
             };
             let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
             let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
+            // Metal can't read every pixel buffer. Leave out this surface, not the whole frame.
+            let (Some(y_texture), Some(cb_cr_texture)) = (y_texture, cb_cr_texture) else {
+                continue;
+            };
             let y_metal_texture =
                 CVMetalTextureGetTexture(&y_texture).context("retrieving luma Metal texture")?;
             let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
@@ -1818,6 +1824,49 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_surface_leaves_the_rest_of_the_frame() -> Result<()> {
+        let mut image_buffer = ptr::null_mut();
+        // SAFETY: The output pointer is writable and there are no attributes.
+        let status = unsafe {
+            CVPixelBufferCreate(
+                None,
+                16,
+                16,
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                None,
+                ptr::NonNull::from(&mut image_buffer),
+            )
+        };
+        assert_eq!(status, kCVReturnSuccess);
+        let image_buffer = ptr::NonNull::new(image_buffer).context("creating pixel buffer")?;
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(16.), ScaledPixels(16.)),
+        };
+        let content_mask = ContentMask { bounds };
+        let mut scene = Scene::default();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask,
+            background: gpui::white().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            // SAFETY: The successful create call transfers ownership of the buffer.
+            image_buffer: unsafe { CFRetained::from_raw(image_buffer) },
+        });
+        scene.finish();
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let image =
+            renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == [255; 4]));
         Ok(())
     }
 

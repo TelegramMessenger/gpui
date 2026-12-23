@@ -54,7 +54,7 @@ impl AddedFace {
 
 /// A font's weight from -1.0 to 1.0, or 0.0, the regular weight, for a font that doesn't report
 /// one. `TraitAccessors::normalized_weight` panics on such fonts, which do occur in the wild.
-fn normalized_weight(font: &CTFont) -> f64 {
+pub(crate) fn normalized_weight(font: &CTFont) -> f64 {
     // SAFETY: `kCTFontWeightTrait` is an immutable string constant Core Text exports.
     let weight_key = unsafe { kCTFontWeightTrait };
     font.all_traits()

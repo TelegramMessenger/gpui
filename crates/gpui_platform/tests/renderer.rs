@@ -132,6 +132,41 @@ fn gradient_interpolates_between_stop_positions() -> Result<()> {
     Ok(())
 }
 
+// Checked only with the Metal renderer so far.
+#[cfg(target_os = "macos")]
+#[test]
+fn gradient_hard_stop_through_pixel_centers_is_a_straight_edge() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    // The centers of a whole row, column or diagonal of pixels lie exactly on each stop.
+    for (angle, direction, width, height, stop) in [
+        (0., (0., -1.), 200, 45, 0.5),
+        (180., (0., 1.), 200, 45, 0.5),
+        (180., (0., 1.), 200, 90, 0.25),
+        (270., (-1., 0.), 65, 40, 0.5),
+        (315., (-1., -1.), 32, 32, 0.5),
+    ] {
+        let background = linear_gradient(
+            angle,
+            linear_color_stop(gpui::red(), stop),
+            linear_color_stop(gpui::blue(), stop),
+        );
+        let image = render_gradient(renderer.as_mut(), width, height, background)?;
+        let distance = |pixel: i32, size: i32, direction: f32| {
+            let stop = if direction < 0. { 1. - stop } else { stop };
+            (pixel as f32 + 0.5 - stop * size as f32) * direction
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let past_stop =
+                    distance(x, width, direction.0) + distance(y, height, direction.1) >= 0.;
+                let expected = if past_stop { BLUE } else { RED };
+                assert_pixel(&image, x as usize, y as usize, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn gradient_preserves_hard_stop_order() -> Result<()> {
     let mut renderer = headless_renderer()?;

@@ -1301,7 +1301,12 @@ float4 background_color(PreparedBackground prepared, Background background,
         if (end > start) {
           t = saturate((progress - start) / (end - start));
         } else {
-          t = step(start, progress);
+          // Pixel centers often lie exactly on an axis-aligned or diagonal edge. Rounding in
+          // `direction` would then put some pixels of one edge on either side of it.
+          bool axis_or_diagonal = fmod(background.gradient_angle_or_pattern_height, 45.0) == 0.0;
+          float2 normal = axis_or_diagonal ? round(direction) : direction;
+          float2 edge = origin + select(float2(1.0 - start), float2(start), normal >= 0.0) * size;
+          t = step(0.0, dot(position - edge, normal));
         }
       }
       color = mix(prepared.color0, prepared.color1, t);

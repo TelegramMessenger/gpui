@@ -3776,7 +3776,11 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
     if let Some(mut callback) = lock.should_close_callback.take() {
         drop(lock);
         let should_close = callback();
-        window_state.lock().should_close_callback = Some(callback);
+        // The callback may have registered its replacement.
+        window_state
+            .lock()
+            .should_close_callback
+            .get_or_insert(callback);
         should_close.to_objc()
     } else {
         Bool::YES
