@@ -2827,10 +2827,20 @@ impl<'a> PlacedLine<'a> {
             {
                 return Some(self.placed_row(row - 1)?.origin);
             }
-            return placed
-                .rtl_carets()
-                .find(|&(i, _)| i == offset)
-                .map(|(_, x)| point(x, placed.origin.y));
+            let x = if offset == self.layout.len {
+                placed.glyph_x(self.layout.glyph(at))
+            } else if let Some((run_ix, glyph_ix, _)) =
+                next_rtl_cluster(&self.layout.runs, at.run_ix, at.glyph_ix, offset)
+                && placed
+                    .row
+                    .end
+                    .is_none_or(|end| (run_ix, glyph_ix) < (end.run_ix, end.glyph_ix))
+            {
+                placed.glyph_x(&self.layout.runs[run_ix].glyphs[glyph_ix])
+            } else {
+                placed.end_x()
+            };
+            return Some(point(x, placed.origin.y));
         }
         if index == self.layout.len {
             return self.row_position_after_last_cluster();
@@ -6050,6 +6060,28 @@ mod tests {
                 .compute_wrap_boundaries("a", px(10.), None)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn wrapped_rtl_initial_break_keeps_the_first_line_end_caret() {
+        let mut layout = make_layout(vec![glyph_at(0., 4), glyph_at(10., 2), glyph_at(20., 0)]);
+        layout.len = 4;
+        layout.width = px(30.);
+        let line = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 0,
+            }]),
+            wrap_width: Some(px(30.)),
+        };
+        let placed = line.placed(px(18.), TextAlign::Left, px(30.));
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                placed.position_for_index(4, affinity),
+                Some(point(px(0.), px(0.)))
+            );
+        }
     }
 
     #[test]
