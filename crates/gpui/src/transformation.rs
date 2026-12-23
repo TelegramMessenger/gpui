@@ -71,6 +71,7 @@ impl TransformationMatrix {
     }
 
     /// Move the origin by a given point
+    #[inline]
     pub fn translate(self, point: Point<ScaledPixels>) -> Self {
         self.compose(Self {
             rotation_scale: [[1.0, 0.0], [0.0, 1.0]],
@@ -79,6 +80,7 @@ impl TransformationMatrix {
     }
 
     /// Clockwise rotation in radians around the origin
+    #[inline]
     pub fn rotate(self, angle: Radians) -> Self {
         self.compose(Self {
             rotation_scale: [
@@ -90,6 +92,7 @@ impl TransformationMatrix {
     }
 
     /// Scale around the origin
+    #[inline]
     pub fn scale(self, size: Size<f32>) -> Self {
         self.compose(Self {
             rotation_scale: [[size.width, 0.0], [0.0, size.height]],
@@ -102,7 +105,7 @@ impl TransformationMatrix {
     /// applying both transformations: first, `other`, then `self`.
     #[inline]
     pub fn compose(self, other: TransformationMatrix) -> TransformationMatrix {
-        if other == Self::unit() {
+        if other.is_unit() {
             return self;
         }
         // Perform matrix multiplication
@@ -265,12 +268,12 @@ impl Transformation {
         center: Point<Pixels>,
         scale_factor: f32,
     ) -> TransformationMatrix {
-        //Note: if you read this as a sequence of matrix multiplications, start from the bottom
-        TransformationMatrix::unit()
-            .translate(center.scale(scale_factor) + self.translate.scale(scale_factor))
+        let mut matrix = TransformationMatrix::unit()
             .rotate(self.rotate)
-            .scale(self.scale)
-            .translate(center.scale(-scale_factor))
+            .scale(self.scale);
+        let origin = center.scale(scale_factor) + self.translate.scale(scale_factor);
+        matrix.translation = [origin.x.0, origin.y.0];
+        matrix.translate(center.scale(-scale_factor))
     }
 }
 
