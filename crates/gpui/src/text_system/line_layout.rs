@@ -3132,14 +3132,23 @@ impl<'a> PlacedLine<'a> {
         if index > self.layout.len {
             return None;
         }
-        if self.boundaries.is_empty()
-            && self.align == TextAlign::Left
-            && (index < self.layout.len || self.layout.is_byte_ordered())
-        {
-            return Some(point(
-                self.origin.x + self.layout.x_for_index(index),
-                self.origin.y,
-            ));
+        if self.boundaries.is_empty() && self.align == TextAlign::Left {
+            if self.layout.is_byte_ordered() {
+                return Some(point(
+                    self.origin.x + self.layout.x_for_index(index),
+                    self.origin.y,
+                ));
+            }
+            // Without a glyph at or after it, `x_for_index` gives the right edge, which is
+            // where right-to-left text starts.
+            if index < self.layout.len
+                && let Some(at) = self.layout.glyph_for_index(index)
+            {
+                return Some(point(
+                    self.origin.x + self.layout.glyph(at).position.x,
+                    self.origin.y,
+                ));
+            }
         }
         self.row_position_for_index(index, affinity)
     }
@@ -3173,10 +3182,10 @@ impl<'a> PlacedLine<'a> {
             };
             return Some(point(x, placed.origin.y));
         }
-        if index == self.layout.len {
+        let at = self.layout.glyph_for_index(index);
+        if index == self.layout.len || (at.is_none() && !self.layout.is_byte_ordered()) {
             return self.row_position_after_last_cluster();
         }
-        let at = self.layout.glyph_for_index(index);
         if let Some(at) = at
             && !self.boundaries.is_empty()
             && self.layout.has_mixed_order()
@@ -6599,6 +6608,33 @@ mod tests {
             layout.index_for_position(point(px(0.), px(16.)), px(16.)),
             Ok(3)
         );
+    }
+
+    #[test]
+    fn right_to_left_index_without_a_glyph_is_placed_at_the_end_of_the_text() {
+        // The separator of a CRLF line ending has no glyph.
+        let text = "אב\r";
+        let mut layout = make_layout(vec![glyph_at(0., 2), glyph_at(10., 0)]);
+        layout.width = px(20.);
+        layout.len = text.len();
+        let layout = WrappedLineLayout {
+            unwrapped_layout: Arc::new(layout),
+            ..Default::default()
+        };
+        for (align, left) in [
+            (TextAlign::Left, 0.),
+            (TextAlign::Center, 10.),
+            (TextAlign::Right, 20.),
+        ] {
+            let placed = layout.placed(px(16.), align, px(40.));
+            for index in [text.len() - 1, text.len()] {
+                assert_eq!(
+                    placed.position_for_index(index, WrapAffinity::Upstream),
+                    Some(point(px(left), px(0.))),
+                    "{align:?}, index {index}"
+                );
+            }
+        }
     }
 
     #[test]
