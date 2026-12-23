@@ -83,6 +83,25 @@ fn bench_layout_line(c: &mut Criterion) {
         font_id: font_id_no_fallback,
     }];
 
+    let cyrillic = "Привет, завтра встречаемся в семь у входа, не забудь взять билеты. ".repeat(8);
+    let regular = system.font_id(&font("IBM Plex Sans")).unwrap();
+    let runs_cyrillic = [FontRun {
+        len: cyrillic.len(),
+        font_id: regular,
+    }];
+    let runs_two_fonts = cyrillic
+        .split_inclusive(' ')
+        .zip(
+            [regular, regular, regular, font_id_no_fallback]
+                .into_iter()
+                .cycle(),
+        )
+        .map(|(word, font_id)| FontRun {
+            len: word.len(),
+            font_id,
+        })
+        .collect::<Vec<_>>();
+
     let mut group = c.benchmark_group("layout_line");
 
     group.bench_function("no_fallback", |b| {
@@ -95,6 +114,14 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("mixed_direction_paragraphs", |b| {
         b.iter(|| system.layout_line(&text_mixed_direction, px(14.0), &runs_mixed_direction))
+    });
+
+    group.bench_function("cyrillic", |b| {
+        b.iter(|| system.layout_line(&cyrillic, px(14.0), &runs_cyrillic))
+    });
+
+    group.bench_function("two_fonts", |b| {
+        b.iter(|| system.layout_line(&cyrillic, px(14.0), &runs_two_fonts))
     });
 
     group.finish();

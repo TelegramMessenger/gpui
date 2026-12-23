@@ -1833,6 +1833,11 @@ impl CosmicTextSystemState {
         first_segment: bool,
     ) -> LineLayout {
         let mut attrs_list = AttrsList::new(&Attrs::new());
+        // The first font is the default of a line whose runs cover it, so its words need no span.
+        // cosmic-text copies and hashes the default and the spans to look each word up, and shapes
+        // an empty run before a non-ASCII word that doesn't start with the default font.
+        let runs_cover_text = font_runs.iter().map(|run| run.len).sum::<usize>() >= text.len();
+        let mut default_font_id = None;
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
@@ -1859,9 +1864,16 @@ impl CosmicTextSystemState {
             };
 
             let primary_attrs = properties.attributes(run.font_id, &properties.primary_family_name);
+            if offs == 0 && runs_cover_text {
+                attrs_list = AttrsList::new(&primary_attrs);
+                default_font_id = Some(run.font_id);
+            }
+            let is_default_font = default_font_id == Some(run.font_id);
 
             if properties.fallback_chain.is_empty() {
-                attrs_list.add_span(offs..run_end, &primary_attrs);
+                if !is_default_font {
+                    attrs_list.add_span(offs..run_end, &primary_attrs);
+                }
             } else {
                 let primary_loaded = self.loaded_font(run.font_id);
                 let primary_font = Arc::clone(&primary_loaded.font);
@@ -1882,6 +1894,7 @@ impl CosmicTextSystemState {
                 );
                 for (start, end, slot) in spans {
                     match slot {
+                        None if is_default_font => {}
                         None => attrs_list.add_span(start..end, &primary_attrs),
                         Some(ix) => {
                             let candidate = &properties.fallback_chain[ix];
@@ -2689,9 +2702,10 @@ fn span_font_id(metadata: usize) -> FontId {
 /// cosmic-text is keyed by text and attributes but not by direction, while mirrored characters
 /// such as brackets have different glyphs in each.
 ///
-/// Font runs cover the text up to `covered_len`. The rest keeps its default attributes, since a
-/// span of its own could split a word that starts in the last run. Returns whether the line must
-/// not share shaped words with other lines, because its attributes do not fully tell direction.
+/// Font runs cover the text up to `covered_len`. If they end early, text without a span keeps its
+/// default attributes, since a span of its own could split a word that starts in the last run.
+/// Returns whether the line must not share shaped words with other lines, because its attributes
+/// do not fully tell direction.
 fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut AttrsList) -> bool {
     use unicode_bidi::BidiClass::{AL, AN, LRE, LRO, R, RLE, RLI, RLO, WS};
 
@@ -2711,6 +2725,7 @@ fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut Att
     let is_isolated = has_override || covered_len < text.len();
     let levels = shaped_levels(&bidi);
     let mut marked = Vec::new();
+    let mut default_ranges = Vec::new();
     let mut spans = attrs_list.spans_iter().peekable();
     let mut end = 0;
     for run in levels.chunk_by(|a, b| a.is_rtl() == b.is_rtl()) {
@@ -2727,10 +2742,15 @@ fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut Att
 
         // Оба набора диапазонов упорядочены по смещению в тексте. Один шрифт
         // может покрывать несколько RTL-фрагментов, разделённых LTR-текстом.
+        let mut default_start = start;
         while let Some(&(span, attrs)) = spans.peek() {
             if span.start >= end {
                 break;
             }
+            if default_start < span.start {
+                default_ranges.push(default_start..span.start);
+            }
+            default_start = default_start.max(span.end);
             let range = span.start.max(start)..span.end.min(end);
             if !range.is_empty() {
                 let mut attrs = attrs.clone();
@@ -2742,8 +2762,19 @@ fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut Att
             }
             spans.next();
         }
+        if default_start < end {
+            default_ranges.push(default_start..end);
+        }
     }
     drop(spans);
+    if covered_len >= text.len() {
+        let mut attrs = attrs_list.defaults();
+        attrs.metadata = span_metadata(span_font_id(attrs.metadata), true);
+        let attrs = cosmic_text::AttrsOwned::new(&attrs);
+        for range in default_ranges {
+            attrs_list.add_span(range, &attrs.as_attrs());
+        }
+    }
     for (range, attrs) in marked {
         attrs_list.add_span(range, &attrs.as_attrs());
     }
@@ -4817,6 +4848,50 @@ mod tests {
     }
 
     #[test]
+    fn words_in_the_first_font_are_shaped_without_spans() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+        let regular = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let code = text_system.font_id(&gpui::font("Lilex"))?;
+        let is_cached = |word: &str, default: Option<FontId>, span: Option<FontId>| {
+            let mut state = text_system.0.write();
+            let attrs = |font_id: FontId| {
+                let properties = state.font_match_properties(font_id).unwrap();
+                let attrs = properties.attributes(font_id, &properties.primary_family_name);
+                cosmic_text::AttrsOwned::new(&attrs)
+            };
+            let key = cosmic_text::ShapeRunKey {
+                text: word.to_string(),
+                default_attrs: default
+                    .map_or_else(|| cosmic_text::AttrsOwned::new(&Attrs::new()), attrs),
+                attrs_spans: span
+                    .map(|font_id| (0..word.len(), attrs(font_id)))
+                    .into_iter()
+                    .collect(),
+            };
+            state.font_system.shape_run_cache.get(&key).is_some()
+        };
+        let parts = [("привет ", regular), ("код ", code), ("снова", regular)];
+        let text = parts.map(|(part, _)| part).concat();
+        let runs = parts.map(|(part, font_id)| FontRun {
+            len: part.len(),
+            font_id,
+        });
+        let layout = text_system.layout_line(&text, gpui::px(16.), &runs);
+
+        let fonts = layout.runs.iter().map(|run| run.font_id);
+        assert_eq!(fonts.collect::<Vec<_>>(), [regular, code, regular]);
+        assert!(is_cached("привет", Some(regular), None));
+        assert!(is_cached("код", Some(regular), Some(code)));
+        assert!(is_cached("снова", Some(regular), None));
+
+        layout_text(&text_system, "Größe")?;
+        assert!(is_cached("Größe", Some(regular), None));
+        assert!(!is_cached("", None, None));
+        Ok(())
+    }
+
+    #[test]
     fn shaped_words_are_trimmed_and_follow_font_changes() -> Result<()> {
         let text_system = text_system()?;
         let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
@@ -4826,8 +4901,8 @@ mod tests {
             let attrs = properties.attributes(font_id, &properties.primary_family_name);
             let key = cosmic_text::ShapeRunKey {
                 text: word.to_string(),
-                default_attrs: cosmic_text::AttrsOwned::new(&Attrs::new()),
-                attrs_spans: vec![(0..word.len(), cosmic_text::AttrsOwned::new(&attrs))],
+                default_attrs: cosmic_text::AttrsOwned::new(&attrs),
+                attrs_spans: Vec::new(),
             };
             state.font_system.shape_run_cache.get(&key).is_some()
         };
