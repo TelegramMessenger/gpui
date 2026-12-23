@@ -1748,6 +1748,7 @@ impl PlatformWindow for WindowsWindow {
 struct A11yState {
     adapter: RefCell<Option<A11yAdapter>>,
     pending_focus: Cell<Option<bool>>,
+    provider_returned: Cell<bool>,
 }
 
 impl A11yState {
@@ -2925,6 +2926,61 @@ pub(crate) mod tests {
                 anyhow::ensure!(
                     request_root().0 != 0,
                     "the adapter didn't answer once it was free"
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_destroying_window_does_not_return_a_uia_provider() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::UI::{
+            Accessibility::UiaRootObjectId,
+            WindowsAndMessaging::{DestroyWindow, SendMessageW, WM_GETOBJECT},
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let request_root = move || {
+                    // SAFETY: The HWND belongs to this UI thread and the message carries only values.
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_GETOBJECT,
+                            Some(super::WPARAM(0)),
+                            Some(super::LPARAM(UiaRootObjectId as isize)),
+                        )
+                    }
+                    .0
+                };
+                anyhow::ensure!(
+                    request_root() != 0,
+                    "the live HWND did not return a provider"
+                );
+
+                let close_result = Rc::new(super::Cell::new(None));
+                let result = close_result.clone();
+                let close = inner.state.callbacks.close.take();
+                inner.state.callbacks.close.set(Some(Box::new(move || {
+                    result.set(Some(request_root()));
+                    if let Some(close) = close {
+                        close();
+                    }
+                })));
+
+                // SAFETY: The test owns the hidden HWND on this thread.
+                unsafe { DestroyWindow(hwnd)? };
+                anyhow::ensure!(
+                    close_result.get() == Some(0),
+                    "the HWND returned a provider during WM_DESTROY: {:?}",
+                    close_result.get()
                 );
                 Ok(())
             },

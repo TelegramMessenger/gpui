@@ -7,6 +7,7 @@ use windows::{
         Graphics::Gdi::*,
         System::{Ole::RevokeDragDrop, SystemServices::*},
         UI::{
+            Accessibility::{IRawElementProviderSimple, UiaReturnRawElementProvider},
             Controls::*,
             HiDpi::*,
             Input::{Ime::*, KeyboardAndMouse::*},
@@ -328,6 +329,18 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        if self.state.a11y.provider_returned.replace(false) {
+            // SAFETY: WM_DESTROY runs while the HWND is valid. A null provider
+            // tells UI Automation to release its raised-event map for this HWND.
+            unsafe {
+                UiaReturnRawElementProvider(
+                    self.hwnd,
+                    WPARAM(0),
+                    LPARAM(0),
+                    None::<&IRawElementProviderSimple>,
+                );
+            }
+        }
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.
@@ -1071,6 +1084,9 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
+        if self.destroyed.get() {
+            return None;
+        }
         // Calls made while the adapter is in use can pump messages, and the text
         // services framework asks for the focused object while a window activates.
         // Let `DefWindowProcW` answer those requests instead of borrowing again.
@@ -1087,6 +1103,7 @@ impl WindowsWindowInner {
         // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
+        self.state.a11y.provider_returned.set(true);
         let lresult: accesskit_windows::LRESULT = result.into();
         Some(lresult.0)
     }
