@@ -1693,6 +1693,34 @@ mod tests {
     }
 
     #[crate::test]
+    fn pending_input_observers_only_run_for_chords(cx: &mut TestAppContext) {
+        let (cx, actions, _) = setup_pending_input_test(
+            cx,
+            [
+                KeyBinding::new("ctrl-d", TestAction, None),
+                KeyBinding::new("ctrl-b h", TestAction, None),
+            ],
+        );
+        let observer = cx.update(|window, cx| {
+            cx.new(|cx: &mut Context<Vec<bool>>| {
+                cx.observe_pending_input(window, |states, window, _| {
+                    states.push(window.has_pending_keystrokes());
+                })
+                .detach();
+                Vec::new()
+            })
+        });
+
+        cx.simulate_keystrokes("x ctrl-d");
+        assert_eq!(actions.get(), 1);
+        cx.update(|_, cx| assert!(observer.read(cx).is_empty()));
+
+        cx.simulate_keystrokes("ctrl-b h");
+        assert_eq!(actions.get(), 2);
+        cx.update(|_, cx| assert_eq!(observer.read(cx), &[true, false]));
+    }
+
+    #[crate::test]
     fn test_pending_input_observers_notified_on_focus_change_and_blur(cx: &mut TestAppContext) {
         #[derive(Clone)]
         struct CustomElement {

@@ -8893,6 +8893,7 @@ impl Window {
         let mut node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let mut dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
 
+        let had_pending_input = self.pending_input.is_some();
         let mut currently_pending = self.pending_input.take().unwrap_or_default();
         if currently_pending.focus.is_some() && currently_pending.focus != self.focus {
             currently_pending = PendingInput::default();
@@ -8993,7 +8994,9 @@ impl Window {
                             match_result.context_stack,
                             self,
                         );
-                        self.pending_input_changed(cx);
+                        if had_pending_input {
+                            self.pending_input_changed(cx);
+                        }
                         return;
                     }
                 }
@@ -9027,7 +9030,9 @@ impl Window {
             match_result.context_stack,
             cx,
         );
-        self.pending_input_changed(cx);
+        if had_pending_input {
+            self.pending_input_changed(cx);
+        }
     }
 
     fn new_pending_input_timeout(&self, duration: Duration, cx: &App) -> PendingInputTimeout {
