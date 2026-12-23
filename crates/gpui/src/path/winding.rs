@@ -163,19 +163,23 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
             return PathTiles::default();
         };
         let presort = grid.should_presort(curves.len(), length);
+        // Обход меняет остальные буферы. До их очистки вернём буфер масштаба на место.
+        let scaled = std::mem::take(&mut binner.input);
+        let input = if scale == 1.0 { curves } else { &scaled };
         let spans_used = if presort {
-            binner.list_curves::<true>(&grid)
+            binner.list_curves::<true>(&grid, input)
         } else {
-            binner.list_curves::<false>(&grid)
+            binner.list_curves::<false>(&grid, input)
         };
         let cell_ends_used = binner.cell_ends.len();
         let steps_used = binner.steps.len();
         let keys_used = binner.keys.len();
         let (tiles, curves, row_runs_used) = if presort {
-            binner.merge_cells::<true>(&grid, even_odd)
+            binner.merge_cells::<true>(&grid, input, even_odd)
         } else {
-            binner.merge_cells::<false>(&grid, even_odd)
+            binner.merge_cells::<false>(&grid, input, even_odd)
         };
+        binner.input = scaled;
         binner.shrink_buffers(
             input_used,
             spans_used,
@@ -330,8 +334,7 @@ impl Binner {
         let mut length = 0.0;
         let mut wide_length = 0.0;
         self.input.clear();
-        self.input.extend(curves.iter().map(|curve| {
-            let curve = curve.scaled(scale);
+        let measure = |curve: &PathCurve| {
             // The extents of a monotone curve can be computed from its endpoints.
             min.x = min.x.fast_min(curve.min_x());
             max.x = max.x.fast_max(curve.max_x());
@@ -343,13 +346,22 @@ impl Binner {
             } else {
                 length += width + curve.p1.y - curve.p0.y;
             }
-            curve
-        }));
+        };
+        if scale == 1.0 {
+            curves.iter().for_each(measure);
+        } else {
+            self.input.extend(
+                curves
+                    .iter()
+                    .map(|curve| curve.scaled(scale))
+                    .inspect(measure),
+            );
+        }
         let length = f64::from(length) + wide_length;
         (min, max, length)
     }
 
-    fn list_curves<const PRESORT: bool>(&mut self, grid: &Grid) -> usize {
+    fn list_curves<const PRESORT: bool>(&mut self, grid: &Grid, input: &[PathCurve]) -> usize {
         let cells = grid.rows * grid.columns;
         self.cell_ends.clear();
         self.steps.clear();
@@ -357,7 +369,7 @@ impl Binner {
         if cells == 1 || PRESORT {
             self.keys.clear();
             self.keys.extend(
-                self.input
+                input
                     .iter()
                     .enumerate()
                     .map(|(index, curve)| curve.key(index)),
@@ -365,7 +377,7 @@ impl Binner {
         }
         if cells == 1 {
             // A single cell lists every curve and has no backdrop steps.
-            self.cell_ends.push(self.input.len());
+            self.cell_ends.push(input.len());
             0
         } else {
             self.cell_ends.resize(cells, 0);
@@ -373,18 +385,18 @@ impl Binner {
                 // fill_cells сохранит порядок обхода кривых в каждой ячейке.
                 self.keys.sort_unstable();
             }
-            self.find_spans::<PRESORT>(grid);
+            self.find_spans::<PRESORT>(grid, input);
             self.fill_cells();
             self.spans.len()
         }
     }
 
-    fn find_spans<const PRESORT: bool>(&mut self, grid: &Grid) {
+    fn find_spans<const PRESORT: bool>(&mut self, grid: &Grid, input: &[PathCurve]) {
         self.spans.clear();
-        for (index, curve) in self.input.iter().enumerate() {
+        for (index, curve) in input.iter().enumerate() {
             let (curve, key) = if PRESORT {
                 let key = self.keys[index];
-                (&self.input[key as u32 as usize], key)
+                (&input[key as u32 as usize], key)
             } else {
                 (curve, curve.key(index))
             };
@@ -441,10 +453,10 @@ impl Binner {
     fn merge_cells<const PRESORT: bool>(
         &mut self,
         grid: &Grid,
+        input: &[PathCurve],
         even_odd: bool,
     ) -> (Vec<PathTile>, Vec<PathCurve>, usize) {
         let Binner {
-            input,
             steps,
             cell_ends,
             keys,
@@ -948,7 +960,7 @@ mod tests {
         assert!(grid.should_presort(curves.len(), length));
 
         // bin очищает рабочие буферы. Проверяем порядок до их очистки.
-        let span_count = local.list_curves::<true>(&grid);
+        let span_count = local.list_curves::<true>(&grid, &curves);
         assert!(span_count > 1);
         assert!(
             local
@@ -956,12 +968,12 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].key <= pair[1].key)
         );
-        assert_eq!(local.list_curves::<false>(&grid), span_count);
+        assert_eq!(local.list_curves::<false>(&grid, &curves), span_count);
         assert!(local.spans.windows(2).any(|pair| pair[0].key > pair[1].key));
 
         for even_odd in [false, true] {
             let actual = bin(&curves, even_odd, 1.0);
-            let (tiles, curves, _) = local.merge_cells::<false>(&grid, even_odd);
+            let (tiles, curves, _) = local.merge_cells::<false>(&grid, &curves, even_odd);
             assert!(!tiles.is_empty() && !curves.is_empty());
             assert_eq!(actual.tiles(), tiles.as_slice());
             assert_eq!(actual.curves(), curves.as_slice());
@@ -1230,6 +1242,27 @@ mod tests {
     }
 
     #[test]
+    fn device_space_curves_need_no_scaled_copy() {
+        let mut outline = Outline::default();
+        outline.move_to(point(-8., 12.));
+        outline.curve_to(point(128., 96.), point(42., -36.));
+        outline.line_to(point(16., 152.));
+        outline.close();
+        let curves = outline.into_curves().expect("допустимый контур");
+        let half: Vec<_> = curves.iter().map(|curve| curve.scaled(0.5)).collect();
+        for even_odd in [false, true] {
+            BINNER.with_borrow_mut(|binner| *binner = Binner::default());
+            let direct = bin(&curves, even_odd, 1.);
+            assert!(!direct.tiles().is_empty());
+            assert_eq!(BINNER.with_borrow(|binner| binner.input.capacity()), 0);
+            let rescaled = bin(&half, even_odd, 2.);
+            assert_eq!(direct, rescaled);
+            assert_eq!(direct.geometry_key(), rescaled.geometry_key());
+            assert_eq!(bin(&curves, even_odd, 1.), direct);
+        }
+    }
+
+    #[test]
     fn binner_scratch_buffers_shrink_after_sustained_low_usage() {
         BINNER.with_borrow_mut(|binner| *binner = Binner::default());
 
@@ -1248,7 +1281,7 @@ mod tests {
         }
         complex.add_polygon(&points, true);
         let complex = complex.build().unwrap();
-        let _ = bin(&complex.data.curves, false, 1.0);
+        let _ = bin(&complex.data.curves, false, 1.5);
 
         let (peak_input, peak_spans, peak_keys) = BINNER.with_borrow(|binner| {
             (
