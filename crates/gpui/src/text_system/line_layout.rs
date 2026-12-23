@@ -900,15 +900,14 @@ impl LineLayout {
         if clusters.paint.is_empty() {
             return (index == 0 && count == 0).then_some(0);
         }
-        let indices = logical_cluster_indices(&clusters);
-        let current = snap_cluster_index(&indices, index, self.len)?;
+        if clusters.order == GlyphIndexOrder::Descending {
+            return visual_index_in_rtl_line(&clusters, index, direction, count, self.len);
+        }
+        let (current, last) = clusters.snap_and_last(index, self.len)?;
         if count == 0 {
             return Some(current);
         }
-        if clusters.order == GlyphIndexOrder::Descending {
-            return visual_index_in_rtl_line(&indices, current, direction, count, self.len);
-        }
-        let stops = visual_caret_stops(&clusters, &clusters, &indices, self.len, self.width);
+        let stops = visual_caret_stops(&clusters, &clusters, last, self.len, self.width);
         let current = if stops.contains(&current) {
             current
         } else if current == self.len {
@@ -2109,6 +2108,31 @@ struct CaretClusters {
 }
 
 impl CaretClusters {
+    // Порядок отрисовки может отличаться от логического. Для привязки курсора
+    // и позиции конца строки достаточно одного прохода без сортировки.
+    fn snap_and_last(&self, index: usize, len: usize) -> Option<(usize, usize)> {
+        if index > len {
+            return None;
+        }
+        let mut first = self.paint.first()?.index;
+        let mut last = first;
+        let mut preceding = None;
+        for cluster in &self.paint {
+            let offset = cluster.index;
+            first = first.min(offset);
+            last = last.max(offset);
+            if offset <= index {
+                preceding = Some(offset.max(preceding.unwrap_or(0)));
+            }
+        }
+        let snapped = if index == len {
+            len
+        } else {
+            preceding.unwrap_or(first)
+        };
+        Some((snapped, last))
+    }
+
     fn paint_index(&self, offset: usize) -> Option<usize> {
         match self.order {
             GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending => {
@@ -2279,7 +2303,7 @@ fn cluster_advance(paint_clusters: &[ShapedCluster], paint_ix: usize, end_x: Pix
 fn visual_caret_stops(
     paint_clusters: &CaretClusters,
     line_clusters: &CaretClusters,
-    indices: &[usize],
+    last: usize,
     len: usize,
     end_x: Pixels,
 ) -> Vec<usize> {
@@ -2297,7 +2321,7 @@ fn visual_caret_stops(
             };
             points.push((x, cluster.index));
         }
-        if Some(&cluster.index) == indices.last() {
+        if cluster.index == last {
             let x = match direction {
                 WritingDirection::LeftToRight => right(),
                 WritingDirection::RightToLeft => left,
@@ -2319,15 +2343,8 @@ fn run_direction_from_clusters(
     index: usize,
     len: usize,
 ) -> Option<WritingDirection> {
-    if clusters.paint.is_empty() {
-        return None;
-    }
-    let indices = logical_cluster_indices(clusters);
-    let cluster_index = if index == len {
-        *indices.last()?
-    } else {
-        snap_cluster_index(&indices, index, len)?
-    };
+    let (snapped, last) = clusters.snap_and_last(index, len)?;
+    let cluster_index = if index == len { last } else { snapped };
     cluster_writing_direction(clusters, cluster_index)
 }
 
@@ -2347,12 +2364,17 @@ fn visual_index_from_stops(
 
 /// Moving left follows the source order, even between clusters at the same position.
 fn visual_index_in_rtl_line(
-    indices: &[usize],
+    clusters: &CaretClusters,
     index: usize,
     direction: VisualCaretDirection,
     count: usize,
     len: usize,
 ) -> Option<usize> {
+    let indices = logical_cluster_indices(clusters);
+    let index = snap_cluster_index(&indices, index, len)?;
+    if count == 0 {
+        return Some(index);
+    }
     let start = indices.partition_point(|&offset| offset < index);
     let target = match direction {
         VisualCaretDirection::Left => start.checked_add(count)?,
@@ -3067,18 +3089,17 @@ impl WrappedLineLayout {
         if clusters.paint.is_empty() {
             return (index == 0 && count == 0).then_some(0);
         }
-        let indices = logical_cluster_indices(&clusters);
-        let current = snap_cluster_index(&indices, index, self.len())?;
+        if clusters.order == GlyphIndexOrder::Descending {
+            return visual_index_in_rtl_line(&clusters, index, direction, count, self.len());
+        }
+        let (current, last) = clusters.snap_and_last(index, self.len())?;
         if count == 0 {
             return Some(current);
-        }
-        if clusters.order == GlyphIndexOrder::Descending {
-            return visual_index_in_rtl_line(&indices, current, direction, count, self.len());
         }
         let row_count = self.row_count();
         let from_the_right = self.unwrapped_layout.starts_from_the_right();
         let (mut row_ix, mut stops, mut position) =
-            self.row_stops_for_caret(current, affinity, &clusters, &indices)?;
+            self.row_stops_for_caret(current, affinity, &clusters, last)?;
         let mut remaining = count;
         loop {
             let edge = match direction {
@@ -3105,7 +3126,7 @@ impl WrappedLineLayout {
                         (next < row_count).then_some(next)?
                     }
                 };
-                stops = self.visual_stops_for_row(row_ix, &clusters, &indices)?;
+                stops = self.visual_stops_for_row(row_ix, &clusters, last)?;
                 if !stops.is_empty() {
                     break;
                 }
@@ -3150,18 +3171,14 @@ impl WrappedLineLayout {
         index: usize,
         affinity: WrapAffinity,
         line_clusters: &CaretClusters,
-        indices: &[usize],
+        last: usize,
     ) -> Option<(usize, Vec<usize>, usize)> {
         let rows = 0..self.row_count();
         let rows = match affinity {
             WrapAffinity::Upstream => itertools::Either::Left(rows),
             WrapAffinity::Downstream => itertools::Either::Right(rows.rev()),
         };
-        let target = if index == self.len() {
-            *indices.last()?
-        } else {
-            index
-        };
+        let target = if index == self.len() { last } else { index };
         for row_ix in rows {
             let row = self.rows().nth(row_ix)?;
             if !row
@@ -3170,7 +3187,7 @@ impl WrappedLineLayout {
             {
                 continue;
             }
-            let stops = self.visual_stops_for_row(row_ix, line_clusters, indices)?;
+            let stops = self.visual_stops_for_row(row_ix, line_clusters, last)?;
             if let Some(position) = stops.iter().position(|&stop| stop == index) {
                 return Some((row_ix, stops, position));
             }
@@ -3182,7 +3199,7 @@ impl WrappedLineLayout {
         &self,
         row_ix: usize,
         line_clusters: &CaretClusters,
-        indices: &[usize],
+        last: usize,
     ) -> Option<Vec<usize>> {
         let row = self.rows().nth(row_ix)?;
         let paint = clusters_in_paint_order(
@@ -3193,7 +3210,7 @@ impl WrappedLineLayout {
         Some(visual_caret_stops(
             &paint,
             line_clusters,
-            indices,
+            last,
             self.len(),
             row.start_x() + row.width(),
         ))
@@ -6592,6 +6609,67 @@ mod tests {
                 }),
                 [0, 4, 6, 7, 11, 13]
             );
+        }
+    }
+
+    #[test]
+    fn mixed_caret_snaps_across_logical_gaps_and_wraps() {
+        // Первый и последний логические кластеры находятся внутри строки в порядке отрисовки.
+        let glyphs = [5, 2, 2, 11, 8, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| glyph_at(i as f32 * 10., index))
+            .collect();
+        let layout = Arc::new(LineLayout {
+            len: 14,
+            width: px(60.),
+            ..make_layout(glyphs)
+        });
+        let wrapped = WrappedLineLayout {
+            unwrapped_layout: layout.clone(),
+            wrap_boundaries: smallvec::smallvec![WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 3,
+            }],
+            wrap_width: Some(px(30.)),
+        };
+        let clusters = line_clusters(&layout);
+        let indices = logical_cluster_indices(&clusters);
+        for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+            assert_eq!(
+                wrapped.visual_index_from(layout.len, VisualCaretDirection::Right, 1, affinity),
+                Some(11)
+            );
+            assert_eq!(
+                wrapped.visual_index_from(11, VisualCaretDirection::Left, 1, affinity),
+                Some(layout.len)
+            );
+        }
+        for index in (0..=layout.len + 1).chain([usize::MAX]) {
+            let snapped = snap_cluster_index(&indices, index, layout.len);
+            let expected_direction = snapped.and_then(|offset| {
+                let target = if offset == layout.len {
+                    *indices.last()?
+                } else {
+                    offset
+                };
+                cluster_writing_direction(&clusters, target)
+            });
+            assert_eq!(layout.run_direction_for_index(index), expected_direction);
+            for direction in [VisualCaretDirection::Left, VisualCaretDirection::Right] {
+                for count in 0..=indices.len() + 1 {
+                    assert_eq!(
+                        layout.visual_index_from(index, direction, count),
+                        reference_line_visual_index_from(&layout, index, direction, count),
+                    );
+                }
+                for affinity in [WrapAffinity::Upstream, WrapAffinity::Downstream] {
+                    assert_eq!(
+                        wrapped.visual_index_from(index, direction, 0, affinity),
+                        snapped
+                    );
+                }
+            }
         }
     }
 
@@ -10005,7 +10083,13 @@ mod tests {
         if count == 0 {
             return Some(current);
         }
-        let stops = visual_caret_stops(&clusters, &clusters, &indices, layout.len, layout.width);
+        let stops = visual_caret_stops(
+            &clusters,
+            &clusters,
+            *indices.last()?,
+            layout.len,
+            layout.width,
+        );
         let current = if stops.contains(&current) {
             current
         } else if current == layout.len {
