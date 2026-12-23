@@ -2233,6 +2233,40 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn zero_and_negative_font_sizes_paint_no_glyphs(cx: &mut TestAppContext) {
+        // The test text system has ink at every size, as Swash and Core Text do.
+        test_glyph_scenes(cx, |window, cx| {
+            for (font_size, expected) in [(px(16.), (1, 1)), (px(0.), (0, 0)), (px(-16.), (0, 0))] {
+                let text = "a😀";
+                let run = TextRun {
+                    len: text.len(),
+                    color: black(),
+                    ..TextRun::default()
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(text.into(), font_size, &[run], None);
+                window.clear_painted_scene();
+                line.paint(
+                    point(px(40.), px(8.)),
+                    px(20.),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                )
+                .unwrap();
+                let scene = window.flatten_painted_scene();
+                let glyphs = (
+                    scene.monochrome_sprites.len(),
+                    scene.polychrome_sprites.len(),
+                );
+                assert_eq!(glyphs, expected, "text and emoji at {font_size}");
+            }
+        });
+    }
+
     #[test]
     fn test_cursor_preserves_shaping_metadata_across_runs() {
         let line = ShapedLine {

@@ -286,6 +286,59 @@ fn subpixel_variants_move_ink_by_fractions_of_a_device_pixel() -> Result<()> {
     Ok(())
 }
 
+// Painting takes a window, and `HeadlessAppContext` needs `test-support`, which dev-dependencies
+// leave off.
+#[cfg(feature = "test-support")]
+#[test]
+fn text_shrunk_to_a_font_size_of_zero_draws_nothing() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, div, size, white,
+    };
+
+    struct Sample {
+        font_size: Pixels,
+    }
+
+    impl Render for Sample {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(white())
+                // Ink rises above the baseline, so give it room inside the window.
+                .pt(px(100.))
+                .text_size(self.font_size)
+                .child(div().font_family("IBM Plex Sans").child("o"))
+                // This font draws "A" in color, as emoji are drawn.
+                .child(div().font_family("GpuiTestColor").child("A"))
+        }
+    }
+
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx.open_window(size(px(200.), px(200.)), |_, cx| {
+        cx.new(|_| Sample { font_size: px(16.) })
+    })?;
+    let ink = |cx: &mut HeadlessAppContext| -> Result<usize> {
+        let image = cx.capture_screenshot(window.into())?;
+        let pixels = image.pixels();
+        Ok(pixels.iter().filter(|&&pixel| pixel != pixels[0]).count())
+    };
+    assert_ne!(ink(&mut cx)?, 0, "pixels drawn at 16px");
+
+    window.update(&mut cx, |sample, _, cx| {
+        sample.font_size = px(0.);
+        cx.notify();
+    })?;
+    assert_eq!(ink(&mut cx)?, 0, "pixels drawn at 0px");
+    Ok(())
+}
+
 #[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
     let text_system = gpui_platform::current_text_system();

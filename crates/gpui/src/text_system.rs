@@ -678,6 +678,12 @@ impl TextSystem {
 
     /// Get the rasterized size and location of a specific, rendered glyph.
     pub(crate) fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        // Nothing is visible at these sizes, but font libraries read zero as no size at all: Swash
+        // draws one pixel per font unit, and Core Text keeps the size of the font it copies.
+        if params.font_size <= Pixels::ZERO {
+            return Ok(Bounds::default());
+        }
+
         if let Some(bounds) = self.raster_bounds.read().get(params) {
             return Ok(*bounds);
         }
