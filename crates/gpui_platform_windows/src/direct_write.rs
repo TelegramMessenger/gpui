@@ -706,7 +706,7 @@ impl DirectWriteState {
         let family = gpui::font_name_with_fallbacks_shared(family, system_ui_font_name);
         let fontset = unsafe { collection.GetFontSet().log_err()? };
         let font_family_h = HSTRING::from(family.as_str());
-        let matching_fonts = |family: &HSTRING| unsafe {
+        let matching_fonts = |fontset: &IDWriteFontSet, family: &HSTRING| unsafe {
             fontset
                 .GetMatchingFonts(
                     family,
@@ -716,13 +716,26 @@ impl DirectWriteState {
                 )
                 .log_err()
         };
-        let mut font = matching_fonts(&font_family_h)?;
+        let mut font = matching_fonts(&fontset, &font_family_h)?;
         let mut font_family_h = font_family_h;
-        if unsafe { font.GetFontCount() } == 0
-            && let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h)
-        {
-            font = matching_fonts(&wws_family)?;
-            font_family_h = wws_family;
+        if unsafe { font.GetFontCount() } == 0 {
+            if let Some(wws_family) = wws_family_for_typographic_family(&fontset, &font_family_h) {
+                font = matching_fonts(&fontset, &wws_family)?;
+                font_family_h = wws_family;
+            } else if let Some((fonts, wws_family)) = win32_family(&fontset, &font_family_h) {
+                let named = matching_fonts(&fonts, &wws_family)?;
+                // Look the face up in the whole family, as the layout does. Otherwise the bold of
+                // "Segoe UI Light" would be a simulation here and "Segoe UI Bold" in the layout.
+                font = unsafe {
+                    let named = named.GetFontFaceReference(0).log_err()?;
+                    let named = named.CreateFontFace().log_err()?;
+                    let (weight, stretch) = (named.GetWeight(), named.GetStretch());
+                    fontset
+                        .GetMatchingFonts(&wws_family, weight, stretch, named.GetStyle())
+                        .log_err()?
+                };
+                font_family_h = wws_family;
+            }
         }
         let total_number = unsafe { font.GetFontCount() };
         for index in 0..total_number {
@@ -885,6 +898,7 @@ impl DirectWriteState {
             let base_font = &self.fonts[first_run.font_id.0];
             let base_weight = base_font.font_face.GetWeight();
             let base_style = base_font.font_face.GetStyle();
+            let base_stretch = base_font.font_face.GetStretch();
             let text_layout = {
                 let format: IDWriteTextFormat1 = components
                     .factory
@@ -893,7 +907,7 @@ impl DirectWriteState {
                         &base_font.font_collection,
                         base_weight,
                         base_style,
-                        DWRITE_FONT_STRETCH_NORMAL,
+                        base_stretch,
                         font_size.as_f32(),
                         &components.locale,
                     )?
@@ -992,6 +1006,10 @@ impl DirectWriteState {
                     if weight != base_weight {
                         text_layout.SetFontWeight(weight, text_range)?;
                     }
+                    let stretch = font_info.font_face.GetStretch();
+                    if stretch != base_stretch {
+                        text_layout.SetFontStretch(stretch, text_range)?;
+                    }
                     text_layout.SetTypography(&font_info.features, text_range)?;
                 }
                 break_ligatures = !break_ligatures;
@@ -1074,7 +1092,7 @@ impl DirectWriteState {
                         &base.font_family_h,
                         base.font_face.GetWeight(),
                         base.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
+                        base.font_face.GetStretch(),
                         &mut mapped_length,
                         &mut mapped_font,
                         &mut scale,
@@ -2398,13 +2416,37 @@ fn wws_family_for_typographic_family(
     fontset: &IDWriteFontSet,
     typographic_family: &HSTRING,
 ) -> Option<HSTRING> {
+    let property = DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME;
+    wws_family(&fonts_with_property(fontset, property, typographic_family)?)
+}
+
+/// Returns the fonts in `fontset` whose Win32 family name is `name`, and their
+/// weight-stretch-style family name.
+///
+/// GDI and most font pickers give a family at most a regular, a bold and their italic faces, so
+/// they name the others separately: the condensed "Arial" is "Arial Narrow".
+fn win32_family(fontset: &IDWriteFontSet, name: &HSTRING) -> Option<(IDWriteFontSet, HSTRING)> {
+    let fonts = fonts_with_property(fontset, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME, name)?;
+    let family = wws_family(&fonts)?;
+    Some((fonts, family))
+}
+
+fn fonts_with_property(
+    fontset: &IDWriteFontSet,
+    id: DWRITE_FONT_PROPERTY_ID,
+    value: &HSTRING,
+) -> Option<IDWriteFontSet> {
     let property = DWRITE_FONT_PROPERTY {
-        propertyId: DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
-        propertyValue: PCWSTR(typographic_family.as_ptr()),
+        propertyId: id,
+        propertyValue: PCWSTR(value.as_ptr()),
         localeName: PCWSTR::null(),
     };
-    // SAFETY: `property` borrows `typographic_family`, which outlives the call.
-    let fonts = unsafe { fontset.GetMatchingFonts2(&[property]).log_err()? };
+    // SAFETY: `property` borrows `value`, which outlives the call.
+    unsafe { fontset.GetMatchingFonts2(&[property]).log_err() }
+}
+
+/// The weight-stretch-style family name of the first font in `fonts`.
+fn wws_family(fonts: &IDWriteFontSet) -> Option<HSTRING> {
     // SAFETY: `fonts` is a valid font set returned by DirectWrite.
     let families = unsafe {
         fonts
@@ -3350,6 +3392,54 @@ mod tests {
                 })?;
             }
         }
+        Ok(())
+    }
+
+    /// Most Windows programs list the semibold IBM Plex Sans as the family "IBM Plex Sans SmBld",
+    /// like "Segoe UI Semibold" or "Arial Narrow".
+    #[test]
+    fn families_are_found_by_the_names_other_programs_show() -> Result<()> {
+        let regular = include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        let semibold =
+            include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf");
+        let mut condensed = semibold.to_vec();
+        let record = condensed.windows(4).position(|tag| tag == b"OS/2");
+        let record = record.context("missing OS/2 table")?;
+        let table = u32::from_be_bytes(condensed[record + 8..record + 12].try_into()?) as usize;
+        // usWidthClass
+        condensed[table + 6..table + 8].copy_from_slice(&3u16.to_be_bytes());
+
+        for (width, semibold) in [("normal", semibold.to_vec()), ("condensed", condensed)] {
+            let system = DirectWriteTextSystem::new()?;
+            system.add_fonts(vec![Cow::Borrowed(regular), Cow::Owned(semibold)])?;
+            let [regular, semibold] = ["IBM Plex Sans", "IBM Plex Sans SmBld"].map(|family| {
+                system.font_id(&Font {
+                    family: family.into(),
+                    ..Default::default()
+                })
+            });
+            let (regular, semibold) = (regular?, semibold?);
+            assert_ne!(regular, semibold);
+            for fonts in [[semibold, regular], [regular, semibold]] {
+                let runs = fonts.map(|font_id| FontRun { font_id, len: 2 });
+                let layout = system.layout_line("abcd", px(16.), &runs);
+                let drawn: Vec<_> = layout.runs.iter().map(|run| run.font_id).collect();
+                assert_eq!(drawn, fonts, "{width}");
+            }
+        }
+
+        let system = DirectWriteTextSystem::new()?;
+        let bold = system.font_id(&Font {
+            family: "Segoe UI Light".into(),
+            weight: FontWeight::BOLD,
+            ..Default::default()
+        })?;
+        let runs = [FontRun {
+            font_id: bold,
+            len: 2,
+        }];
+        let layout = system.layout_line("ab", px(16.), &runs);
+        assert_eq!(layout.runs[0].font_id, bold);
         Ok(())
     }
 
