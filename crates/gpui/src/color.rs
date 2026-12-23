@@ -593,10 +593,10 @@ impl Hsla {
     pub fn blend(self, other: Hsla) -> Hsla {
         let alpha = other.a;
 
-        if alpha >= 1.0 {
-            other
-        } else if alpha <= 0.0 {
+        if alpha <= 0.0 {
             self
+        } else if alpha >= 1.0 || self.is_transparent() {
+            other
         } else {
             let converted_self = Rgba::from(self);
             let converted_other = Rgba::from(other);
@@ -1350,6 +1350,15 @@ mod tests {
         let translucent = background.alpha(0.5);
         assert_eq!(translucent.blend(foreground.alpha(0.0)), translucent);
         assert_eq!(translucent.blend(foreground), foreground);
+    }
+
+    #[test]
+    fn test_hsla_blend_preserves_foreground_over_transparent_background() {
+        let background = transparent_black();
+        let foreground = blue().grayscale().opacity(0.5);
+
+        assert_eq!(background.blend(foreground), foreground);
+        assert_eq!(background.blend(transparent_white()), background);
     }
 
     #[test]
