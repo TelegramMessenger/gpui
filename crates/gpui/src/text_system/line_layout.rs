@@ -1490,9 +1490,9 @@ impl LineLayout {
         }
         let bitsets = plan.bitsets();
         let (preferred, continuation) = bitsets.slices();
-        let Some(&first_preferred) = preferred.first() else {
+        if preferred.is_empty() {
             return SmallVec::new();
-        };
+        }
 
         let mut boundaries = SmallVec::new();
         let mut wrapping = WrapState::new(WrapBoundary {
@@ -1500,12 +1500,7 @@ impl LineLayout {
             glyph_ix: 0,
         });
         let mut prev: Option<(WrapBoundary, bool, Pixels)> = None;
-        let mut word_ix = 0usize;
-        let mut mask = 1u64;
-        let mut pref_word = first_preferred;
-        let mut cont_word = continuation
-            .and_then(|bits| bits.first().copied())
-            .unwrap_or(0);
+        let mut offset = 0;
         #[inline(always)]
         fn push_breaks(
             wrapping: &mut super::line_wrapper::WrapState<WrapBoundary>,
@@ -1521,30 +1516,30 @@ impl LineLayout {
             while let Some((boundary, _)) =
                 wrapping.next_break((prev_at, prev_x), next_x, wrap_width)
             {
-                if boundaries.len() >= max_boundaries {
+                boundaries.push(boundary);
+                if boundaries.len() == max_boundaries {
                     return false;
                 }
-                boundaries.push(boundary);
             }
             true
         }
 
         for (run_ix, run) in self.runs.iter().enumerate() {
-            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                if mask == 0 {
-                    word_ix += 1;
-                    mask = 1;
-                    pref_word = preferred[word_ix];
-                    cont_word = continuation.map_or(0, |bits| bits[word_ix]);
-                }
-                let is_cont = cont_word & mask != 0;
-                let is_pref = pref_word & mask != 0;
-                mask <<= 1;
-                if is_cont {
+            let glyphs = &run.glyphs;
+            let skip = glyphs.len() >= 64
+                && glyphs.position_order == GlyphPositionOrder::NonDecreasing
+                && continuation.is_none()
+                && wrap_width.0.is_finite();
+            let at = |glyph_ix| WrapBoundary { run_ix, glyph_ix };
+            let mut glyph_ix = 0;
+            while glyph_ix < glyphs.len() {
+                let flat = offset + glyph_ix;
+                if continuation.is_some_and(|bits| bits[flat / 64] & (1 << (flat % 64)) != 0) {
+                    glyph_ix += 1;
                     continue;
                 }
-                let at = WrapBoundary { run_ix, glyph_ix };
-                let x = glyph.position.x;
+                let x = glyphs[glyph_ix].position.x;
+                let before = boundaries.len();
                 if let Some(prev_item) = prev
                     && !push_breaks(
                         &mut wrapping,
@@ -1557,8 +1552,26 @@ impl LineLayout {
                 {
                     return boundaries;
                 }
-                prev = Some((at, is_pref, x));
+                if skip && (glyph_ix == 0 || boundaries.len() != before) {
+                    let rest = &glyphs[glyph_ix + 1..];
+                    let fits = |g: &ShapedGlyph| !wrapping.overflows(g.position.x, wrap_width);
+                    if rest.get(7).is_some_and(fits) {
+                        let count = 8 + rest[8..].partition_point(fits);
+                        if let Some(index) =
+                            WrapPlan::last_preferred(preferred, flat, flat + count - 1)
+                        {
+                            let index = index - offset;
+                            wrapping.prefer((at(index), glyphs[index].position.x));
+                        }
+                        glyph_ix += count;
+                    }
+                }
+                let flat = offset + glyph_ix;
+                let is_pref = preferred[flat / 64] & (1 << (flat % 64)) != 0;
+                prev = Some((at(glyph_ix), is_pref, glyphs[glyph_ix].position.x));
+                glyph_ix += 1;
             }
+            offset += glyphs.len();
         }
         if let Some(prev_item) = prev {
             push_breaks(
@@ -7663,6 +7676,83 @@ mod tests {
                 }
                 assert!(plan.heap_bytes() <= WrapPlan::max_heap_bytes(glyph_count));
                 assert_wrap_parity(&layout, &text, px(50.), None);
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_long_spans_keeps_breaks_on_both_sides_of_font_changes() {
+        let text = format!(
+            "{} {} {}終",
+            "near a ".repeat(11),
+            "m".repeat(132),
+            "end ".repeat(24)
+        );
+        for split in [1, 63, 64, 65, 78, 109, 208] {
+            for overlap in [false, true] {
+                let mut layout = make_layout(Vec::new());
+                layout.runs.clear();
+                let mut x = -1.25;
+                for (id, (start, end)) in
+                    [(0, split), (split, split), (split, 210), (210, text.len())]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let mut glyphs = Vec::new();
+                    for (local, _) in text[start..end].char_indices() {
+                        let i = start + local;
+                        let pos = if overlap && i == 135 { x - 17. } else { x };
+                        glyphs.push(glyph_at(pos, i));
+                        x += match i {
+                            73 | 211 => 130.,
+                            19 | 64 | 118 => 0.,
+                            _ => 4.25,
+                        };
+                    }
+                    layout.runs.push(ShapedRun {
+                        font_id: FontId(id),
+                        glyphs: ShapedGlyphs::from_vec(glyphs),
+                    });
+                }
+                layout.width = px(x);
+                layout.len = text.len();
+                for width in [-1., 0., 4.25, 52., 127., 256., 354., 450., 930., x] {
+                    for max_lines in [None, Some(1), Some(2), Some(4)] {
+                        assert_wrap_parity(&layout, &text, px(width), max_lines);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapping_at_a_run_boundary_handles_overlapping_runs_and_cluster_tails() {
+        let text = "ab cd e ".repeat(24);
+        for continued in [false, true] {
+            for dx in [-14., 0., 22.] {
+                let mut layout = make_layout(Vec::new());
+                layout.runs.clear();
+                for (id, range) in [0..0, 0..64, 64..text.len()].into_iter().enumerate() {
+                    let glyphs = range
+                        .map(|i| {
+                            let index = if continued && i == 64 { i - 1 } else { i };
+                            glyph_at(i as f32 * 4. + if i >= 64 { dx } else { 0. }, index)
+                        })
+                        .collect();
+                    layout.runs.push(ShapedRun {
+                        font_id: FontId(id),
+                        glyphs: ShapedGlyphs::from_vec(glyphs),
+                    });
+                }
+                layout.len = text.len();
+                for end in [-12., 0., 12.] {
+                    layout.width = px(text.len() as f32 * 4. + dx + end);
+                    for width in [28., 32., 36., 248., 252., 256., 260., 504.] {
+                        for limit in [None, Some(2), Some(3)] {
+                            assert_wrap_parity(&layout, &text, px(width), limit);
+                        }
+                    }
+                }
             }
         }
     }

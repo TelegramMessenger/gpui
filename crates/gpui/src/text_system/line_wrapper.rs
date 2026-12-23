@@ -105,6 +105,10 @@ impl<B: Copy + Ord> WrapState<B> {
         self.preferred = Some(boundary);
     }
 
+    pub(super) fn overflows(&self, end: Pixels, wrap_width: Pixels) -> bool {
+        end - self.start.1 > wrap_width
+    }
+
     /// Retry the same item after a break: a suffix moved to a preferred
     /// boundary can still need an emergency break before the current item.
     pub(super) fn next_break(
@@ -113,7 +117,7 @@ impl<B: Copy + Ord> WrapState<B> {
         end: Pixels,
         wrap_width: Pixels,
     ) -> Option<(B, Pixels)> {
-        let overflows = end - self.start.1 > wrap_width;
+        let overflows = self.overflows(end, wrap_width);
         if item.0 <= self.start.0 || !overflows {
             // An oversized first item stays intact on its own row.
             return None;
