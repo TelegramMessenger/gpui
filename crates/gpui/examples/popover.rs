@@ -26,6 +26,7 @@ fn button(id: &'static str) -> Stateful<Div> {
 
 fn popover() -> Div {
     div()
+        .block_mouse_except_scroll()
         .flex()
         .flex_col()
         .items_center()
