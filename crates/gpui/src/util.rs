@@ -151,10 +151,10 @@ pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 
 #[inline]
 pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    if logical == 0.0 {
-        0.0
+    if logical > 0.0 {
+        round_to_device_pixel(logical, scale_factor).max(1.0)
     } else {
-        round_to_device_pixel(logical.max(0.0), scale_factor).max(1.0)
+        0.0
     }
 }
 
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(round_to_device_pixel(1.4, 1.0), 1.0);
         assert_eq!(round_to_device_pixel(1.6, 1.0), 2.0);
 
-        // Stroke uses snap, but clamps non-zero input up to at least 1dp.
+        // Stroke uses snap, but clamps positive input up to at least 1dp.
         assert_eq!(round_stroke_to_device_pixel(0.0, 1.0), 0.0);
         assert_eq!(round_stroke_to_device_pixel(0.4, 1.0), 1.0);
         assert_eq!(round_stroke_to_device_pixel(0.5, 1.0), 1.0);
@@ -288,6 +288,34 @@ mod tests {
         assert_eq!(round_to_device_pixel(2.0, 2.0), 4.0);
         assert_eq!(floor_to_device_pixel(2.0, 2.0), 4.0);
         assert_eq!(ceil_to_device_pixel(2.0, 2.0), 4.0);
+    }
+
+    #[test]
+    fn test_round_stroke_to_device_pixel_non_positive_and_nan() {
+        for scale_factor in [1.0, 1.5, 2.0] {
+            for logical in [0.0, -0.0, -0.1, -1.0, f32::NEG_INFINITY, f32::NAN] {
+                let rounded = round_stroke_to_device_pixel(logical, scale_factor);
+                assert_eq!(
+                    rounded, 0.0,
+                    "logical={logical:?}, scale_factor={scale_factor}"
+                );
+                assert_eq!(
+                    rounded.to_bits(),
+                    0.0_f32.to_bits(),
+                    "logical={logical:?}, scale_factor={scale_factor}"
+                );
+            }
+
+            assert_eq!(round_stroke_to_device_pixel(0.1, scale_factor), 1.0);
+            assert_eq!(round_stroke_to_device_pixel(0.4, scale_factor), 1.0);
+        }
+
+        assert_eq!(round_stroke_to_device_pixel(1.0, 1.0), 1.0);
+        assert_eq!(round_stroke_to_device_pixel(1.0, 1.5), 1.0);
+        assert_eq!(round_stroke_to_device_pixel(1.0, 2.0), 2.0);
+        assert_eq!(round_stroke_to_device_pixel(2.0, 1.0), 2.0);
+        assert_eq!(round_stroke_to_device_pixel(2.0, 1.5), 3.0);
+        assert_eq!(round_stroke_to_device_pixel(2.0, 2.0), 4.0);
     }
 
     #[test]

@@ -4586,7 +4586,8 @@ impl Window {
         )
     }
 
-    /// Rounds half-to-zero but clamps any non-zero input up to 1 dp so thin strokes do not disappear.
+    /// Rounds half-to-zero and clamps positive input up to at least 1 dp so thin strokes do not
+    /// disappear. Zero, negative, and `NaN` inputs return 0 dp.
     #[inline]
     fn snap_stroke(&self, value: Pixels) -> ScaledPixels {
         ScaledPixels(round_stroke_to_device_pixel(value.0, self.scale_factor()))
