@@ -113,6 +113,23 @@ fn keymap_input(criterion: &mut Criterion<BenchMeasurement>) {
             report.print("  ");
         }
     }
+
+    let mut keymap = keymap_with_bindings(256);
+    keymap.add_bindings([KeyBinding::new("space", Other, Some("!TextInput"))]);
+    let input = [Keystroke::parse("space").unwrap()];
+    let text_input =
+        ["Workspace", "Pane", "TextInput"].map(|context| KeyContext::parse(context).unwrap());
+    let (matches, pending) = keymap.bindings_for_input(&input, &text_input);
+    assert!(matches.is_empty() && !pending);
+    assert_eq!(keymap.bindings_for_input(&input, &editor).0.len(), 1);
+
+    let report = MetricReport::new();
+    group.bench_function("negated_text_input", |bencher| {
+        report.iter(bencher, || {
+            black_box(keymap.bindings_for_input(black_box(&input), black_box(&text_input)))
+        });
+    });
+    report.print("  ");
     group.finish();
 }
 

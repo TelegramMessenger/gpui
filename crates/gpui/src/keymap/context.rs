@@ -336,6 +336,10 @@ impl KeyBindingContextPredicate {
             Self::Not(pred) => {
                 // На разных глубинах отрицание проверяет один и тот же полный суффикс.
                 self.memoized_match(None, all_contexts, predicate_matches, |predicate_matches| {
+                    // An identifier only needs the current context, not each prefix of the stack.
+                    if let Self::Identifier(name) = pred.as_ref() {
+                        return !all_contexts.iter().any(|context| context.contains(name));
+                    }
                     !(1..=all_contexts.len()).any(|depth| {
                         pred.eval_with_matches(
                             &all_contexts[..depth],
@@ -1016,6 +1020,24 @@ mod tests {
             ("Editor && !Menu", None),
             ("Editor && (Workspace > Editor)", Some(3)),
             ("Editor && Menu", None),
+        ] {
+            let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+            assert_eq!(predicate.depth_of(&contexts), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn top_level_negation_matches_at_the_deepest_context_or_nowhere() {
+        let contexts = ["Workspace", "Pane", "Editor mode = browse"]
+            .map(|context| KeyContext::parse(context).unwrap());
+        for (source, expected) in [
+            ("!TextInput", Some(3)),
+            ("!Workspace", None),
+            ("!Editor", None),
+            ("!!Pane", Some(3)),
+            ("!(Workspace > Pane)", None),
+            ("!(Pane > Workspace)", Some(3)),
+            ("!(Editor && mode == browse)", None),
         ] {
             let predicate = KeyBindingContextPredicate::parse(source).unwrap();
             assert_eq!(predicate.depth_of(&contexts), expected, "{source}");
