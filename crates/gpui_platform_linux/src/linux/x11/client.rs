@@ -3475,8 +3475,6 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     let keymap = xkb.get_keymap();
     let mut key_event_state = xkbc::State::new(&keymap);
 
-    let latched_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LATCHED);
-    let locked_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LOCKED);
     let active_modifier_mask: xkbc::ModMask = u16::from(
         event_state
             & (xproto::KeyButMask::SHIFT
@@ -3489,6 +3487,8 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
                 | xproto::KeyButMask::MOD5),
     )
     .into();
+    let latched_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LATCHED) & active_modifier_mask;
+    let locked_modifiers = xkb.serialize_mods(xkbc::STATE_MODS_LOCKED) & active_modifier_mask;
     let depressed_modifiers = active_modifier_mask & !(latched_modifiers | locked_modifiers);
 
     key_event_state.update_mask(
@@ -3935,6 +3935,31 @@ mod tests {
         assert_eq!(keystroke.key_char.as_deref(), Some("("));
         // Assert the long-lived server state was not mutated by the key event.
         assert_eq!(server_state.key_get_utf8(keycode), "9");
+    }
+
+    #[test]
+    fn key_event_state_drops_stale_latched_and_locked_modifiers() {
+        let keymap = test_keymap("us");
+        let keycode = keymap.key_by_name("AC01").expect("US 'a' key");
+        let mut server_state = xkbc::State::new(&keymap);
+        let shift = u16::from(xproto::KeyButMask::SHIFT) as xkbc::ModMask;
+        let lock = u16::from(xproto::KeyButMask::LOCK) as xkbc::ModMask;
+
+        for (latched, locked, active) in [
+            (0, lock, xproto::KeyButMask::LOCK),
+            (shift, 0, xproto::KeyButMask::SHIFT),
+        ] {
+            server_state.update_mask(0, latched, locked, 0, 0, 0);
+
+            let plain = xkb_state_for_key_event(&server_state, xproto::KeyButMask::default());
+            assert_eq!(plain.key_get_utf8(keycode), "a");
+            assert_eq!(plain.serialize_mods(xkbc::STATE_MODS_EFFECTIVE), 0);
+
+            let modified = xkb_state_for_key_event(&server_state, active);
+            assert_eq!(modified.key_get_utf8(keycode), "A");
+            assert_eq!(modified.serialize_mods(xkbc::STATE_MODS_LATCHED), latched);
+            assert_eq!(modified.serialize_mods(xkbc::STATE_MODS_LOCKED), locked);
+        }
     }
 
     #[test]
