@@ -4,7 +4,7 @@ use derive_more::{Deref, DerefMut};
 use futures::task::AtomicWaker;
 #[cfg(any(test, gpui_leak_detection))]
 use gpui_util::collections::{FxHashMap, FxHashSet};
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::RwLock;
 use slotmap::{KeyData, SecondaryMap, SlotMap};
 use std::{
     any::{Any, TypeId, type_name},
@@ -563,16 +563,16 @@ impl Clone for AnyEntity {
 impl Drop for AnyEntity {
     fn drop(&mut self) {
         if let Some(entity_map) = self.entity_map.upgrade() {
-            let entity_map = entity_map.upgradable_read();
+            let mut entity_map = entity_map.write();
             let count = entity_map
                 .counts
-                .get(self.entity_id)
-                .expect("detected over-release of a handle.");
-            let prev_count = count.fetch_sub(1, SeqCst);
-            assert_ne!(prev_count, 0, "Detected over-release of a entity.");
-            if prev_count == 1 {
+                .get_mut(self.entity_id)
+                .expect("detected over-release of a handle.")
+                .get_mut();
+            assert_ne!(*count, 0, "Detected over-release of a entity.");
+            *count -= 1;
+            if *count == 0 {
                 // We were the last reference to this entity, so we can remove it.
-                let mut entity_map = RwLockUpgradableReadGuard::upgrade(entity_map);
                 entity_map.dropped_entity_ids.push(self.entity_id);
                 if !entity_map.idle_drops.updating.load(Relaxed) {
                     let idle_drops = entity_map.idle_drops.clone();
