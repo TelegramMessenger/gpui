@@ -569,11 +569,18 @@ impl Effects {
                 ),
             };
             pipelines.push(match step {
-                EffectStep::Compute { shader, entry, .. } => {
+                EffectStep::Compute {
+                    shader,
+                    entry,
+                    workgroups,
+                    ..
+                } => {
                     anyhow::ensure!(
                         !matches!(step.target(), EffectTarget::Frame | EffectTarget::Kept),
                         "a compute step can't write the frame or keep an image"
                     );
+                    // An empty dispatch leaves the pooled texture's previous pixels intact.
+                    anyhow::ensure!(!workgroups.contains(&0), "a compute step needs workgroups");
                     self.compute_pipeline(device, shader, entry, entries)?
                 }
                 EffectStep::Draw {
@@ -1627,6 +1634,32 @@ mod tests {
                 assert!(renderer.core.effects.views.is_empty());
                 assert_eq!(renderer.render_scene_to_image(&scene, size)?, rendered);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_dispatch_cannot_replay_a_previous_effect_texture() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let area = [0., 0., 64., 64.];
+        let green = gpui::rgb(0x00ff00).into();
+        for (color, groups, expected) in [
+            (gpui::red(), [8, 8], BLUE),
+            (green, [0, 8], GREEN),
+            (green, [8, 0], GREEN),
+            (green, [8, 8], RED),
+        ] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., color));
+            let mut effect = test_effects::channel_rotation(area, SIZE);
+            let EffectStep::Compute { workgroups, .. } = &mut effect.steps[0] else {
+                unreachable!()
+            };
+            *workgroups = groups;
+            paint(&mut scene, effect, 64.);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            assert_eq!(pixel(&image, 32, 32), expected, "{groups:?}");
         }
         Ok(())
     }
