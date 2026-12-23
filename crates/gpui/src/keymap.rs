@@ -150,27 +150,29 @@ impl Keymap {
         action: &'a dyn Action,
     ) -> impl 'a + DoubleEndedIterator<Item = &'a KeyBinding> {
         self.action_candidates(action).filter_map(|(ix, binding)| {
-            let source_precedence = binding_source_precedence(binding);
-
-            for &disabled_ix in &self.disabled_binding_indices {
-                if disabled_ix > ix {
-                    let disabled_binding = &self.bindings[disabled_ix];
-                    if !typed_keystrokes(disabled_binding).eq(typed_keystrokes(binding)) {
+            let suppresses = |no_action: &KeyBinding, target: &KeyBinding| {
+                binding_source_precedence(no_action) <= binding_source_precedence(target)
+                    && disabled_binding_matches_context(no_action, target)
+            };
+            let mut no_actions = SmallVec::<[&KeyBinding; 2]>::new();
+            for &disabled_ix in self.disabled_binding_indices.iter().rev() {
+                if disabled_ix <= ix {
+                    break;
+                }
+                let disabled = &self.bindings[disabled_ix];
+                if is_no_action(disabled.action()) {
+                    if !typed_keystrokes(disabled).eq(typed_keystrokes(binding)) {
                         continue;
                     }
-
-                    if is_no_action(&*disabled_binding.action) {
-                        if binding_source_precedence(disabled_binding) <= source_precedence
-                            && disabled_binding_matches_context(disabled_binding, binding)
-                        {
-                            return None;
-                        }
-                    } else if is_unbind(&*disabled_binding.action)
-                        && disabled_binding_matches_context(disabled_binding, binding)
-                        && binding_is_unbound(disabled_binding, binding)
-                    {
+                    if suppresses(disabled, binding) {
                         return None;
                     }
+                    no_actions.push(disabled);
+                } else if binding_is_unbound(disabled, binding)
+                    && disabled_binding_matches_context(disabled, binding)
+                    && !no_actions.iter().any(|null| suppresses(null, disabled))
+                {
+                    return None;
                 }
             }
 
@@ -1178,6 +1180,22 @@ mod tests {
             Some(KeyBindingMetaIndex(1))
         );
         assert!(bindings.next().is_none());
+    }
+
+    #[test]
+    fn action_lookup_checks_for_suppressed_unbinds() {
+        for (unbind_context, meta, expected) in
+            [(Some("Editor"), 1, 1), (Some("Editor"), 3, 0), (None, 1, 0)]
+        {
+            let keymap = Keymap::new(vec![
+                KeyBinding::new("ctrl-p", ActionAlpha, Some("Editor")),
+                KeyBinding::new("ctrl-p", Unbind(ActionAlpha.name().into()), unbind_context)
+                    .with_meta(KeyBindingMetaIndex(2)),
+                KeyBinding::new("ctrl-p", NoAction, Some("Editor"))
+                    .with_meta(KeyBindingMetaIndex(meta)),
+            ]);
+            assert_eq!(keymap.bindings_for_action(&ActionAlpha).count(), expected);
+        }
     }
 
     #[test]
