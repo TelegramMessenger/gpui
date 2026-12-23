@@ -197,6 +197,20 @@ struct ClipboardData {
     format: Atom,
 }
 
+impl ClipboardData {
+    /// Decodes the text and turns its Windows line endings into Unix ones, as other backends do.
+    fn into_text(self, latin1: Atom) -> Result<String> {
+        let text: String = if self.format == latin1 {
+            // ISO Latin-1
+            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
+            self.bytes.into_iter().map(|c| c as char).collect()
+        } else {
+            String::from_utf8(self.bytes).map_err(|_| Error::ConversionFailure)?
+        };
+        Ok(text.replace("\r\n", "\n"))
+    }
+}
+
 enum ReadData {
     Image(Image),
     Text(ClipboardData),
@@ -1257,13 +1271,7 @@ impl Clipboard {
             ReadData::Text(data) => data,
         };
 
-        let text = if result.format == self.inner.atoms.STRING {
-            // ISO Latin-1
-            // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
-            result.bytes.into_iter().map(|c| c as char).collect()
-        } else {
-            String::from_utf8(result.bytes).map_err(|_| Error::ConversionFailure)?
-        };
+        let text = result.into_text(self.inner.atoms.STRING)?;
         Ok(ClipboardItem::new_string(text))
     }
 
@@ -1642,6 +1650,21 @@ mod tests {
             };
             assert!(data.bytes.is_empty());
             assert_eq!(data.format, 2);
+        }
+    }
+
+    #[test]
+    fn pasted_text_has_unix_line_endings() {
+        let (latin1, utf8) = (1, 2);
+        for (format, bytes) in [
+            (utf8, "é\r\nb\n\r\nc\r".as_bytes()),
+            (latin1, b"\xe9\r\nb\n\r\nc\r"),
+        ] {
+            let data = ClipboardData {
+                bytes: bytes.to_vec(),
+                format,
+            };
+            assert_eq!(data.into_text(latin1).unwrap(), "é\nb\n\nc\r");
         }
     }
 
