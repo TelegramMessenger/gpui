@@ -894,6 +894,22 @@ impl MetalRenderer {
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         damage: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
+        let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
+        let damage = damage.filter(|_| !reads_target);
+        if reads_target {
+            self.end_backdrops();
+        }
+        let scissor_bounds = damage
+            .and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
+            .filter(|rect| {
+                rect.origin.x.0 > 0
+                    || rect.origin.y.0 > 0
+                    || rect.size.width.0 < viewport_size.width.0
+                    || rect.size.height.0 < viewport_size.height.0
+            });
+        self.path_scratch
+            .prepare(scene, scissor_bounds.map(DamageRect::from_device_bounds));
+
         let offscreen = self
             .offscreen
             .as_deref()
@@ -903,7 +919,9 @@ impl MetalRenderer {
         } else {
             None
         };
-        if let Some(full) = pending.take_if(|batch| !batch.writer.can_append(scene)) {
+        if let Some(full) =
+            pending.take_if(|batch| !batch.writer.can_append(scene, &self.path_scratch))
+        {
             Self::retire_instance_batch(full, command_buffer);
         }
         let mut batch = if let Some(batch) = pending {
@@ -927,7 +945,7 @@ impl MetalRenderer {
             texture,
             viewport_size,
             &mut batch.surface_textures,
-            damage,
+            scissor_bounds,
         );
         if offscreen {
             self.offscreen_instances = Some(batch);
@@ -1148,7 +1166,7 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-        damage: Option<Bounds<DevicePixels>>,
+        scissor_bounds: Option<Bounds<DevicePixels>>,
     ) -> Result<()> {
         let mut scratch = mem::take(&mut self.partial_instance_scratch);
         let result = self.draw_primitives_to_texture_inner(
@@ -1158,7 +1176,7 @@ impl MetalRenderer {
             texture,
             viewport_size,
             surface_textures,
-            damage,
+            scissor_bounds,
             &mut scratch,
         );
         self.partial_instance_scratch = scratch;
@@ -1173,7 +1191,7 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
-        damage: Option<Bounds<DevicePixels>>,
+        scissor_bounds: Option<Bounds<DevicePixels>>,
         scratch: &mut PartialInstanceScratch,
     ) -> Result<()> {
         let alpha = if self.opaque { 1. } else { 0. };
@@ -1183,19 +1201,6 @@ impl MetalRenderer {
             blue: 0.,
             alpha,
         };
-        let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
-        let damage = damage.filter(|_| !reads_target);
-        if reads_target {
-            self.end_backdrops();
-        }
-        let scissor_bounds = damage
-            .and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
-            .filter(|rect| {
-                rect.origin.x.0 > 0
-                    || rect.origin.y.0 > 0
-                    || rect.size.width.0 < viewport_size.width.0
-                    || rect.size.height.0 < viewport_size.height.0
-            });
         let scissor = scissor_bounds.map(|rect| MTLScissorRect {
             x: rect.origin.x.0 as usize,
             y: rect.origin.y.0 as usize,
@@ -1205,7 +1210,7 @@ impl MetalRenderer {
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
         self.pipelines.prepare(scene, scissor.is_some())?;
         let (instance_bindings, prepared) =
-            write_instances(scene, writer, scratch, &mut self.path_scratch, damage_rect)
+            write_instances(scene, writer, scratch, &self.path_scratch, damage_rect)
             .with_context(|| {
                 format!(
                     "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
@@ -2361,6 +2366,28 @@ struct PathScratch {
     tiles: Vec<gpui::PathTile>,
 }
 
+impl PathScratch {
+    fn prepare(&mut self, scene: &Scene, damage: Option<DamageRect>) {
+        self.paints.clear();
+        self.curves.clear();
+        self.tiles.clear();
+        for path in visible_paths(&scene.paths, damage) {
+            path.append_to(&mut self.paints, &mut self.curves, &mut self.tiles);
+        }
+    }
+
+    fn upload_size(&self) -> usize {
+        [
+            mem::size_of_val(self.tiles.as_slice()),
+            mem::size_of_val(self.curves.as_slice()),
+            mem::size_of_val(self.paints.as_slice()),
+        ]
+        .into_iter()
+        .map(|bytes| bytes.next_multiple_of(INSTANCE_BUFFER_ALIGNMENT))
+        .sum()
+    }
+}
+
 #[derive(Default)]
 struct PartialInstanceScratch {
     quad_offsets: Vec<usize>,
@@ -2417,7 +2444,7 @@ fn write_instances<'a>(
     scene: &'a Scene,
     writer: &mut InstanceBufferWriter,
     scratch: &'a mut PartialInstanceScratch,
-    paths: &mut PathScratch,
+    paths: &PathScratch,
     damage: Option<DamageRect>,
 ) -> Result<(InstanceBindings, PreparedInstances<'a>)> {
     let prepared = if let Some(rect) = damage {
@@ -2469,12 +2496,6 @@ fn write_instances<'a>(
             polychrome_sprites: PreparedSlice::Original(&scene.polychrome_sprites),
         }
     };
-    paths.paints.clear();
-    paths.curves.clear();
-    paths.tiles.clear();
-    for path in visible_paths(&scene.paths, damage) {
-        path.append_to(&mut paths.paints, &mut paths.curves, &mut paths.tiles);
-    }
     let bindings = InstanceBindings {
         quads: prepared.quads.upload(writer)?,
         path_tiles: writer.write(&paths.tiles)?,
@@ -2530,13 +2551,17 @@ impl InstanceBufferWriter {
         })
     }
 
-    fn can_append(&self, scene: &Scene) -> bool {
+    fn can_append(&self, scene: &Scene, paths: &PathScratch) -> bool {
         let stride = mem::size_of::<gpui::Primitive>().next_multiple_of(INSTANCE_BUFFER_ALIGNMENT);
         let remaining = self
             .current
             .size
             .saturating_sub(self.offset.next_multiple_of(INSTANCE_BUFFER_ALIGNMENT));
-        scene.paths.is_empty() && scene.len() <= remaining / stride
+        // Контур может занять много тайлов. Каждый из трёх массивов выравнивается
+        // отдельно, а для остальных примитивов достаточно прежней верхней границы.
+        remaining
+            .checked_sub(paths.upload_size())
+            .is_some_and(|space| scene.len() - scene.paths.len() <= space / stride)
     }
 
     fn allocate<T>(&mut self, count: usize) -> Result<(InstanceBinding, &mut [MaybeUninit<T>])> {
@@ -2933,12 +2958,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn path_uploads_reuse_storage_without_carrying_over_tiles() -> Result<()> {
+    fn small_path_scene() -> Result<Scene> {
         use gpui::{point, px};
 
-        let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        let viewport = size(DevicePixels(16), DevicePixels(16));
         let mut path = gpui::PathBuilder::fill();
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.)));
         path.add_polygon(
@@ -2953,7 +2975,14 @@ mod tests {
             gpui::blue().into(),
         ));
         scene.finish();
+        Ok(scene)
+    }
 
+    #[test]
+    fn path_uploads_reuse_storage_without_carrying_over_tiles() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        let scene = small_path_scene()?;
         let first = renderer.render_scene_to_image(&scene, viewport)?;
         let capacities = |paths: &PathScratch| {
             (
@@ -2988,6 +3017,44 @@ mod tests {
         pool.lock().release(grown);
         let next = InstanceBufferWriter::new(&device, &pool, device.hasUnifiedMemory())?;
         assert!(std::ptr::eq(&*next.current.metal_buffer, &*buffer));
+        Ok(())
+    }
+
+    #[test]
+    fn offscreen_paths_fill_a_buffer_before_starting_the_next_one() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let extent = size(DevicePixels(16), DevicePixels(16));
+        let target = renderer.new_scene_texture(extent)?;
+        let scene = small_path_scene()?;
+        renderer.encode_offscreen(&scene, &target)?;
+        let first = renderer
+            .offscreen_instances
+            .as_ref()
+            .context("нет ожидающего пакета")?;
+        let bytes = first
+            .writer
+            .offset
+            .next_multiple_of(INSTANCE_BUFFER_ALIGNMENT);
+        assert!(bytes > 0 && bytes <= INITIAL_INSTANCE_BUFFER_SIZE / 2);
+        let count = INITIAL_INSTANCE_BUFFER_SIZE / bytes;
+        for _ in 1..=count {
+            renderer.encode_offscreen(&scene, &target)?;
+        }
+        renderer
+            .render_scene(&Scene::default(), extent)?
+            .waitUntilCompleted();
+        let pool = renderer
+            .offscreen_instance_pool
+            .as_ref()
+            .context("нет пула буферов")?
+            .lock();
+        assert_eq!(pool.buffer_size, INITIAL_INSTANCE_BUFFER_SIZE);
+        assert_eq!(pool.buffers.len(), 2);
+        assert!(
+            pool.buffers
+                .iter()
+                .any(|buffer| buffer.used == count * bytes)
+        );
         Ok(())
     }
 
@@ -3491,6 +3558,7 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             for _ in 0..16 {
                 renderer.encode_offscreen(&green, &other)?;
             }
+            renderer.encode_offscreen(&small_path_scene()?, &other)?;
             let second = renderer.blur(&first, 2.)?;
             assert!(ptr::eq(
                 &*command_buffer,
@@ -3531,6 +3599,13 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             let center = (16 * 32 + 16) * 4;
             let pixel = &image.as_bytes()[center..center + 3];
             assert_eq!([pixel[2], pixel[1], pixel[0]], expected);
+            drop(pool);
+
+            let mut path_frame = Scene::default();
+            renderer.paint_custom(&mut path_frame, pass, Some(&*other))?;
+            path_frame.finish();
+            let path_image = renderer.render_scene_to_image(&path_frame, extent)?;
+            assert!(path_image.pixels().contains(&[255, 0, 0, 255]));
         }
         Ok(())
     }
