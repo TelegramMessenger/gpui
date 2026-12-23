@@ -336,11 +336,29 @@ impl ParsedSvg {
     }
 
     pub(crate) fn into_image(self, scale_factor: f32) -> Result<Arc<RenderImage>, usvg::Error> {
-        let mut image = rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor))?;
-        if !self.contains_raster_image {
-            image.svg = Some(Arc::new(self));
+        if self.contains_raster_image {
+            return rasterize_image(&self.tree, SvgSize::ScaleFactor(scale_factor)).map(Arc::new);
         }
-        Ok(Arc::new(image))
+        let layout_size = scaled_layout_size(&self.tree, scale_factor)?;
+        let raster_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
+        let (width, height) =
+            raster_sides(&self.tree, SvgSize::ScaleFactor(raster_scale), MAX_SIZE);
+        let size = size(DevicePixels(width as i32), DevicePixels(height as i32));
+        if size.is_zero() {
+            return Err(usvg::Error::InvalidSize);
+        }
+        Ok(Arc::new(RenderImage::from_svg(
+            Arc::new(self),
+            raster_scale,
+            size,
+            layout_size,
+        )))
+    }
+
+    /// Rasterizes the bitmap of an image whose size [`Self::into_image`] has checked.
+    pub(crate) fn rasterize_scaled(&self, raster_scale: f32) -> ImageFrame {
+        rasterize_frame(&self.tree, SvgSize::ScaleFactor(raster_scale))
+            .expect("the raster size was checked when the image was created")
     }
 
     /// Dimensions of the atlas tile, limited to 64 MiB and both pixmap and atlas side limits.
@@ -399,36 +417,50 @@ impl ParsedSvg {
 fn rasterize_image(tree: &usvg::Tree, size: SvgSize) -> Result<RenderImage, usvg::Error> {
     let (size, layout_size) = match size {
         SvgSize::Size(_) | SvgSize::ExactSize(_) => (size, ImageLayoutSize::RasterScale(1.0)),
-        SvgSize::ScaleFactor(scale_factor) => {
-            let raster_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
-            let dimensions = tree.size();
-            let longest_side = dimensions.width().max(dimensions.height()) * raster_scale;
-            if !longest_side.is_finite() || longest_side <= 0. {
-                return Err(usvg::Error::InvalidSize);
-            }
-            let layout_size = if longest_side > MAX_SIZE.0 as f32 {
-                // После ограничения короткая сторона растра округляется независимо.
-                let width = dimensions.width() * scale_factor;
-                let height = dimensions.height() * scale_factor;
-                if width <= 0. || height <= 0. {
-                    return Err(usvg::Error::InvalidSize);
-                }
-                ImageLayoutSize::Logical(Size::new(crate::px(width), crate::px(height)))
-            } else {
-                ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR)
-            };
-            (SvgSize::ScaleFactor(raster_scale), layout_size)
-        }
+        SvgSize::ScaleFactor(scale_factor) => (
+            SvgSize::ScaleFactor(scale_factor * SMOOTH_SVG_SCALE_FACTOR),
+            scaled_layout_size(tree, scale_factor)?,
+        ),
     };
+    let mut image = RenderImage::from_frames([rasterize_frame(tree, size)?]);
+    image.layout_size = layout_size;
+    Ok(image)
+}
+
+fn scaled_layout_size(
+    tree: &usvg::Tree,
+    scale_factor: f32,
+) -> Result<ImageLayoutSize, usvg::Error> {
+    let raster_scale = scale_factor * SMOOTH_SVG_SCALE_FACTOR;
+    let dimensions = tree.size();
+    let longest_side = dimensions.width().max(dimensions.height()) * raster_scale;
+    if !longest_side.is_finite() || longest_side <= 0. {
+        return Err(usvg::Error::InvalidSize);
+    }
+    if longest_side <= MAX_SIZE.0 as f32 {
+        return Ok(ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR));
+    }
+    // После ограничения короткая сторона растра округляется независимо.
+    let width = dimensions.width() * scale_factor;
+    let height = dimensions.height() * scale_factor;
+    if width <= 0. || height <= 0. {
+        return Err(usvg::Error::InvalidSize);
+    }
+    Ok(ImageLayoutSize::Logical(Size::new(
+        crate::px(width),
+        crate::px(height),
+    )))
+}
+
+fn rasterize_frame(tree: &usvg::Tree, size: SvgSize) -> Result<ImageFrame, usvg::Error> {
     let pixmap = rasterize_tree(tree, size, MAX_SIZE)?;
     let (width, height) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
     convert_to_bgra(&mut rgba);
-    let frame = ImageFrame::from_bgra(width, height, rgba, std::time::Duration::ZERO)
-        .expect("pixmap has exactly four bytes per pixel");
-    let mut image = RenderImage::from_frames([frame]);
-    image.layout_size = layout_size;
-    Ok(image)
+    Ok(
+        ImageFrame::from_bgra(width, height, rgba, std::time::Duration::ZERO)
+            .expect("pixmap has exactly four bytes per pixel"),
+    )
 }
 
 /// Averages each 2x2 block of premultiplied RGBA pixels into one pixel.
@@ -499,11 +531,8 @@ fn cap_pixmap_sides(width: f32, height: f32, max_dimension: DevicePixels) -> (f3
     }
 }
 
-fn rasterize_tree(
-    tree: &usvg::Tree,
-    size: SvgSize,
-    max_dimension: DevicePixels,
-) -> Result<Pixmap, usvg::Error> {
+/// The sides of the pixmap that `size` asks for, before they are truncated to whole pixels.
+fn raster_sides(tree: &usvg::Tree, size: SvgSize, max_dimension: DevicePixels) -> (f32, f32) {
     let svg_size = tree.size();
     let (width, height) = match size {
         SvgSize::Size(size) => {
@@ -525,7 +554,16 @@ fn rasterize_tree(
     if height > MAX_SIZE.0 as f32 {
         log::warn!("Attempted to render pixmap where height ({height}) > MAX_SIZE ({MAX_SIZE:?})");
     }
-    let (width, height) = cap_pixmap_sides(width, height, max_dimension);
+    cap_pixmap_sides(width, height, max_dimension)
+}
+
+fn rasterize_tree(
+    tree: &usvg::Tree,
+    size: SvgSize,
+    max_dimension: DevicePixels,
+) -> Result<Pixmap, usvg::Error> {
+    let svg_size = tree.size();
+    let (width, height) = raster_sides(tree, size, max_dimension);
 
     // Render the SVG to a pixmap with the specified width and height.
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
@@ -848,6 +886,37 @@ mod tests {
         let right = alpha(11, 0);
         let bottom = alpha(0, 8);
         assert!(right > 0 && bottom > 0, "right: {right}, bottom: {bottom}");
+        Ok(())
+    }
+
+    #[test]
+    fn svg_image_bitmap_matches_a_direct_raster() -> Result<()> {
+        let renderer = test_renderer();
+        for (width, height) in [("24", "24"), ("13.7", "9.3"), ("0.6", "40"), ("9000", "3")] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><circle cx="3" cy="2" r="2.5" fill="#38bdf8" opacity=".7"/></svg>"##
+            );
+            for scale in [0.2, 1., 1.5] {
+                let direct = renderer
+                    .render_parsed(&renderer.parse_svg(svg.as_bytes())?, scale)
+                    .map_err(|error| error.to_string());
+                let image = renderer
+                    .render_single_frame(svg.as_bytes(), scale)
+                    .map_err(|error| error.to_string());
+                match (image, direct) {
+                    (Ok(image), Ok(direct)) => {
+                        assert_eq!(image.frame_count(), 1);
+                        for frame in [0, 1] {
+                            assert_eq!(image.size(frame), direct.size(frame));
+                            assert_eq!(image.render_size(frame), direct.render_size(frame));
+                            assert_eq!(image.frame_duration(frame), direct.frame_duration(frame));
+                            assert_eq!(image.as_bytes(frame), direct.as_bytes(frame));
+                        }
+                    }
+                    (image, direct) => assert_eq!(image, direct),
+                }
+            }
+        }
         Ok(())
     }
 
