@@ -2144,15 +2144,17 @@ impl ModifierState {
     }
 }
 
-/// Tracks input event timestamps to determine if input is arriving at a high rate.
-/// Used for selective VRR (Variable Refresh Rate) optimization.
+const HIGH_RATE_INPUT_WINDOW: Duration = Duration::from_millis(100);
+const HIGH_RATE_INPUT_EVENTS: usize = 6;
+const HIGH_RATE_INPUT_SUSTAIN: Duration = Duration::from_secs(1);
+
+/// Продлевает высокую частоту обновления при шести событиях за 100 мс.
 #[derive(Clone, Debug)]
 struct InputRateTracker {
-    timestamps: Vec<Instant>,
-    window: Duration,
-    inputs_per_second: u32,
+    // Текущее событие уже входит в порог, поэтому храним только предыдущие.
+    timestamps: [Option<Instant>; HIGH_RATE_INPUT_EVENTS - 1],
+    next: usize,
     sustain_until: Instant,
-    sustain_duration: Duration,
 }
 
 const FRAME_INTERVAL_TOLERANCE: Duration = Duration::from_millis(1);
@@ -2218,34 +2220,29 @@ fn minimum_frame_interval(
 impl Default for InputRateTracker {
     fn default() -> Self {
         Self {
-            timestamps: Vec::new(),
-            window: Duration::from_millis(100),
-            inputs_per_second: 60,
+            timestamps: [None; HIGH_RATE_INPUT_EVENTS - 1],
+            next: 0,
             sustain_until: Instant::now(),
-            sustain_duration: Duration::from_secs(1),
         }
     }
 }
 
 impl InputRateTracker {
     fn record_input(&mut self) {
-        let now = Instant::now();
-        self.timestamps.push(now);
-        self.prune_old_timestamps(now);
+        self.record_input_at(Instant::now());
+    }
 
-        let min_events = self.inputs_per_second as u128 * self.window.as_millis() / 1000;
-        if self.timestamps.len() as u128 >= min_events {
-            self.sustain_until = now + self.sustain_duration;
+    fn record_input_at(&mut self, now: Instant) {
+        let oldest = self.timestamps[self.next].replace(now);
+        self.next = (self.next + 1) % self.timestamps.len();
+
+        if oldest.is_some_and(|oldest| now.duration_since(oldest) <= HIGH_RATE_INPUT_WINDOW) {
+            self.sustain_until = now + HIGH_RATE_INPUT_SUSTAIN;
         }
     }
 
     fn is_high_rate(&self) -> bool {
         Instant::now() < self.sustain_until
-    }
-
-    fn prune_old_timestamps(&mut self, now: Instant) {
-        self.timestamps
-            .retain(|&t| now.duration_since(t) <= self.window);
     }
 }
 
@@ -12985,6 +12982,32 @@ mod tests {
             test_window.frame_wake_count() > baseline,
             "scheduling a next-frame callback in an idle window must wake the frame source"
         );
+    }
+
+    #[test]
+    fn input_rate_requires_six_events_in_the_inclusive_window() {
+        use super::{InputRateTracker, Instant};
+
+        let mut tracker = InputRateTracker::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let idle = tracker.sustain_until;
+
+        for ms in [0, 20, 40, 60, 80] {
+            tracker.record_input_at(at(ms));
+            assert_eq!(tracker.sustain_until, idle);
+        }
+        tracker.record_input_at(at(100));
+        assert_eq!(tracker.sustain_until, at(1100));
+        tracker.record_input_at(at(121));
+        assert_eq!(tracker.sustain_until, at(1100));
+
+        for ms in [1500, 1500, 1500, 1500, 1500] {
+            tracker.record_input_at(at(ms));
+            assert_eq!(tracker.sustain_until, at(1100));
+        }
+        tracker.record_input_at(at(1500));
+        assert_eq!(tracker.sustain_until, at(2500));
     }
 
     /// A frame request that arrives while next-frame callbacks are pending
