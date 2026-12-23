@@ -13,7 +13,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
+    MaybeResolve as _, ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -736,7 +736,7 @@ impl TaffyLayoutEngine {
                                 .is_replaced()
                                 .then(|| replaced_element_insets(style, input.parent_size.width));
                             let available_space = if let Some(insets) = insets {
-                                replaced_element_space(&input, available_space, insets)
+                                replaced_element_space(&input, style, available_space, insets)
                             } else {
                                 available_space
                             };
@@ -1156,17 +1156,20 @@ impl From<LayoutId> for NodeId {
 
 fn replaced_element_space(
     input: &taffy::LayoutInput,
+    style: &taffy::style::Style,
     available: TaffySize<TaffyAvailableSpace>,
     insets: TaffySize<f32>,
 ) -> TaffySize<TaffyAvailableSpace> {
-    // Stretch может подставить размер предка даже в known_dimensions.
-    // Без размера родителя процент не вычисляется.
-    let mut resolved = input.parent_size.map(|parent| parent.is_some());
+    // Stretch may pass the parent's available space in `known_dimensions`.
+    // A percentage needs the parent's size, while an explicit length resolves on its own.
+    let mut resolved = input.parent_size.zip_map(style.size, |parent, size| {
+        parent.is_some() || size.maybe_resolve(None, |_, _| 0.0).is_some()
+    });
     if input.sizing_mode == taffy::SizingMode::ContentSize {
-        // В этом режиме Taffy игнорирует стиль и передаёт размер после flex-shrink.
+        // In this mode Taffy ignores the node's style and passes the size after flex-shrink.
         resolved = resolved
-            .zip_map(input.known_dimensions, |has_parent, size| {
-                has_parent && size.is_some()
+            .zip_map(input.known_dimensions, |has_basis, size| {
+                has_basis && size.is_some()
             })
             .zip_map(input.known_dimensions_are_definite, |used, definite| {
                 used && definite
@@ -2178,6 +2181,150 @@ mod tests {
             cx.debug_bounds("leaf").map(|bounds| bounds.size),
             Some(crate::size(px(200.), px(50.)))
         );
+    }
+
+    #[crate::test]
+    fn replaced_element_explicit_length_resolves_without_parent_size(cx: &mut TestAppContext) {
+        use crate::{RenderImage, img};
+        use std::sync::Arc;
+
+        let cx = cx.add_empty_window();
+        let wide = Arc::new(RenderImage::for_test(1, 200, 100));
+        let small = Arc::new(RenderImage::for_test(1, 40, 30));
+
+        let cases: Vec<(&str, Size<AvailableSpace>, AnyElement, Size<Pixels>)> = vec![
+            (
+                "block with auto height and explicit image height",
+                size(px(500.), px(500.)).into(),
+                div()
+                    .w(px(400.))
+                    .child(
+                        img(wide.clone())
+                            .h(px(50.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(100.), px(50.)),
+            ),
+            (
+                "flex row with indefinite available width and explicit image width",
+                AvailableSpace::min_size(),
+                div()
+                    .flex()
+                    .child(
+                        img(wide.clone())
+                            .w(px(60.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(60.), px(30.)),
+            ),
+            (
+                "flex row with auto height and explicit image height",
+                size(px(500.), px(500.)).into(),
+                div()
+                    .flex()
+                    .w(px(400.))
+                    .child(
+                        img(wide.clone())
+                            .h(px(50.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(100.), px(50.)),
+            ),
+            (
+                "flex col with indefinite available size and explicit image height",
+                AvailableSpace::min_size(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        img(wide.clone())
+                            .h(px(50.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(100.), px(50.)),
+            ),
+            (
+                "flex col with indefinite available width and explicit image width",
+                AvailableSpace::min_size(),
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(300.))
+                    .child(
+                        img(wide.clone())
+                            .w(px(60.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(60.), px(30.)),
+            ),
+            (
+                "flex row with min-clamped explicit image width",
+                AvailableSpace::min_size(),
+                div()
+                    .flex()
+                    .child(
+                        img(wide)
+                            .w(px(40.))
+                            .min_w(px(80.))
+                            .max_w(px(200.))
+                            .max_h(px(200.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(80.), px(40.)),
+            ),
+            (
+                "block with auto height upscaling explicit image height",
+                size(px(500.), px(500.)).into(),
+                div()
+                    .w(px(400.))
+                    .child(
+                        img(small.clone())
+                            .h(px(60.))
+                            .max_w(px(200.))
+                            .max_h(px(100.))
+                            .debug_selector(|| "img".into()),
+                    )
+                    .into_any_element(),
+                size(px(80.), px(60.)),
+            ),
+            (
+                "flex row with unresolved percentage height stays intrinsic",
+                size(px(500.), px(500.)).into(),
+                div()
+                    .flex()
+                    .child(img(small).h(relative(0.5)).debug_selector(|| "img".into()))
+                    .into_any_element(),
+                size(px(40.), px(30.)),
+            ),
+        ];
+
+        for (case, available, element, expected) in cases {
+            let mut element = Some(element);
+            cx.draw(Default::default(), available, |_, _| {
+                element.take().unwrap()
+            });
+            assert_eq!(
+                cx.debug_bounds("img").map(|bounds| bounds.size),
+                Some(expected),
+                "{case}"
+            );
+        }
     }
 
     #[crate::test]
