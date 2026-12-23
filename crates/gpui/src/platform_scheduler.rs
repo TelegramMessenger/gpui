@@ -64,7 +64,8 @@ impl Scheduler for PlatformScheduler {
         timeout: Option<Duration>,
     ) -> bool {
         use waker_fn::waker_fn;
-        let deadline = timeout.map(|t| Instant::now() + t);
+        // A timeout past the end of the clock has no deadline.
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let parker = parking::Parker::new();
         let unparker = parker.unparker();
         let waker = waker_fn(move || {
@@ -337,6 +338,25 @@ mod tests {
         });
         let result = foreground.block_with_timeout(Duration::ZERO, future);
         assert!(result.is_err(), "the timeout should have elapsed");
+    }
+
+    #[test]
+    fn block_with_timeout_accepts_the_longest_duration() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(SmokeDispatcher::default()));
+        assert_eq!(
+            foreground
+                .block_with_timeout(Duration::MAX, async { 1 })
+                .ok(),
+            Some(1)
+        );
+    }
+
+    #[gpui::test]
+    fn test_executor_blocks_for_the_longest_duration(cx: &mut crate::TestAppContext) {
+        let result = cx
+            .foreground_executor()
+            .block_with_timeout(Duration::MAX, async { 1 });
+        assert_eq!(result.ok(), Some(1));
     }
 
     #[test]
