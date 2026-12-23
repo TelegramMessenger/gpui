@@ -225,7 +225,7 @@ impl FrameDamage {
         } else {
             painted_in_order(scene, &self.painted)
         };
-        if has_outside_content || self.target != Some(target) {
+        if has_outside_content || self.target != Some(target) || buffer_count > self.recent.len() {
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
             self.recent.resize(
@@ -947,6 +947,29 @@ mod tests {
             );
         }
         assert!(advance(&mut damage, &[quad(10.0, 10.0)], TARGET, 3).is_empty());
+    }
+
+    #[test]
+    fn growing_the_buffer_count_redraws_each_buffer_once() {
+        let whole = region(0, 0, 100, 100);
+        for (history, buffers) in [
+            (&[2, 2, 2][..], 3),
+            (&[0], 2),
+            (&[1], 3),
+            (&[3, 3, 3, 2], 3),
+        ] {
+            let mut damage = FrameDamage::default();
+            for &count in history {
+                advance(&mut damage, &[], TARGET, count);
+            }
+            for _ in 0..buffers {
+                assert_eq!(advance(&mut damage, &[], TARGET, buffers), whole);
+            }
+            assert_eq!(
+                advance(&mut damage, &[quad(10.0, 10.0)], TARGET, buffers),
+                region(9, 9, 21, 21)
+            );
+        }
     }
 
     #[test]
