@@ -515,8 +515,11 @@ impl WgpuContext {
     }
 
     pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
+        // A block is freed when its last texture goes, so one small texture that outlives a gallery
+        // keeps all of its block. Blocks under 16 MiB would leave less behind, but atlas pages and
+        // large pictures would then need a new block from the driver much more often.
         wgpu::MemoryHints::Manual {
-            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
         }
     }
 
@@ -1302,7 +1305,7 @@ mod tests {
         assert_eq!(
             super::WgpuContext::device_memory_hints(),
             wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(64 * 1024 * 1024),
+                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
             }
         );
         #[cfg(not(target_family = "wasm"))]
@@ -1329,6 +1332,46 @@ mod tests {
                 );
             }
             drop(buffer);
+        }
+    }
+
+    // A window shows many pictures, needs a new texture for something else, and closes the pictures.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_small_texture_does_not_keep_the_memory_of_dropped_pages() {
+        let Ok((context, _)) = super::WgpuContext::create_headless() else {
+            return;
+        };
+        let texture = |side| {
+            context.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let pages: Vec<_> = (0..24).map(|_| texture(1024)).collect();
+        let _small = texture(256);
+        drop(pages);
+        context
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        if let Some(report) = context.device.generate_allocator_report() {
+            assert!(
+                report.total_reserved_bytes <= 32 * 1024 * 1024,
+                "{} bytes are still reserved",
+                report.total_reserved_bytes
+            );
         }
     }
 }
