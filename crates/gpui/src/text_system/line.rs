@@ -714,7 +714,7 @@ fn paint_line(
     })
 }
 
-/// Painting backgrounds walks every glyph and opens a layer, so callers skip it when there's
+/// Painting backgrounds visits glyph runs and opens a layer, so callers skip it when there's
 /// nothing to paint.
 fn has_background(decoration_runs: &[DecorationRun]) -> bool {
     decoration_runs
@@ -744,31 +744,33 @@ fn paint_line_background(
         for placed in line.rows() {
             let row_y = placed.origin.y;
             let mut active = 0..0;
-            let mut current_background: Option<(Pixels, Hsla)> = None;
-            for (_, glyphs) in placed.row.runs() {
-                for glyph in glyphs {
+            let mut background = None;
+            let mut start = Pixels::ZERO;
+            for (_, glyphs, monotonic) in placed.row.runs_with_monotonicity() {
+                let mut glyphs = glyphs.iter();
+                while let Some(glyph) = glyphs.next() {
                     if active.contains(&glyph.index) {
                         continue;
                     }
-                    let glyph_x = placed.glyph_x(glyph);
-                    let mut finished_background = None;
                     let (range, style_run) = decorations.seek(decoration_runs, glyph.index);
                     active = range;
 
-                    if let Some(style_run) = style_run {
-                        if let Some((_, background_color)) = &mut current_background
-                            && style_run.background_color.as_ref() != Some(background_color)
-                        {
-                            finished_background = current_background.take();
+                    // Only probe long spans. In either monotonic direction, two indices
+                    // inside the same decoration imply all intervening glyphs belong to it.
+                    if monotonic && active.len() >= 8 {
+                        let rest = glyphs.as_slice();
+                        let count = rest.len().min(active.len() - 1);
+                        if count > 0 && active.contains(&rest[count - 1].index) {
+                            glyphs = rest[count..].iter();
                         }
-                        if let Some(run_background) = style_run.background_color {
-                            current_background.get_or_insert((glyph_x, run_background));
-                        }
-                    } else {
-                        finished_background = current_background.take();
                     }
 
-                    if let Some((start, background_color)) = finished_background {
+                    let next = style_run.and_then(|run| run.background_color);
+                    if background == next {
+                        continue;
+                    }
+                    let glyph_x = placed.glyph_x(glyph);
+                    if let Some(background_color) = background {
                         let start = decoration_start(start, glyph_x, line.layout.font_size);
                         window.paint_quad(fill(
                             Bounds {
@@ -778,10 +780,12 @@ fn paint_line_background(
                             background_color,
                         ));
                     }
+                    start = glyph_x;
+                    background = next;
                 }
             }
 
-            if let Some((start, background_color)) = current_background {
+            if let Some(background_color) = background {
                 let end = placed.end_x();
                 let start = decoration_start(start, end, line.layout.font_size);
                 window.paint_quad(fill(
@@ -1337,6 +1341,43 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn background_stops_at_first_glyph_of_repeated_cluster(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let line = make_shaped_line(
+                "abcdefghij",
+                &[
+                    (0, 0.),
+                    (1, 8.),
+                    (2, 16.),
+                    (3, 24.),
+                    (4, 32.),
+                    (5, 40.),
+                    (6, 48.),
+                    (7, 56.),
+                    (8, 64.),
+                    (8, 68.),
+                    (9, 72.),
+                ],
+                80.,
+                &[DecorationRun {
+                    len: 8,
+                    color: black(),
+                    background_color: Some(black()),
+                    underline: None,
+                    strikethrough: None,
+                }],
+            );
+            window.clear_painted_scene();
+            line.paint_background(Point::default(), px(20.), TextAlign::Left, None, window, cx)
+                .unwrap();
+            let scale = window.scale_factor();
+            let quads = &window.flatten_painted_scene().quads;
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].bounds.size.width.0, 64. * scale);
         });
     }
 

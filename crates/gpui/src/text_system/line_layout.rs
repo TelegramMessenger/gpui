@@ -1934,6 +1934,13 @@ impl<'a> VisualRow<'a> {
 
     /// Returns the nonempty run fragments in paint order, with unwrapped glyph positions.
     pub fn runs(self) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph])> {
+        self.runs_with_monotonicity()
+            .map(|(font, glyphs, _)| (font, glyphs))
+    }
+
+    pub(super) fn runs_with_monotonicity(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], bool)> {
         let first = self.start.map_or(0, |at| at.run_ix);
         let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
         (first..limit).filter_map(move |ix| {
@@ -1946,7 +1953,13 @@ impl<'a> VisualRow<'a> {
                 .end
                 .filter(|at| at.run_ix == ix)
                 .map_or(run.glyphs.len(), |at| at.glyph_ix);
-            (start < end).then(|| (run.font_id, &run.glyphs[start..end]))
+            (start < end).then(|| {
+                (
+                    run.font_id,
+                    &run.glyphs[start..end],
+                    run.glyphs.order != GlyphIndexOrder::Unordered,
+                )
+            })
         })
     }
 
