@@ -885,7 +885,9 @@ impl TouchGestureRecognizer {
                 | TouchGestureState::TouchDragging(_)) => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-                TouchGestureState::Pending { touch, .. } if touch.id == event.id => {}
+                TouchGestureState::Pending { touch, .. } if touch.id == event.id => {
+                    self.last_tap = None;
+                }
                 TouchGestureState::Panning { touch, .. } | TouchGestureState::Caught(touch)
                     if touch.id == event.id =>
                 {
@@ -1539,6 +1541,36 @@ mod tests {
         }
 
         assert_eq!(click_counts, [1, 1]);
+    }
+
+    #[test]
+    fn cancelling_only_the_active_touch_restarts_the_tap_count() {
+        for (cancelled, expected) in [(TouchId(2), 1), (TouchId(3), 2)] {
+            let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+            let now = Instant::now();
+            let mut send = |id, phase, millis| {
+                recognizer.handle_event_at(
+                    &touch_event(id, phase, 10., 10.),
+                    now + Duration::from_millis(millis),
+                )
+            };
+
+            send(TouchId(1), TouchPhase::Started, 0);
+            send(TouchId(1), TouchPhase::Ended, 40);
+            send(TouchId(2), TouchPhase::Started, 80);
+            assert!(send(cancelled, TouchPhase::Cancelled, 100).is_empty());
+            let next = if cancelled == TouchId(2) {
+                send(TouchId(3), TouchPhase::Started, 120);
+                TouchId(3)
+            } else {
+                TouchId(2)
+            };
+            let gestures = send(next, TouchPhase::Ended, 160);
+            let [RecognizedTouchGesture::Tap { down, up }] = gestures.as_slice() else {
+                panic!("expected tap, got {gestures:?}");
+            };
+            assert_eq!((down.click_count, up.click_count), (expected, expected));
+        }
     }
 
     #[test]
