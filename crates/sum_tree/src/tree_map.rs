@@ -99,18 +99,68 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        let mut removed = None;
-        let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
-        let key = MapKeyRef(Some(key));
-        let mut new_tree = cursor.slice(&key, Bias::Left);
-        if key.cmp(&cursor.end(), ()) == Ordering::Equal {
-            removed = Some(cursor.item().unwrap().value.clone());
-            cursor.next();
+        fn remove_entry<K: Clone + Ord, V: Clone>(
+            tree: &mut SumTree<MapEntry<K, V>>,
+            key: &K,
+        ) -> V {
+            match Arc::make_mut(&mut tree.0) {
+                Node::Leaf {
+                    summary,
+                    items,
+                    item_summaries,
+                } => {
+                    let index = items.iter().position(|item| item.key == *key).unwrap();
+                    item_summaries.remove(index);
+                    *summary = item_summaries.last().cloned().unwrap_or_default();
+                    items.remove(index).value
+                }
+                Node::Internal {
+                    summary,
+                    child_summaries,
+                    child_trees,
+                    ..
+                } => {
+                    let index = child_summaries
+                        .iter()
+                        .position(|last| last.0.as_ref() >= Some(key))
+                        .unwrap();
+                    let value = remove_entry(&mut child_trees[index], key);
+                    if child_trees[index].is_empty() {
+                        child_trees.remove(index);
+                        child_summaries.remove(index);
+                    } else if child_trees[index].0.is_underflowing() && child_trees.len() > 1 {
+                        let left = index.min(child_trees.len() - 2);
+                        let right = child_trees[left + 1].clone();
+                        if let Some(split) = child_trees[left].push_tree_recursive(right, ()) {
+                            child_summaries[left + 1] = split.summary().clone();
+                            child_trees[left + 1] = split;
+                        } else {
+                            child_trees.remove(left + 1);
+                            child_summaries.remove(left + 1);
+                        }
+                        child_summaries[left] = child_trees[left].summary().clone();
+                    } else {
+                        child_summaries[index] = child_trees[index].summary().clone();
+                    }
+                    if let Some(last) = child_summaries.last() {
+                        *summary = last.clone();
+                    } else {
+                        *tree = SumTree::default();
+                    }
+                    value
+                }
+            }
         }
-        new_tree.append(cursor.suffix(), ());
-        drop(cursor);
-        self.0 = new_tree;
-        removed
+
+        self.get(key)?;
+        let value = remove_entry(&mut self.0, key);
+        while let Node::Internal { child_trees, .. } = self.0.0.as_ref() {
+            if child_trees.len() != 1 {
+                break;
+            }
+            self.0 = child_trees[0].clone();
+        }
+        Some(value)
     }
 
     pub fn remove_range(&mut self, start: &impl MapSeekTarget<K>, end: &impl MapSeekTarget<K>) {
@@ -437,6 +487,19 @@ mod tests {
         assert!(map.contains_key(&key(80)));
         assert!(!map.contains_key(&key(81)));
         assert_eq!(CLONES.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn remove_across_leaves_preserves_snapshots() {
+        let mut map = TreeMap::from_ordered_entries((0..97).map(|k| (k, k + 1)));
+        let snapshot = map.clone();
+        for i in 0..97 {
+            let key = i * 37 % 97;
+            assert_eq!(map.remove(&key), Some(key + 1));
+            assert_eq!(map.remove(&key), None);
+            assert_eq!(snapshot.get(&key), Some(&(key + 1)));
+        }
+        assert!(map.is_empty());
     }
 
     #[test]
