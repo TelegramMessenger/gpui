@@ -1707,7 +1707,19 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
+    let Some(inversion) = primitives
+        .windows(2)
+        .position(|pair| key(&pair[0]) > key(&pair[1]))
+    else {
+        return;
+    };
+    let split = inversion + 1;
+    let (left, right) = primitives.split_at(split);
+    let high = key(&left[inversion]);
+    let start = left.partition_point(|item| key(item) < high);
+    if start > 0 && key(&left[start - 1]) <= key(&right[0]) && right.is_sorted_by_key(&key) {
+        let end = right.partition_point(|item| key(item) < high);
+        primitives[start..split + end].rotate_left(split - start);
         return;
     }
 
@@ -4609,6 +4621,46 @@ mod tests {
         assert_eq!(scene.culled_primitives(), 200);
         assert_eq!(scene.quads.len(), 13);
         assert!(scene.underlines.is_empty());
+    }
+
+    #[test]
+    fn one_misplaced_glyph_run_keeps_tie_order_without_sort_scratch() {
+        for page in [1, u32::MAX] {
+            for run in [1..129, 1..2, 64..70, 127..255] {
+                let mut scene = Scene::default();
+                for index in 0..256 {
+                    let texture = if run.contains(&index) || index == 255 {
+                        page
+                    } else {
+                        0
+                    };
+                    let mut sprite = make_mono_at(index as f32, 0., texture);
+                    sprite.tile.tile_id = crate::TileId(index);
+                    scene.monochrome_sprites.push(sprite);
+                }
+                let mut expected = scene.monochrome_sprites.clone();
+                expected.sort_by_key(|s| s.tile.texture_id.index);
+                scene.finish();
+                let ids = |sprites: &[MonochromeSprite]| {
+                    sprites.iter().map(|s| s.tile.tile_id).collect::<Vec<_>>()
+                };
+                assert_eq!(ids(&scene.monochrome_sprites), ids(&expected));
+                assert_eq!(scene.sort_scratch.allocated_bytes(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn equal_keys_in_overlapping_runs_preserve_their_order() {
+        let mut scratch = SortScratch::default();
+        for pattern in 0..3_usize.pow(8) {
+            let mut items: [_; 8] =
+                std::array::from_fn(|i| ((pattern / 3_usize.pow(i as u32)) as u32 % 3, i));
+            let mut expected = items;
+            expected.sort_by_key(|item| item.0);
+            sort_in_place(&mut items, &mut scratch, |item| (item.0, 0));
+            assert_eq!(items, expected);
+        }
     }
 
     #[test]
