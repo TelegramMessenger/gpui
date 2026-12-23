@@ -297,13 +297,17 @@ impl IncrTransfers {
             )
             .map_err(into_unknown)?;
         match write.check() {
-            Ok(()) if !chunk.is_empty() => {
-                transfer.offset += chunk.len();
-                transfer.deadline = Instant::now() + LONG_TIMEOUT_DUR;
+            Ok(()) => {
+                if chunk.is_empty() {
+                    self.finish(conn, key)?;
+                } else {
+                    transfer.offset += chunk.len();
+                    transfer.deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                }
                 Ok(true)
             }
-            // An empty chunk terminates the transfer. A vanished window only affects this paste.
-            Ok(()) | Err(ReplyError::X11Error(_)) => {
+            // A vanished window only affects this paste.
+            Err(ReplyError::X11Error(_)) => {
                 self.finish(conn, key)?;
                 Ok(false)
             }
@@ -1097,6 +1101,18 @@ impl Inner {
             // If we don't have any data, there's nothing to do.
             return Ok(());
         }
+        if self
+            .server
+            .conn
+            .get_selection_owner(self.atoms.CLIPBOARD_MANAGER)
+            .map_err(into_unknown)?
+            .reply()
+            .map_err(into_unknown)?
+            .owner
+            == NONE
+        {
+            return Ok(());
+        }
 
         // It's important that we lock the state before sending the request
         // because we don't want the request server thread to lock the state
@@ -1117,15 +1133,17 @@ impl Inner {
         self.server.conn.flush().map_err(into_unknown)?;
 
         *handover_state = ManagerHandoverState::InProgress;
-        // Each INCR chunk renews the short wait for a responsive manager.
+        // Each clipboard manager request or INCR step renews the short wait.
         // Keep an overall deadline so a slow reader cannot hold up exit indefinitely.
         let deadline = Instant::now() + LONG_TIMEOUT_DUR;
         while *handover_state == ManagerHandoverState::InProgress {
-            let until = deadline.min(Instant::now() + Duration::from_millis(100));
-            if self
-                .handover_cv
-                .wait_until(&mut handover_state, until)
-                .timed_out()
+            let now = Instant::now();
+            let until = deadline.min(now + Duration::from_millis(100));
+            if now >= deadline
+                || self
+                    .handover_cv
+                    .wait_until(&mut handover_state, until)
+                    .timed_out()
             {
                 log::warn!("Timed out handing the clipboard contents to the clipboard manager.");
                 break;
@@ -1277,10 +1295,16 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
     let mut handover_requestor = None;
     let mut notified = false;
+    let mut handover_confirmed = false;
     let mut transfers = IncrTransfers::default();
 
     loop {
-        match transfers.next_event(&context.server.conn)? {
+        let event = transfers.next_event(&context.server.conn)?;
+        let mut handover_progress = matches!(
+            &event,
+            Event::SelectionRequest(request) if request.selection == context.atoms.CLIPBOARD
+        );
+        match event {
             Event::DestroyNotify(event) if event.window == context.server.win_id => {
                 // This window is being destroyed.
                 log::trace!("Clipboard server window is being destroyed x_x");
@@ -1295,7 +1319,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 if transfers.send_chunk(&context.server.conn, event)?
                     && handover_requestor == Some(event.window)
                 {
-                    context.handover_cv.notify_one();
+                    handover_progress = true;
                 }
             }
             Event::XfixesSelectionNotify(event) => {
@@ -1361,6 +1385,8 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 if *handover_state == ManagerHandoverState::InProgress {
                     // KDE can reply with property None before requesting the data.
                     notified = true;
+                    handover_confirmed |= event.property != NONE;
+                    handover_progress = true;
                 }
             }
             _event => {
@@ -1370,13 +1396,23 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
         }
         // Some managers acknowledge SAVE_TARGETS before requesting the data.
         // Keep serving them until the last INCR terminator has been written.
-        if notified
-            && let Some(requestor) = handover_requestor
-            && !transfers.has_requestor(requestor)
-        {
+        let handover_done = if handover_confirmed {
+            handover_requestor.is_none_or(|requestor| !transfers.has_requestor(requestor))
+        } else {
+            notified
+                && handover_requestor.is_some_and(|requestor| !transfers.has_requestor(requestor))
+        };
+        if handover_done {
             *context.handover_state.lock() = ManagerHandoverState::Finished;
             context.handover_cv.notify_all();
             handover_requestor = None;
+            notified = false;
+            handover_confirmed = false;
+        } else if handover_progress {
+            let handover_state = context.handover_state.lock();
+            if *handover_state == ManagerHandoverState::InProgress {
+                context.handover_cv.notify_one();
+            }
         }
     }
 }
@@ -1940,6 +1976,217 @@ mod tests {
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(&byte, b"x");
+    }
+
+    #[test]
+    fn handover_renews_on_requests_and_terminator_and_confirms_without_fetch() {
+        use std::io::Write as _;
+        use x11rb::protocol::xproto::{PROPERTY_NOTIFY_EVENT, SELECTION_REQUEST_EVENT};
+
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        let mut stream = mock.connection.recv().unwrap();
+        let server_win = clipboard.inner.server.win_id;
+        let atoms = &clipboard.inner.atoms;
+        let manager_win = 0x77;
+        let property = atoms.ARBOARD_CLIPBOARD;
+
+        let oversized = "x".repeat(clipboard.inner.server.conn.maximum_request_bytes() + 1);
+        clipboard
+            .set(
+                &ClipboardItem::new_string(oversized),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+
+        let next_sequence = || {
+            clipboard
+                .inner
+                .server
+                .conn
+                .intern_atom(false, b"HANDOVER_SYNC")
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom as u16
+        };
+        let send_and_await =
+            |stream: &mut TcpStream, bytes: &[u8], expected: ManagerHandoverState, step: &str| {
+                let mut state = clipboard.inner.handover_state.lock();
+                let mut packet = [0u8; 32];
+                packet[..bytes.len()].copy_from_slice(bytes);
+                stream.write_all(&packet).unwrap();
+                assert!(
+                    !clipboard
+                        .inner
+                        .handover_cv
+                        .wait_for(&mut state, Duration::from_millis(500))
+                        .timed_out(),
+                    "{step}: handover_cv did not wake"
+                );
+                assert_eq!(*state, expected, "{step}");
+            };
+
+        // Standard manager: TARGETS -> INCR data (2 chunks + empty terminator) -> SelectionNotify.
+        *clipboard.inner.handover_state.lock() = ManagerHandoverState::InProgress;
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: seq,
+                time: 0,
+                owner: server_win,
+                requestor: manager_win,
+                selection: atoms.CLIPBOARD,
+                target: atoms.TARGETS,
+                property,
+            }
+            .serialize(),
+            ManagerHandoverState::InProgress,
+            "TARGETS request",
+        );
+
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: seq,
+                time: 0,
+                owner: server_win,
+                requestor: manager_win,
+                selection: atoms.CLIPBOARD,
+                target: atoms.UTF8_STRING,
+                property,
+            }
+            .serialize(),
+            ManagerHandoverState::InProgress,
+            "UTF8_STRING INCR start",
+        );
+
+        for (step, label) in [
+            (0, "INCR chunk 1"),
+            (1, "INCR chunk 2"),
+            (2, "INCR empty terminator"),
+        ] {
+            let seq = next_sequence();
+            send_and_await(
+                &mut stream,
+                &PropertyNotifyEvent {
+                    response_type: PROPERTY_NOTIFY_EVENT,
+                    sequence: seq,
+                    window: manager_win,
+                    atom: property,
+                    time: step,
+                    state: Property::DELETE,
+                }
+                .serialize(),
+                ManagerHandoverState::InProgress,
+                label,
+            );
+        }
+
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: seq,
+                time: 0,
+                requestor: server_win,
+                selection: atoms.CLIPBOARD_MANAGER,
+                target: atoms.SAVE_TARGETS,
+                property,
+            }
+            .serialize(),
+            ManagerHandoverState::Finished,
+            "SelectionNotify completion",
+        );
+
+        // Manager that already cached the clipboard confirms SAVE_TARGETS without re-fetching.
+        *clipboard.inner.handover_state.lock() = ManagerHandoverState::InProgress;
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: seq,
+                time: 0,
+                requestor: server_win,
+                selection: atoms.CLIPBOARD_MANAGER,
+                target: atoms.SAVE_TARGETS,
+                property,
+            }
+            .serialize(),
+            ManagerHandoverState::Finished,
+            "confirmed SAVE_TARGETS without data fetch",
+        );
+
+        // KDE-style manager replies with property None before requesting the selection over INCR.
+        *clipboard.inner.handover_state.lock() = ManagerHandoverState::InProgress;
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: seq,
+                time: 0,
+                requestor: server_win,
+                selection: atoms.CLIPBOARD_MANAGER,
+                target: atoms.SAVE_TARGETS,
+                property: NONE,
+            }
+            .serialize(),
+            ManagerHandoverState::InProgress,
+            "early SelectionNotify with None property",
+        );
+
+        let seq = next_sequence();
+        send_and_await(
+            &mut stream,
+            &SelectionRequestEvent {
+                response_type: SELECTION_REQUEST_EVENT,
+                sequence: seq,
+                time: 0,
+                owner: server_win,
+                requestor: manager_win,
+                selection: atoms.CLIPBOARD,
+                target: atoms.UTF8_STRING,
+                property,
+            }
+            .serialize(),
+            ManagerHandoverState::InProgress,
+            "KDE UTF8_STRING INCR start",
+        );
+
+        for (step, expected, label) in [
+            (0, ManagerHandoverState::InProgress, "KDE INCR chunk 1"),
+            (1, ManagerHandoverState::InProgress, "KDE INCR chunk 2"),
+            (2, ManagerHandoverState::Finished, "KDE INCR terminator"),
+        ] {
+            let seq = next_sequence();
+            send_and_await(
+                &mut stream,
+                &PropertyNotifyEvent {
+                    response_type: PROPERTY_NOTIFY_EVENT,
+                    sequence: seq,
+                    window: manager_win,
+                    atom: property,
+                    time: step,
+                    state: Property::DELETE,
+                }
+                .serialize(),
+                expected,
+                label,
+            );
+        }
+
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
     }
 
     #[test]

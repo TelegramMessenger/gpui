@@ -1,0 +1,1 @@
+gpui_platform_linux: Keep X11 clipboard handover alive across selection requests and the final `INCR` terminator on exit, and skip waiting when no clipboard manager is running or `SAVE_TARGETS` is confirmed.
