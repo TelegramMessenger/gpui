@@ -2287,7 +2287,7 @@ impl Primitive {
     fn is_barrier(&self) -> bool {
         match self {
             Primitive::NativeView(_) => true,
-            Primitive::Custom(custom) => custom.effect().is_some(),
+            Primitive::Custom(custom) => custom.reads_target || custom.effect().is_some(),
             _ => false,
         }
     }
@@ -5275,22 +5275,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_replayed_layer_with_an_effect_is_not_flattened() {
-        let primitives = [
-            Primitive::from(quad_at(0.)),
-            Primitive::from(effect_primitive(0.)),
-        ];
-        let mut operations: PaintOperations = PaintOperations::default();
+    fn record_layer(primitives: impl IntoIterator<Item = Primitive>) -> PaintOperations {
+        let mut operations = PaintOperations::default();
         let mut layer = operations.push_layer();
-        for primitive in &primitives {
-            layer.record_primitive(primitive, primitive.clipped_bounds());
-            operations.push_primitive(primitive.clone());
+        for primitive in primitives {
+            layer.record_primitive(&primitive, primitive.clipped_bounds());
+            operations.push_primitive(primitive);
         }
         operations.pop_layer(Some(layer));
+        operations
+    }
+
+    #[test]
+    fn a_replayed_layer_with_an_effect_is_not_flattened() {
+        let operations = record_layer([quad_at(0.).into(), effect_primitive(0.).into()]);
         assert!(matches!(
             operations.operations[0],
             PaintOperation::StartLayer
+        ));
+    }
+
+    #[test]
+    fn a_layer_with_a_target_reading_custom_pass_keeps_order_and_occluded_reads() {
+        let cover = test_quad(0., 0., 120., 120., 1.);
+        let background = test_quad(20., 20., 40., 40., 1.);
+        let primitives = |reads_target| {
+            let custom = PaintCustom {
+                order: 0,
+                bounds: cover.bounds,
+                content_mask: ContentMask {
+                    bounds: cover.bounds,
+                },
+                reads_target,
+                data: Rc::new(()),
+            };
+            [Primitive::from(background), custom.into(), cover.into()]
+        };
+
+        let mut direct = Scene::default();
+        direct.push_layer();
+        for primitive in primitives(true) {
+            direct.insert_primitive(primitive);
+        }
+        direct.pop_layer();
+
+        let operations = record_layer(primitives(true));
+        let mut replayed = Scene::default();
+        replayed.replay_operations(&operations, &mut |_, _| {});
+        for mut scene in [direct, replayed] {
+            assert_eq!(
+                batch_labels(&mut scene),
+                ["quads (1)", "customs (1)", "quads (1)"]
+            );
+            assert_eq!(scene.culled_primitives(), 0);
+            let pass = scene.customs[0].order;
+            assert!(scene.quads[0].order <= pass && pass < scene.quads[1].order);
+        }
+
+        assert!(matches!(
+            operations.operations[0],
+            PaintOperation::StartLayer
+        ));
+        assert!(matches!(
+            record_layer(primitives(false)).operations[0],
+            PaintOperation::FlatLayer(_)
         ));
     }
 
