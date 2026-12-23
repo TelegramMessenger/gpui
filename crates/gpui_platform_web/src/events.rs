@@ -608,6 +608,11 @@ impl WebWindowInner {
             event.button(),
             buttons,
         ) else {
+            // After a missed pointerup, the next ordinary move has button -1.
+            if buttons == 0 {
+                self.pressed_button.set(None);
+                self.held_buttons.set(0);
+            }
             return;
         };
         self.held_buttons.set(buttons);
