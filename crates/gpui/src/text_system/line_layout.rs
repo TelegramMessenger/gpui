@@ -10,6 +10,7 @@ use std::{
     cell::RefCell,
     cmp,
     hash::{Hash, Hasher},
+    num::NonZeroU32,
     ops::Range,
     sync::{
         Arc, Weak,
@@ -52,6 +53,8 @@ pub struct ShapedGlyphs {
     glyphs: Vec<ShapedGlyph>,
     order: GlyphIndexOrder,
     position_order: GlyphPositionOrder,
+    /// The ID of the glyph drawn for a space, once [`Self::find_space`] has seen the text.
+    space: Option<NonZeroU32>,
 }
 
 /// Whether glyph x positions are finite and non-decreasing in paint order.
@@ -152,6 +155,7 @@ impl ShapedGlyphs {
             glyphs,
             order,
             position_order,
+            space: None,
         }
     }
 
@@ -161,7 +165,21 @@ impl ShapedGlyphs {
             glyphs: Vec::with_capacity(capacity),
             order: GlyphIndexOrder::Constant,
             position_order: GlyphPositionOrder::NonDecreasing,
+            space: None,
         }
+    }
+
+    /// Record which glyph the font draws for a space, to recognize spaces without the text.
+    fn find_space(&mut self, text: &str) {
+        self.space = self
+            .glyphs
+            .iter()
+            .find(|glyph| text.as_bytes().get(glyph.index) == Some(&b' '))
+            .and_then(|glyph| NonZeroU32::new(glyph.id.0));
+    }
+
+    fn is_space(&self, glyph: &ShapedGlyph) -> bool {
+        self.space.is_some_and(|space| space.get() == glyph.id.0)
     }
 
     /// Recover the glyph buffer for edits that may change its order.
@@ -203,6 +221,7 @@ impl ShapedGlyphs {
         self.position_order = self
             .position_order
             .combine(std::mem::take(&mut other.position_order));
+        self.space = self.space.or(other.space.take());
         self.glyphs.append(&mut other.glyphs);
     }
 
@@ -243,8 +262,11 @@ impl ShapedGlyphs {
                 (left, right)
             }
             GlyphIndexOrder::Unordered => {
-                let mut left = Self::default();
-                let mut right = Self::default();
+                let mut left = Self {
+                    space: self.space,
+                    ..Self::default()
+                };
+                let mut right = left.clone();
                 for glyph in self.iter() {
                     if glyph.index < byte_index {
                         left.push(glyph.clone());
@@ -291,11 +313,13 @@ impl ShapedGlyphs {
                 glyphs: left.to_vec(),
                 order: order(left),
                 position_order: left_position_order,
+                space: self.space,
             },
             Self {
                 glyphs: right_glyphs,
                 order: order(right),
                 position_order: right_position_order,
+                space: self.space,
             },
         )
     }
@@ -2058,25 +2082,12 @@ impl<'a> VisualRow<'a> {
     pub(super) fn runs_with_monotonicity(
         self,
     ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], bool)> {
-        let first = self.start.map_or(0, |at| at.run_ix);
-        let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
-        (first..limit).filter_map(move |ix| {
-            let run = &self.layout.runs[ix];
-            let start = self
-                .start
-                .filter(|at| at.run_ix == ix)
-                .map_or(0, |at| at.glyph_ix);
-            let end = self
-                .end
-                .filter(|at| at.run_ix == ix)
-                .map_or(run.glyphs.len(), |at| at.glyph_ix);
-            (start < end).then(|| {
-                (
-                    run.font_id,
-                    &run.glyphs[start..end],
-                    run.glyphs.order != GlyphIndexOrder::Unordered,
-                )
-            })
+        self.run_fragments().map(|(run, glyphs)| {
+            (
+                run.font_id,
+                glyphs,
+                run.glyphs.order != GlyphIndexOrder::Unordered,
+            )
         })
     }
 
@@ -2084,6 +2095,13 @@ impl<'a> VisualRow<'a> {
     fn run_slices(
         self,
     ) -> impl DoubleEndedIterator<Item = (&'a [ShapedGlyph], GlyphPositionOrder)> {
+        self.run_fragments()
+            .map(|(run, glyphs)| (glyphs, run.glyphs.position_order))
+    }
+
+    /// Returns the shaped runs with their nonempty parts in this row.
+    #[inline]
+    fn run_fragments(self) -> impl DoubleEndedIterator<Item = (&'a ShapedRun, &'a [ShapedGlyph])> {
         let first = self.start.map_or(0, |at| at.run_ix);
         let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
         (first..limit).filter_map(move |ix| {
@@ -2096,7 +2114,7 @@ impl<'a> VisualRow<'a> {
                 .end
                 .filter(|at| at.run_ix == ix)
                 .map_or(run.glyphs.len(), |at| at.glyph_ix);
-            (start < end).then(|| (&run.glyphs[start..end], run.glyphs.position_order))
+            (start < end).then(|| (run, &run.glyphs[start..end]))
         })
     }
 
@@ -2147,6 +2165,29 @@ impl<'a> VisualRow<'a> {
             .end
             .map_or(self.layout.width, |at| self.layout.glyph(at).position.x);
         (end.min(self.layout.width) - self.start_x()).max(Pixels::ZERO)
+    }
+
+    /// Returns where the row's words start and end within its width. The spaces a row wraps at
+    /// come last in reading order: on the left of a wrapped right-to-left line, on the right of
+    /// any other.
+    fn word_extent(self) -> Range<Pixels> {
+        let mut extent = Pixels::ZERO..self.width();
+        let mut glyphs = self.run_fragments().flat_map(|(run, glyphs)| {
+            glyphs.iter().map(move |glyph| {
+                let x = glyph.position.x - self.start_x();
+                (x, run.glyphs.is_space(glyph))
+            })
+        });
+        if self.wrapped_rtl {
+            if self.start.is_some() {
+                let word = glyphs.find(|&(_, is_space)| !is_space);
+                extent.start = word.map_or(extent.end, |(x, _)| x);
+            }
+        } else if self.end.is_some() {
+            let spaces = glyphs.rev().take_while(|&(_, is_space)| is_space);
+            extent.end = spaces.last().map_or(extent.end, |(x, _)| x);
+        }
+        extent
     }
 }
 
@@ -2811,8 +2852,13 @@ impl<'a> PlacedLine<'a> {
             .map(move |(ix, row)| {
                 let x = match self.align {
                     TextAlign::Left => self.origin.x,
-                    TextAlign::Center => self.origin.x + (self.available_width - row.width()) / 2.,
-                    TextAlign::Right => self.origin.x + (self.available_width - row.width()),
+                    TextAlign::Center => {
+                        let words = row.word_extent();
+                        self.origin.x + (self.available_width - (words.start + words.end)) / 2.
+                    }
+                    TextAlign::Right => {
+                        self.origin.x + (self.available_width - row.word_extent().end)
+                    }
                 };
                 PlacedRow {
                     row,
@@ -4067,8 +4113,9 @@ impl LineLayoutCache {
             force_width,
             used: AtomicBool::new(false),
         };
-        // Shapers push glyphs one at a time, leaving up to half of a buffer unused.
         for run in &mut layout.runs {
+            run.glyphs.find_space(&key.text);
+            // Shapers push glyphs one at a time, leaving up to half of a buffer unused.
             run.glyphs.glyphs.shrink_to_fit();
         }
         layout.runs.shrink_to_fit();

@@ -1033,6 +1033,84 @@ fn wrapped_hebrew_keeps_the_logical_start_on_the_first_row() -> Result<()> {
     Ok(())
 }
 
+/// The space a row wraps at takes no part in centering or right-aligning the row. It keeps its
+/// caret position after the last word.
+#[test]
+fn aligned_wrapped_rows_ignore_the_space_they_wrap_at() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![
+        Cow::Borrowed(NOTO_HEBREW),
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(LILEX_BOLD),
+    ])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let line_height = px(20.);
+    let plex = || font("IBM Plex Sans");
+    let lilex = || font("Lilex");
+    let hebrew = || font("Noto Sans Hebrew");
+    // The second case shapes the space in a run of its own, the third wraps at two spaces.
+    for (text, fonts) in [
+        ("wrap wrap wrap", vec![(14, plex())]),
+        (
+            "wrap wrap wrap",
+            vec![
+                (4, plex()),
+                (1, lilex()),
+                (4, plex()),
+                (1, lilex()),
+                (4, plex()),
+            ],
+        ),
+        ("wrap  wrap  wrap", vec![(16, plex())]),
+        ("אבגד אבגד אבגד", vec![(26, hebrew())]),
+    ] {
+        let runs = fonts
+            .into_iter()
+            .map(|(len, font)| TextRun {
+                len,
+                font,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let word_len = text.find(' ').context("missing space")?;
+        let word = system.layout_line(
+            &text[..word_len],
+            px(16.),
+            &[TextRun {
+                len: word_len,
+                ..runs[0].clone()
+            }],
+            None,
+        );
+        let width = word.width * 1.75;
+        let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+        let line = &lines[0];
+        assert_eq!(line.row_count(), 3);
+
+        for (align, share) in [(gpui::TextAlign::Center, 0.5), (gpui::TextAlign::Right, 1.)] {
+            let placed = line.placed(line_height, align, width);
+            let left = (width - word.width) * share;
+            for (row, (start, _)) in text.match_indices(&text[..word_len]).enumerate() {
+                let caret = placed
+                    .position_for_index(start, gpui::WrapAffinity::Downstream)
+                    .context("missing caret")?;
+                let first_letter = if text.is_ascii() {
+                    left
+                } else {
+                    left + word.width
+                };
+                assert_eq!(caret.y, line_height * row);
+                assert!(
+                    (caret.x - first_letter).abs() < px(0.01),
+                    "{text:?}, {align:?}: row {row} starts at {:?} instead of {first_letter:?}",
+                    caret.x
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn layout_with_script_fallbacks(
     text_system: &dyn PlatformTextSystem,
     text: &str,
