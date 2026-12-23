@@ -64,6 +64,24 @@ impl Transform for Number {
     }
 }
 
+#[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
+trait Motion: Sized {
+    fn r#move(self) -> Self;
+}
+
+impl Motion for Number {
+    fn r#move(self) -> Self {
+        Number(self.0 + 1)
+    }
+}
+
+#[test]
+fn methods_named_like_keywords_are_found_without_the_raw_prefix() {
+    let method = motion_reflection::find_method::<Number>("move").unwrap();
+    assert_eq!(method.name, "move");
+    assert_eq!(method.invoke(Number(1)), Number(2));
+}
+
 #[test]
 fn test_derive_inspector_reflection() {
     use transform_reflection::*;

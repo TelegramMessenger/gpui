@@ -4,9 +4,10 @@
 use heck::ToSnakeCase as _;
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::{
     Attribute, Expr, FnArg, Ident, Item, ItemTrait, Lit, Meta, Path, ReturnType, TraitItem, Type,
+    ext::IdentExt as _,
     parse_macro_input, parse_quote,
     visit_mut::{self, VisitMut},
 };
@@ -102,10 +103,7 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
     // Generate wrapper functions for each method
     // These wrappers use type erasure to allow runtime invocation
     let wrapper_functions = method_infos.iter().map(|(method_name, _doc, cfg_attrs)| {
-        let wrapper_name = Ident::new(
-            &format!("__wrapper_{}", method_name),
-            method_name.span(),
-        );
+        let wrapper_name = format_ident!("__wrapper_{}", method_name);
         quote! {
             #(#cfg_attrs)*
             fn #wrapper_name<T: #trait_name + 'static>(value: Box<dyn std::any::Any>) -> Box<dyn std::any::Any> {
@@ -120,8 +118,8 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
 
     // Generate method info entries
     let method_info_entries = method_infos.iter().map(|(method_name, doc, cfg_attrs)| {
-        let method_name_str = method_name.to_string();
-        let wrapper_name = Ident::new(&format!("__wrapper_{}", method_name), method_name.span());
+        let method_name_str = method_name.unraw().to_string();
+        let wrapper_name = format_ident!("__wrapper_{}", method_name);
         let doc_expr = match doc {
             Some(doc_str) => quote! { Some(#doc_str) },
             None => quote! { None },
