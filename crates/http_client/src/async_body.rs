@@ -158,7 +158,9 @@ impl Body for AsyncBody {
                 if bytes.is_empty() {
                     return Poll::Ready(None);
                 }
-                let data = Bytes::copy_from_slice(&bytes[..bytes.len().min(FRAME_SIZE)]);
+                let data = cursor
+                    .get_ref()
+                    .slice_ref(&bytes[..bytes.len().min(FRAME_SIZE)]);
                 cursor.advance(data.len());
                 data
             }
@@ -212,5 +214,21 @@ mod tests {
             body.as_mut().poll_frame(&mut cx),
             Poll::Ready(None)
         ));
+    }
+
+    #[test]
+    fn frames_of_in_memory_bodies_share_their_buffer() {
+        let bytes = Bytes::from(vec![7; 8193]);
+        let mut body = AsyncBody::from(bytes.clone());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut body = Pin::new(&mut body);
+        for expected in [&bytes[..8192], &bytes[8192..]] {
+            let Poll::Ready(Some(Ok(frame))) = body.as_mut().poll_frame(&mut cx) else {
+                panic!("expected a data frame");
+            };
+            let data = frame.into_data().unwrap();
+            assert_eq!(data, expected);
+            assert_eq!(data.as_ptr(), expected.as_ptr(), "the frame is a copy");
+        }
     }
 }
