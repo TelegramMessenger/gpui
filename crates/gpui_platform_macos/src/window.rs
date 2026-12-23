@@ -2335,15 +2335,12 @@ impl PlatformWindow for MacWindow {
     }
 
     fn tab_bar_visible(&self) -> bool {
-        unsafe {
-            let tab_group: *mut AnyObject = msg_send![self.0.lock().native_window, tabGroup];
-            if tab_group.is_null() {
-                false
-            } else {
-                let tab_bar_visible: Bool = msg_send![tab_group, isTabBarVisible];
-                tab_bar_visible == Bool::YES
-            }
-        }
+        // `tabbedWindows` is nil when the window shows no tab bar. `tabGroup` would answer this
+        // too, but AppKit builds the group and its tab bar views the first time it is read.
+        // SAFETY: The native window is alive as long as `self`.
+        let tabbed_windows: *mut AnyObject =
+            unsafe { msg_send![self.0.lock().native_window, tabbedWindows] };
+        !tabbed_windows.is_null()
     }
 
     fn on_move_tab_to_new_window(&self, callback: Box<dyn FnMut()>) {

@@ -5,7 +5,7 @@ use futures::{StreamExt, channel::mpsc};
 use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
 use gpui::{Menu, MenuItem, SystemMenuType};
-use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSCursor, NSView};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -203,6 +203,43 @@ async fn window_resize_cursors_are_distinct_from_column_and_row_cursors(cx: &mut
             "ResizeRow"
         ]
     );
+}
+
+#[test]
+async fn tab_bar_visibility_matches_appkit(cx: &mut AsyncApp) {
+    let options = WindowOptions {
+        show: true,
+        tabbing_identifier: Some("gpui-native-test".into()),
+        ..crate::desktop::window_options()
+    };
+    let handle = cx
+        .open_window(options, |_, cx| cx.new(|_| EmptyView))
+        .await
+        .unwrap();
+    // AppKit remembers the last choice for a tabbing identifier, so start from what it
+    // shows now and toggle back at the end.
+    let mut shown = [false; 3];
+    for (toggles, shown) in shown.iter_mut().enumerate() {
+        *shown = handle
+            .update(cx, |_, window, _| {
+                let reported = window.tab_bar_visible();
+                let native = native_view(window).window().unwrap();
+                // SAFETY: `tabGroup` returns an object or nil, and `isTabBarVisible` a BOOL.
+                let native_shown: bool = unsafe {
+                    let group: Option<Retained<AnyObject>> = msg_send![&native, tabGroup];
+                    msg_send![&group.unwrap(), isTabBarVisible]
+                };
+                assert_eq!(reported, native_shown);
+                if toggles < 2 {
+                    native.toggleTabBar(None);
+                }
+                reported
+            })
+            .unwrap();
+        cx.foreground_executor().spawn(async {}).await;
+    }
+    assert_ne!(shown[0], shown[1]);
+    assert_eq!(shown[0], shown[2]);
 }
 
 async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
