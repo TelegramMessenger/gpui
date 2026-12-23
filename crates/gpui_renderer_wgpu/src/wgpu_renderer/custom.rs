@@ -352,26 +352,31 @@ pub(super) fn draw(
     damage: Option<(u32, u32, u32, u32)>,
 ) {
     let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    let mut last_region = None;
     for item in batch {
         let Some(draw) = item.data.downcast_ref::<Draw>() else {
             continue;
         };
-        let Some([x, y, w, h]) = item
-            .scissor(width, height)
-            .and_then(|drawn| effect::clip_scissor(drawn, damage))
-        else {
-            continue;
-        };
-        let b = item.bounds;
-        pass.set_scissor_rect(x, y, w, h);
-        pass.set_viewport(
-            b.origin.x.0,
-            b.origin.y.0,
-            b.size.width.0,
-            b.size.height.0,
-            depth,
-            depth,
-        );
+        let region = (item.bounds, item.content_mask);
+        if last_region != Some(region) {
+            let Some([x, y, w, h]) = item
+                .scissor(width, height)
+                .and_then(|drawn| effect::clip_scissor(drawn, damage))
+            else {
+                continue;
+            };
+            let b = item.bounds;
+            pass.set_scissor_rect(x, y, w, h);
+            pass.set_viewport(
+                b.origin.x.0,
+                b.origin.y.0,
+                b.size.width.0,
+                b.size.height.0,
+                depth,
+                depth,
+            );
+            last_region = Some(region);
+        }
         if draw.chunk.next.take().is_some() {
             draw.chunk.buffer.unmap();
         }
