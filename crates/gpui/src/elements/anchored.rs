@@ -4,8 +4,7 @@ use smallvec::SmallVec;
 
 use crate::{
     Anchor, AnyElement, App, Axis, Bounds, Display, Edges, Element, GlobalElementId,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Size, Style, Window,
-    point, px,
+    InspectorElementId, LayoutId, ParentElement, Pixels, Point, Position, Style, Window, point, px,
 };
 
 /// The state that the anchored element element uses to track its children.
@@ -173,7 +172,7 @@ impl Element for Anchored {
         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
             anchor_position,
             self.anchor,
-            children_bounds.size,
+            children_bounds,
             bounds,
             self.offset,
         );
@@ -219,7 +218,7 @@ impl Element for Anchored {
                 let (_, flipped) = self.position_mode.get_position_and_bounds(
                     Some(target.corner(flipped_corner)),
                     flipped_anchor,
-                    children_bounds.size,
+                    children_bounds,
                     bounds,
                     Some(flipped_offset),
                 );
@@ -303,7 +302,7 @@ impl Element for Anchored {
 
         // Match the snapped parent offset already included in layout_bounds.
         let parent_offset = window.pixel_snap_point(window.element_offset());
-        let offset = window.pixel_snap_point(desired.origin) - bounds.origin;
+        let offset = window.pixel_snap_point(desired.origin) - children_bounds.origin;
 
         window.with_absolute_element_offset(parent_offset + offset, |window| {
             for child in &mut self.children {
@@ -370,24 +369,22 @@ impl AnchoredPositionMode {
         &self,
         anchor_position: Option<Point<Pixels>>,
         anchor: Anchor,
-        size: Size<Pixels>,
+        children_bounds: Bounds<Pixels>,
         bounds: Bounds<Pixels>,
         offset: Option<Point<Pixels>>,
     ) -> (Point<Pixels>, Bounds<Pixels>) {
-        let offset = offset.unwrap_or_default();
-
-        match self {
-            AnchoredPositionMode::Window => {
-                let anchor_position = anchor_position.unwrap_or(bounds.origin);
-                let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
-                (anchor_position, bounds)
-            }
-            AnchoredPositionMode::Local => {
-                let anchor_position = bounds.origin + anchor_position.unwrap_or_default();
-                let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
-                (anchor_position, bounds)
-            }
-        }
+        let position = match self {
+            AnchoredPositionMode::Window => anchor_position.unwrap_or(bounds.origin),
+            AnchoredPositionMode::Local => bounds.origin + anchor_position.unwrap_or_default(),
+        };
+        let child_offset = children_bounds.origin - bounds.origin;
+        let origin = position + child_offset;
+        let desired = Bounds::from_anchor_and_size(
+            anchor,
+            origin + offset.unwrap_or_default(),
+            children_bounds.size,
+        );
+        (origin, desired)
     }
 }
 
@@ -398,7 +395,7 @@ mod tests {
         TestAppContext, Window, WindowHandle, deferred, div, point, prelude::*, px, size,
     };
 
-    fn menu() -> impl IntoElement {
+    fn menu() -> crate::Div {
         div()
             .debug_selector(|| "MENU".into())
             .w(px(200.))
@@ -514,6 +511,74 @@ mod tests {
         let menu_bounds = menu_bounds(window, cx);
         assert_eq!(menu_bounds.origin, point(px(100.), px(300.)));
         assert_eq!(menu_bounds.size, size(px(200.), px(300.)));
+    }
+
+    #[gpui::test]
+    fn anchored_fits_the_shifted_child(cx: &mut TestAppContext) {
+        struct ShiftedMenu {
+            placement: fn() -> super::Anchored,
+            shift: Point<Pixels>,
+        }
+
+        impl Render for ShiftedMenu {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(deferred(
+                    (self.placement)()
+                        .child(menu().relative().left(self.shift.x).top(self.shift.y)),
+                ))
+            }
+        }
+
+        let mut check = |placement: fn() -> super::Anchored, shift, expected| {
+            let window = cx.open_window(size(px(800.), px(600.)), |_, _| ShiftedMenu {
+                placement,
+                shift,
+            });
+            assert_eq!(menu_bounds(window, cx).origin, expected);
+        };
+        let shift = point(px(16.), px(8.));
+        check(
+            || {
+                super::anchored()
+                    .position(point(px(100.), px(100.)))
+                    .snap_to_window()
+            },
+            shift,
+            point(px(116.), px(108.)),
+        );
+        check(
+            || {
+                super::anchored()
+                    .position(point(px(750.), px(550.)))
+                    .snap_to_window()
+            },
+            shift,
+            point(px(600.), px(300.)),
+        );
+        check(
+            || {
+                super::anchored()
+                    .position(point(px(10.), px(4.)))
+                    .snap_to_window()
+            },
+            point(px(-16.), px(-8.)),
+            point(px(0.), px(0.)),
+        );
+        check(
+            || super::anchored().position(point(px(590.), px(295.))),
+            shift,
+            point(px(406.), px(3.)),
+        );
+        check(
+            || {
+                super::anchored().attach(
+                    Bounds::new(point(px(490.), px(100.)), size(px(100.), px(20.))),
+                    Anchor::TopRight,
+                )
+            },
+            shift,
+            point(px(306.), px(108.)),
+        );
     }
 
     struct LocalTestView {
