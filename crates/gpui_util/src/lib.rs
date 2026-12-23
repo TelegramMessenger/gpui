@@ -383,11 +383,22 @@ fn log_error_with_caller(
     let target = file.as_ref().and_then(|(_, s)| s.split_once("/src/"));
 
     let module_path = target.map(|(krate, module)| {
-        if module.starts_with(krate) {
-            module.trim_end_matches(".rs").replace('/', "::")
-        } else {
-            krate.to_owned() + "::" + &module.trim_end_matches(".rs").replace('/', "::")
+        let add_crate = !module.starts_with(krate);
+        let module = module.trim_end_matches(".rs");
+        let prefix_len = if add_crate { krate.len() + 2 } else { 0 };
+        let separators = module.bytes().filter(|&byte| byte == b'/').count();
+        let mut path = String::with_capacity(prefix_len + module.len() + separators);
+        if add_crate {
+            path.push_str(krate);
+            path.push_str("::");
         }
+        let mut parts = module.split('/');
+        path.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            path.push_str("::");
+            path.push_str(part);
+        }
+        path
     });
     let file = file.map(|(_, file)| format!("crates/{file}"));
     log::logger().log(
