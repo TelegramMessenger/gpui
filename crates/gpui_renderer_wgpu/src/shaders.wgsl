@@ -441,18 +441,22 @@ fn blend_color(color: vec4<f32>, alpha_factor: f32) -> vec4<f32> {
 }
 
 
+const HARD_STOP_FLAG: u32 = 0x80000000u;
+
 struct PreparedBackground {
     color0: vec4<f32>,
     color1: vec4<f32>,
-    gradient_axis: vec3<f32>,
+    gradient_axis: vec4<f32>,
+    gradient_flags: u32,
     tag: u32,
 }
 
 fn prepare_background(background: Background, bounds: Bounds) -> PreparedBackground {
     var result: PreparedBackground;
     result.tag = background.tag;
+    result.gradient_flags = background.color_space;
     result.color1 = vec4<f32>(0.0);
-    result.gradient_axis = vec3<f32>(0.0);
+    result.gradient_axis = vec4<f32>(0.0);
 
     if (background.tag == 1u) {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
@@ -470,14 +474,25 @@ fn prepare_background(background: Background, bounds: Bounds) -> PreparedBackgro
         let direction = vec2<f32>(cos(radians), sin(radians));
         let extent = dot(abs(direction), bounds.size);
         if (extent > 0.0) {
-            let center = dot(direction, bounds.origin + bounds.size * 0.5);
-            let start = center + (background.colors[0].percentage - 0.5) * extent;
-            let end = center + (background.colors[1].percentage - 0.5) * extent;
-            if (end > start) {
+            let first_stop = background.colors[0].percentage;
+            let second_stop = background.colors[1].percentage;
+            if (second_stop > first_stop) {
+                let center = dot(direction, bounds.origin + bounds.size * 0.5);
+                let start = center + (first_stop - 0.5) * extent;
+                let end = center + (second_stop - 0.5) * extent;
                 let span = max(end - start, 1e-6);
-                result.gradient_axis = vec3<f32>(direction, -start) / span;
+                result.gradient_axis = vec4<f32>(vec3<f32>(direction, -start) / span, 0.0);
             } else {
-                result.gradient_axis = vec3<f32>(direction * 1024.0, 1.0 - start * 1024.0);
+                let axis_or_diagonal = background.gradient_angle_or_pattern_height % 45.0 == 0.0;
+                let normal = select(direction, round(direction), axis_or_diagonal);
+                let offset = select(
+                    vec2<f32>(1.0 - first_stop),
+                    vec2<f32>(first_stop),
+                    normal >= vec2<f32>(0.0),
+                );
+                let edge = bounds.origin + offset * bounds.size;
+                result.gradient_axis = vec4<f32>(normal, edge);
+                result.gradient_flags |= HARD_STOP_FLAG;
             }
         }
     } else {
@@ -501,13 +516,18 @@ fn dither_offset(position: vec2<f32>) -> f32 {
 fn linear_gradient_color(
     color0: vec4<f32>,
     color1: vec4<f32>,
-    color_space: u32,
-    gradient_axis: vec3<f32>,
+    gradient_flags: u32,
+    gradient_axis: vec4<f32>,
     position: vec2<f32>,
 ) -> vec4<f32> {
-    let t = saturate(dot(position, gradient_axis.xy) + gradient_axis.z);
+    var t: f32;
+    if ((gradient_flags & HARD_STOP_FLAG) != 0u) {
+        t = step(0.0, dot(position - gradient_axis.zw, gradient_axis.xy));
+    } else {
+        t = saturate(dot(position, gradient_axis.xy) + gradient_axis.z);
+    }
     var color = mix(color0, color1, t);
-    if (color_space == 1u) {
+    if ((gradient_flags & ~HARD_STOP_FLAG) == 1u) {
         // Oklab mixes can leave the sRGB gamut.
         color = linear_to_srgba(saturate(oklab_to_linear_srgb(color)));
     }
@@ -635,8 +655,7 @@ struct QuadVarying {
     @location(6) @interpolate(flat) corner_radii: vec4<f32>,
     @location(7) @interpolate(flat) border_widths: vec4<f32>,
     // Precomputed `gradient_axis` for linear gradients, or `gradient_angle_or_pattern_height` in `.x` for patterns.
-    @location(8) @interpolate(flat) background_params: vec3<f32>,
-    // The background's color space, and the border style and corner curve.
+    @location(8) @interpolate(flat) background_params: vec4<f32>,
     @location(9) @interpolate(flat) styles: vec2<u32>,
 }
 
@@ -673,11 +692,11 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     out.border_widths = vec4<f32>(quad.border_widths.top, quad.border_widths.right,
         quad.border_widths.bottom, quad.border_widths.left);
     out.background_params = select(
-        vec3<f32>(quad.background.gradient_angle_or_pattern_height, 0.0, 0.0),
+        vec4<f32>(quad.background.gradient_angle_or_pattern_height, 0.0, 0.0, 0.0),
         background.gradient_axis,
         background.tag == 1u,
     );
-    out.styles = vec2<u32>(quad.background.color_space, quad.styles);
+    out.styles = vec2<u32>(background.gradient_flags, quad.styles);
     return out;
 }
 
@@ -1123,8 +1142,8 @@ struct OpaqueGradientVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) color0: vec4<f32>,
     @location(1) @interpolate(flat) color1: vec4<f32>,
-    @location(2) @interpolate(flat) gradient_axis: vec3<f32>,
-    @location(3) @interpolate(flat) color_space: u32,
+    @location(2) @interpolate(flat) gradient_axis: vec4<f32>,
+    @location(3) @interpolate(flat) gradient_flags: u32,
 }
 
 fn opaque_quad_position(vertex_id: u32, quad_id: u32, quad: Quad) -> vec4<f32> {
@@ -1207,7 +1226,7 @@ fn vs_opaque_gradient(@builtin(vertex_index) vertex_id: u32, @builtin(instance_i
     out.color0 = background.color0;
     out.color1 = background.color1;
     out.gradient_axis = background.gradient_axis;
-    out.color_space = quad.background.color_space;
+    out.gradient_flags = background.gradient_flags;
     return out;
 }
 
@@ -1216,7 +1235,7 @@ fn fs_opaque_gradient(input: OpaqueGradientVarying) -> @location(0) vec4<f32> {
     let color = linear_gradient_color(
         input.color0,
         input.color1,
-        input.color_space,
+        input.gradient_flags,
         input.gradient_axis,
         input.position.xy,
     );
@@ -1430,10 +1449,9 @@ struct PathTileVarying {
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(1) @interpolate(flat) background_color0: vec4<f32>,
     @location(2) @interpolate(flat) background_color1: vec4<f32>,
-    // `.x` is `background.tag`, `.y` is `paint.color.color_space`, `.z` is `paint.even_odd`.
     @location(3) @interpolate(flat) styles: vec3<u32>,
     @location(4) @interpolate(flat) curve_box: vec4<f32>,
-    @location(5) @interpolate(flat) gradient_axis: vec3<f32>,
+    @location(5) @interpolate(flat) gradient_axis: vec4<f32>,
     @location(6) @interpolate(flat) curve_range: vec2<u32>,
     @location(7) @interpolate(flat) backdrop: i32,
     @location(8) @interpolate(flat) reference: vec2<f32>,
@@ -1463,7 +1481,7 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
     let background = prepare_background(paint.color, paint.bounds);
     out.background_color0 = background.color0;
     out.background_color1 = background.color1;
-    out.styles = vec3<u32>(background.tag, paint.color.color_space, paint.even_odd);
+    out.styles = vec3<u32>(background.tag, background.gradient_flags, paint.even_odd);
     out.gradient_axis = background.gradient_axis;
     return out;
 }

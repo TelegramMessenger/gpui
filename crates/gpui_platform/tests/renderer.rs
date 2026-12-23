@@ -185,6 +185,22 @@ fn gradient_preserves_hard_stop_order() -> Result<()> {
 }
 
 #[test]
+fn diagonal_gradient_keeps_a_hard_stop_sharp() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let background = linear_gradient(
+        135.,
+        linear_color_stop(gpui::red(), 0.5),
+        linear_color_stop(gpui::blue(), 0.5),
+    );
+    let image = render_gradient(renderer.as_mut(), 512, 8, background)?;
+    assert_pixel(&image, 255, 3, RED);
+    assert_pixel(&image, 256, 3, BLUE);
+    assert_pixel(&image, 255, 4, BLUE);
+    assert_pixel(&image, 256, 4, BLUE);
+    Ok(())
+}
+
+#[test]
 fn quads_draw_with_distinct_colors() -> Result<()> {
     let mut renderer = headless_renderer()?;
     let mut scene = Scene::default();
