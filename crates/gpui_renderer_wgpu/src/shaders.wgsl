@@ -534,7 +534,8 @@ fn linear_gradient_color(
 
     // Dither to reduce banding in gradients (especially dark/alpha).
     let dither = dither_offset(position);
-    return vec4<f32>(color.rgb + dither * (1.0 / 255.0), color.a + dither * (1.5 / 255.0));
+    let alpha_amplitude = min(1.5 / 255.0, min(color.a, 1.0 - color.a));
+    return vec4<f32>(color.rgb + dither * (1.0 / 255.0), color.a + dither * alpha_amplitude);
 }
 
 fn pattern_lengths(background: Background) -> vec3<f32> {

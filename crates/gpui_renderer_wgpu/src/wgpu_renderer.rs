@@ -8371,6 +8371,27 @@ fn fs_main() -> @location(0) vec4<f32> {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
+    fn gradient_dither_preserves_alpha_on_premultiplied_targets() -> anyhow::Result<()> {
+        let mut renderer =
+            WgpuHeadlessRenderer::new_for_test(false, wgpu::CompositeAlphaMode::PreMultiplied)?;
+        let mut quad = test_quad(0., 0., 16., 4., gpui::white());
+        quad.background = linear_gradient(
+            90.,
+            linear_color_stop(gpui::white().opacity(0.), 0.25),
+            linear_color_stop(gpui::white(), 0.75),
+        );
+        let scene = build_scene(&[quad.into()]);
+        let image =
+            renderer.render_with_clear(&scene, device_size(16, 4), wgpu::Color::TRANSPARENT)?;
+        for row in image.pixels().chunks_exact(16) {
+            assert_eq!(&row[..4], &[[0; 4]; 4]);
+            assert!(row[12..].iter().all(|pixel| pixel[3] == 255));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
     fn opaque_pass_draws_gradients_like_the_quad_pass() -> anyhow::Result<()> {
         let viewport = device_size(128, 128);
         for (uses_texture, alpha_mode, clear_color) in [
