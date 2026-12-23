@@ -19,7 +19,7 @@ use gpui::{
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
 };
 #[cfg(debug_assertions)]
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
@@ -1003,6 +1003,15 @@ impl D3D11Renderer {
         &self,
         background: WindowBackgroundAppearance,
     ) -> Result<gpui::BgraImage> {
+        self.read_render_target_bounded(background, 16 * 1024 * 1024)
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn read_render_target_bounded(
+        &self,
+        background: WindowBackgroundAppearance,
+        budget: usize,
+    ) -> Result<gpui::BgraImage> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let device = &devices.device;
         let context = &devices.device_context;
@@ -1017,7 +1026,10 @@ impl D3D11Renderer {
         unsafe { render_target.GetDesc(&mut desc) };
         let width = desc.Width;
         let height = desc.Height;
+        let row_bytes = width as usize * 4;
+        let rows = (budget / row_bytes).clamp(1, height as usize);
         let staging_desc = D3D11_TEXTURE2D_DESC {
+            Height: rows as u32,
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -1033,25 +1045,43 @@ impl D3D11Renderer {
         let mut staging: Option<ID3D11Texture2D> = None;
         unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
         let staging = staging.context("creating staging texture")?;
-        unsafe { context.CopyResource(&staging, render_target) };
-
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        unsafe { context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
-        let row_bytes = (width as usize) * 4;
         let mut pixels = vec![0u8; row_bytes * height as usize];
-        // SAFETY: `Map` succeeded, so `pData` points at `RowPitch * height`
-        // readable bytes for as long as the mapping is held, and `RowPitch >=
-        // row_bytes` (it only ever adds trailing padding). `pixels` is sized
-        // `row_bytes * height`, so every copy stays in bounds on both sides,
-        // and the regions cannot overlap (`pixels` is a fresh allocation).
-        unsafe {
-            let src = mapped.pData as *const u8;
-            for row in 0..height as usize {
-                let s = src.add(row * mapped.RowPitch as usize);
-                let d = pixels.as_mut_ptr().add(row * row_bytes);
-                std::ptr::copy_nonoverlapping(s, d, row_bytes);
+        for (index, band) in pixels.chunks_mut(rows * row_bytes).enumerate() {
+            let top = (index * rows) as u32;
+            let source = D3D11_BOX {
+                left: 0,
+                top,
+                front: 0,
+                right: width,
+                bottom: top + (band.len() / row_bytes) as u32,
+                back: 1,
+            };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: Both textures share a device and format. The final band can be
+            // shorter than the staging texture. Only read the rows copied this time.
+            unsafe {
+                if rows == height as usize {
+                    context.CopyResource(&staging, render_target);
+                } else {
+                    context.CopySubresourceRegion(
+                        &staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        render_target,
+                        0,
+                        Some(&source),
+                    );
+                }
+                context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let src = mapped.pData as *const u8;
+                for (row, dst) in band.chunks_exact_mut(row_bytes).enumerate() {
+                    let start = src.add(row * mapped.RowPitch as usize);
+                    dst.copy_from_slice(slice::from_raw_parts(start, row_bytes));
+                }
+                context.Unmap(&staging, 0);
             }
-            context.Unmap(&staging, 0);
         }
         if background == WindowBackgroundAppearance::Opaque {
             gpui::BgraImage::from_bgra(width, height, pixels)
@@ -2738,6 +2768,27 @@ mod tests {
         let empty = PathUpload::new(&paths, &[gap])?;
         assert_eq!(empty.tile_offsets, [0; 4]);
         assert!(empty.paints.is_empty() && empty.tiles.is_empty() && empty.curves.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_readback_matches_full_texture_with_padding_and_short_last_band() -> Result<()> {
+        let mut renderer = test_renderer(127, 65)?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(2.0, 15.0, 125.0, 19.0, gpui::red()));
+        scene.insert_primitive(solid_quad(0.0, 64.0, 127.0, 1.0, gpui::green()));
+        scene.finish();
+        renderer.render(&scene, [0.0, 0.0, 0.25, 0.5])?;
+        for background in [
+            WindowBackgroundAppearance::Opaque,
+            WindowBackgroundAppearance::Transparent,
+        ] {
+            let expected = renderer.read_render_target(background)?;
+            for budget in [1, 127 * 4 * 16, 127 * 4 * 13] {
+                let actual = renderer.read_render_target_bounded(background, budget)?;
+                assert_eq!(actual.pixels(), expected.pixels());
+            }
+        }
         Ok(())
     }
 
