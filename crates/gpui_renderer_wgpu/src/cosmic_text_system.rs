@@ -25,7 +25,7 @@ use gpui_util::{
     collections::{FxHashMap, FxHashSet},
 };
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use smallvec::SmallVec;
 use std::{
     borrow::Cow,
@@ -37,8 +37,8 @@ use std::{
     },
 };
 use swash::{
-    scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Vector},
+    scale::{Render, ScaleContext, Source, StrikeWith, outline::Outline},
+    zeno::{Format, Mask, Origin, Placement, Scratch, Style as ZenoStyle, Vector},
 };
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
 use unicode_script::{Script, UnicodeScript as _};
@@ -47,7 +47,295 @@ use unicode_segmentation::UnicodeSegmentation;
 /// How much text is shaped before words unused since the last trim leave the shaped word cache.
 const SHAPED_TEXT_BEFORE_TRIM: usize = 32 * 1024;
 
-pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
+pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, Mutex<Rasterizer>);
+
+struct RasterFont {
+    font: Arc<CosmicTextFont>,
+    coords: Vec<swash::NormalizedCoord>,
+}
+
+enum PendingGlyph {
+    None,
+    /// `scratch_outline` holds the scaled, hinted outline for `params`.
+    Outline(RenderGlyphParams),
+    /// `scratch_image` holds the rendered bitmap or color image for `params`.
+    Image(RenderGlyphParams),
+}
+
+struct Rasterizer {
+    scale_context: ScaleContext,
+    zeno_scratch: Scratch,
+    scratch_outline: Outline,
+    scratch_image: swash::scale::image::Image,
+    pending_glyph: PendingGlyph,
+    /// Append-only mirror of `CosmicTextSystemState::loaded_fonts`, synced lazily
+    /// so warm glyph measurement and rasterization never contend with `layout_line`.
+    fonts: Vec<RasterFont>,
+}
+
+impl Rasterizer {
+    fn new() -> Self {
+        Self {
+            scale_context: ScaleContext::new(),
+            zeno_scratch: Scratch::new(),
+            scratch_outline: Outline::new(),
+            scratch_image: swash::scale::image::Image::new(),
+            pending_glyph: PendingGlyph::None,
+            fonts: Vec::new(),
+        }
+    }
+
+    fn typographic_bounds(&mut self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+        let raster_font = &self.fonts[font_id.0];
+        let mut scaler = self
+            .scale_context
+            .builder(raster_font.font.as_swash())
+            .normalized_coords(&raster_font.coords)
+            .build();
+        let glyph = u16::try_from(glyph_id.0)?;
+        let outline = scaler
+            .scale_color_outline(glyph)
+            .or_else(|| scaler.scale_outline(glyph))
+            .context("glyph has no scalable outline")?;
+        let bounds = outline.bounds();
+        Ok(Bounds::from_corners(
+            point(bounds.min.x, bounds.min.y),
+            point(bounds.max.x, bounds.max.y),
+        ))
+    }
+
+    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+        let glyph_id: u16 = params.glyph_id.0.try_into()?;
+        let subpixel_offset = subpixel_offset(params);
+
+        if !params.is_emoji {
+            let raster_font = &self.fonts[params.font_id.0];
+            let pixel_size = f32::from(params.font_size) * params.scale_factor;
+            let mut scaler = self
+                .scale_context
+                .builder(raster_font.font.as_swash())
+                .size(pixel_size)
+                .hint(true)
+                .normalized_coords(&raster_font.coords)
+                .build();
+
+            if scaler.has_bitmaps() {
+                self.pending_glyph = PendingGlyph::None;
+                self.scratch_image.clear();
+                if scaler.scale_bitmap_into(
+                    glyph_id,
+                    StrikeWith::ExactSize,
+                    &mut self.scratch_image,
+                ) {
+                    let bounds = placement_to_bounds(self.scratch_image.placement);
+                    if !bounds.is_zero() {
+                        self.pending_glyph = PendingGlyph::Image(params.clone());
+                    }
+                    return Ok(bounds);
+                }
+            }
+
+            if scaler.has_outlines() {
+                self.pending_glyph = PendingGlyph::None;
+                if scaler.scale_outline_into(glyph_id, &mut self.scratch_outline) {
+                    let placement = outline_placement(
+                        &self.scratch_outline,
+                        &mut self.zeno_scratch,
+                        subpixel_offset,
+                    );
+                    let bounds = placement_to_bounds(placement);
+                    if !bounds.is_zero() {
+                        self.pending_glyph = PendingGlyph::Outline(params.clone());
+                    }
+                    return Ok(bounds);
+                }
+            }
+            return Ok(Bounds::default());
+        }
+
+        self.pending_glyph = PendingGlyph::None;
+        self.scratch_image.clear();
+        if !self.render_glyph_image_into(params, glyph_id, subpixel_offset)? {
+            return Ok(Bounds::default());
+        }
+        let bounds = placement_to_bounds(self.scratch_image.placement);
+        if !bounds.is_zero() {
+            self.pending_glyph = PendingGlyph::Image(params.clone());
+        }
+        Ok(bounds)
+    }
+
+    #[profiling::function]
+    fn rasterize_glyph(
+        &mut self,
+        params: &RenderGlyphParams,
+        glyph_bounds: Bounds<DevicePixels>,
+    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
+            anyhow::bail!("glyph bounds are empty");
+        }
+
+        let subpixel_offset = subpixel_offset(params);
+        let (content, source, mut data) = match &self.pending_glyph {
+            PendingGlyph::Outline(key) if key == params => {
+                self.pending_glyph = PendingGlyph::None;
+                let format = if params.subpixel_rendering {
+                    Format::subpixel_bgra()
+                } else {
+                    Format::Alpha
+                };
+                let mut data = Vec::new();
+                Mask::with_scratch(self.scratch_outline.path(), &mut self.zeno_scratch)
+                    .format(format)
+                    .origin(Origin::BottomLeft)
+                    .offset(subpixel_offset)
+                    .render_offset(subpixel_offset)
+                    .inspect(|fmt, w, h| {
+                        data.resize(fmt.buffer_size(w, h), 0);
+                    })
+                    .render_into(&mut data[..], None);
+                let content = if params.subpixel_rendering {
+                    swash::scale::image::Content::SubpixelMask
+                } else {
+                    swash::scale::image::Content::Mask
+                };
+                (content, Source::Outline, data)
+            }
+            PendingGlyph::Image(key) if key == params => {
+                self.pending_glyph = PendingGlyph::None;
+                (
+                    self.scratch_image.content,
+                    self.scratch_image.source,
+                    std::mem::take(&mut self.scratch_image.data),
+                )
+            }
+            _ => {
+                self.pending_glyph = PendingGlyph::None;
+                let glyph_id: u16 = params.glyph_id.0.try_into()?;
+                self.scratch_image.clear();
+                if !self.render_glyph_image_into(params, glyph_id, subpixel_offset)? {
+                    anyhow::bail!("no glyph image for nonempty raster bounds");
+                }
+                (
+                    self.scratch_image.content,
+                    self.scratch_image.source,
+                    std::mem::take(&mut self.scratch_image.data),
+                )
+            }
+        };
+
+        let bitmap_size = glyph_bounds.size;
+        match content {
+            swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
+                // Convert from RGBA to BGRA. Swash blends color layers into premultiplied pixels.
+                let premultiplied = match source {
+                    Source::ColorOutline(_) => true,
+                    Source::ColorBitmap(_) | Source::Bitmap(_) | Source::Outline => false,
+                };
+                for pixel in data.chunks_exact_mut(4) {
+                    if premultiplied {
+                        swap_rgba_pa_to_bgra(pixel);
+                    } else {
+                        pixel.swap(0, 2);
+                    }
+                }
+                Ok((bitmap_size, data))
+            }
+            swash::scale::image::Content::Mask => {
+                if params.is_emoji {
+                    // Only reached when swash fell back to the plain outline for a glyph sent
+                    // to the BGRA polychrome atlas; emoji drawn in color are `Content::Color`.
+                    // Draw it black, as DirectWrite does.
+                    let expanded = data.iter().flat_map(|&a| [0, 0, 0, a]).collect();
+                    Ok((bitmap_size, expanded))
+                } else if params.subpixel_rendering {
+                    // We must always return RGBA data when subpixel rendering is requested.
+                    let expanded = data.iter().flat_map(|&a| [a, a, a, a]).collect();
+                    Ok((bitmap_size, expanded))
+                } else {
+                    Ok((bitmap_size, data))
+                }
+            }
+        }
+    }
+
+    fn render_glyph_image_into(
+        &mut self,
+        params: &RenderGlyphParams,
+        glyph_id: u16,
+        subpixel_offset: Vector,
+    ) -> Result<bool> {
+        let raster_font = &self.fonts[params.font_id.0];
+        let font_ref = raster_font.font.as_swash();
+        let pixel_size = f32::from(params.font_size);
+
+        let mut scaler = self
+            .scale_context
+            .builder(font_ref)
+            .size(pixel_size * params.scale_factor)
+            .hint(true)
+            .normalized_coords(&raster_font.coords)
+            .build();
+
+        let sources: &[Source] = if params.is_emoji {
+            &[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+            ]
+        } else {
+            &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
+        };
+
+        let mut renderer = Render::new(sources);
+        if params.subpixel_rendering {
+            // There seems to be a bug in Swash where the B and R values are swapped.
+            renderer
+                .format(Format::subpixel_bgra())
+                .offset(subpixel_offset);
+        } else {
+            renderer.format(Format::Alpha).offset(subpixel_offset);
+        }
+
+        Ok(renderer.render_into(&mut scaler, glyph_id, &mut self.scratch_image))
+    }
+}
+
+#[inline]
+fn subpixel_offset(params: &RenderGlyphParams) -> Vector {
+    Vector::new(
+        params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
+        params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32,
+    )
+}
+
+#[inline]
+fn placement_to_bounds(placement: Placement) -> Bounds<DevicePixels> {
+    Bounds {
+        origin: point(placement.left.into(), (-placement.top).into()),
+        size: size(placement.width.into(), placement.height.into()),
+    }
+}
+
+/// Computes the exact `zeno::Mask` placement for `outline` with `Origin::BottomLeft`
+/// and `Fill::NonZero` without rasterizing pixels.
+#[inline]
+fn outline_placement(outline: &Outline, scratch: &mut Scratch, offset: Vector) -> Placement {
+    let mut bounds = scratch.bounds(outline.path(), ZenoStyle::default(), None);
+    bounds.min = (bounds.min + offset).floor();
+    bounds.max = (bounds.max + offset).ceil();
+    let bounds_offset = Vector::new(-bounds.min.x, -bounds.min.y);
+    let width = bounds.width() as u32;
+    let height = bounds.height() as u32;
+    let left = -bounds_offset.x as i32;
+    let top = ((-bounds_offset.y).floor() + height as f32) as i32;
+    Placement {
+        left,
+        top,
+        width,
+        height,
+    }
+}
 
 /// The desktop's preferred antialiasing, which [`TextRenderingMode::PlatformDefault`] resolves to.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -223,10 +511,6 @@ struct CosmicTextSystemState {
     scratch_line: Option<ShapeLine>,
     /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
     shaped_text_len: usize,
-    swash_scale_context: ScaleContext,
-    /// Reuse the image when rasterization immediately follows measurement.
-    /// A clipped glyph may never be requested for rasterization.
-    pending_glyph_image: Option<(RenderGlyphParams, swash::scale::image::Image)>,
     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
     loaded_fonts: Vec<LoadedFont>,
     /// Caches `loaded_fonts` by face, family and weights, so fonts are not
@@ -419,29 +703,30 @@ impl CosmicTextSystem {
         active_db.set_fantasy_family(system_db.family_name(&Family::Fantasy));
         let font_system = FontSystem::new_with_locale_and_db(locale, active_db);
 
-        Self(RwLock::new(CosmicTextSystemState {
-            system_rendering_mode: SystemTextRenderingMode::default(),
-            font_system,
-            system_db,
-            promoted_system_faces: FxHashMap::default(),
-            promoted_system_families: FxHashSet::default(),
-            probed_system_fallbacks: FxHashSet::default(),
-            uncovered_system_chars: FxHashSet::default(),
-            system_face_coverage: FxHashMap::default(),
-            scratch: ShapeBuffer::default(),
-            scratch_line: None,
-            shaped_text_len: 0,
-            swash_scale_context: ScaleContext::new(),
-            pending_glyph_image: None,
-            loaded_fonts: Vec::new(),
-            loaded_font_ids_by_key: FxHashMap::default(),
-            font_ids_by_cosmic_id: FxHashMap::default(),
-            family_candidates_cache: FxHashMap::default(),
-            fonts_generation: 0,
-            emoji_faces: None,
-            system_font_fallback: system_font_fallback.into(),
-            missing_glyph_sink: None,
-        }))
+        Self(
+            RwLock::new(CosmicTextSystemState {
+                system_rendering_mode: SystemTextRenderingMode::default(),
+                font_system,
+                system_db,
+                promoted_system_faces: FxHashMap::default(),
+                promoted_system_families: FxHashSet::default(),
+                probed_system_fallbacks: FxHashSet::default(),
+                uncovered_system_chars: FxHashSet::default(),
+                system_face_coverage: FxHashMap::default(),
+                scratch: ShapeBuffer::default(),
+                scratch_line: None,
+                shaped_text_len: 0,
+                loaded_fonts: Vec::new(),
+                loaded_font_ids_by_key: FxHashMap::default(),
+                font_ids_by_cosmic_id: FxHashMap::default(),
+                family_candidates_cache: FxHashMap::default(),
+                fonts_generation: 0,
+                emoji_faces: None,
+                system_font_fallback: system_font_fallback.into(),
+                missing_glyph_sink: None,
+            }),
+            Mutex::new(Rasterizer::new()),
+        )
     }
 
     pub fn new(system_font_fallback: &str) -> Self {
@@ -472,6 +757,39 @@ impl CosmicTextSystem {
     pub fn set_system_rendering_mode(&self, mode: SystemTextRenderingMode) -> bool {
         let mut state = self.0.write();
         std::mem::replace(&mut state.system_rendering_mode, mode) != mode
+    }
+
+    /// Locks the rasterizer and ensures its font table includes `font_id`.
+    /// Never acquires `self.0` while holding `self.1`, avoiding lock-order inversion.
+    fn lock_rasterizer_for(&self, font_id: FontId) -> Result<MutexGuard<'_, Rasterizer>> {
+        let rasterizer = self.1.lock();
+        if font_id.0 < rasterizer.fonts.len() {
+            return Ok(rasterizer);
+        }
+        let known_len = rasterizer.fonts.len();
+        drop(rasterizer);
+
+        let new_fonts: Vec<RasterFont> = {
+            let state = self.0.read();
+            if font_id.0 >= state.loaded_fonts.len() {
+                anyhow::bail!("invalid font ID {font_id:?}");
+            }
+            state.loaded_fonts[known_len..]
+                .iter()
+                .map(|loaded| RasterFont {
+                    font: Arc::clone(&loaded.font),
+                    coords: loaded.coords.clone(),
+                })
+                .collect()
+        };
+
+        let mut rasterizer = self.1.lock();
+        let target_len = known_len + new_fonts.len();
+        if target_len > rasterizer.fonts.len() {
+            let skip = rasterizer.fonts.len().saturating_sub(known_len);
+            rasterizer.fonts.extend(new_fonts.into_iter().skip(skip));
+        }
+        Ok(rasterizer)
     }
 }
 
@@ -710,23 +1028,8 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
-        let state = &mut *self.0.write();
-        let loaded = &state.loaded_fonts[font_id.0];
-        let mut scaler = state
-            .swash_scale_context
-            .builder(loaded.font.as_swash())
-            .normalized_coords(&loaded.coords)
-            .build();
-        let glyph = u16::try_from(glyph_id.0)?;
-        let outline = scaler
-            .scale_color_outline(glyph)
-            .or_else(|| scaler.scale_outline(glyph))
-            .context("glyph has no scalable outline")?;
-        let bounds = outline.bounds();
-        Ok(Bounds::from_corners(
-            point(bounds.min.x, bounds.min.y),
-            point(bounds.max.x, bounds.max.y),
-        ))
+        self.lock_rasterizer_for(font_id)?
+            .typographic_bounds(font_id, glyph_id)
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
@@ -755,7 +1058,8 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        self.0.write().raster_bounds(params)
+        self.lock_rasterizer_for(params.font_id)?
+            .raster_bounds(params)
     }
 
     fn rasterize_glyph(
@@ -763,7 +1067,8 @@ impl PlatformTextSystem for CosmicTextSystem {
         params: &RenderGlyphParams,
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        self.0.write().rasterize_glyph(params, raster_bounds)
+        self.lock_rasterizer_for(params.font_id)?
+            .rasterize_glyph(params, raster_bounds)
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
@@ -1322,116 +1627,6 @@ impl CosmicTextSystemState {
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
         let LoadedFont { font, charmap, .. } = self.loaded_font(font_id);
         charmap.and_then(|charmap| charmap.map(font, ch))
-    }
-
-    fn raster_bounds(&mut self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
-        let Some(image) = self.render_glyph_image(params)? else {
-            return Ok(Bounds::default());
-        };
-        let bounds = Bounds {
-            origin: point(image.placement.left.into(), (-image.placement.top).into()),
-            size: size(image.placement.width.into(), image.placement.height.into()),
-        };
-        if !bounds.is_zero() {
-            self.pending_glyph_image = Some((params.clone(), image));
-        }
-        Ok(bounds)
-    }
-
-    #[profiling::function]
-    fn rasterize_glyph(
-        &mut self,
-        params: &RenderGlyphParams,
-        glyph_bounds: Bounds<DevicePixels>,
-    ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
-            anyhow::bail!("glyph bounds are empty");
-        }
-
-        let mut image = match self.pending_glyph_image.take_if(|(key, _)| key == params) {
-            Some((_, image)) => image,
-            None => self
-                .render_glyph_image(params)?
-                .context("no glyph image for nonempty raster bounds")?,
-        };
-        let bitmap_size = glyph_bounds.size;
-        match image.content {
-            swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
-                // Convert from RGBA to BGRA. Swash blends color layers into premultiplied pixels.
-                let premultiplied = match image.source {
-                    Source::ColorOutline(_) => true,
-                    Source::ColorBitmap(_) | Source::Bitmap(_) | Source::Outline => false,
-                };
-                for pixel in image.data.chunks_exact_mut(4) {
-                    if premultiplied {
-                        swap_rgba_pa_to_bgra(pixel);
-                    } else {
-                        pixel.swap(0, 2);
-                    }
-                }
-                Ok((bitmap_size, image.data))
-            }
-            swash::scale::image::Content::Mask => {
-                if params.is_emoji {
-                    // Only reached when swash fell back to the plain outline for a glyph sent
-                    // to the BGRA polychrome atlas; emoji drawn in color are `Content::Color`.
-                    // Draw it black, as DirectWrite does.
-                    let expanded = image.data.iter().flat_map(|&a| [0, 0, 0, a]).collect();
-                    Ok((bitmap_size, expanded))
-                } else if params.subpixel_rendering {
-                    // We must always return RGBA data when subpixel rendering is requested.
-                    let expanded = image.data.iter().flat_map(|&a| [a, a, a, a]).collect();
-                    Ok((bitmap_size, expanded))
-                } else {
-                    Ok((bitmap_size, image.data))
-                }
-            }
-        }
-    }
-
-    fn render_glyph_image(
-        &mut self,
-        params: &RenderGlyphParams,
-    ) -> Result<Option<swash::scale::image::Image>> {
-        let loaded_font = &self.loaded_fonts[params.font_id.0];
-        let font_ref = loaded_font.font.as_swash();
-        let pixel_size = f32::from(params.font_size);
-
-        let subpixel_offset = Vector::new(
-            params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32,
-            params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32,
-        );
-
-        let mut scaler = self
-            .swash_scale_context
-            .builder(font_ref)
-            .size(pixel_size * params.scale_factor)
-            .hint(true)
-            .normalized_coords(&loaded_font.coords)
-            .build();
-
-        let sources: &[Source] = if params.is_emoji {
-            &[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-                Source::Outline,
-            ]
-        } else {
-            &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
-        };
-
-        let mut renderer = Render::new(sources);
-        if params.subpixel_rendering {
-            // There seems to be a bug in Swash where the B and R values are swapped.
-            renderer
-                .format(Format::subpixel_bgra())
-                .offset(subpixel_offset);
-        } else {
-            renderer.format(Format::Alpha).offset(subpixel_offset);
-        }
-
-        let glyph_id: u16 = params.glyph_id.0.try_into()?;
-        Ok(renderer.render(&mut scaler, glyph_id))
     }
 
     /// This is used when cosmic_text has chosen a fallback font instead of using the requested
@@ -5319,6 +5514,148 @@ mod tests {
     }
 
     #[test]
+    fn outline_raster_bounds_and_bitmaps_match_swash_render() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(LILEX),
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
+            )),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestVariable.ttf")),
+            Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
+        ])?;
+
+        let fonts = [
+            system.font_id(&gpui::font("IBM Plex Sans"))?,
+            system.font_id(&gpui::font("Lilex"))?,
+            system.font_id(&Font {
+                style: gpui::FontStyle::Italic,
+                ..gpui::font("IBM Plex Sans")
+            })?,
+            system.font_id(&Font {
+                weight: gpui::FontWeight::BOLD,
+                ..gpui::font("GpuiTestVariable")
+            })?,
+            system.font_id(&gpui::font("GpuiTestColor"))?,
+        ];
+
+        let mut oracle_ctx = ScaleContext::new();
+        for font_id in fonts {
+            let (font_ref_holder, coords) = {
+                let state = system.0.read();
+                let loaded = state.loaded_font(font_id);
+                (Arc::clone(&loaded.font), loaded.coords.clone())
+            };
+            let is_color_font = font_id == fonts[4];
+            let chars: Vec<char> = if is_color_font {
+                vec!['A', ' ']
+            } else {
+                (' '..='~').step_by(3).collect()
+            };
+            for ch in chars {
+                let Some(glyph_id) = system.glyph_for_char(font_id, ch) else {
+                    continue;
+                };
+                for &(font_size, scale_factor) in &[(12.0, 1.0), (16.25, 2.0), (24.0, 1.5)] {
+                    for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
+                        for subpixel_rendering in [false, true] {
+                            let params = RenderGlyphParams {
+                                font_id,
+                                glyph_id,
+                                font_size: gpui::px(font_size),
+                                subpixel_variant: point(subpixel_x, 0),
+                                scale_factor,
+                                is_emoji: is_color_font,
+                                subpixel_rendering,
+                                dilation: 0,
+                            };
+
+                            let mut scaler = oracle_ctx
+                                .builder(font_ref_holder.as_swash())
+                                .size(font_size * scale_factor)
+                                .hint(true)
+                                .normalized_coords(&coords)
+                                .build();
+                            let sources: &[Source] = if params.is_emoji {
+                                &[
+                                    Source::ColorOutline(0),
+                                    Source::ColorBitmap(StrikeWith::BestFit),
+                                    Source::Outline,
+                                ]
+                            } else {
+                                &[Source::Bitmap(StrikeWith::ExactSize), Source::Outline]
+                            };
+                            let mut renderer = Render::new(sources);
+                            let offset = subpixel_offset(&params);
+                            if params.subpixel_rendering {
+                                renderer.format(Format::subpixel_bgra()).offset(offset);
+                            } else {
+                                renderer.format(Format::Alpha).offset(offset);
+                            }
+                            let oracle_image = renderer.render(&mut scaler, glyph_id.0 as u16);
+                            let expected_bounds =
+                                oracle_image.as_ref().map_or_else(Bounds::default, |img| {
+                                    placement_to_bounds(img.placement)
+                                });
+
+                            let actual_bounds = system.glyph_raster_bounds(&params)?;
+                            assert_eq!(actual_bounds, expected_bounds, "{params:?}");
+
+                            if !actual_bounds.is_zero() {
+                                let actual_bitmap =
+                                    system.rasterize_glyph(&params, actual_bounds)?;
+                                let mut oracle_image = oracle_image.unwrap();
+                                let expected_bytes = match oracle_image.content {
+                                    swash::scale::image::Content::Color
+                                    | swash::scale::image::Content::SubpixelMask => {
+                                        let premultiplied = match oracle_image.source {
+                                            Source::ColorOutline(_) => true,
+                                            Source::ColorBitmap(_)
+                                            | Source::Bitmap(_)
+                                            | Source::Outline => false,
+                                        };
+                                        for pixel in oracle_image.data.chunks_exact_mut(4) {
+                                            if premultiplied {
+                                                swap_rgba_pa_to_bgra(pixel);
+                                            } else {
+                                                pixel.swap(0, 2);
+                                            }
+                                        }
+                                        oracle_image.data
+                                    }
+                                    swash::scale::image::Content::Mask => {
+                                        if params.is_emoji {
+                                            oracle_image
+                                                .data
+                                                .iter()
+                                                .flat_map(|&a| [0, 0, 0, a])
+                                                .collect()
+                                        } else if params.subpixel_rendering {
+                                            oracle_image
+                                                .data
+                                                .iter()
+                                                .flat_map(|&a| [a, a, a, a])
+                                                .collect()
+                                        } else {
+                                            oracle_image.data
+                                        }
+                                    }
+                                };
+                                assert_eq!(
+                                    actual_bitmap,
+                                    (expected_bounds.size, expected_bytes),
+                                    "bitmap mismatch for {params:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn missing_explicit_fallbacks_do_not_allocate_second_font_id() -> Result<()> {
         const REGULAR_FONT: &[u8] =
             include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
@@ -5428,6 +5765,117 @@ mod tests {
         );
         assert_eq!(text_system.0.read().font_system.db().len(), 3);
         assert_eq!(text_system.0.read().loaded_fonts.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn warm_raster_bounds_does_not_wait_on_state_write_lock() -> Result<()> {
+        let system = Arc::new(text_system()?);
+        let font_id = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let glyph_id = system.glyph_for_char(font_id, 'A').context("missing A")?;
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id,
+            font_size: gpui::px(16.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let expected_bounds = system.glyph_raster_bounds(&params)?;
+        let expected_typo = system.typographic_bounds(font_id, glyph_id)?;
+
+        let (sender, receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            let _state_guard = system.0.write();
+            let handle = scope.spawn(|| {
+                let bounds = system.glyph_raster_bounds(&params).unwrap();
+                let (bitmap_size, bytes) = system.rasterize_glyph(&params, bounds).unwrap();
+                let typo = system.typographic_bounds(font_id, glyph_id).unwrap();
+                sender
+                    .send((bounds, bitmap_size, !bytes.is_empty(), typo))
+                    .unwrap();
+            });
+            let result = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("warm rasterization blocked on state write lock");
+            assert_eq!(
+                result,
+                (expected_bounds, expected_bounds.size, true, expected_typo)
+            );
+            drop(_state_guard);
+            handle.join().unwrap();
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn rasterizer_mirror_follows_lazy_fallback_loaded_during_layout() -> Result<()> {
+        const REGULAR_FONT: &[u8] =
+            include_bytes!("../../gpui/test_fonts/GpuiTestFallback-Regular.ttf");
+        const COLOR_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf");
+
+        let text_system = CosmicTextSystem::new_without_system_fonts("GpuiTestFallback");
+        text_system.add_fonts(vec![Cow::Borrowed(REGULAR_FONT), Cow::Borrowed(COLOR_FONT)])?;
+
+        let mut primary = gpui::font("GpuiTestFallback");
+        primary.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+            "GpuiTestColor".to_string(),
+        ]));
+        let primary_id = text_system.font_id(&primary)?;
+        let primary_glyph = text_system
+            .glyph_for_char(primary_id, 'm')
+            .context("missing primary glyph")?;
+        let primary_params = RenderGlyphParams {
+            font_id: primary_id,
+            glyph_id: primary_glyph,
+            font_size: gpui::px(16.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        assert!(!text_system.glyph_raster_bounds(&primary_params)?.is_zero());
+        assert_eq!(text_system.1.lock().fonts.len(), 1);
+
+        // Lay out a character covered only by the deferred fallback so `loaded_fonts`
+        // grows during `layout_line`.
+        let fallback_layout = text_system.layout_line(
+            "A",
+            gpui::px(16.0),
+            &[FontRun {
+                len: 1,
+                font_id: primary_id,
+            }],
+        );
+        let fallback_run = fallback_layout
+            .runs
+            .first()
+            .context("missing fallback run")?;
+        let fallback_font_id = fallback_run.font_id;
+        assert_ne!(fallback_font_id, primary_id);
+        assert_eq!(text_system.0.read().loaded_fonts.len(), 2);
+
+        let fallback_glyph = fallback_run.glyphs[0].id;
+        let fallback_params = RenderGlyphParams {
+            font_id: fallback_font_id,
+            glyph_id: fallback_glyph,
+            font_size: gpui::px(16.0),
+            subpixel_variant: Default::default(),
+            scale_factor: 2.0,
+            is_emoji: true,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = text_system.glyph_raster_bounds(&fallback_params)?;
+        assert!(!bounds.is_zero());
+        let (size, bytes) = text_system.rasterize_glyph(&fallback_params, bounds)?;
+        assert_eq!(size, bounds.size);
+        assert!(!bytes.is_empty());
+        assert_eq!(text_system.1.lock().fonts.len(), 2);
+        let _ = text_system.typographic_bounds(fallback_font_id, fallback_glyph)?;
         Ok(())
     }
 }
