@@ -557,9 +557,17 @@ impl KeyBindingContextPredicate {
                 Ok((KeyBindingContextPredicate::Not(Box::new(predicate)), source))
             }
             _ if is_identifier_char(next) => {
-                let (identifier, rest) =
-                    take_identifier(source, |c| is_identifier_char(c) || is_vim_operator_char(c));
-                Ok((Self::Identifier(identifier.into()), rest))
+                let len = source
+                    .char_indices()
+                    .find(|&(index, c)| match c {
+                        // With no predicate after it, this is part of a vim operator like `g>`.
+                        '>' => skip_whitespace(&source[index + 1..])
+                            .starts_with(|c| is_identifier_char(c) || c == '(' || c == '!'),
+                        _ => !is_identifier_char(c) && !is_vim_operator_char(c),
+                    })
+                    .map_or(source.len(), |(index, _)| index);
+                let (identifier, rest) = source.split_at(len);
+                Ok((Self::Identifier(identifier.into()), skip_whitespace(rest)))
             }
             _ if is_vim_operator_char(next) => {
                 let (operator, rest) = source.split_at(1);
@@ -746,6 +754,25 @@ mod tests {
             KeyBindingContextPredicate::parse("_1a").unwrap(),
             Identifier("_1a".into())
         );
+    }
+
+    #[test]
+    fn test_parse_child_operator_without_spaces() {
+        let parse = |source: &str| KeyBindingContextPredicate::parse(source).unwrap();
+        for source in ["Workspace>Editor", "Workspace> Editor", "Workspace >Editor"] {
+            assert_eq!(parse(source), parse("Workspace > Editor"), "{source:?}");
+        }
+        assert_eq!(parse("a>!b>(c||d)"), parse("a > !b > (c || d)"));
+
+        // Vim operators can end with the same character.
+        for operator in [">", "g>", "g?", "g~"] {
+            let expected = Equal("vim_operator".into(), operator.into());
+            assert_eq!(parse(&format!("vim_operator == {operator}")), expected);
+            assert_eq!(
+                parse(&format!("(vim_operator == {operator}) && Editor")),
+                And(Box::new(expected), Box::new(Identifier("Editor".into())))
+            );
+        }
     }
 
     #[test]
