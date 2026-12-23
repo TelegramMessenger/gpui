@@ -1482,7 +1482,8 @@ impl App {
         let mut futures: Vec<LocalBoxFuture<'static, ()>> = Vec::new();
 
         for observer in self.quit_observers.remove() {
-            futures.push(observer(self));
+            // An update holds back effects while a handler has a global leased.
+            futures.push(self.update(observer));
         }
 
         #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1499,7 +1500,8 @@ impl App {
 
         self.windows.clear();
         self.window_handles.clear();
-        self.flush_effects();
+        // Release listeners run during this flush and can update globals and entities.
+        self.update(Self::flush_effects);
         self.quitting = true;
 
         let futures = futures::future::join_all(futures);
@@ -4016,9 +4018,9 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, Context, DisplayId, Empty, Entity, EventEmitter, FallbackFontClass,
-        IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse, TestAppContext,
-        Window, WindowOptions,
+        AppContext, BorrowAppContext, Context, DisplayId, Empty, Entity, EventEmitter,
+        FallbackFontClass, IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse,
+        TestAppContext, Window, WindowOptions,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
@@ -4790,6 +4792,44 @@ mod test {
                 assert_eq!(Some(display.id()), window.display_id());
             })
             .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn quit_callbacks_can_update_entities_inside_a_global_update(cx: &mut TestAppContext) {
+        struct Store(Entity<()>);
+        impl crate::Global for Store {}
+
+        fn notify_stored_entity(cx: &mut crate::App) {
+            cx.update_global(|store: &mut Store, cx| store.0.update(cx, |_, cx| cx.notify()));
+        }
+
+        let window = cx.add_window(|_, _| Empty);
+        let reads = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let entity = cx.new(|_| ());
+            cx.observe(&entity, {
+                let reads = reads.clone();
+                move |_, cx| {
+                    cx.global::<Store>();
+                    reads.set(reads.get() + 1);
+                }
+            })
+            .detach();
+            cx.set_global(Store(entity));
+            let root = window.entity(cx).unwrap();
+            cx.observe_release(&root, |_, cx| notify_stored_entity(cx))
+                .detach();
+            cx.on_app_quit(|cx| {
+                notify_stored_entity(cx);
+                async {}
+            })
+            .detach();
+        });
+
+        cx.quit();
+
+        // Once from the quit handler and once from releasing the root view.
+        assert_eq!(reads.get(), 2);
     }
 
     #[gpui::test]
