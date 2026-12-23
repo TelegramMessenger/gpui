@@ -337,32 +337,29 @@ impl<T> PriorityQueueReceiver<T> {
     fn pop_from_queues(rand: &mut SmallRng, queues: &mut PriorityQueues<T>) -> Option<T> {
         use Priority as P;
 
-        if queues.high_priority.is_empty() {
-            if queues.low_priority.is_empty() {
-                return queues.medium_priority.pop_front();
-            }
-            if queues.medium_priority.is_empty() {
-                return queues.low_priority.pop_front();
-            }
-        } else if queues.medium_priority.is_empty() && queues.low_priority.is_empty() {
-            return queues.high_priority.pop_front();
-        }
+        let high = &mut queues.high_priority;
+        let medium = &mut queues.medium_priority;
+        let low = &mut queues.low_priority;
+        let h = P::High.weight();
+        let m = P::Medium.weight();
+        let l = P::Low.weight();
 
-        let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
-        let medium = P::Medium.weight() * !queues.medium_priority.is_empty() as u32;
-        let low = P::Low.weight() * !queues.low_priority.is_empty() as u32;
-        let mut ticket = rand.random_range(0..high + medium + low);
-
-        if ticket < high {
-            return queues.high_priority.pop_front();
-        }
-        ticket -= high;
-
-        if ticket < medium {
-            return queues.medium_priority.pop_front();
-        }
-
-        queues.low_priority.pop_front()
+        let (first, weight, second, total) =
+            match (high.is_empty(), medium.is_empty(), low.is_empty()) {
+                (true, _, true) => return medium.pop_front(),
+                (true, true, false) => return low.pop_front(),
+                (false, true, true) => return high.pop_front(),
+                (false, true, false) => (high, h, low, h + l),
+                (true, false, false) => (medium, m, low, m + l),
+                (false, false, true) => (high, h, medium, h + m),
+                (false, false, false) => {
+                    let ticket = rand.random_range(0..h + m + l);
+                    let lower = std::hint::select_unpredictable(ticket < h + m, medium, low);
+                    return std::hint::select_unpredictable(ticket < h, high, lower).pop_front();
+                }
+            };
+        let ticket = rand.random_range(0..total);
+        std::hint::select_unpredictable(ticket < weight, first, second).pop_front()
     }
 
     #[inline(always)]
