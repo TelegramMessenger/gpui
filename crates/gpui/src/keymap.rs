@@ -293,6 +293,7 @@ impl Keymap {
         keymap_bindings: impl IntoIterator<Item = (usize, &'a KeyBinding)>,
     ) -> (SmallVec<[(BindingIndex, &'a KeyBinding); 1]>, bool) {
         let mut matched_bindings = SmallVec::<[(usize, BindingIndex, &KeyBinding); 1]>::new();
+        let mut newest_pending = None;
         let mut pending_bindings = FxHashMap::<
             SmallVec<[&Keystroke; 2]>,
             SmallVec<[(usize, BindingIndex, &KeyBinding); 1]>,
@@ -302,12 +303,19 @@ impl Keymap {
             let Some(pending) = binding.match_keystrokes(input) else {
                 continue;
             };
+            if pending && newest_pending.is_some() {
+                continue;
+            }
             let Some(depth) = self.binding_enabled(binding, context_stack) else {
                 continue;
             };
 
             if !pending {
                 matched_bindings.push((depth, BindingIndex(ix), binding));
+            } else if self.disabled_binding_indices.is_empty() {
+                // In reverse keymap order the first enabled chord is the newest. Without
+                // NoAction or Unbind, no other binding can remove it from its group.
+                newest_pending = Some(BindingIndex(ix));
             } else {
                 pending_bindings
                     .entry(typed_keystrokes(binding).collect())
@@ -321,11 +329,13 @@ impl Keymap {
 
         // Wait for more input only if it can complete a binding that dispatch would run. A binding
         // for the current input takes precedence over longer bindings that were added before it.
-        let pending = pending_bindings.into_values().any(|same_keystrokes| {
-            Self::remove_disabled_bindings(same_keystrokes)
-                .iter()
-                .any(|(ix, _)| first_binding_index.is_none_or(|first_ix| *ix > first_ix))
-        });
+        let takes_precedence = |ix| first_binding_index.is_none_or(|first_ix| ix > first_ix);
+        let pending = newest_pending.is_some_and(takes_precedence)
+            || pending_bindings.into_values().any(|same_keystrokes| {
+                Self::remove_disabled_bindings(same_keystrokes)
+                    .iter()
+                    .any(|(ix, _)| takes_precedence(*ix))
+            });
 
         (bindings, pending)
     }
