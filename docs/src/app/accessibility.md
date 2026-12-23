@@ -78,7 +78,9 @@ isn't the same as a GPUI [`Action`][gpui-action] dispatched through a key
 binding.
 
 Use [`.on_click()`][click] for an exposed control that responds to pointer
-and accessible clicks. For other actions, register `.on_a11y_action()` handlers.
+and accessible clicks. `InteractiveText` exposes each range you pass to its
+`on_click` as a link that assistive technology can activate.
+For other actions, register `.on_a11y_action()` handlers.
 The example's spin button registers `AccessibleAction::Increment` and
 `AccessibleAction::Decrement`. Increment adds one, just as a pointer click
 does. Decrement subtracts one without letting the count go below zero.

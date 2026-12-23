@@ -400,6 +400,19 @@ impl A11y {
         }
     }
 
+    pub(crate) fn set_click_target(
+        &mut self,
+        node_id: NodeId,
+        bounds: Bounds<Pixels>,
+        content_mask: ContentMask<Pixels>,
+        hitbox_id: HitboxId,
+    ) {
+        self.node_bounds.insert(node_id, bounds);
+        self.node_content_masks.insert(node_id, content_mask);
+        self.node_hitboxes
+            .insert(node_id, NodeHitbox::Painted(hitbox_id));
+    }
+
     /// Records that the node's element is painted, with its mouse listeners.
     pub(crate) fn mark_hitbox_painted(&mut self, node_id: NodeId) {
         if let Some(hitbox) = self.node_hitboxes.get_mut(&node_id) {

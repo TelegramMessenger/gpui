@@ -6,7 +6,8 @@ use crate::{
     Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
     Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window,
-    WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
+    WrapAffinity, WrappedLine, WrappedLineLayout, element::a11y_device_rect,
+    taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -659,6 +660,32 @@ struct TextElision {
     affix_source_index: usize,
     /// Where the text after the affix starts in the source.
     resume_index: usize,
+}
+
+impl TextLayoutInner {
+    fn shown_range(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let cuts = self
+            .elisions
+            .iter()
+            .flat_map(|elisions| elisions.iter())
+            .map(|elision| (elision.affix.clone(), elision.resume_index))
+            .chain([(usize::MAX..usize::MAX, usize::MAX)]);
+        let (mut shown_start, mut source_start) = (0, 0);
+        let mut shown: Option<Range<usize>> = None;
+        for (affix, resume_index) in cuts {
+            let start = source.start.max(source_start);
+            let end = source
+                .end
+                .min(source_start.saturating_add(affix.start - shown_start));
+            if start < end {
+                let first = shown.map_or(shown_start + (start - source_start), |shown| shown.start);
+                shown = Some(first..shown_start + (end - source_start));
+            }
+            shown_start = affix.end;
+            source_start = resume_index;
+        }
+        shown
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1383,6 +1410,39 @@ impl TextLayout {
         })
     }
 
+    fn source_range_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        let element_state = self.0.borrow();
+        let Some(element_state) = element_state.as_ref() else {
+            return Vec::new();
+        };
+        let Some(TextPlacement { bounds, align }) = element_state.placement else {
+            return Vec::new();
+        };
+        let Some(range) = element_state.shown_range(&range) else {
+            return Vec::new();
+        };
+        let line_height = element_state.line_height;
+        let mut line_origin = bounds.origin;
+        let mut line_start_ix = 0;
+        let mut rects = Vec::new();
+        for line in &element_state.lines {
+            let start = range.start.saturating_sub(line_start_ix);
+            let end = range.end.saturating_sub(line_start_ix).min(line.len());
+            if start < end {
+                rects.extend(
+                    line.placed(line_height, align, bounds.size.width)
+                        .at(line_origin)
+                        .selection_bounds(start..end)
+                        .into_iter()
+                        .filter(|rect| !rect.is_empty()),
+                );
+            }
+            line_origin.y += line.size(line_height).height;
+            line_start_ix += line.len() + 1;
+        }
+        rects
+    }
+
     /// Get the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
         let element_state = self.0.borrow();
@@ -1509,6 +1569,14 @@ pub struct InteractiveText {
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
     clickable_ranges: Vec<Range<usize>>,
+    accessible_links: Vec<AccessibleLink>,
+}
+
+struct AccessibleLink {
+    range_ix: usize,
+    node: accesskit::Node,
+    node_id: Option<accesskit::NodeId>,
+    click_bounds: Bounds<Pixels>,
 }
 
 struct InteractiveTextClickEvent {
@@ -1563,6 +1631,7 @@ impl InteractiveText {
             tooltip_builder: None,
             tooltip_id: None,
             clickable_ranges: Vec::new(),
+            accessible_links: Vec::new(),
         }
     }
 
@@ -1603,6 +1672,31 @@ impl InteractiveText {
         self.tooltip_builder = Some(Rc::new(builder));
         self
     }
+
+    fn lay_out_accessible_links(&self, scale: f32) -> Vec<AccessibleLink> {
+        self.clickable_ranges
+            .iter()
+            .enumerate()
+            .filter_map(|(range_ix, range)| {
+                let label = self.text.text.get(range.clone())?;
+                let rects = self.text.layout().source_range_rects(range.clone());
+                let click_bounds = *rects.first()?;
+                let bounds = rects
+                    .iter()
+                    .fold(click_bounds, |union, rect| union.union(rect));
+                let mut node = accesskit::Node::new(accesskit::Role::Link);
+                node.set_label(label);
+                node.set_bounds(a11y_device_rect(bounds, scale));
+                node.add_action(accesskit::Action::Click);
+                Some(AccessibleLink {
+                    range_ix,
+                    node,
+                    node_id: None,
+                    click_bounds,
+                })
+            })
+            .collect()
+    }
 }
 
 impl Element for InteractiveText {
@@ -1623,6 +1717,19 @@ impl Element for InteractiveText {
 
     fn write_a11y_info(&self, node: &mut accesskit::Node) {
         node.set_value(self.text.text.to_string());
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        _prepaint: &mut Self::PrepaintState,
+        builder: &mut crate::A11ySubtreeBuilder,
+    ) {
+        for link in &mut self.accessible_links {
+            let node_id = builder.synthetic_node_id(link.range_ix);
+            if builder.push_child(node_id, link.node.clone()) {
+                link.node_id = Some(node_id);
+            }
+        }
     }
 
     fn request_layout(
@@ -1663,6 +1770,9 @@ impl Element for InteractiveText {
                 self.text
                     .prepaint(None, inspector_id, bounds, state, window, cx);
                 let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                if window.a11y.is_active() && self.click_listener.is_some() {
+                    self.accessible_links = self.lay_out_accessible_links(window.scale_factor());
+                }
                 // Window prepaint checks the active tooltip after this.
                 if self.tooltip_builder.is_some()
                     && let Some(interactive_state) = interactive_state
@@ -1688,6 +1798,14 @@ impl Element for InteractiveText {
     ) {
         let current_view = window.current_view();
         let text_layout = self.text.layout().clone();
+        for link in mem::take(&mut self.accessible_links) {
+            if let Some(node_id) = link.node_id {
+                let content_mask = window.content_mask();
+                window
+                    .a11y
+                    .set_click_target(node_id, link.click_bounds, content_mask, hitbox.id);
+            }
+        }
         window.with_element_state_mut::<InteractiveTextState, _>(
             global_id.unwrap(),
             |interactive_state, window| {
@@ -4386,5 +4504,154 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(*observed.borrow(), Some((true, false)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[crate::test]
+    fn interactive_text_links_are_accessible(cx: &mut TestAppContext) {
+        use crate::{InteractiveElement as _, prelude::FluentBuilder as _};
+
+        struct LinksView {
+            clicked: Rc<RefCell<Vec<(&'static str, usize)>>>,
+            covered: bool,
+        }
+
+        impl Render for LinksView {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let links = |id: &'static str, text: &'static str, ranges: Vec<Range<usize>>| {
+                    let clicked = self.clicked.clone();
+                    InteractiveText::new(id, StyledText::new(text))
+                        .on_click(ranges, move |ix, _, _| clicked.borrow_mut().push((id, ix)))
+                };
+
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(links(
+                        "plain",
+                        "Open the docs or the repo",
+                        vec![9..13, 21..25],
+                    ))
+                    .child(div().w(px(80.)).child(links(
+                        "wrapped",
+                        "Read all of the release notes",
+                        vec![5..29],
+                    )))
+                    .child(div().w(px(120.)).truncate().child(links(
+                        "truncated",
+                        "first and then a very long way to the last",
+                        vec![0..5, 38..42],
+                    )))
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_start()
+                            .child(links(
+                                "start",
+                                "one and then a very long way to get to two",
+                                vec![0..3, 39..42],
+                            )),
+                    )
+                    .child(InteractiveText::new("inert", StyledText::new("no handler")))
+                    .when(self.covered, |this| {
+                        this.child(div().absolute().top_0().left_0().size_full().occlude())
+                    })
+            }
+        }
+
+        fn link(window: &Window, parent: &str, label: &str) -> Option<accesskit::NodeId> {
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = |id: &accesskit::NodeId| {
+                &update
+                    .nodes
+                    .iter()
+                    .find(|(node_id, _)| node_id == id)
+                    .unwrap()
+                    .1
+            };
+            let (_, parent) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.value() == Some(parent))
+                .unwrap();
+            parent.children().iter().copied().find(|id| {
+                let link = node(id);
+                assert_eq!(link.role(), accesskit::Role::Link);
+                assert!(link.supports_action(accesskit::Action::Click));
+                let (inner, outer) = (link.bounds().unwrap(), parent.bounds().unwrap());
+                assert!(inner.x0 >= outer.x0 && inner.y0 >= outer.y0);
+                assert!(inner.y1 <= outer.y1 && inner.width() > 0.);
+                link.label() == Some(label)
+            })
+        }
+
+        const PLAIN: &str = "Open the docs or the repo";
+        const WRAPPED: &str = "Read all of the release notes";
+        const TRUNCATED: &str = "first and then a very long way to the last";
+        const START: &str = "one and then a very long way to get to two";
+
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| LinksView {
+                clicked,
+                covered: false,
+            }
+        });
+        cx.simulate_accessibility_activation();
+        let click = |cx: &mut crate::VisualTestContext, parent: &str, label: &str| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let target_node = link(window, parent, label).unwrap();
+                let target_tree = window.last_a11y_tree_update().unwrap().tree_id;
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+        };
+
+        click(cx, PLAIN, "docs");
+        click(cx, PLAIN, "repo");
+        click(cx, WRAPPED, "all of the release notes");
+        click(cx, TRUNCATED, "first");
+        click(cx, START, "two");
+        assert_eq!(
+            *clicked.borrow(),
+            [
+                ("plain", 0),
+                ("plain", 1),
+                ("wrapped", 0),
+                ("truncated", 0),
+                ("start", 1)
+            ]
+        );
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                link(window, TRUNCATED, "last"),
+                None,
+                "cut off by the ellipsis"
+            );
+            assert_eq!(link(window, START, "one"), None, "cut off by the ellipsis");
+            assert_eq!(link(window, "no handler", "no handler"), None);
+        });
+
+        clicked.borrow_mut().clear();
+        view.update(cx, |view, cx| {
+            view.covered = true;
+            cx.notify();
+        });
+        click(cx, PLAIN, "docs");
+        assert_eq!(*clicked.borrow(), [], "a covered link is not clicked");
     }
 }
