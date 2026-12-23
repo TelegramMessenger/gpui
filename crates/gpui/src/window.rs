@@ -2053,6 +2053,7 @@ pub struct Window {
     pub(crate) rendered_frame: Frame,
     freed_records: FreedRecords,
     next_hitbox_id: HitboxId,
+    prompt_native_views: Vec<(EntityId, NativeViewId)>,
     native_views: Vec<std::rc::Weak<NativeViewState>>,
     next_native_view_id: NativeViewId,
     next_tooltip_id: TooltipId,
@@ -3309,6 +3310,7 @@ impl Window {
             freed_records: FreedRecords::default(),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
+            prompt_native_views: Vec::new(),
             native_views: Vec::new(),
             next_native_view_id: NativeViewId::FIRST,
             next_tooltip_id: TooltipId::default(),
@@ -5333,6 +5335,7 @@ impl Window {
 
         self.prepaint_deferred_draws(0, cx);
 
+        let prompt_id = self.prompt.as_ref().map(|prompt| prompt.view.entity_id());
         let overlay_deferred_start = self.rendered_frame.active_deferred_draws.len();
         let mut prompt_element = None;
         let mut active_drag_element = None;
@@ -5387,6 +5390,7 @@ impl Window {
 
         self.paint_deferred_draws(0..overlay_deferred_start, cx);
 
+        let prompt_start = self.rendered_frame.scene.native_views.len();
         if let Some(mut prompt_element) = prompt_element {
             self.rendered_frame
                 .records
@@ -5394,6 +5398,15 @@ impl Window {
             prompt_element.paint(self, cx);
         }
         self.paint_deferred_draws(overlay_deferred_start..drag_deferred_start, cx);
+        // Only the first visible placement survives, including when replaying cached views.
+        self.prompt_native_views.clear();
+        if let Some(prompt_id) = prompt_id {
+            self.prompt_native_views.extend(
+                self.rendered_frame.scene.native_views[prompt_start..]
+                    .iter()
+                    .map(|view| (prompt_id, view.id)),
+            );
+        }
         if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
         }

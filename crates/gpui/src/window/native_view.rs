@@ -360,7 +360,12 @@ impl Window {
             .iter()
             .filter_map(Weak::upgrade)
             .find(|view| view.id == id);
-        if let Some(view) = view {
+        if let Some(view) = view
+            && self.prompt.as_ref().is_none_or(|prompt| {
+                self.prompt_native_views
+                    .contains(&(prompt.view.entity_id(), id))
+            })
+        {
             let previous_focus = self.focus;
             self.focus(&view.focus_handle, cx);
             if self.focus != previous_focus {
@@ -525,6 +530,156 @@ mod tests {
             assert!(!third.focus_handle(cx).is_focused(window));
         });
         assert_eq!(platform_window.focused_native_view(), None);
+    }
+
+    #[gpui::test]
+    fn native_focus_during_fallback_prompt(cx: &mut TestAppContext) {
+        let w = open_window(cx);
+        let platform = cx.platform().expect_window(w.into());
+        let (id, focus) = w
+            .update(cx, |view, window, cx| {
+                window.focus(&view.native_view.focus_handle(cx), cx);
+                cx.set_prompt_builder(crate::fallback_prompt_renderer);
+                drop(window.prompt(crate::PromptLevel::Info, "Confirm", None, &["Ok"], cx));
+                (view.native_view.0.id, window.focused(cx).unwrap())
+            })
+            .unwrap();
+        cx.run_until_parked();
+        platform.simulate_native_view_focused(id);
+        w.update(cx, |_, window, _| assert!(focus.is_focused(window)))
+            .unwrap();
+        assert_eq!(platform.focused_native_view(), None);
+    }
+
+    #[gpui::test]
+    fn native_focus_tracks_prompt_placements(cx: &mut TestAppContext) {
+        struct Tile(NativeView, usize);
+
+        impl Render for Tile {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.1 += 1;
+                self.0.clone()
+            }
+        }
+
+        struct Panel {
+            focus: FocusHandle,
+            shared: Entity<Tile>,
+            cached: Entity<Tile>,
+            early: Option<NativeView>,
+        }
+
+        impl crate::EventEmitter<crate::PromptResponse> for Panel {}
+
+        impl Focusable for Panel {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.focus.clone()
+            }
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.focus)
+                    .size_full()
+                    .child(div().size(px(50.)).child(self.shared.clone()))
+                    .child(
+                        self.cached
+                            .clone()
+                            .cached(crate::StyleRefinement::default().size(px(50.))),
+                    )
+                    .when_some(self.early.clone(), |panel, early| {
+                        panel.child(div().absolute().left(px(200.)).size(px(50.)).child(early))
+                    })
+            }
+        }
+
+        let w = cx.add_window(|window, cx| Panel {
+            focus: cx.focus_handle(),
+            shared: cx.new(|cx| Tile(new_native_view(window, cx), 0)),
+            cached: cx.new(|cx| Tile(new_native_view(window, cx), 0)),
+            early: Some(new_native_view(window, cx)),
+        });
+        let platform = cx.platform().expect_window(w.into());
+        let (prompt, shared, background, foreground) = w
+            .update(cx, |root, window, cx| {
+                let foreground = root.early.clone().unwrap();
+                let prompt = cx.new(|cx| Panel {
+                    focus: cx.focus_handle(),
+                    shared: root.shared.clone(),
+                    cached: cx.new(|_| Tile(foreground.clone(), 0)),
+                    early: None,
+                });
+                let view = prompt.clone();
+                cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+                    handle.with_view(view.clone(), window, cx)
+                });
+                drop(window.prompt(crate::PromptLevel::Info, "Custom", None, &["Ok"], cx));
+                (
+                    prompt,
+                    root.shared.read(cx).0.0.id,
+                    root.cached.read(cx).0.0.id,
+                    foreground.0.id,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let renders = w
+            .update(cx, |root, window, cx| {
+                assert_eq!(window.rendered_frame.scene.native_views.len(), 3);
+                // Let the prompt's cached copy win on the next frame.
+                root.early = None;
+                cx.notify();
+                root.cached.read(cx).1
+            })
+            .unwrap();
+        cx.run_until_parked();
+        w.update(cx, |root, window, cx| {
+            assert_eq!(root.cached.read(cx).1, renders);
+            assert_eq!(prompt.read(cx).cached.read(cx).1, 1);
+            assert!(prompt.read(cx).focus.is_focused(window));
+            drop(window.prompt(crate::PromptLevel::Info, "Reuse", None, &["Ok"], cx));
+            assert_eq!(window.rendered_frame.scene.native_views.len(), 3);
+        })
+        .unwrap();
+        platform.simulate_native_view_focused(background);
+        let background_focus = platform.focused_native_view();
+        platform.simulate_native_view_focused(foreground);
+        let replay_focus = platform.focused_native_view();
+        // The root wins even though the same entity also appears in the prompt.
+        platform.simulate_native_view_focused(shared);
+        assert_eq!(
+            (
+                background_focus,
+                replay_focus,
+                platform.focused_native_view()
+            ),
+            (None, Some(foreground), Some(foreground))
+        );
+        let replacement = w
+            .update(cx, |_, window, cx| {
+                cx.set_prompt_builder(crate::fallback_prompt_renderer);
+                drop(window.prompt(crate::PromptLevel::Info, "Replace", None, &["Ok"], cx));
+                let focus = window.focused(cx).unwrap();
+                window.focus_native_view(foreground, cx);
+                window.focus_native_view(background, cx);
+                assert!(focus.is_focused(window));
+                window
+                    .prompt
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .as_ref()
+                    .clone()
+                    .downcast::<crate::FallbackPromptRenderer>()
+                    .unwrap()
+            })
+            .unwrap();
+        replacement.update(cx, |_, cx| cx.emit(crate::PromptResponse(0)));
+        cx.run_until_parked();
+        platform.simulate_native_view_focused(background);
+        assert_eq!(platform.focused_native_view(), Some(background));
     }
 
     #[gpui::test]
