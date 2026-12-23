@@ -7742,7 +7742,7 @@ impl Window {
         }
 
         // An exit says the pointer is no longer here, so it can't claim the drag preview.
-        if !drag_ended && !event.is::<crate::MouseExitEvent>() {
+        if !event.is::<FileDropEvent>() && !event.is::<crate::MouseExitEvent>() {
             cx.move_drag_pointer(self.handle.window_id());
         }
 
@@ -12903,6 +12903,9 @@ mod tests {
                 Some(&reentry_position)
             );
 
+            cx.exit_platform_file_drag(second_destination.window_id());
+            assert!(cx.has_active_drag());
+
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
 
@@ -13068,6 +13071,21 @@ mod tests {
         assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
         assert!(moves.borrow().is_empty());
         assert!(!still_dragging);
+    }
+
+    #[gpui::test]
+    fn file_drag_exit_only_ends_the_drag_in_its_current_target(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty).window_id();
+        let second = cx.add_window(|_, _| Empty).window_id();
+        cx.update(|cx| {
+            for target in [first, second] {
+                cx.enter_platform_file_drag(target, Point::default(), ExternalPaths::default());
+            }
+            cx.exit_platform_file_drag(first);
+            assert!(cx.has_active_drag());
+            cx.exit_platform_file_drag(second);
+            assert!(!cx.has_active_drag());
+        });
     }
 
     #[gpui::test]

@@ -5794,6 +5794,10 @@ mod tests {
         other.update(|window, _| window.refresh());
         assert!(other.debug_bounds("preview").is_none());
 
+        other.simulate_event(FileDropEvent::Exited);
+        assert!(source.update(|_, cx| cx.has_active_drag()));
+        assert!(source.debug_bounds("preview").is_some());
+
         // The preview follows the pointer into a window that receives it.
         other.simulate_mouse_move(
             point(px(30.), px(30.)),
@@ -5802,6 +5806,9 @@ mod tests {
         );
         assert!(other.debug_bounds("preview").is_some());
         assert!(source.debug_bounds("preview").is_none());
+
+        source.simulate_event(FileDropEvent::Exited);
+        assert!(other.debug_bounds("preview").is_some());
     }
 
     #[gpui::test]
