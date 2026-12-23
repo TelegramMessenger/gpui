@@ -1351,6 +1351,7 @@ impl RandomizedElementTree {
             let mut snapshot = self.snapshot.borrow_mut();
             let mut paths = node_paths(&snapshot.children);
             let count = count.min(paths.len());
+            let mut inside_len = 0;
             if locality == ChangeLocality::Localized {
                 // Order the paths so one random entity's subtree comes first: the change
                 // stays inside that entity unless there is more of it than the subtree.
@@ -1368,6 +1369,7 @@ impl RandomizedElementTree {
                     let (inside, outside): (Vec<_>, Vec<_>) = paths
                         .into_iter()
                         .partition(|path| path.starts_with(&entity_path));
+                    inside_len = inside.len();
                     paths = inside;
                     paths.extend(outside);
                 }
@@ -1377,10 +1379,11 @@ impl RandomizedElementTree {
             // subtree, spilling into the rest only once the subtree is exhausted.
             let sample_from = match locality {
                 ChangeLocality::Spread => paths.len(),
-                ChangeLocality::Localized => count,
+                ChangeLocality::Localized if inside_len > 0 => inside_len.max(count),
+                ChangeLocality::Localized => paths.len(),
             };
             for index in 0..count {
-                let other = self.rng.random_range(index..sample_from.max(index + 1));
+                let other = self.rng.random_range(index..sample_from);
                 paths.swap(index, other);
             }
             let mut owners = FxHashSet::default();
@@ -3714,6 +3717,95 @@ mod tests {
             "localized change touches no more boundaries than spread change: {localized:?} vs {spread:?}"
         );
         assert!(localized.notified >= 1);
+    }
+
+    #[gpui::test]
+    fn localized_recoloring_samples_beyond_the_dfs_prefix(cx: &mut TestAppContext) {
+        let backgrounds = |snapshot: &RandomizedElementTreeSnapshot| {
+            snapshot
+                .element_ids()
+                .into_iter()
+                .map(|id| (id, snapshot.node(id).unwrap().style.background))
+                .collect::<Vec<_>>()
+        };
+        let run_case = |cx: &mut TestAppContext,
+                        topology: RandomizedElementTreeTopology,
+                        entity_id: Option<u64>,
+                        iterations: usize| {
+            let mut snapshot = RandomizedElementTree::from_config(
+                RandomizedElementTreeConfig::new(7, 32).with_topology(topology),
+            )
+            .snapshot();
+            if let Some(id) = entity_id {
+                let path = snapshot.paths_by_element_id[&id].clone();
+                node_at_path_mut(&mut snapshot.children, &path)
+                    .unwrap()
+                    .is_entity = true;
+            }
+            let window = cx.open_window(WINDOW_SIZE, move |_, cx| {
+                RandomizedElementTree::from_snapshot_with_entities(snapshot, cx)
+            });
+            let root = window.root(cx).expect("window has a root");
+            let mut touched = BTreeSet::new();
+            let mut entity_hits = 0usize;
+            for _ in 0..iterations {
+                let before = root.read_with(cx, |tree, _| backgrounds(&tree.snapshot()));
+                let result = root.update(cx, |tree, cx| {
+                    tree.recolor_children(4, ChangeLocality::Localized, cx)
+                });
+                let after = root.read_with(cx, |tree, _| backgrounds(&tree.snapshot()));
+                assert_eq!(result.recolored, 4);
+                let changed: Vec<u64> = before
+                    .into_iter()
+                    .zip(after)
+                    .filter_map(|((id, old), (_, new))| (old != new).then_some(id))
+                    .collect();
+                assert_eq!(changed.len(), 4);
+                if entity_id.is_some_and(|id| changed.contains(&id)) {
+                    entity_hits += 1;
+                }
+                if topology == RandomizedElementTreeTopology::Deep && entity_id == Some(16) {
+                    assert_eq!(result.notified, 1);
+                    assert!(
+                        changed.iter().all(|&id| id >= 16),
+                        "localized recoloring escaped the chosen subtree: {changed:?}"
+                    );
+                }
+                if entity_id.is_none() {
+                    assert_eq!(result.notified, 1);
+                }
+                touched.extend(changed);
+            }
+            cx.update_window(AnyWindowHandle::from(window), |_, window, _| {
+                window.remove_window()
+            })
+            .unwrap();
+            (touched, entity_hits)
+        };
+
+        let (subtree_touched, _) = run_case(cx, RandomizedElementTreeTopology::Deep, Some(16), 32);
+        assert!(
+            subtree_touched.iter().any(|&id| id >= 20),
+            "localized recoloring never sampled past the subtree's DFS prefix: {subtree_touched:?}"
+        );
+
+        let (spill_touched, spill_entity_hits) =
+            run_case(cx, RandomizedElementTreeTopology::Wide, Some(0), 8);
+        assert_eq!(
+            spill_entity_hits, 8,
+            "localized spill must keep the entire chosen entity subtree"
+        );
+        assert_eq!(
+            spill_touched,
+            BTreeSet::from([0, 1, 2, 3]),
+            "localized spill should stay in the adjacent DFS prefix after exhausting the subtree"
+        );
+
+        let (no_entity_touched, _) = run_case(cx, RandomizedElementTreeTopology::Wide, None, 32);
+        assert!(
+            no_entity_touched.iter().any(|&id| id >= 4),
+            "localized recoloring without entities never sampled past the DFS prefix: {no_entity_touched:?}"
+        );
     }
 
     #[test]
