@@ -70,6 +70,12 @@ fn bench_layout_line(c: &mut Criterion) {
         "fast-path corpus must contain no separator"
     );
 
+    let text_cyrillic = "Съешь же ещё этих мягких французских булок, да выпей чаю. ".repeat(64);
+    let runs_cyrillic = vec![FontRun {
+        len: text_cyrillic.len(),
+        font_id: system.font_id(&font("IBM Plex Sans")).unwrap(),
+    }];
+
     let runs_no_fallback = vec![FontRun {
         len: text.len(),
         font_id: font_id_no_fallback,
@@ -91,6 +97,10 @@ fn bench_layout_line(c: &mut Criterion) {
 
     group.bench_function("with_fallback_ascii", |b| {
         b.iter(|| system.layout_line(&text, px(14.0), &runs_with_fallback))
+    });
+
+    group.bench_function("cyrillic", |b| {
+        b.iter(|| system.layout_line(&text_cyrillic, px(14.0), &runs_cyrillic))
     });
 
     group.bench_function("mixed_direction_paragraphs", |b| {

@@ -2693,13 +2693,9 @@ fn span_font_id(metadata: usize) -> FontId {
 /// span of its own could split a word that starts in the last run. Returns whether the line must
 /// not share shaped words with other lines, because its attributes do not fully tell direction.
 fn mark_right_to_left_spans(text: &str, covered_len: usize, attrs_list: &mut AttrsList) -> bool {
-    use unicode_bidi::BidiClass::{AL, AN, LRE, LRO, R, RLE, RLI, RLO, WS};
+    use unicode_bidi::BidiClass::{AL, LRE, LRO, R, RLE, RLO, WS};
 
-    if text.is_ascii()
-        || !text
-            .chars()
-            .any(|ch| matches!(unicode_bidi::bidi_class(ch), R | AL | AN | RLE | RLI | RLO))
-    {
+    if text.is_ascii() || !text.chars().any(starts_right_to_left_text) {
         return false;
     }
 
@@ -2779,9 +2775,29 @@ fn shaped_levels(bidi: &unicode_bidi::BidiInfo) -> Vec<unicode_bidi::Level> {
     levels
 }
 
+/// Whether `character` has a class that puts text in right-to-left order.
+fn starts_right_to_left_text(character: char) -> bool {
+    use unicode_bidi::BidiClass::{AL, AN, R, RLE, RLI, RLO};
+
+    // The class is looked up with a binary search. All other blocks have none of these classes.
+    let may_be_right_to_left = matches!(
+        character,
+        '\u{590}'..='\u{8ff}' | '\u{200f}'..='\u{2067}' | '\u{fb1d}'..='\u{1efff}'
+    );
+    may_be_right_to_left
+        && matches!(
+            unicode_bidi::bidi_class(character),
+            R | AL | AN | RLE | RLI | RLO
+        )
+}
+
+/// Whether `character` has the bidi class of a paragraph separator, without a binary search.
 #[inline(always)]
 fn is_paragraph_separator(character: char) -> bool {
-    unicode_bidi::bidi_class(character) == unicode_bidi::BidiClass::B
+    matches!(
+        character,
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}'
+    )
 }
 
 fn contains_paragraph_separator(text: &str) -> bool {
@@ -4973,6 +4989,25 @@ mod tests {
         };
         assert_eq!(metrics(&[empty, letter]), metrics(&[letter]));
         Ok(())
+    }
+
+    #[test]
+    fn direction_checks_agree_with_the_bidi_classes() {
+        use unicode_bidi::BidiClass::{AL, AN, B, R, RLE, RLI, RLO};
+
+        for character in '\0'..=char::MAX {
+            let class = unicode_bidi::bidi_class(character);
+            assert_eq!(
+                is_paragraph_separator(character),
+                class == B,
+                "{character:?}"
+            );
+            assert_eq!(
+                starts_right_to_left_text(character),
+                matches!(class, R | AL | AN | RLE | RLI | RLO),
+                "{character:?}"
+            );
+        }
     }
 
     #[test]
