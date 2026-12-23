@@ -125,6 +125,7 @@ impl WebWindow {
             ("width", "100%"),
             ("height", "100%"),
             ("display", "block"),
+            ("writing-mode", "horizontal-tb"),
             ("outline", "none"),
             ("touch-action", "none"),
             ("-webkit-touch-callout", "none"),

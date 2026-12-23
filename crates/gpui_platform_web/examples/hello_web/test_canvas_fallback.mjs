@@ -205,6 +205,25 @@ try {
     await insert("ش");
     await delay(200);
     assert.equal(await evaluate("canvasCalls.length"), 0, "Unsupported scripts should stay native");
+    const resizedCanvas = await evaluate(`new Promise(resolve => {
+        const canvas = document.querySelector("canvas");
+        const observer = new ResizeObserver(([entry]) => {
+            if (entry.contentRect.width !== 640 || entry.contentRect.height !== 360) return;
+            observer.disconnect();
+            requestAnimationFrame(() => resolve({
+                width: canvas.width,
+                height: canvas.height,
+            }));
+        });
+        observer.observe(canvas);
+        document.body.style.writingMode = "vertical-rl";
+        canvas.style.width = "640px";
+        canvas.style.height = "360px";
+    })`);
+    assert.deepEqual(
+        resizedCanvas, { width: 640, height: 360 },
+        "Canvas backing size must follow the physical axes in a vertical writing mode",
+    );
     assert.deepEqual(errors, [], "Browser reported errors");
     console.log(`Canvas fallback checks passed. Screenshot and browser log: ${output}`);
 } finally {
