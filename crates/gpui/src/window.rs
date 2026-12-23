@@ -6587,7 +6587,8 @@ impl Window {
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         for shadow in shadows {
-            if shadow.inset {
+            let color = shadow.color.opacity(opacity);
+            if shadow.inset || color.is_transparent() {
                 continue;
             }
             let shape_bounds =
@@ -6603,7 +6604,7 @@ impl Window {
                 bounds: shape_bounds.dilate(blur_radius * 3.),
                 content_mask,
                 corner_radii: Corners::default(),
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds,
                 shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
                     .scale(scale_factor),
@@ -6635,7 +6636,8 @@ impl Window {
         // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
         let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
         for shadow in shadows {
-            if !shadow.inset {
+            let color = shadow.color.opacity(opacity);
+            if !shadow.inset || color.is_transparent() {
                 continue;
             }
             let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);
@@ -6646,7 +6648,7 @@ impl Window {
                 bounds: element_bounds,
                 content_mask,
                 corner_radii: element_corner_radii,
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
@@ -6845,15 +6847,17 @@ impl Window {
     pub fn paint_path(&mut self, path: Path, color: impl Into<Background>) {
         self.invalidator.debug_assert_paint();
 
+        let color = color.into().opacity(self.element_opacity());
+        if color.is_transparent() {
+            return;
+        }
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
-        let opacity = self.element_opacity();
-        let color: Background = color.into();
         self.rendered_frame.insert_primitive(PaintedPath::scaled(
             path,
             scale_factor,
             content_mask,
-            color.opacity(opacity).scale(scale_factor),
+            color.scale(scale_factor),
         ));
     }
 
@@ -6928,7 +6932,12 @@ impl Window {
     /// it once rather than for every glyph.
     pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
         GlyphPaintState {
-            content_mask: self.snapped_content_mask(),
+            // Glyphs without opacity are skipped like those outside the mask.
+            content_mask: if self.element_opacity() == 0. {
+                ContentMask::default()
+            } else {
+                self.snapped_content_mask()
+            },
             resolved_font: None,
             subpixel_rendering: false,
             raw_color: None,
@@ -15932,6 +15941,66 @@ mod tests {
             assert_eq!(window.content_mask(), original_mask);
             assert_eq!(window.element_opacity(), original_opacity);
         });
+    }
+
+    #[gpui::test]
+    fn nothing_is_painted_without_opacity(cx: &mut TestAppContext) {
+        use crate::{BoxShadow, FontId, GlyphId};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let text_system =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let opacity = Rc::new(Cell::new(0.));
+        let window = cx.add_window(|_, _| {
+            let opacity = opacity.clone();
+            PaintTestView(Rc::new(move |window| {
+                let color = crate::red();
+                let area = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(20.)));
+                let origin = area.origin;
+                window.with_element_opacity(Some(opacity.get()), |window| {
+                    let shadow = BoxShadow::new(px(0.), px(2.), color).blur_radius(px(4.));
+                    let shadows = [shadow.clone(), shadow.inset()];
+                    window.paint_drop_shadows(area, Corners::default(), &shadows);
+                    window.paint_inset_shadows(area, Corners::default(), &shadows);
+
+                    let mut path = crate::PathBuilder::fill();
+                    path.move_to(origin);
+                    path.line_to(area.top_right());
+                    path.line_to(area.bottom_right());
+                    path.close();
+                    window.paint_path(path.build().unwrap(), color);
+
+                    window
+                        .paint_glyph(origin, FontId(1), GlyphId(1), px(12.), color)
+                        .unwrap();
+                });
+            }))
+        });
+        for (value, count) in [(0., 0), (0.5, 1)] {
+            opacity.set(value);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                let mut paths = Vec::new();
+                for path in &scene.paths {
+                    path.append_to(&mut paths, &mut Vec::new(), &mut Vec::new());
+                }
+                let shadows = scene.shadows.iter().map(|shadow| shadow.color);
+                let glyphs = scene.monochrome_sprites.iter().map(|sprite| sprite.color);
+                let paths = paths.iter().map(|path| path.color.as_solid().unwrap());
+                let colors: Vec<_> = shadows.chain(glyphs).chain(paths).collect();
+                assert_eq!(colors, vec![crate::red().alpha(value); 4 * count]);
+                assert_eq!(text_system.rasterize_calls.load(Ordering::SeqCst), count);
+            })
+            .unwrap();
+        }
+        cx.quit();
     }
 
     #[gpui::test]
