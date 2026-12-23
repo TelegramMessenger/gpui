@@ -832,20 +832,22 @@ impl ListState {
         let bounds = state.last_layout_bounds.unwrap_or_default();
         let padding = state.last_padding.unwrap_or_default();
         let scroll_top = state.viewport_scroll_top();
-        if ix < scroll_top.item_ix {
-            return None;
-        }
+        let is_before_scroll_top = ix < scroll_top.item_ix;
 
         let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
 
         let scroll_top = cursor.start().height + scroll_top.offset_in_item;
 
-        cursor.seek_forward(&Count(ix), Bias::Right);
+        cursor.seek(&Count(ix), Bias::Right);
         if let Some(&ListItem::Measured { size, .. }) = cursor.item()
             && cursor.start().count == ix
         {
             let top = bounds.top() + padding.top + cursor.start().height - scroll_top;
+            // Rows before the scroll top are rendered only while the top padding shows them.
+            if is_before_scroll_top && top + size.height <= bounds.top() {
+                return None;
+            }
             return Some(Bounds::from_corners(
                 point(bounds.left() + padding.left, top),
                 point(bounds.right() - padding.right, top + size.height),
@@ -922,14 +924,14 @@ impl ListState {
         let viewport_bounds = self.0.borrow().last_layout_bounds?;
 
         let scroll_top = self.0.borrow().viewport_scroll_top();
-        if ix < scroll_top.item_ix {
+        let item_bounds = self.bounds_for_item(ix);
+        if ix < scroll_top.item_ix && item_bounds.is_none() {
             // Rows before the top of the viewport have no item bounds, but
             // their position relative to the viewport is known from scroll state.
             return Some(true);
         }
 
-        let item_bounds = self.bounds_for_item(ix)?;
-        Some(item_bounds.bottom() <= viewport_bounds.top())
+        Some(item_bounds?.bottom() <= viewport_bounds.top())
     }
 
     /// Returns whether the item is entirely below the viewport, or `None` if
@@ -1508,9 +1510,29 @@ impl StateInner {
             anchor.pending_end = !preserve_anchor && provisional;
         }
 
-        // Measure items in the leading overdraw
         if !provisional {
+            // Rows that scrolled out of the content area still show in the top padding.
             let mut leading_overdraw = scroll_top.offset_in_item;
+            while leading_overdraw < padding.top {
+                cursor.prev();
+                let Some(item) = cursor.item() else { break };
+                let item_index = cursor.start().0;
+                let mut element = render_item(item_index, window, cx);
+                let element_size = element.layout_as_root(available_item_space, window, cx);
+                let ready = self.is_item_ready(item_index, cx);
+                leading_overdraw += element_size.height;
+                measurements_changed |= !ready || item.size() != Some(element_size);
+                measured_items.push_front(item.with_measurement(element_size, ready));
+                item_layouts.push_front(ItemLayout {
+                    index: item_index,
+                    element,
+                    size: element_size,
+                    offscreen_focused: false,
+                });
+                rendered_focused_item |= item.contains_focused(window, cx);
+            }
+
+            // Measure items in the leading overdraw
             while leading_overdraw < self.overdraw {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
@@ -1636,6 +1658,11 @@ impl StateInner {
                 // Rows are whole device pixels tall, so snapping the scroll position
                 // rather than each row's keeps them from rounding apart.
                 row_origin.y -= window.pixel_snap(layout.scroll_top.offset_in_item);
+                for item in &layout.item_layouts {
+                    if item.index < layout.scroll_top.item_ix && !item.offscreen_focused {
+                        row_origin.y -= item.size.height;
+                    }
+                }
                 let rows_bottom = layout
                     .item_layouts
                     .iter()
@@ -5469,7 +5496,7 @@ mod test {
         });
 
         let painted = painted.borrow();
-        assert_eq!(painted.first(), Some(&(1, px(5.), px(25.))));
+        assert_eq!(painted.first(), Some(&(0, px(-15.), px(5.))));
         for &(index, top, bottom) in painted.iter() {
             let bounds = state.bounds_for_item(index).unwrap();
             assert_eq!((bounds.top(), bounds.bottom()), (top, bottom));
@@ -6047,6 +6074,38 @@ mod test {
     }
 
     #[gpui::test]
+    fn rows_stay_visible_while_they_leave_through_the_top_padding(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for overdraw in [0., 100.] {
+            let state = ListState::new(100, crate::ListAlignment::Top, px(overdraw));
+            for scrolled in [0., 20., 45., 50., 1000.] {
+                state.scroll_to(list_offset(0, 0.));
+                draw_painted_list(&state, [50., 0.], |_| 20., cx);
+                state.scroll_by(px(scrolled));
+                // The first layout after a long jump draws every row it passes.
+                draw_painted_list(&state, [50., 0.], |_| 20., cx);
+                let painted = draw_painted_list(&state, [50., 0.], |_| 20., cx);
+
+                let row_top = |ix: usize| px(50. + 20. * ix as f32 - scrolled);
+                let expected: Vec<_> = (0..100)
+                    .map(|ix| (ix, row_top(ix), row_top(ix) + px(20.)))
+                    .filter(|(_, top, bottom)| *bottom > px(0.) && *top < px(100.))
+                    .collect();
+                assert_eq!(painted, expected, "scrolled by {scrolled}");
+                for (ix, top, _) in painted {
+                    assert_eq!(state.bounds_for_item(ix).unwrap().top(), top);
+                    assert_eq!(state.item_is_above_viewport(ix), Some(false));
+                }
+                let first = expected[0].0;
+                if first > 0 {
+                    assert_eq!(state.bounds_for_item(first - 1), None);
+                    assert_eq!(state.item_is_above_viewport(first - 1), Some(true));
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn test_reveal_with_vertical_padding(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         for (padding, top) in [([20., 0.], 10.), ([20., 20.], 0.)] {
@@ -6058,7 +6117,7 @@ mod test {
                 assert_eq!(state.bounds_for_item(60).is_some(), measured);
                 for _ in 0..2 {
                     state.scroll_to_reveal_item(60);
-                    assert_eq!(draw(cx)[0], (60, px(top), px(top + 90.)));
+                    assert!(draw(cx).contains(&(60, px(top), px(top + 90.))));
                 }
             }
         }
