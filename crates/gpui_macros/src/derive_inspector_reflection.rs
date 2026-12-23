@@ -74,9 +74,17 @@ fn generate_reflected_trait(trait_item: ItemTrait) -> TokenStream {
             // Check if method has exactly one parameter (self or mut self)
             let param_count = method.sig.inputs.len();
 
+            // The caller can't provide type or const arguments, and they can't be inferred
+            let needs_generic_arguments = method.sig.generics.type_params().next().is_some()
+                || method.sig.generics.const_params().next().is_some();
+
             // Include methods of form fn name(self) -> Self or fn name(mut self) -> Self
             // This includes methods with default implementations
-            if has_valid_self_receiver && returns_self && param_count == 1 {
+            if has_valid_self_receiver
+                && returns_self
+                && param_count == 1
+                && !needs_generic_arguments
+            {
                 // Extract documentation and cfg attributes
                 let doc = extract_doc_comment(&method.attrs);
                 let cfg_attrs = extract_cfg_attributes(&method.attrs);

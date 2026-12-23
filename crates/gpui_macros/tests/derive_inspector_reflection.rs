@@ -131,3 +131,33 @@ fn test_derive_inspector_reflection() {
     let add_one_method = find_method::<Number>("add_one").unwrap();
     assert_eq!(add_one_method.documentation, Some("Adds one to the value"));
 }
+
+#[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
+trait Tag: Sized {
+    fn tagged(self) -> Self;
+    #[allow(dead_code)]
+    fn tagged_with<T: 'static>(self) -> Self;
+    #[allow(dead_code)]
+    fn repeated<const COUNT: usize>(self) -> Self;
+}
+
+impl Tag for Number {
+    fn tagged(self) -> Self {
+        self
+    }
+
+    fn tagged_with<T: 'static>(self) -> Self {
+        self
+    }
+
+    fn repeated<const COUNT: usize>(self) -> Self {
+        self
+    }
+}
+
+#[test]
+fn methods_that_need_type_or_const_arguments_are_not_reflected() {
+    let methods = tag_reflection::methods::<Number>();
+    let method_names: Vec<_> = methods.iter().map(|m| m.name).collect();
+    assert_eq!(method_names, ["tagged"]);
+}
