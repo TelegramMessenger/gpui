@@ -12,8 +12,9 @@ use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Display,
     Edges, Element, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
     Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Visibility, Window,
-    point, px, size,
+    point, px, size, text_system::HeldLineLayouts,
 };
+use gpui_util::collections::FxHashMap;
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
@@ -63,6 +64,9 @@ struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
+    /// The text of rows that were measured in the overdraw, so that it isn't shaped again
+    /// when they come into view.
+    overdraw_text: RefCell<FxHashMap<usize, HeldLineLayouts>>,
     focused_item: RefCell<FocusedItem>,
     scroll_anchor: Option<ScrollAnchor>,
     alignment: ListAlignment,
@@ -336,6 +340,7 @@ impl ListState {
             last_layout_bounds: None,
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
+            overdraw_text: RefCell::default(),
             focused_item: RefCell::default(),
             scroll_anchor: None,
             alignment,
@@ -418,6 +423,7 @@ impl ListState {
         state.scrollbar_drag_start_height = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
         state.items = Self::unmeasured_items(count, size_hint);
+        state.overdraw_text.get_mut().clear();
         state.focused_item.get_mut().containers.clear();
     }
 
@@ -534,6 +540,18 @@ impl ListState {
         });
         state.focused_item.get_mut().containers.clear();
         state.items = replace_item_range(&state.items, old_range.clone(), replacements);
+        let overdraw_text = state.overdraw_text.get_mut();
+        *overdraw_text = overdraw_text
+            .drain()
+            .filter(|(ix, _)| !old_range.contains(ix))
+            .map(|(ix, text)| {
+                if ix < old_range.start {
+                    (ix, text)
+                } else {
+                    (ix - old_range.len() + spliced_count, text)
+                }
+            })
+            .collect();
         if spliced_count > 0 {
             state.measuring_behavior.reset();
         }
@@ -1295,8 +1313,14 @@ impl StateInner {
             {
                 (size, self.is_item_ready(item_index, cx))
             } else {
+                let text_start = (visible_height >= available_height)
+                    .then(|| window.text_system().layout_index());
                 let mut element = render_item(item_index, window, cx);
                 let element_size = element.layout_as_root(available_item_space, window, cx);
+                if let Some(text_start) = text_start {
+                    let text = window.text_system().hold_layouts(text_start);
+                    self.overdraw_text.borrow_mut().insert(item_index, text);
+                }
                 let ready = self.is_item_ready(item_index, cx);
                 if ix == 0
                     && ready
@@ -1430,8 +1454,13 @@ impl StateInner {
                     let size = if let ListItem::Measured { size, .. } = item {
                         *size
                     } else {
-                        let mut element = render_item(cursor.start().0, window, cx);
-                        element.layout_as_root(available_item_space, window, cx)
+                        let item_index = cursor.start().0;
+                        let text_start = window.text_system().layout_index();
+                        let mut element = render_item(item_index, window, cx);
+                        let size = element.layout_as_root(available_item_space, window, cx);
+                        let text = window.text_system().hold_layouts(text_start);
+                        self.overdraw_text.borrow_mut().insert(item_index, text);
+                        size
                     };
 
                     leading_overdraw += size.height;
@@ -1448,6 +1477,14 @@ impl StateInner {
         }
 
         let measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
+        // Rows in view keep their text for as long as they are drawn.
+        let drawn_range = item_layouts
+            .front()
+            .zip(item_layouts.back())
+            .map_or(0..0, |(first, last)| first.index..last.index + 1);
+        self.overdraw_text
+            .borrow_mut()
+            .retain(|ix, _| measured_range.contains(ix) && !drawn_range.contains(ix));
         if !preserve_anchor || (!provisional && at_bottom) {
             follow_state.start_following();
         }
@@ -2022,7 +2059,9 @@ mod test {
     use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::{Arc, atomic::Ordering};
 
+    use crate::text_system::font_resolution_tests::CountingTextSystem;
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, BoxShadow, Context, Element, FollowMode,
         InteractiveElement, IntoElement, List, ListOffset, ListSizingBehavior, ListState,
@@ -2087,6 +2126,57 @@ mod test {
 
         draw(20., cx);
         assert_eq!(state.bounds_for_item(1).unwrap().top(), px(20.));
+    }
+
+    #[gpui::test]
+    fn overdraw_rows_are_shaped_once_until_they_leave_the_overdraw(cx: &mut TestAppContext) {
+        let text_system = Arc::new(CountingTextSystem::new(1));
+        let mut cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            text_system.clone(),
+        );
+        let window_cx = cx.add_empty_window();
+        let state = ListState::new(1000, crate::ListAlignment::Top, px(100.));
+        let draw = |first_name: usize, cx: &mut VisualTestContext| {
+            draw_list(
+                &state,
+                200.,
+                move |ix| {
+                    let name = format!("row {}", first_name + ix);
+                    div().h(px(20.)).child(name).into_any()
+                },
+                cx,
+            );
+            text_system.layout_line_calls.swap(0, Ordering::SeqCst)
+        };
+
+        state.scroll_to(list_offset(500, 0.));
+        // Ten visible rows and five on each side.
+        assert_eq!(draw(1000, window_cx), 20);
+        for _ in 0..20 {
+            state.scroll_by(px(20.));
+            assert_eq!(draw(1000, window_cx), 1);
+        }
+
+        state.scroll_to(list_offset(300, 0.));
+        assert_eq!(draw(1000, window_cx), 20);
+        for _ in 0..20 {
+            state.scroll_by(px(-20.));
+            assert_eq!(draw(1000, window_cx), 1);
+        }
+
+        // The rows keep their text when rows above them are added.
+        state.splice(0..0, 100);
+        state.scroll_by(px(-20.));
+        assert_eq!(draw(900, window_cx), 1);
+
+        // Rows that left the overdraw keep their size, but not their text.
+        state.scroll_to(list_offset(800, 0.));
+        assert_eq!(draw(900, window_cx), 20);
+        state.scroll_to(list_offset(385, 0.));
+        assert_eq!(draw(900, window_cx), 10);
+        cx.quit();
     }
 
     #[gpui::test]
