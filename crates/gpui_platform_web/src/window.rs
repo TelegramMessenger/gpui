@@ -42,7 +42,7 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) input_handler: ReentrantSlot<PlatformInputHandler>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
-    pub(crate) visibility: WindowVisibility,
+    visibility: crate::event_translation::CanvasVisibility,
     pub(crate) is_hovered: bool,
     pub(crate) mouse_position: Point<Pixels>,
     pub(crate) modifiers: Modifiers,
@@ -122,6 +122,7 @@ impl WebWindow {
 
         let style = canvas.style();
         for (property, value) in [
+            ("visibility", "hidden"),
             ("width", "100%"),
             ("height", "100%"),
             ("display", "block"),
@@ -198,7 +199,7 @@ impl WebWindow {
             input_handler: ReentrantSlot::new(),
             is_fullscreen: false,
             is_active: document_is_active(&browser_window),
-            visibility: document_visibility(&browser_window),
+            visibility: crate::event_translation::CanvasVisibility::NOT_SHOWN,
             is_hovered: false,
             mouse_position: Point::default(),
             modifiers: Modifiers::default(),
@@ -267,6 +268,10 @@ impl WebWindow {
                     None
                 }
             };
+
+        if params.show {
+            inner.refresh_visibility(true);
+        }
 
         if let Some(title) = params.titlebar.and_then(|titlebar| titlebar.title) {
             document.set_title(&title);
@@ -386,6 +391,11 @@ impl WebWindow {
                 |callback| callback(new_size, dpr_f32),
             );
 
+            if inner.state.borrow_mut().visibility.defer_frame_if_hidden() {
+                inner.redraw_requested.set(true);
+                return;
+            }
+
             // ResizeObserver runs after layout but before the browser paints.
             // Render synchronously here so the newly resized CSS canvas is
             // never presented with its previous backing image stretched into
@@ -473,6 +483,9 @@ impl WebWindowInner {
             this.with_callback(
                 |callbacks| &mut callbacks.request_frame,
                 |callback| {
+                    if this.state.borrow_mut().visibility.defer_frame_if_hidden() {
+                        return;
+                    }
                     callback(RequestFrameOptions {
                         require_presentation: false,
                         force_render: this.redraw_requested.take(),
@@ -491,7 +504,8 @@ impl WebWindowInner {
     }
 
     pub(crate) fn wake_frame_loop(&self) {
-        if self.raf_id.get().is_some() {
+        if self.raf_id.get().is_some() || self.state.borrow_mut().visibility.defer_frame_if_hidden()
+        {
             return;
         }
         let raf_function = self.raf_function.borrow();
@@ -538,6 +552,25 @@ impl WebWindowInner {
         });
     }
 
+    fn refresh_visibility(&self, show: bool) {
+        let visibility = document_visibility(&self.browser_window);
+        let changed = self.state.borrow_mut().visibility.update(show, visibility);
+        if show {
+            self.canvas.style().remove_property("visibility").ok();
+        } else {
+            self.refresh_active_status();
+        }
+        if self.state.borrow_mut().visibility.take_deferred_frame() {
+            self.wake_frame_loop();
+        }
+        if changed {
+            self.with_callback(
+                |callbacks| &mut callbacks.visibility_change,
+                |callback| callback(visibility),
+            );
+        }
+    }
+
     pub(crate) fn register_visibility_change(self: &Rc<Self>) -> Option<EventListenerHandle> {
         let document = self.browser_window.document()?;
         let this = Rc::clone(self);
@@ -546,18 +579,7 @@ impl WebWindowInner {
             document.as_ref(),
             "visibilitychange",
             move |_event: JsValue| {
-                let visibility = document_visibility(&this.browser_window);
-                let visibility_changed = {
-                    let mut state = this.state.borrow_mut();
-                    std::mem::replace(&mut state.visibility, visibility) != visibility
-                };
-                this.refresh_active_status();
-                if visibility_changed {
-                    this.with_callback(
-                        |callbacks| &mut callbacks.visibility_change,
-                        |callback| callback(visibility),
-                    );
-                }
+                this.refresh_visibility(false);
             },
         ))
     }
@@ -926,6 +948,16 @@ impl PlatformWindow for WebWindow {
     }
 
     fn activate(&self) {
+        if !self.inner.state.borrow().visibility.shown {
+            // Visibility observers update the window, which is borrowed during activation.
+            let inner = Rc::downgrade(&self.inner);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some(inner) = inner.upgrade() {
+                    inner.refresh_visibility(true);
+                }
+            });
+        }
+
         // The browser decides whether the page gets the focus. Marking the window
         // active here would hide the later transition from `refresh_active_status`.
         if !self.is_active() {
@@ -938,7 +970,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        self.inner.state.borrow().visibility
+        self.inner.state.borrow().visibility.current
     }
 
     fn is_hovered(&self) -> bool {

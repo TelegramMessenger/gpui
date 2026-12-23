@@ -6,6 +6,34 @@ use gpui_util::collections::FxHashMap;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) struct CanvasVisibility {
+    pub(crate) shown: bool,
+    pub(crate) current: gpui::WindowVisibility,
+    frame_deferred: bool,
+}
+
+impl CanvasVisibility {
+    pub(crate) const NOT_SHOWN: Self = Self {
+        shown: false,
+        current: gpui::WindowVisibility::Hidden,
+        frame_deferred: false,
+    };
+
+    pub(crate) fn defer_frame_if_hidden(&mut self) -> bool {
+        self.frame_deferred = !self.current.is_visible();
+        self.frame_deferred
+    }
+
+    pub(crate) fn take_deferred_frame(&mut self) -> bool {
+        self.current.is_visible() && std::mem::take(&mut self.frame_deferred)
+    }
+
+    pub(crate) fn update(&mut self, show: bool, document: gpui::WindowVisibility) -> bool {
+        self.shown |= show;
+        self.shown && std::mem::replace(&mut self.current, document) != document
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TouchIds {
     next: u64,
@@ -399,6 +427,33 @@ pub(crate) fn held_button(buttons: u16) -> Option<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_visibility_follows_the_page_only_after_showing() {
+        use gpui::WindowVisibility::{Hidden, Visible};
+
+        let mut canvas = CanvasVisibility::NOT_SHOWN;
+        assert!(canvas.defer_frame_if_hidden());
+        assert!(!canvas.update(false, Visible));
+        assert!(!canvas.take_deferred_frame());
+        assert_eq!(canvas.current, Hidden);
+        assert!(canvas.update(true, Visible));
+        assert!(canvas.take_deferred_frame());
+        assert!(!canvas.defer_frame_if_hidden());
+        assert!(!canvas.update(true, Visible));
+        assert!(!canvas.take_deferred_frame());
+        assert!(canvas.update(false, Hidden));
+
+        let mut canvas = CanvasVisibility::NOT_SHOWN;
+        assert!(canvas.defer_frame_if_hidden());
+        assert!(!canvas.update(true, Hidden));
+        assert!(!canvas.take_deferred_frame());
+        assert!(canvas.shown);
+        assert!(canvas.update(false, Visible));
+        assert_eq!(canvas.current, Visible);
+        assert!(canvas.take_deferred_frame());
+        assert!(!canvas.take_deferred_frame());
+    }
 
     #[test]
     fn text_modifiers_distinguish_alt_gr_from_shortcuts() {
