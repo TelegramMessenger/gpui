@@ -2655,25 +2655,6 @@ impl Interactivity {
         }
 
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
-            let mut scroll_to_bottom = false;
-            if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
-                {
-                    let mut scroll_handle_state = scroll_handle.0.borrow_mut();
-                    scroll_handle_state.overflow = style.overflow;
-                    // Scrolling to an item needs this frame's bounds and overflow.
-                    // What the handle remembers is from the last frame, and is
-                    // empty the first time the element is drawn.
-                    scroll_handle_state.bounds = bounds;
-                    scroll_handle_state.border = window.element_border();
-                    scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
-                }
-                scroll_handle.scroll_to_active_item();
-            }
-            let tracked_scroll_handle = self
-                .tracked_scroll_handle
-                .as_ref()
-                .map(|handle| handle.0.borrow_mut());
-
             let insets = window.element_padding() + window.element_border();
             let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
             // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
@@ -2696,6 +2677,25 @@ impl Interactivity {
                     scroll_extent(content_size.height, insets.height, bounds.size.height)
                 }),
             );
+            let mut scroll_to_bottom = false;
+            if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
+                {
+                    let mut scroll_handle_state = scroll_handle.0.borrow_mut();
+                    scroll_handle_state.overflow = style.overflow;
+                    // Scrolling to an item needs this frame's bounds and overflow.
+                    // What the handle remembers is from the last frame, and is
+                    // empty the first time the element is drawn.
+                    scroll_handle_state.bounds = bounds;
+                    scroll_handle_state.border = window.element_border();
+                    scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
+                }
+                scroll_handle.scroll_to_active_item(scroll_max);
+            }
+            let tracked_scroll_handle = self
+                .tracked_scroll_handle
+                .as_ref()
+                .map(|handle| handle.0.borrow_mut());
+
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -4923,7 +4923,9 @@ impl ScrollHandle {
     /// Scrolls the minimal amount to either ensure that the child is
     /// fully visible or the top element of the view depends on the
     /// scroll strategy
-    fn scroll_to_active_item(&self) {
+    fn scroll_to_active_item(&self, scroll_max: Point<PrecisePixels>) {
+        use crate::{Along as _, Axis};
+
         let mut state = self.0.borrow_mut();
 
         let Some(active_item) = state.active_item else {
@@ -4946,21 +4948,45 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
                 let viewport = state.inner_bounds().map(PrecisePixels::from);
 
+                let reveal_oversized = match (&state.child_bounds, active_item.strategy) {
+                    (ChildBounds::Explicit(_), ScrollStrategy::FirstVisible) => true,
+                    (ChildBounds::Uniform(_), _) | (_, ScrollStrategy::Top) => false,
+                };
+                let reveal = |axis, offset: PrecisePixels| {
+                    let child_start = bounds.origin.along(axis);
+                    let child_end = bounds.bottom_right().along(axis);
+                    let viewport_start = viewport.origin.along(axis);
+                    let viewport_end = viewport.bottom_right().along(axis);
+                    let viewport_size = viewport.size.along(axis);
+                    let oversized = bounds.size.along(axis) > viewport_size;
+                    let leading = viewport_start - child_start;
+                    let trailing = viewport_end - child_end;
+
+                    if reveal_oversized && trailing < leading && viewport_size > PrecisePixels::ZERO
+                    {
+                        let offset = offset.clamp(-scroll_max.along(axis), PrecisePixels::ZERO);
+                        if child_end + offset > viewport_start {
+                            return offset.clamp(trailing, leading);
+                        }
+                        return leading;
+                    }
+
+                    if child_start + offset <= viewport_start && child_end + offset >= viewport_end
+                    {
+                        offset
+                    } else if oversized || child_start + offset < viewport_start {
+                        leading
+                    } else if child_end + offset > viewport_end {
+                        trailing
+                    } else {
+                        offset
+                    }
+                };
+
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
                         if allows_programmatic_scroll(state.overflow.y) {
-                            let child_height = bounds.size.height;
-                            // A child that already fills the viewport stays where it is.
-                            if bounds.top() + scroll_offset.y <= viewport.top()
-                                && bounds.bottom() + scroll_offset.y >= viewport.bottom()
-                            {
-                            } else if child_height > viewport.size.height
-                                || bounds.top() + scroll_offset.y < viewport.top()
-                            {
-                                scroll_offset.y = viewport.top() - bounds.top();
-                            } else if bounds.bottom() + scroll_offset.y > viewport.bottom() {
-                                scroll_offset.y = viewport.bottom() - bounds.bottom();
-                            }
+                            scroll_offset.y = reveal(Axis::Vertical, scroll_offset.y);
                         }
                     }
                     ScrollStrategy::Top => {
@@ -4971,17 +4997,7 @@ impl ScrollHandle {
                 }
 
                 if allows_programmatic_scroll(state.overflow.x) {
-                    let child_width = bounds.size.width;
-                    if bounds.left() + scroll_offset.x <= viewport.left()
-                        && bounds.right() + scroll_offset.x >= viewport.right()
-                    {
-                    } else if child_width > viewport.size.width
-                        || bounds.left() + scroll_offset.x < viewport.left()
-                    {
-                        scroll_offset.x = viewport.left() - bounds.left();
-                    } else if bounds.right() + scroll_offset.x > viewport.right() {
-                        scroll_offset.x = viewport.right() - bounds.right();
-                    }
+                    scroll_offset.x = reveal(Axis::Horizontal, scroll_offset.x);
                 }
                 None
             }
@@ -8175,6 +8191,83 @@ mod tests {
         assert_eq!(handle.offset().y, px(-65.));
         column.draw(cx, &rows[..3]);
         assert_eq!(handle.offset().y, px(-20.));
+    }
+
+    fn check_oversized_child_reveal(cx: &mut TestAppContext, axis: Axis, footer: f32) {
+        use crate::Along as _;
+
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let origin = point(px(13.), px(17.));
+        let mut draw = |extent: f32| {
+            let viewport = size(px(100.), px(100.)).apply_along(axis, |_| px(extent));
+            cx.draw(origin, viewport, |_, cx| {
+                let items = div().id("items").size_full().flex().track_scroll(&handle);
+                let items = match axis {
+                    Axis::Horizontal => items.overflow_x_scroll(),
+                    Axis::Vertical => items.flex_col().overflow_y_scroll(),
+                };
+                let items = items.children(
+                    [20., 200., footer]
+                        .into_iter()
+                        .filter(|&length| length > 0.)
+                        .map(|length| match axis {
+                            Axis::Horizontal => div().flex_none().w(px(length)).h_full(),
+                            Axis::Vertical => div().flex_none().h(px(length)).w_full(),
+                        }),
+                );
+                ScrollView::wrap(items, cx)
+            });
+            assert_eq!(handle.bounds(), Bounds::new(origin, viewport));
+        };
+
+        let old_viewports: &[f32] = if footer == 0. {
+            &[40.]
+        } else {
+            &[100., 40., 10.]
+        };
+        let mut offsets = Vec::new();
+        for &old_viewport in old_viewports {
+            let end = old_viewport - 220. - footer;
+            for start in [0., -70., end] {
+                draw(old_viewport);
+                handle.set_offset(Point::default().apply_along(axis, |_| px(start)));
+                draw(old_viewport);
+                assert_eq!(handle.offset().along(axis), px(start));
+
+                for _ in 0..2 {
+                    handle.scroll_to_item(1);
+                    draw(100.);
+                    offsets.push(handle.offset().along(axis));
+                }
+            }
+        }
+        assert_eq!(
+            offsets,
+            [px(-20.), px(-20.), px(-70.), px(-70.), px(-120.), px(-120.)]
+                .repeat(old_viewports.len()),
+            "{axis:?}, old viewports {old_viewports:?}, footer {footer}"
+        );
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_keeps_a_tall_child_in_view_after_resize(cx: &mut TestAppContext) {
+        check_oversized_child_reveal(cx, Axis::Vertical, 0.);
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_keeps_a_wide_child_in_view_after_resize(cx: &mut TestAppContext) {
+        check_oversized_child_reveal(cx, Axis::Horizontal, 0.);
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_reveals_a_tall_child_before_a_footer(cx: &mut TestAppContext) {
+        check_oversized_child_reveal(cx, Axis::Vertical, 20.);
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_reveals_a_wide_child_before_a_footer(cx: &mut TestAppContext) {
+        check_oversized_child_reveal(cx, Axis::Horizontal, 20.);
     }
 
     #[gpui::test]
