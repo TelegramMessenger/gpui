@@ -3,7 +3,7 @@ use std::{
     any::{Any, TypeId, type_name},
     cell::{Cell, Ref, RefCell, RefMut},
     cmp::Reverse,
-    collections::VecDeque,
+    collections::{VecDeque, hash_map::Entry},
     ffi::OsString,
     future,
     marker::PhantomData,
@@ -38,7 +38,7 @@ pub use drag::{AnyDrag, ExternalDragPayloadSource};
 pub use entity_map::*;
 use gpui_util::{
     ResultExt,
-    collections::{FxHashMap, FxHashSet, TypeIdHashMap, TypeIdHashSet},
+    collections::{FxHashMap, TypeIdHashMap},
     debug_panic,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1152,8 +1152,8 @@ pub struct App {
     http_client: Arc<dyn HttpClient>,
 
     // below is plain data, the drop order is insignificant here
-    pending_notifications: FxHashSet<EntityId>,
-    pending_global_notifications: TypeIdHashSet,
+    pending_notifications: FxHashMap<EntityId, u64>,
+    pending_global_notifications: TypeIdHashMap<u64>,
     /// Every notification and effect so far, counted before any dedup, for [`App::changes_told`].
     changes_told: u64,
     restart_path: Option<PathBuf>,
@@ -1265,7 +1265,7 @@ impl App {
                 keyboard_mapper,
                 global_action_listeners: Default::default(),
                 pending_effects: VecDeque::new(),
-                pending_notifications: FxHashSet::default(),
+                pending_notifications: Default::default(),
                 pending_global_notifications: Default::default(),
                 changes_told: 0,
                 observers: SubscriberSet::new(),
@@ -2616,24 +2616,30 @@ impl App {
 
     pub(crate) fn push_effect(&mut self, effect: Effect) {
         self.changes_told += 1;
-        match &effect {
-            Effect::Notify { emitter } => {
-                if !self.pending_notifications.insert(*emitter) {
-                    return;
-                }
-            }
-            Effect::NotifyGlobalObservers { global_type } => {
-                if !self.pending_global_notifications.insert(*global_type) {
-                    return;
-                }
-            }
-            Effect::Emit { .. }
-            | Effect::RefreshWindows
-            | Effect::Defer { .. }
-            | Effect::EntityCreated { .. } => {}
-        };
-
         self.pending_effects.push_back(effect);
+    }
+
+    pub(crate) fn notify_entity_observers(&mut self, emitter: EntityId) {
+        self.changes_told += 1;
+        if let Entry::Vacant(entry) = self.pending_notifications.entry(emitter) {
+            entry.insert(self.changes_told);
+            self.pending_effects.push_back(Effect::Notify {
+                emitter,
+                notification_id: self.changes_told,
+            });
+        }
+    }
+
+    fn notify_global_observers(&mut self, global_type: TypeId) {
+        self.changes_told += 1;
+        if let Entry::Vacant(entry) = self.pending_global_notifications.entry(global_type) {
+            entry.insert(self.changes_told);
+            self.pending_effects
+                .push_back(Effect::NotifyGlobalObservers {
+                    global_type,
+                    notification_id: self.changes_told,
+                });
+        }
     }
 
     /// Called at the end of [`App::update`] to complete any side effects
@@ -2645,8 +2651,11 @@ impl App {
             self.release_dropped_focus_handles();
             if let Some(effect) = self.pending_effects.pop_front() {
                 match effect {
-                    Effect::Notify { emitter } => {
-                        self.apply_notify_effect(emitter);
+                    Effect::Notify {
+                        emitter,
+                        notification_id,
+                    } => {
+                        self.apply_notify_effect(emitter, notification_id);
                     }
 
                     Effect::Emit {
@@ -2659,8 +2668,11 @@ impl App {
                         self.apply_refresh_effect();
                     }
 
-                    Effect::NotifyGlobalObservers { global_type } => {
-                        self.apply_notify_global_observers_effect(global_type);
+                    Effect::NotifyGlobalObservers {
+                        global_type,
+                        notification_id,
+                    } => {
+                        self.apply_notify_global_observers_effect(global_type, notification_id);
                     }
 
                     Effect::Defer { callback } => {
@@ -2770,8 +2782,12 @@ impl App {
         }
     }
 
-    fn apply_notify_effect(&mut self, emitter: EntityId) {
-        self.pending_notifications.remove(&emitter);
+    fn apply_notify_effect(&mut self, emitter: EntityId, notification_id: u64) {
+        if let Entry::Occupied(entry) = self.pending_notifications.entry(emitter)
+            && *entry.get() == notification_id
+        {
+            entry.remove();
+        }
 
         self.observers
             .clone()
@@ -2798,8 +2814,12 @@ impl App {
         }
     }
 
-    fn apply_notify_global_observers_effect(&mut self, type_id: TypeId) {
-        self.pending_global_notifications.remove(&type_id);
+    fn apply_notify_global_observers_effect(&mut self, type_id: TypeId, notification_id: u64) {
+        if let Entry::Occupied(entry) = self.pending_global_notifications.entry(type_id)
+            && *entry.get() == notification_id
+        {
+            entry.remove();
+        }
         self.global_observers.clone().retain(&type_id, |observer| {
             // Значение мог удалить и предыдущий наблюдатель. Сохраняем подписку до следующей установки.
             !self.globals_by_type.contains_key(&type_id) || observer(self)
@@ -3100,7 +3120,7 @@ impl App {
     #[track_caller]
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
-        self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.notify_global_observers(global_type);
         self.globals_by_type
             .get_mut(&global_type)
             .and_then(|any_state| any_state.downcast_mut::<G>())
@@ -3111,7 +3131,7 @@ impl App {
     /// yet been assigned.
     pub fn default_global<G: Global + Default>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
-        self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.notify_global_observers(global_type);
         self.globals_by_type
             .entry(global_type)
             .or_insert_with(|| Box::<G>::default())
@@ -3122,7 +3142,7 @@ impl App {
     /// Sets the value of the global of the given type.
     pub fn set_global<G: Global>(&mut self, global: G) {
         let global_type = TypeId::of::<G>();
-        self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.notify_global_observers(global_type);
         self.globals_by_type.insert(global_type, Box::new(global));
     }
 
@@ -3172,7 +3192,7 @@ impl App {
     pub(crate) fn end_global_lease<G: Global>(&mut self, lease: GlobalLease<G>) {
         let global_type = TypeId::of::<G>();
 
-        self.push_effect(Effect::NotifyGlobalObservers { global_type });
+        self.notify_global_observers(global_type);
         self.globals_by_type.insert(global_type, lease.global);
     }
 
@@ -3578,7 +3598,6 @@ impl App {
 
     /// Tell GPUI that an entity has changed and observers of it should be notified.
     pub fn notify(&mut self, entity_id: EntityId) {
-        self.changes_told += 1;
         // An asset may finish loading after its view is gone. Snapshot the
         // windows still showing the entity without recreating its entry.
         let live_invalidators: SmallVec<[WindowInvalidator; 2]> = self
@@ -3595,11 +3614,9 @@ impl App {
             .collect();
 
         if live_invalidators.is_empty() {
-            if self.pending_notifications.insert(entity_id) {
-                self.pending_effects
-                    .push_back(Effect::Notify { emitter: entity_id });
-            }
+            self.notify_entity_observers(entity_id);
         } else {
+            self.changes_told += 1;
             for invalidator in &live_invalidators {
                 invalidator.invalidate_view(entity_id, self);
             }
@@ -3907,6 +3924,7 @@ impl AppContext for App {
 pub(crate) enum Effect {
     Notify {
         emitter: EntityId,
+        notification_id: u64,
     },
     Emit {
         emitter: EntityId,
@@ -3916,6 +3934,7 @@ pub(crate) enum Effect {
     RefreshWindows,
     NotifyGlobalObservers {
         global_type: TypeId,
+        notification_id: u64,
     },
     Defer {
         callback: Box<dyn FnOnce(&mut App) + 'static>,
@@ -3929,10 +3948,16 @@ pub(crate) enum Effect {
 impl std::fmt::Debug for Effect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Effect::Notify { emitter } => write!(f, "Notify({})", emitter),
+            Effect::Notify {
+                emitter,
+                notification_id: _,
+            } => write!(f, "Notify({})", emitter),
             Effect::Emit { emitter, .. } => write!(f, "Emit({:?})", emitter),
             Effect::RefreshWindows => write!(f, "RefreshWindows"),
-            Effect::NotifyGlobalObservers { global_type } => {
+            Effect::NotifyGlobalObservers {
+                global_type,
+                notification_id: _,
+            } => {
                 write!(f, "NotifyGlobalObservers({:?})", global_type)
             }
             Effect::Defer { .. } => write!(f, "Defer(..)"),
@@ -4671,6 +4696,106 @@ mod test {
 
         assert_eq!(counts.take(), [1]);
         assert_eq!(settings.take(), [1]);
+    }
+
+    #[gpui::test]
+    fn replacing_an_observer_keeps_the_newer_notification_pending(cx: &mut TestAppContext) {
+        let source = cx.new(|_| 0);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let _normalizer = cx.update(|cx| {
+            let calls = calls.clone();
+            cx.observe(&source, move |source, cx| {
+                let value = *source.read(cx);
+                calls.borrow_mut().push(("normalize", value));
+                if value > 10 {
+                    source.update(cx, |value, cx| {
+                        *value = 10;
+                        cx.notify();
+                    });
+                }
+            })
+        });
+        let original = cx.update(|cx| {
+            let calls = calls.clone();
+            cx.observe(&source, move |source, cx| {
+                calls.borrow_mut().push(("original", *source.read(cx)));
+            })
+        });
+
+        let _replacement = cx.update(|cx| {
+            source.update(cx, |value, cx| {
+                *value = 11;
+                cx.notify();
+            });
+            drop(original);
+            let calls = calls.clone();
+            let replacement = cx.observe(&source, move |source, cx| {
+                calls.borrow_mut().push(("replacement", *source.read(cx)));
+            });
+            source.update(cx, |value, cx| {
+                *value = 12;
+                cx.notify();
+            });
+            replacement
+        });
+
+        assert_eq!(
+            calls.take(),
+            [("normalize", 12), ("normalize", 10), ("replacement", 10)]
+        );
+
+        source.update(cx, |value, cx| {
+            *value = 7;
+            cx.notify();
+        });
+        assert_eq!(calls.take(), [("normalize", 7), ("replacement", 7)]);
+    }
+
+    #[gpui::test]
+    fn replacing_a_global_observer_keeps_the_newer_notification_pending(cx: &mut TestAppContext) {
+        struct Setting(i32);
+        impl crate::Global for Setting {}
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let _normalizer = cx.update(|cx| {
+            let calls = calls.clone();
+            cx.observe_global::<Setting>(move |cx| {
+                let value = cx.global::<Setting>().0;
+                calls.borrow_mut().push(("normalize", value));
+                if value > 10 {
+                    cx.global_mut::<Setting>().0 = 10;
+                }
+            })
+        });
+        let original = cx.update(|cx| {
+            let calls = calls.clone();
+            cx.observe_global::<Setting>(move |cx| {
+                calls
+                    .borrow_mut()
+                    .push(("original", cx.global::<Setting>().0));
+            })
+        });
+
+        let _replacement = cx.update(|cx| {
+            cx.set_global(Setting(11));
+            drop(original);
+            let calls = calls.clone();
+            let replacement = cx.observe_global::<Setting>(move |cx| {
+                calls
+                    .borrow_mut()
+                    .push(("replacement", cx.global::<Setting>().0));
+            });
+            cx.global_mut::<Setting>().0 = 12;
+            replacement
+        });
+
+        assert_eq!(
+            calls.take(),
+            [("normalize", 12), ("normalize", 10), ("replacement", 10)]
+        );
+
+        cx.update(|cx| cx.set_global(Setting(7)));
+        assert_eq!(calls.take(), [("normalize", 7), ("replacement", 7)]);
     }
 
     fn close_last_window_with_pending_open(

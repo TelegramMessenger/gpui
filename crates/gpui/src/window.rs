@@ -26,7 +26,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
-    app::{AccessRecording, Effect},
+    app::AccessRecording,
     arena::Arena,
     element::PathHash,
     elements::{EnclosingGroup, GroupHitboxes},
@@ -210,7 +210,7 @@ impl WindowInvalidator {
 
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
         // Observers still need the change when this frame can render it.
-        cx.push_effect(Effect::Notify { emitter: entity });
+        cx.notify_entity_observers(entity);
         self.invalidate_view_locally(entity, cx)
     }
 
