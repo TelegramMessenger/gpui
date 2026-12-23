@@ -8517,13 +8517,17 @@ impl Window {
                     .filter(|bounds| !bounds.is_empty());
                 if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
-                    // Something in front of the node, such as the backdrop of a dialog, would
-                    // receive the click in its place.
-                    if let Some(hitbox_id) = self.a11y.node_hitboxes.get(&request.target_node) {
-                        let hit_test = self.rendered_frame.hit_test(center);
-                        if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
-                            return;
+                    // Something in front of the node, such as the backdrop of a dialog, or
+                    // behind it when it is invisible would receive the click in its place.
+                    match self.a11y.node_hitboxes.get(&request.target_node) {
+                        Some(a11y::NodeHitbox::Painted(hitbox_id)) => {
+                            let hit_test = self.rendered_frame.hit_test(center);
+                            if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
+                                return;
+                            }
                         }
+                        Some(a11y::NodeHitbox::Prepainted(_)) => return,
+                        None => {}
                     }
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -11762,6 +11766,73 @@ mod tests {
         cx.simulate_accessibility_activation();
 
         for (label, expected) in [("covered", vec![]), ("in dialog", vec!["in dialog"])] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
+        }
+    }
+
+    struct InvisibleButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for InvisibleButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .size(px(20.))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        clicked.borrow_mut().push(name)
+                    })
+            };
+
+            button("row")
+                .size_full()
+                .child(button("delete").invisible())
+                .child(div().invisible().child(button("nested")))
+                .child(button("reply"))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_on_an_invisible_node_does_not_reach_what_is_behind_it(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| InvisibleButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [
+            ("delete", vec![]),
+            ("nested", vec![]),
+            ("reply", vec!["reply"]),
+            ("row", vec!["row"]),
+        ] {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let update = window.last_a11y_tree_update().unwrap();

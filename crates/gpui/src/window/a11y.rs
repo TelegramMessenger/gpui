@@ -261,7 +261,7 @@ pub(crate) struct A11y {
     /// The content mask each node in [`Self::node_bounds`] was prepainted under.
     pub(crate) node_content_masks: FxHashMap<NodeId, ContentMask<Pixels>>,
     /// The hitbox of each node whose element has one.
-    pub(crate) node_hitboxes: FxHashMap<NodeId, HitboxId>,
+    pub(crate) node_hitboxes: FxHashMap<NodeId, NodeHitbox>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
     retention: A11yRetention,
     /// The window's title, used to label the root node so assistive
@@ -276,6 +276,15 @@ pub(crate) struct A11y {
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+}
+
+/// The hitbox of an element with a node.
+#[derive(Clone, Copy)]
+pub(crate) enum NodeHitbox {
+    /// Invisible elements and their descendants stay in this state. They have
+    /// hitboxes, but no mouse listeners.
+    Prepainted(HitboxId),
+    Painted(HitboxId),
 }
 
 /// Registrations can target existing nodes or elements without a role, so
@@ -383,7 +392,16 @@ impl A11y {
     /// Records the hitbox of the element being prepainted if it has a node.
     pub(crate) fn set_hitbox_if_current(&mut self, node_id: NodeId, hitbox_id: HitboxId) {
         if self.nodes.ids_stack.last() == Some(&node_id) {
-            self.node_hitboxes.insert(node_id, hitbox_id);
+            self.node_hitboxes
+                .insert(node_id, NodeHitbox::Prepainted(hitbox_id));
+        }
+    }
+
+    /// Records that the node's element is painted, with its mouse listeners.
+    pub(crate) fn mark_hitbox_painted(&mut self, node_id: NodeId) {
+        if let Some(hitbox) = self.node_hitboxes.get_mut(&node_id) {
+            let (NodeHitbox::Prepainted(id) | NodeHitbox::Painted(id)) = *hitbox;
+            *hitbox = NodeHitbox::Painted(id);
         }
     }
 
@@ -1494,7 +1512,7 @@ mod tests {
             + a11y.undo_log.capacity() * size_of::<A11yUndo>()
             + a11y.node_bounds.capacity() * size_of::<(NodeId, Bounds<Pixels>)>()
             + a11y.node_content_masks.capacity() * size_of::<(NodeId, ContentMask<Pixels>)>()
-            + a11y.node_hitboxes.capacity() * size_of::<(NodeId, HitboxId)>()
+            + a11y.node_hitboxes.capacity() * size_of::<(NodeId, NodeHitbox)>()
             + a11y.action_listeners.capacity()
                 * size_of::<(NodeId, Vec<(Action, A11yActionListener)>)>()
             + a11y.nodes.seen_ids.capacity() * size_of::<NodeId>()

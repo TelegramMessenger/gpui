@@ -2507,8 +2507,9 @@ impl Interactivity {
 
                                         if window.a11y.is_active() {
                                             if let Some(global_id) = global_id {
+                                                let node_id = global_id.accesskit_node_id();
+                                                window.a11y.mark_hitbox_painted(node_id);
                                                 if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
                                                     for (action, listener) in
                                                         self.a11y_action_listeners.drain(..)
                                                     {
