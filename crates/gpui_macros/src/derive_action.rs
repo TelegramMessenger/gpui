@@ -1,7 +1,7 @@
 use crate::register_action::generate_register_action;
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{Data, DeriveInput, LitStr, Path, Token, parse::ParseStream};
+use syn::{Data, DeriveInput, LitStr, Path, Token, ext::IdentExt as _, parse::ParseStream};
 
 pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as DeriveInput);
@@ -47,7 +47,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
                     let segments = path
                         .segments
                         .iter()
-                        .map(|segment| segment.ident.to_string())
+                        .map(|segment| segment.ident.unraw().to_string())
                         .collect::<Vec<_>>();
                     namespace = Some(segments.join("::"));
                 } else if meta.path.is_ident("no_json") {

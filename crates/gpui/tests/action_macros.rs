@@ -125,3 +125,12 @@ fn action_documentation_keeps_the_indentation_of_its_lines() {
         )
     );
 }
+
+#[test]
+fn a_namespace_named_by_a_keyword_has_no_raw_prefix() {
+    actions!(r#match, [Next]);
+    actions!(outer::r#loop, [Previous]);
+
+    assert_eq!(Next::name_for_type(), "match::Next");
+    assert_eq!(Previous::name_for_type(), "outer::loop::Previous");
+}
