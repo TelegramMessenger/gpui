@@ -10724,6 +10724,40 @@ mod tests {
     }
 
     #[gpui::test]
+    fn equal_columns_scroll_to_the_end_of_their_content(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.));
+        for width in 200..500 {
+            for content in [0., 4.] {
+                let handles = [(); 6].map(|_| ScrollHandle::new());
+                cx.draw(Point::default(), size(px(600.), px(100.)), |_, cx| {
+                    let columns = handles.iter().enumerate().map(|(index, handle)| {
+                        div()
+                            .id(index)
+                            .flex_1()
+                            .px(px(3.))
+                            .overflow_x_scroll()
+                            .track_scroll(handle)
+                            .child(div().min_w(crate::relative(content)).h(px(10.)).mx(px(2.)))
+                    });
+                    let row = div().flex().w(px(width as f32)).children(columns);
+                    ScrollView::wrap(row, cx)
+                });
+                for handle in handles {
+                    let range = if content == 0. {
+                        px(0.)
+                    } else {
+                        // The margin and the padding follow the content.
+                        handle.bounds_for_item(0).unwrap().right() + px(5.)
+                            - handle.bounds().right()
+                    };
+                    assert_eq!(handle.max_offset().x, range, "in {width}px");
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
     fn scroll_extent_uses_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let handle = ScrollHandle::new();
