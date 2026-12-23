@@ -230,8 +230,8 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
             .zip(self.first())
             .is_some_and(|((last, _), (first, _))| last < first)
         {
-            other.0.append(self.0.clone(), ());
-            *self = other;
+            std::mem::swap(self, &mut other);
+            self.0.append(other.0, ());
             return;
         }
 
@@ -624,6 +624,23 @@ mod tests {
         assert_eq!(map.get(&"b"), Some(&2));
         assert_eq!(map.get(&"c"), Some(&3));
         assert_eq!(map.get(&"d"), Some(&4));
+    }
+
+    #[test]
+    fn prepend_disjoint_tree_reuses_the_unshared_destination_root() {
+        let mut destination = TreeMap::from_ordered_entries((4..12).map(|key| (key, key * 2)));
+        let incoming = TreeMap::from_ordered_entries((0..4).map(|key| (key, key * 2)));
+        let root = Arc::as_ptr(&destination.0.0);
+
+        destination.insert_tree(incoming);
+
+        assert!(
+            destination
+                .iter()
+                .map(|(&key, &value)| (key, value))
+                .eq((0..12).map(|key| (key, key * 2)))
+        );
+        assert_eq!(Arc::as_ptr(&destination.0.0), root);
     }
 
     #[test]
