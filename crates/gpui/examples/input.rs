@@ -797,28 +797,41 @@ impl Render for InputExample {
     }
 }
 
+fn bind_keys(cx: &mut App) {
+    let shortcut = |keys, action: Box<dyn gpui::Action>| {
+        KeyBinding::load(keys, action, None, false, None, cx).expect("valid shortcut")
+    };
+    let editing = [
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("shift-left", SelectLeft, None),
+        KeyBinding::new("shift-right", SelectRight, None),
+        shortcut("secondary-a", Box::new(SelectAll)),
+        shortcut("secondary-c", Box::new(Copy)),
+        shortcut("secondary-x", Box::new(Cut)),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
+    ];
+    if cx.platform_info().target == gpui::PlatformTarget::Native {
+        cx.bind_keys([
+            shortcut("secondary-v", Box::new(Paste)),
+            shortcut("secondary-q", Box::new(Quit)),
+        ]);
+    }
+    cx.bind_keys(editing);
+}
+
 fn run_example() {
     application().run(|cx: &mut App| {
         if !example_support::load_fonts(cx) {
             return;
         }
         let bounds = Bounds::centered(None, size(px(300.0), px(300.0)), cx);
-        cx.bind_keys([
-            KeyBinding::new("backspace", Backspace, None),
-            KeyBinding::new("delete", Delete, None),
-            KeyBinding::new("left", Left, None),
-            KeyBinding::new("right", Right, None),
-            KeyBinding::new("shift-left", SelectLeft, None),
-            KeyBinding::new("shift-right", SelectRight, None),
-            KeyBinding::new("cmd-a", SelectAll, None),
-            KeyBinding::new("cmd-v", Paste, None),
-            KeyBinding::new("cmd-c", Copy, None),
-            KeyBinding::new("cmd-x", Cut, None),
-            KeyBinding::new("home", Home, None),
-            KeyBinding::new("end", End, None),
-            #[cfg(target_os = "macos")]
-            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, None),
-        ]);
+        bind_keys(cx);
 
         let opening = cx.open_window(
             WindowOptions {
@@ -873,7 +886,6 @@ fn run_example() {
         })
         .detach_and_log_err(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
     });
 }
 
@@ -893,7 +905,7 @@ pub fn start() {
 #[cfg(feature = "test-support")]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, point};
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget, TestAppContext, point};
 
     fn input(content: &'static str, cx: &mut Context<TextInput>) -> TextInput {
         TextInput {
@@ -907,6 +919,59 @@ mod tests {
             last_bounds: None,
             is_selecting: false,
         }
+    }
+
+    #[gpui::test]
+    fn native_editing_shortcuts_follow_the_host_os(cx: &mut TestAppContext) {
+        for (os, modifier) in [
+            (OperatingSystem::Linux, "ctrl"),
+            (OperatingSystem::Windows, "ctrl"),
+            (OperatingSystem::Mac, "cmd"),
+        ] {
+            cx.set_platform_info(PlatformInfo {
+                os,
+                target: PlatformTarget::Native,
+            });
+            cx.update(|cx| {
+                cx.clear_key_bindings();
+                bind_keys(cx);
+            });
+            let (field, cx) = cx.add_window_view(|_, cx| input("GPUI", cx));
+            field.update_in(cx, |field, window, cx| {
+                window.focus(&field.focus_handle, cx);
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            cx.simulate_keystrokes(&format!("{modifier}-a"));
+            field.read_with(cx, |field, _| {
+                assert_eq!(field.selected_range, 0..4, "{os:?}")
+            });
+            cx.simulate_keystrokes(&format!("{modifier}-c"));
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("GPUI"), "{os:?}");
+
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            cx.simulate_keystrokes(&format!("{modifier}-x"));
+            field.read_with(cx, |field, _| assert!(field.content.is_empty(), "{os:?}"));
+            cx.simulate_keystrokes(&format!("{modifier}-v"));
+            field.read_with(cx, |field, _| assert_eq!(field.content, "GPUI", "{os:?}"));
+        }
+    }
+
+    #[gpui::test]
+    fn web_leaves_paste_and_quit_to_the_browser(cx: &mut TestAppContext) {
+        cx.set_platform_info(PlatformInfo {
+            os: OperatingSystem::Mac,
+            target: PlatformTarget::Web,
+        });
+        cx.update(|cx| {
+            bind_keys(cx);
+            let keymap = cx.key_bindings();
+            let keymap = keymap.borrow();
+            assert!(keymap.bindings_for_action(&Paste).next().is_none());
+            assert!(keymap.bindings_for_action(&Quit).next().is_none());
+        });
     }
 
     struct TwoFields {

@@ -63,7 +63,7 @@ the callback, `window` is the borrowed `Window` and `cx` is the root view's
 `Context<InputExample>`:
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:867:870}}
+{{#include ../../../crates/gpui/examples/input.rs:880:883}}
 ```
 
 [input]: https://github.com/zed-industries/gpui/blob/main/crates/gpui/examples/input.rs

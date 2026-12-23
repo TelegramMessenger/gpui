@@ -79,17 +79,21 @@ as Quit.
 ## Bind keys {#bind-keys}
 
 ```rust
-{{#include ../../../crates/gpui/examples/input.rs:806:821}}
+{{#include ../../../crates/gpui/examples/input.rs:800:826}}
 ```
 
 Call `cx.bind_keys(...)` on `App` to add bindings. Each `KeyBinding::new(...)`
 takes:
 
-1. A keystroke such as `"cmd-a"`, or a space-separated sequence such as
-   `"cmd-k cmd-s"`.
+1. A keystroke such as `"shift-left"` or a space-separated sequence.
 2. The action value to dispatch.
 3. An optional key context predicate. `None` means the binding applies wherever
    focus is.
+
+Use `KeyBinding::load` to resolve `secondary-` for the host operating system.
+For example, `"secondary-a"` selects all text with Command+A on macOS and Ctrl+A
+on Linux and Windows. On the web, the example leaves the paste shortcut unbound
+so the browser can deliver the DOM `paste` event.
 
 A binding only produces an action. If no element on the focus path handles that
 action and there's no global handler, pressing the key does nothing.
