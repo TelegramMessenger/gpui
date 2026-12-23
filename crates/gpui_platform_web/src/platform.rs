@@ -6,6 +6,7 @@ use crate::event_translation::{clipboard_text, css_cursor};
 use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
+use crate::text_scale::WebTextScale;
 use crate::text_system::WebTextSystem;
 use crate::window::WebWindow;
 use anyhow::Result;
@@ -37,6 +38,7 @@ pub struct WebPlatform {
     text_system: Arc<dyn PlatformTextSystem>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
     active_display: Rc<dyn PlatformDisplay>,
+    text_scale: WebTextScale,
     callbacks: RefCell<WebPlatformCallbacks>,
     backend_preference: WebBackendPreference,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
@@ -177,6 +179,7 @@ impl WebPlatform {
         let text_system: Arc<dyn PlatformTextSystem> = text_system;
         let active_display: Rc<dyn PlatformDisplay> =
             Rc::new(WebDisplay::new(browser_window.clone()));
+        let text_scale = WebTextScale::new(browser_window.clone(), foreground_executor.clone());
 
         let cursor_visible = Rc::new(Cell::new(true));
         let last_cursor_css = Rc::new(Cell::new("default"));
@@ -196,6 +199,7 @@ impl WebPlatform {
             text_system,
             active_window: Rc::new(RefCell::new(None)),
             active_display,
+            text_scale,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             backend_preference,
             wgpu_context: Rc::new(RefCell::new(None)),
@@ -451,6 +455,14 @@ impl Platform for WebPlatform {
         } else {
             WindowAppearance::Light
         }
+    }
+
+    fn text_scale_factor(&self) -> f32 {
+        self.text_scale.factor()
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.text_scale.on_change(callback);
     }
 
     fn open_url(&self, url: &str) {
