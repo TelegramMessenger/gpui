@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{cmp::Ordering, fmt::Debug, sync::Arc};
 
 use crate::{
     Bias, ContextLessSummary, Dimension, Edit, Item, KeyedItem, Node, SeekTarget, SumTree,
@@ -85,13 +85,29 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn extend(&mut self, iter: impl IntoIterator<Item = (K, V)>) {
-        // `SumTree::edit` keeps every item it is given, so drop repeated keys first.
-        let entries: BTreeMap<K, V> = iter.into_iter().collect();
-        let edits: Vec<_> = entries
-            .into_iter()
-            .map(|(key, value)| Edit::Insert(MapEntry { key, value }))
-            .collect();
-        self.0.edit(edits, ());
+        let mut entries: Vec<_> = iter.into_iter().collect();
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                std::mem::swap(later, earlier);
+                true
+            } else {
+                false
+            }
+        });
+        if self.is_empty() {
+            *self = Self::from_ordered_entries(entries);
+        } else {
+            self.0.insert_sorted(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| MapEntry { key, value }),
+                (),
+            );
+        }
     }
 
     pub fn clear(&mut self) {
@@ -235,17 +251,13 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
             return;
         }
 
-        let edits = other
-            .iter()
-            .map(|(key, value)| {
-                Edit::Insert(MapEntry {
-                    key: key.to_owned(),
-                    value: value.to_owned(),
-                })
-            })
-            .collect();
-
-        self.0.edit(edits, ());
+        if other.0.iter().is_sorted_by(|a, b| a.key < b.key) {
+            self.0.insert_sorted(other.0.iter().cloned(), ());
+        } else {
+            // Ordered entries can include repeated keys spanning multiple leaves.
+            let edits = other.0.iter().cloned().map(Edit::Insert).collect();
+            self.0.edit(edits, ());
+        }
     }
 }
 
@@ -404,7 +416,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, mem, rc::Rc};
+    use std::{cell::Cell, collections::BTreeMap, mem, rc::Rc};
 
     #[test]
     fn get_and_contains_key_do_not_clone_keys() {
