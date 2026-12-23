@@ -454,7 +454,13 @@ impl Element for UniformList {
                 item: padded_bounds.size,
                 contents: content_size,
             });
-            handle.deferred_scroll_to_item.take()
+            // A list that is hidden or still empty has nothing to scroll in, so the
+            // request waits.
+            if self.item_count > 0 && list_height > PrecisePixels::ZERO {
+                handle.deferred_scroll_to_item.take()
+            } else {
+                None
+            }
         });
 
         self.interactivity.uniform_scroll_max_y = Some(max_scroll_offset);
@@ -1559,5 +1565,68 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn scroll_request_waits_for_a_list_that_can_apply_it(cx: &mut TestAppContext) {
+        struct Panel {
+            handle: UniformListScrollHandle,
+            count: usize,
+            hidden: bool,
+            rows: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let rows = self.rows.clone();
+                let list = uniform_list("entries", self.count, move |range, _, _| {
+                    range
+                        .map(|index| {
+                            let rows = rows.clone();
+                            canvas(
+                                move |_, _, _| rows.borrow_mut().push(index),
+                                |_, _, _, _| {},
+                            )
+                            .h(px(20.))
+                            .w_full()
+                        })
+                        .collect()
+                })
+                .track_scroll(&self.handle)
+                .w_full()
+                .h(px(60.));
+                if self.hidden { list.hidden() } else { list }
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let draw = |cx: &mut VisualTestContext,
+                    handle: &UniformListScrollHandle,
+                    count: usize,
+                    hidden: bool| {
+            let rows = Rc::new(RefCell::new(Vec::new()));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
+                cx.new(|_| Panel {
+                    handle: handle.clone(),
+                    count,
+                    hidden,
+                    rows: rows.clone(),
+                })
+                .into_any_element()
+            });
+            rows.take()
+        };
+
+        // Rows that have not loaded yet.
+        let handle = UniformListScrollHandle::new();
+        handle.scroll_to_item(50, ScrollStrategy::Bottom);
+        draw(cx, &handle, 0, false);
+        assert_eq!(draw(cx, &handle, 100, false), [48, 49, 50]);
+
+        // A list in a hidden tab.
+        let handle = UniformListScrollHandle::new();
+        handle.scroll_to_item(50, ScrollStrategy::Bottom);
+        draw(cx, &handle, 100, true);
+        assert_eq!(draw(cx, &handle, 100, false), [48, 49, 50]);
     }
 }
