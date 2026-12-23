@@ -1300,19 +1300,20 @@ mod tests {
 
     #[gpui::test]
     fn closing_an_active_window_releases_registration(cx: &mut TestAppContext) {
-        use crate::Platform as _;
+        use crate::{Platform as _, PlatformWindow as _};
         let window = cx.add_window(|_, _| crate::EmptyView);
         let inspection = cx.platform().window(window.into()).unwrap();
         window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
         assert_eq!(cx.platform().active_window(), Some(window.into()));
+        assert!(inspection.is_active());
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         assert!(cx.platform().window(window.into()).is_none());
         assert_eq!(cx.platform().active_window(), None);
-        drop(inspection);
+        assert!(!inspection.is_active());
     }
 
     #[gpui::test]

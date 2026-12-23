@@ -807,7 +807,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_active(&self) -> bool {
-        false
+        let state = self.0.lock();
+        state
+            .platform
+            .upgrade()
+            .is_some_and(|platform| platform.active_window() == Some(state.handle))
     }
 
     fn visibility(&self) -> WindowVisibility {
