@@ -4526,6 +4526,62 @@ mod tests {
     }
 
     #[test]
+    fn a_wayland_decoration_request_keeps_the_compositor_mode_until_accepted() {
+        use gpui::{Decorations, WindowDecorations};
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        let mut client = TestClient::connect_with(
+            &[RegistryEvent::Global(100, "zxdg_decoration_manager_v1", 1)],
+            &[],
+        );
+        let window = client.open_window();
+        let decoration_manager = client.state().globals.decoration_manager.clone();
+        let decoration = client
+            .last_request(
+                decoration_manager
+                    .expect("a decoration manager")
+                    .id()
+                    .protocol_id(),
+                zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+            )
+            .expect("a decoration")[0];
+        let surface = window
+            .0
+            .xdg_surface()
+            .expect("an xdg_surface")
+            .id()
+            .protocol_id();
+
+        client.emit(
+            decoration,
+            zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+            &[Mode::ServerSide.into()],
+        );
+        client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+        assert_eq!(window.window_decorations(), Decorations::Server);
+
+        window.request_decorations(WindowDecorations::Client);
+        assert_eq!(
+            client.last_request(decoration, zxdg_toplevel_decoration_v1::REQ_SET_MODE_OPCODE),
+            Some(vec![Mode::ClientSide.into()]),
+        );
+        client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[2]);
+        assert_eq!(window.window_decorations(), Decorations::Server);
+
+        client.emit(
+            decoration,
+            zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+            &[Mode::ClientSide.into()],
+        );
+        client.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[3]);
+        assert!(matches!(
+            window.window_decorations(),
+            Decorations::Client { .. }
+        ));
+    }
+
+    #[test]
     fn a_new_client_inset_moves_the_window_geometry() {
         use wayland_protocols::xdg::shell::client::xdg_surface;
         use zxdg_toplevel_decoration_v1::Mode;
