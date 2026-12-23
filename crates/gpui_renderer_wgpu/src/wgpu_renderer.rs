@@ -22,7 +22,7 @@ const INITIAL_INSTANCE_DATA_CAPACITY: u64 = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 const INSTANCE_DATA_SHRINK_DIVISOR: u64 = 4;
 const INSTANCE_DATA_SHRINK_FRAMES: u32 = 64;
-const MAX_IDLE_PATH_SCRATCH_BYTES: usize = 64 * 1024;
+const MAX_IDLE_SCRATCH_BYTES: usize = 64 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
@@ -307,6 +307,9 @@ struct CompactedInstances<T> {
     blocks: Vec<InstanceBlock>,
     first: Range<usize>,
     tail_start: usize,
+    low_usage_frames: u32,
+    peak_low_items: usize,
+    peak_low_blocks: usize,
 }
 
 impl<T> Default for CompactedInstances<T> {
@@ -316,6 +319,9 @@ impl<T> Default for CompactedInstances<T> {
             blocks: Vec::new(),
             first: 0..0,
             tail_start: 0,
+            low_usage_frames: 0,
+            peak_low_items: 0,
+            peak_low_blocks: 0,
         }
     }
 }
@@ -379,6 +385,33 @@ impl<T: Copy> CompactedInstances<T> {
                 self.blocks.push(InstanceBlock { before, mask });
             }
         }
+    }
+
+    fn finish_frame(&mut self, active: bool) {
+        if !active {
+            self.items.clear();
+            self.blocks.clear();
+        }
+        let allocated = self.items.capacity() * size_of::<T>()
+            + self.blocks.capacity() * size_of::<InstanceBlock>();
+        let used =
+            self.items.len() * size_of::<T>() + self.blocks.len() * size_of::<InstanceBlock>();
+        if allocated > MAX_IDLE_SCRATCH_BYTES
+            && used <= allocated / INSTANCE_DATA_SHRINK_DIVISOR as usize
+        {
+            self.peak_low_items = self.peak_low_items.max(self.items.len());
+            self.peak_low_blocks = self.peak_low_blocks.max(self.blocks.len());
+            self.low_usage_frames += 1;
+            if self.low_usage_frames < INSTANCE_DATA_SHRINK_FRAMES {
+                return;
+            }
+            self.items.shrink_to(self.peak_low_items.saturating_mul(2));
+            self.blocks
+                .shrink_to(self.peak_low_blocks.saturating_mul(2));
+        }
+        self.low_usage_frames = 0;
+        self.peak_low_items = 0;
+        self.peak_low_blocks = 0;
     }
 
     fn items_or<'a>(&'a self, source: &'a [T]) -> &'a [T] {
@@ -501,6 +534,14 @@ impl InstanceScratch {
             subpixel_sprites: self.subpixel_sprites.items_or(&scene.subpixel_sprites),
             polychrome_sprites: self.polychrome_sprites.items_or(&scene.polychrome_sprites),
         }
+    }
+
+    fn finish_frame(&mut self) {
+        self.shadows.finish_frame(self.active);
+        self.underlines.finish_frame(self.active);
+        self.monochrome_sprites.finish_frame(self.active);
+        self.subpixel_sprites.finish_frame(self.active);
+        self.polychrome_sprites.finish_frame(self.active);
     }
 
     fn release(&mut self) {
@@ -643,7 +684,7 @@ impl PathScratch {
         self.paints.clear();
         self.curves.clear();
         self.tiles.clear();
-        if allocated > MAX_IDLE_PATH_SCRATCH_BYTES
+        if allocated > MAX_IDLE_SCRATCH_BYTES
             && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
         {
             self.low_usage_frames += 1;
@@ -669,7 +710,7 @@ impl PathScratch {
     fn record_frame_usage(&mut self) {
         let allocated = self.allocated_bytes();
         let used = self.used_bytes();
-        if allocated > MAX_IDLE_PATH_SCRATCH_BYTES
+        if allocated > MAX_IDLE_SCRATCH_BYTES
             && used <= allocated / (INSTANCE_DATA_SHRINK_DIVISOR as usize)
         {
             self.peak_low_paints = self.peak_low_paints.max(self.paints.len());
@@ -3020,6 +3061,7 @@ impl WgpuRendererCore {
                 false,
             )
         };
+        self.instance_scratch.finish_frame();
         path_scratch.finish_frame();
         self.path_scratch = path_scratch;
         result
@@ -4748,6 +4790,78 @@ mod tests {
                 assert_eq!(*pixel, reference.pixels()[ix]);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn idle_instance_scratch_survives_short_gaps_and_releases_after_full_redraws()
+    -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = device_size(256, 256);
+        let mut text = Scene::default();
+        for row in 0..64 {
+            for column in 0..64 {
+                let bounds = scaled_bounds((column * 4 + 1) as f32, (row * 4 + 1) as f32, 2., 2.);
+                text.underlines.push(gpui::Underline {
+                    order: row,
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    color: gpui::green(),
+                    thickness: ScaledPixels(2.),
+                    wave_thickness: ScaledPixels(2.),
+                    wavy: Default::default(),
+                });
+            }
+        }
+        assert_eq!(text.underlines.len(), 4096);
+        let empty = Scene::default();
+        let column = Some(gpui::Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            device_size(128, 256),
+        ));
+        let row = Some(gpui::Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            device_size(256, 4),
+        ));
+        let capacity = |renderer: &WgpuHeadlessRenderer| {
+            let scratch = &renderer.core.instance_scratch.underlines;
+            (scratch.items.capacity(), scratch.blocks.capacity())
+        };
+        renderer.render_scene_damaged(&text, viewport, None)?;
+        let reference = renderer.read_image()?;
+        assert!(reference.pixels().iter().any(|pixel| pixel[1] > 0));
+        renderer.render_scene_damaged(&text, viewport, column)?;
+        let peak = capacity(&renderer);
+        assert!(peak.0 >= 2048 && peak.1 > 0);
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            renderer.render_scene_damaged(&text, viewport, row)?;
+        }
+        assert_eq!(capacity(&renderer), peak);
+        renderer.render_scene_damaged(&text, viewport, column)?;
+        assert!(renderer.read_image()? == reference);
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            renderer.render_scene_damaged(&empty, viewport, None)?;
+        }
+        assert_eq!(capacity(&renderer), peak);
+        renderer.render_scene_damaged(&empty, viewport, None)?;
+        assert_eq!(capacity(&renderer), (0, 0));
+        renderer.render_scene_damaged(&text, viewport, None)?;
+        renderer.render_scene_damaged(&text, viewport, column)?;
+        assert!(renderer.read_image()? == reference);
+        let patch = Some(gpui::Bounds::new(
+            gpui::point(DevicePixels(0), DevicePixels(0)),
+            device_size(16, 16),
+        ));
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+            renderer.render_scene_damaged(&text, viewport, patch)?;
+        }
+        assert!(renderer.read_image()? == reference);
+        let reduced = capacity(&renderer);
+        assert!(reduced.0 >= 16 && reduced.0 < peak.0);
+        assert!(reduced.1 > 0 && reduced.1 < peak.1);
+        renderer.render_scene_damaged(&text, viewport, column)?;
+        assert!(renderer.read_image()? == reference);
         Ok(())
     }
 
@@ -7238,7 +7352,7 @@ mod tests {
 
         renderer.render_scene(&spike_scene, viewport)?;
         assert_eq!(renderer.instance_data_capacity(), 1024 * 1024);
-        assert!(renderer.path_scratch_capacity_bytes() > MAX_IDLE_PATH_SCRATCH_BYTES);
+        assert!(renderer.path_scratch_capacity_bytes() > MAX_IDLE_SCRATCH_BYTES);
 
         let mut small_scene = Scene::default();
         small_scene.insert_primitive(composite_quad(0.0, 0.0, 64.0, 64.0));
