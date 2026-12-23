@@ -539,10 +539,11 @@ impl AtlasBackend for WgpuAtlasTextures {
             return;
         };
 
-        if let Some(mut texture) = texture_slot.take() {
+        if let Some(texture) = texture_slot.as_mut() {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                let texture = texture_slot.take().expect("occupied texture slot");
                 if let Some(bounds) = self.image_strip.discard(id) {
                     let image_bytes = (bounds.size.width.0 as usize)
                         .saturating_mul(bounds.size.height.0 as usize)
@@ -584,8 +585,6 @@ impl AtlasBackend for WgpuAtlasTextures {
                         self.submit_uploads();
                     }
                 }
-            } else {
-                *texture_slot = Some(texture);
             }
         }
     }
