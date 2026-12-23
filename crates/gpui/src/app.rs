@@ -250,6 +250,7 @@ impl ApplicationHandle {
     /// Invoke `f` with the app context. Must not be called re-entrantly from code that
     /// is already inside an update; the app state is a `RefCell` and will panic on a
     /// double borrow.
+    #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         self.app.borrow_mut().update(f)
     }

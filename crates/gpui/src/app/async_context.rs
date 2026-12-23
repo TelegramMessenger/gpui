@@ -26,6 +26,7 @@ pub struct AsyncApp {
 }
 
 impl AsyncApp {
+    #[track_caller]
     fn app(&self) -> std::rc::Rc<AppCell> {
         self.app
             .upgrade()
@@ -34,18 +35,21 @@ impl AsyncApp {
 }
 
 impl AppContext for AsyncApp {
+    #[track_caller]
     fn new<T: 'static>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T> {
         let app = self.app();
         let mut app = app.borrow_mut();
         app.new(build_entity)
     }
 
+    #[track_caller]
     fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
         let app = self.app();
         let mut app = app.borrow_mut();
         app.reserve_entity()
     }
 
+    #[track_caller]
     fn insert_entity<T: 'static>(
         &mut self,
         reservation: Reservation<T>,
@@ -75,6 +79,7 @@ impl AppContext for AsyncApp {
     }
 
     #[inline(always)]
+    #[track_caller]
     fn read_entity<T, R>(&self, handle: &Entity<T>, callback: impl FnOnce(&T, &App) -> R) -> R
     where
         T: 'static,
@@ -136,6 +141,7 @@ impl AppContext for AsyncApp {
         self.background_executor.spawn(future)
     }
 
+    #[track_caller]
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global,
@@ -148,6 +154,7 @@ impl AppContext for AsyncApp {
 
 impl AsyncApp {
     /// Schedules all windows in the application to be redrawn.
+    #[track_caller]
     pub fn refresh(&self) {
         let app = self.app();
         let mut lock = app.borrow_mut();
@@ -174,6 +181,7 @@ impl AsyncApp {
 
     /// Invoke the given function in the context of the app, then flush any effects produced during its invocation.
     #[inline(always)]
+    #[track_caller]
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         let app = self.app();
         let mut lock = app.borrow_mut();
@@ -182,6 +190,7 @@ impl AsyncApp {
 
     /// Arrange for the given callback to be invoked whenever the given entity emits an event of a given type.
     /// The callback is provided a handle to the emitting entity and a reference to the emitted event.
+    #[track_caller]
     pub fn subscribe<T, Event>(
         &mut self,
         entity: &Entity<T>,
@@ -197,6 +206,7 @@ impl AsyncApp {
     }
 
     /// Open a window with the given options based on the root view returned by the given function.
+    #[track_caller]
     pub fn open_window<V>(
         &self,
         options: crate::WindowOptions,
@@ -224,6 +234,7 @@ impl AsyncApp {
     }
 
     /// Determine whether global state of the specified type has been assigned.
+    #[track_caller]
     pub fn has_global<G: Global>(&self) -> bool {
         let app = self.app();
         let app = app.borrow();
@@ -234,6 +245,7 @@ impl AsyncApp {
     ///
     /// Panics if no global state of the specified type has been assigned.
     #[inline(always)]
+    #[track_caller]
     pub fn read_global<G: Global, R>(&self, read: impl FnOnce(&G, &App) -> R) -> R {
         let app = self.app();
         let app = app.borrow();
@@ -255,6 +267,7 @@ impl AsyncApp {
 
     /// Reads the global state of the specified type, passing it to the given callback.
     /// A default value is assigned if a global of this type has not yet been assigned.
+    #[track_caller]
     pub fn read_default_global<G: Global + Default, R>(
         &self,
         read: impl FnOnce(&G, &App) -> R,
@@ -271,6 +284,7 @@ impl AsyncApp {
 
     /// A convenience method for [`App::update_global`](BorrowAppContext::update_global)
     /// for updating the global state of the specified type.
+    #[track_caller]
     pub fn update_global<G: Global, R>(&self, update: impl FnOnce(&mut G, &mut App) -> R) -> R {
         let app = self.app();
         let mut app = app.borrow_mut();
@@ -319,6 +333,7 @@ impl AsyncWindowContext {
         Self { app, window }
     }
 
+    #[track_caller]
     fn update_for_entity_creation<R>(&self, create: impl FnOnce(&mut App) -> R) -> R {
         let app = self.app.app();
         let mut app = app.borrow_mut();
@@ -418,6 +433,7 @@ impl AsyncWindowContext {
 }
 
 impl AppContext for AsyncWindowContext {
+    #[track_caller]
     fn new<T>(&mut self, build_entity: impl FnOnce(&mut Context<T>) -> T) -> Entity<T>
     where
         T: 'static,
@@ -425,10 +441,12 @@ impl AppContext for AsyncWindowContext {
         self.update_for_entity_creation(|cx| cx.new(build_entity))
     }
 
+    #[track_caller]
     fn reserve_entity<T: 'static>(&mut self) -> Reservation<T> {
         self.app.reserve_entity()
     }
 
+    #[track_caller]
     fn insert_entity<T: 'static>(
         &mut self,
         reservation: Reservation<T>,
@@ -454,6 +472,7 @@ impl AppContext for AsyncWindowContext {
     }
 
     #[inline(always)]
+    #[track_caller]
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
         T: 'static,
@@ -504,6 +523,7 @@ impl AppContext for AsyncWindowContext {
         self.app.background_executor.spawn(future)
     }
 
+    #[track_caller]
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global,
@@ -611,6 +631,36 @@ mod tests {
                 .try_read_global::<TestGlobal, _>(|_, _| ())
                 .is_none()
         );
+    }
+
+    #[gpui::test]
+    fn async_app_borrow_errors_name_the_caller(cx: &mut TestAppContext) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        fn panic_message(f: impl FnOnce()) -> String {
+            let panic = catch_unwind(AssertUnwindSafe(f)).expect_err("conflicting borrow");
+            *panic.downcast::<String>().unwrap()
+        }
+
+        let entity = cx.new(|_| ());
+        let mut async_app = cx.to_async();
+        cx.update(|_| {
+            let line = line!() + 2;
+            let messages = [
+                panic_message(|| async_app.update(|_| ())),
+                panic_message(|| async_app.refresh()),
+                panic_message(|| _ = async_app.has_global::<TestGlobal>()),
+                panic_message(|| async_app.read_global(|_: &TestGlobal, _| ())),
+                panic_message(|| async_app.update_global(|_: &mut TestGlobal, _| ())),
+                panic_message(|| _ = async_app.new(|_| ())),
+                panic_message(|| _ = async_app.reserve_entity::<()>()),
+                panic_message(|| async_app.read_entity(&entity, |_, _| ())),
+            ];
+            for (line, message) in (line..).zip(messages) {
+                let attempted = format!("App borrow at {}:{line}:", file!());
+                assert!(message.contains(&attempted), "{message}");
+            }
+        });
     }
 
     #[gpui::test]
