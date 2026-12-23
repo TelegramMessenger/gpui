@@ -104,6 +104,7 @@ pub struct WebWindow {
     _safe_area_observer: Option<web_sys::ResizeObserver>,
     _safe_area_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
     _event_listeners: WebEventListeners,
+    before_unload_listener: RefCell<Option<EventListenerHandle>>,
 }
 
 impl WebWindow {
@@ -283,6 +284,7 @@ impl WebWindow {
             _event_listeners: event_listeners,
             _safe_area_observer: safe_area_observer,
             _safe_area_observer_closure: safe_area_observer_closure,
+            before_unload_listener: RefCell::new(None),
         })
     }
 
@@ -1059,6 +1061,9 @@ impl PlatformWindow for WebWindow {
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.inner
             .set_callback(|callbacks| &mut callbacks.should_close, callback);
+        self.before_unload_listener
+            .borrow_mut()
+            .get_or_insert_with(|| self.inner.register_before_unload());
     }
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {

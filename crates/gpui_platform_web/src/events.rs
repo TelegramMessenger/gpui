@@ -124,6 +124,28 @@ impl WebWindowInner {
         WebEventListeners { _handles: handles }
     }
 
+    pub(crate) fn register_before_unload(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::downgrade(self);
+        EventListenerHandle::add(
+            self.browser_window.as_ref(),
+            "beforeunload",
+            move |event: JsValue| {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                let should_close = this.with_callback(
+                    |callbacks| &mut callbacks.should_close,
+                    |callback| callback(),
+                );
+                if should_close == Some(false) {
+                    let event: web_sys::BeforeUnloadEvent = event.unchecked_into();
+                    event.prevent_default();
+                    event.set_return_value("unsaved changes");
+                }
+            },
+        )
+    }
+
     fn register_viewport_changes(self: &Rc<Self>) -> Vec<EventListenerHandle> {
         let mut targets: Vec<web_sys::EventTarget> = vec![self.browser_window.clone().into()];
         if let Some(viewport) = self.browser_window.visual_viewport() {
