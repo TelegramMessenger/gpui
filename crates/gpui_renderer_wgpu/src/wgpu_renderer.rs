@@ -4831,6 +4831,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image),
                 frame_index: 0,
+                size: Default::default(),
             })
         };
         let insert = |image| {
@@ -4896,6 +4897,7 @@ mod tests {
             AtlasKey::Image(RenderImageParams {
                 image_id: ImageId(image),
                 frame_index: 0,
+                size: Default::default(),
             })
         }
 
@@ -7595,6 +7597,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                 AtlasKey::Image(RenderImageParams {
                     image_id: ImageId(99),
                     frame_index: 0,
+                    size: Default::default(),
                 }),
                 &mut || Ok(Some((device_size(2, 2), vec![255u8; 16].into()))),
             )?
@@ -8331,6 +8334,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     AtlasKey::Image(RenderImageParams {
                         image_id: ImageId(999_001),
                         frame_index: 0,
+                        size: Default::default(),
                     }),
                     &mut || Ok(Some((device_size(4, 4), vec![255u8; 4 * 4 * 4].into()))),
                 )?

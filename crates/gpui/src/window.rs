@@ -1557,6 +1557,7 @@ impl WindowGlyphCache {
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
+    async_cx: AsyncWindowContext,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
@@ -2824,6 +2825,7 @@ impl Window {
 
         Ok(Window {
             handle,
+            async_cx: AsyncWindowContext::new_context(cx.to_async(), handle),
             invalidator,
             removed: false,
             platform_window,
@@ -6743,11 +6745,8 @@ impl Window {
             return Ok(());
         }
 
-        let svg_size = data
-            .svg
-            .as_ref()
-            .map(|_| image_bounds_snapped.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let paint_size = image_bounds_snapped.size.map(DevicePixels::from);
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, paint_size)? else {
             return Ok(());
         };
 

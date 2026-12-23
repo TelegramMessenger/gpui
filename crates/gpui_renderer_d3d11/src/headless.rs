@@ -732,6 +732,7 @@ mod tests {
         AtlasKey::Image(gpui::RenderImageParams {
             image_id: gpui::ImageId(id),
             frame_index: 0,
+            size: Default::default(),
         })
     }
 

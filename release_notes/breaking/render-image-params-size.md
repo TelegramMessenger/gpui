@@ -1,0 +1,1 @@
+gpui: `RenderImageParams` has a `size` field, the size the frame is stored at in the sprite atlas. An image drawn much smaller than its source is stored at a smaller size, so code that builds `RenderImageParams` or matches `AtlasKey::Image` must set or ignore it.

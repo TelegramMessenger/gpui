@@ -4124,6 +4124,7 @@ mod atlas_tests {
         AtlasKey::Image(RenderImageParams {
             image_id: crate::ImageId(image_id),
             frame_index: 0,
+            size: Default::default(),
         })
     }
 
