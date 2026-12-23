@@ -4861,24 +4861,7 @@ impl Window {
         );
         self.requested_autoscroll = None;
 
-        if let Some(mut input_handler) = self.platform_window.take_input_handler() {
-            if input_handler.focus_id() == self.focus {
-                // A reused record still needs its input handler.
-                self.rendered_frame
-                    .records
-                    .restore_input_handler(input_handler);
-            } else {
-                // A keystroke interceptor can move focus and trigger a draw before
-                // the deferred focus cleanup runs. Keep the outgoing handler alive
-                // until it is safe to update its entity, without replacing the new one.
-                self.defer(cx, move |window, cx| {
-                    if input_handler.focus_id() != window.focus {
-                        input_handler.unmark_text_during_update(window, cx);
-                    }
-                });
-            }
-        }
-
+        let mut previous_handler = self.platform_window.take_input_handler();
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
         let focus_at_draw_start = self.focus;
@@ -4948,15 +4931,34 @@ impl Window {
         }
         self.rendered_frame.window_active = self.active.get();
 
+        // Rendering can move focus. Keep the previous handler until we know
+        // whether its record can reuse it or its composition needs to end.
+        let records = &mut self.rendered_frame.records;
+        if let Some(handler) = previous_handler.take_if(|handler| handler.focus_id() == self.focus)
+        {
+            records.restore_input_handler(handler);
+        }
+        let next_handler = records.take_input_handler();
+        if let Some(mut handler) = previous_handler
+            && next_handler
+                .as_ref()
+                .is_none_or(|next| next.focus_id() != handler.focus_id())
+        {
+            self.defer(cx, move |window, cx| {
+                if handler.focus_id() != window.focus {
+                    handler.unmark_text_during_update(window, cx);
+                }
+            });
+        }
+
         // Register the last painted input handler with the platform window.
-        let focused_text_input =
-            if let Some(mut input_handler) = self.rendered_frame.records.take_input_handler() {
-                let accepts_text_input = input_handler.accepts_text_input(self, cx);
-                self.platform_window.set_input_handler(input_handler);
-                self.focus.filter(|_| accepts_text_input)
-            } else {
-                None
-            };
+        let focused_text_input = if let Some(mut input_handler) = next_handler {
+            let accepts_text_input = input_handler.accepts_text_input(self, cx);
+            self.platform_window.set_input_handler(input_handler);
+            self.focus.filter(|_| accepts_text_input)
+        } else {
+            None
+        };
         self.apply_text_input_configuration(cx);
         let previous = mem::replace(&mut self.focused_text_input, focused_text_input);
         if previous.is_some() != focused_text_input.is_some() {

@@ -912,10 +912,14 @@ mod tests {
     struct TwoFields {
         first: Entity<TextInput>,
         second: Entity<TextInput>,
+        focus_second: bool,
     }
 
     impl Render for TwoFields {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if std::mem::take(&mut self.focus_second) {
+                window.focus(&self.second.focus_handle(cx), cx);
+            }
             div().child(self.first.clone()).child(self.second.clone())
         }
     }
@@ -923,6 +927,7 @@ mod tests {
     enum FocusChange {
         BetweenKeys,
         BeforeDraw,
+        DuringDraw,
         Interceptor,
     }
 
@@ -930,6 +935,7 @@ mod tests {
         let (fields, cx) = cx.add_window_view(|_, cx| TwoFields {
             first: cx.new(|cx| input("", cx)),
             second: cx.new(|cx| input("", cx)),
+            focus_second: false,
         });
         let (first, second) = fields.read_with(cx, |fields, _| {
             (fields.first.clone(), fields.second.clone())
@@ -954,6 +960,10 @@ mod tests {
             FocusChange::BeforeDraw => cx.update(|window, cx| {
                 window.focus(&second_focus, cx);
                 window.draw(cx).clear(cx);
+            }),
+            FocusChange::DuringDraw => fields.update(cx, |fields, cx| {
+                fields.focus_second = true;
+                cx.notify();
             }),
             FocusChange::Interceptor => {
                 let next = second.clone();
@@ -1008,6 +1018,11 @@ mod tests {
     #[gpui::test]
     fn focus_before_draw_preserves_composed_text(cx: &mut TestAppContext) {
         check_composition_after_focus_change(cx, FocusChange::BeforeDraw);
+    }
+
+    #[gpui::test]
+    fn focus_during_draw_preserves_composed_text(cx: &mut TestAppContext) {
+        check_composition_after_focus_change(cx, FocusChange::DuringDraw);
     }
 
     #[gpui::test]
