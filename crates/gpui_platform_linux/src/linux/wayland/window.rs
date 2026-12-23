@@ -1330,7 +1330,7 @@ impl WaylandWindowStatePtr {
                 let callback = self.callbacks.borrow_mut().moved.take();
                 if let Some(mut fun) = callback {
                     fun();
-                    self.callbacks.borrow_mut().moved = Some(fun);
+                    self.callbacks.borrow_mut().moved.get_or_insert(fun);
                 }
             }
         }
@@ -1362,14 +1362,7 @@ impl WaylandWindowStatePtr {
                     state.window_controls = window_controls;
 
                     drop(state);
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut appearance_changed) = callback {
-                        appearance_changed();
-                        self.callbacks
-                            .borrow_mut()
-                            .appearance_changed
-                            .get_or_insert(appearance_changed);
-                    }
+                    self.notify_appearance_changed();
                 }
             }
             let configure = {
@@ -1398,20 +1391,9 @@ impl WaylandWindowStatePtr {
             match mode {
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ServerSide) => {
                     self.state.borrow_mut().decorations = WindowDecorations::Server;
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
-                    }
                 }
                 WEnum::Value(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
                     self.state.borrow_mut().decorations = WindowDecorations::Client;
-                    // Update background to be transparent
-                    let callback = self.callbacks.borrow_mut().appearance_changed.take();
-                    if let Some(mut fun) = callback {
-                        fun();
-                        self.callbacks.borrow_mut().appearance_changed = Some(fun);
-                    }
                 }
                 WEnum::Value(_) => {
                     log::warn!("Unknown decoration mode");
@@ -1422,6 +1404,7 @@ impl WaylandWindowStatePtr {
                     return;
                 }
             }
+            self.notify_appearance_changed();
             update_window(self.state.borrow_mut());
             self.request_redraw();
         }
@@ -1682,7 +1665,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
-        let (size, scale) = {
+        {
             let mut state = self.state.borrow_mut();
             if size.is_none_or(|size| size == state.bounds.size)
                 && scale.is_none_or(|scale| scale == state.scale)
@@ -1699,14 +1682,8 @@ impl WaylandWindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
             }
-            (state.bounds.size, state.scale)
-        };
-
-        let callback = self.callbacks.borrow_mut().resize.take();
-        if let Some(mut fun) = callback {
-            fun(size, scale);
-            self.callbacks.borrow_mut().resize = Some(fun);
         }
+        let size = self.notify_resize();
 
         let state = self.state.borrow_mut();
         if let Some(viewport) = &state.viewport {
@@ -1715,7 +1692,7 @@ impl WaylandWindowStatePtr {
         update_window(state);
     }
 
-    fn notify_resize(&self) {
+    fn notify_resize(&self) -> Size<Pixels> {
         let (size, scale) = {
             let state = self.state.borrow();
             (state.bounds.size, state.scale)
@@ -1723,8 +1700,9 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().resize.take();
         if let Some(mut fun) = callback {
             fun(size, scale);
-            self.callbacks.borrow_mut().resize = Some(fun);
+            self.callbacks.borrow_mut().resize.get_or_insert(fun);
         }
+        size
     }
 
     pub(crate) fn resize(&self, size: Size<Pixels>) {
@@ -1768,7 +1746,7 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
             let result = fun(input.clone());
-            self.callbacks.borrow_mut().input = Some(fun);
+            self.callbacks.borrow_mut().input.get_or_insert(fun);
             if !result.propagate {
                 return;
             }
@@ -1794,7 +1772,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
-            self.callbacks.borrow_mut().active_status_change = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .active_status_change
+                .get_or_insert(fun);
         }
         if let Some(adapter) = self.state.borrow_mut().accesskit_adapter.as_mut() {
             adapter.update_window_focus_state(focus);
@@ -1814,7 +1795,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().display_changed.take();
         if let Some(mut callback) = callback {
             callback();
-            self.callbacks.borrow_mut().display_changed = Some(callback);
+            self.callbacks
+                .borrow_mut()
+                .display_changed
+                .get_or_insert(callback);
         }
     }
 
@@ -1839,17 +1823,27 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut callback) = callback {
             callback(visibility);
-            self.callbacks.borrow_mut().visibility_change = Some(callback);
+            self.callbacks
+                .borrow_mut()
+                .visibility_change
+                .get_or_insert(callback);
         }
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
         self.state.borrow_mut().appearance = appearance;
 
+        self.notify_appearance_changed();
+    }
+
+    fn notify_appearance_changed(&self) {
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
-        if let Some(mut fun) = callback {
-            fun();
-            self.callbacks.borrow_mut().appearance_changed = Some(fun);
+        if let Some(mut appearance_changed) = callback {
+            appearance_changed();
+            self.callbacks
+                .borrow_mut()
+                .appearance_changed
+                .get_or_insert(appearance_changed);
         }
     }
 
@@ -1857,7 +1851,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().button_layout_changed.take();
         if let Some(mut fun) = callback {
             fun();
-            self.callbacks.borrow_mut().button_layout_changed = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .button_layout_changed
+                .get_or_insert(fun);
         }
     }
 

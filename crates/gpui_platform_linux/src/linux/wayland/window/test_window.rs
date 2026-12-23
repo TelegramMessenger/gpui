@@ -124,6 +124,28 @@ fn request_frame_callback_can_register_window_callbacks() {
 }
 
 #[test]
+fn focus_callback_keeps_its_replacement() {
+    let client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let last_focus = Rc::new(Cell::new(None));
+    window.on_active_status_change(Box::new({
+        let window = Rc::downgrade(&window);
+        let last_focus = last_focus.clone();
+        move |_| {
+            let last_focus = last_focus.clone();
+            window
+                .upgrade()
+                .unwrap()
+                .on_active_status_change(Box::new(move |focused| last_focus.set(Some(focused))));
+        }
+    }));
+
+    window.0.set_focused(true);
+    window.0.set_focused(false);
+    assert_eq!(last_focus.get(), Some(false));
+}
+
+#[test]
 fn window_controls_appearance_callback_can_register_window_callbacks() {
     let client = TestClient::connect();
     let window = Rc::new(client.open_window());
