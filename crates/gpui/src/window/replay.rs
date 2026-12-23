@@ -21,6 +21,7 @@ struct ViewCacheKey {
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
+    font_generation: usize,
 }
 
 impl Window {
@@ -52,6 +53,7 @@ impl Window {
                         .map(|cache| cache.entity_id()),
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
+                    font_generation: window.text_system().font_generation(),
                 };
 
                 if let Some(recording) = slot.as_ref()
