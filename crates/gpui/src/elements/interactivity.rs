@@ -2113,7 +2113,6 @@ struct DragDropInteractivity {
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
     )>,
     group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
-    deferred_opacity_scope: Option<Rc<DeferredOpacityScope>>,
     drop_listeners: Vec<(TypeId, DropListener)>,
     can_drop_predicate: Option<CanDropPredicate>,
     drag_listener: Option<DragListener>,
@@ -2153,6 +2152,7 @@ pub struct Interactivity {
     pub(crate) group_hover_style: Option<GroupStyle>,
     pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
+    deferred_opacity_scope: Option<Rc<DeferredOpacityScope>>,
     resolved_style: Option<ElementBox<ResolvedStyle>>,
     /// Whether layout applied the `in_focus` style. `None` if this wasn't laid out.
     laid_out_in_focus: Option<bool>,
@@ -2551,20 +2551,29 @@ impl Interactivity {
                             };
                         let invisible = style.visibility == Visibility::Hidden
                             && !this.pointer_decides_visibility();
-                        let drag = this.drag_drop.as_mut().filter(|drag| {
-                            cx.has_active_drag()
-                                && (!drag.drag_over_styles.is_empty()
-                                    || !drag.group_drag_over_styles.is_empty())
-                        });
+                        let dynamic_opacity = if cx.has_active_drag() {
+                            this.drag_drop.as_ref().is_some_and(|drag| {
+                                !drag.drag_over_styles.is_empty()
+                                    || !drag.group_drag_over_styles.is_empty()
+                            })
+                        } else {
+                            this.hover_style
+                                .as_ref()
+                                .is_some_and(|style| style.opacity.is_some())
+                                || this
+                                    .group_hover_style
+                                    .as_ref()
+                                    .is_some_and(|group| group.style.opacity.is_some())
+                        };
                         let prepaint = |window: &mut Window| {
                             window.with_invisible_contents(invisible, |window| {
                                 f(style, scroll_offset, hitbox, window, cx)
                             })
                         };
-                        let result = if let Some(drag) = drag {
+                        let result = if dynamic_opacity {
                             let (result, scope) =
                                 window.with_drag_opacity_scope(style.opacity, prepaint);
-                            drag.deferred_opacity_scope = Some(scope);
+                            this.deferred_opacity_scope = Some(scope);
                             result
                         } else {
                             window.with_element_opacity(style.opacity, prepaint)
@@ -2770,11 +2779,7 @@ impl Interactivity {
                 computed = this.compute_style_for(conditions, hitbox, window, cx);
                 &computed
             };
-            if let Some(scope) = this
-                .drag_drop
-                .as_mut()
-                .and_then(|drag| drag.deferred_opacity_scope.take())
-            {
+            if let Some(scope) = this.deferred_opacity_scope.take() {
                 scope.set_painted(style.opacity);
             }
 

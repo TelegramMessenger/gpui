@@ -425,6 +425,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn deferred_opacity_follows_hover_in_paint_order(cx: &mut TestAppContext) {
+        struct View(usize);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let panel = div()
+                    .absolute()
+                    .inset_0()
+                    .bg(crate::green())
+                    .hover(|style| style.opacity(0.5))
+                    .child(deferred(div().size_full().bg(crate::red())).with_priority(3));
+                div()
+                    .size_full()
+                    .child(deferred(panel).with_priority(1))
+                    .child(deferred(div().absolute().inset_0().occlude()).with_priority(self.0))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View(2));
+        let target = point(px(40.), px(40.));
+        cx.simulate_mouse_move(target, None, Modifiers::none());
+        for (priority, opacity) in [(2, 1.), (0, 0.5), (2, 1.)] {
+            view.update(cx, |view, cx| {
+                view.0 = priority;
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    painted_colors_at(window, target),
+                    [
+                        crate::green().opacity(opacity),
+                        crate::red().opacity(opacity)
+                    ]
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn nested_deferred_children_inherit_drag_over_opacity(cx: &mut TestAppContext) {
         struct Panel {
             renders: Rc<Cell<usize>>,
