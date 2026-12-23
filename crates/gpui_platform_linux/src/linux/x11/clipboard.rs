@@ -40,8 +40,9 @@ use x11rb::{
         Event, xfixes,
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
-            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
-            SelectionNotifyEvent, SelectionRequestEvent, Time, Timestamp, Window, WindowClass,
+            EventMask, GetPropertyReply, PropMode, Property, PropertyNotifyEvent,
+            SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Time, Timestamp,
+            Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -53,6 +54,19 @@ use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+const INCR_RESERVE_HINT_MAX: usize = 16 * 1024 * 1024;
+
+fn incr_reserve_hint(reply: &GetPropertyReply) -> usize {
+    if reply.format != 32 {
+        return 0;
+    }
+    reply
+        .value32()
+        .and_then(|mut values| values.next())
+        .map(|value| (value as usize).min(INCR_RESERVE_HINT_MAX))
+        .unwrap_or(0)
+}
 
 x11rb::atom_manager! {
     pub Atoms: AtomCookies {
@@ -783,7 +797,7 @@ impl Inner {
         // is provided.
         let property_type = AtomEnum::ANY;
         // request the selection
-        let mut reply = reader
+        let reply = reader
             .conn
             .get_property(
                 true,
@@ -799,31 +813,11 @@ impl Inner {
 
         // we found something
         if reply.type_ == self.atoms.INCR {
-            // Note that we call the get_property again because we are
-            // indicating that we are ready to receive the data by deleting the
-            // property, however deleting only works if the type matches the
-            // property type. But the type didn't match in the previous call.
-            reply = reader
-                .conn
-                .get_property(
-                    true,
-                    event.requestor,
-                    event.property,
-                    self.atoms.INCR,
-                    0,
-                    u32::MAX / 4,
-                )
-                .map_err(into_unknown)?
-                .reply()
-                .map_err(into_unknown)?;
             log::trace!("Receiving INCR segments");
             *using_incr = true;
-            if reply.value_len == 4 {
-                let min_data_len = reply
-                    .value32()
-                    .and_then(|mut vals| vals.next())
-                    .unwrap_or(0);
-                incr_data.reserve(min_data_len as usize);
+            let reserve_hint = incr_reserve_hint(&reply);
+            if reserve_hint > 0 {
+                let _ = incr_data.try_reserve(reserve_hint);
             }
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
@@ -1677,14 +1671,72 @@ impl Error {
 mod tests {
     use super::*;
     use std::net::{Shutdown, TcpListener, TcpStream};
-    use std::sync::mpsc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize},
+        mpsc,
+    };
     use x11rb::x11_utils::Serialize;
 
     pub(super) static CLIPBOARD_TEST: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn incr_reserve_hint_uses_x11_element_count() {
+        let reply = GetPropertyReply {
+            format: 32,
+            sequence: 0,
+            length: 0,
+            type_: 0,
+            bytes_after: 0,
+            value_len: 1,
+            value: 1u32.to_ne_bytes().to_vec(),
+        };
+        assert_eq!(incr_reserve_hint(&reply), 1);
+    }
+
+    #[test]
+    fn incr_reserve_hint_caps_large_values() {
+        let reply = GetPropertyReply {
+            format: 32,
+            sequence: 0,
+            length: 0,
+            type_: 0,
+            bytes_after: 0,
+            value_len: 1,
+            value: u32::MAX.to_ne_bytes().to_vec(),
+        };
+        assert_eq!(incr_reserve_hint(&reply), INCR_RESERVE_HINT_MAX);
+    }
+
+    #[test]
+    fn incr_reserve_hint_rejects_invalid_or_empty_values() {
+        let invalid_format = GetPropertyReply {
+            format: 16,
+            sequence: 0,
+            length: 0,
+            type_: 0,
+            bytes_after: 0,
+            value_len: 1,
+            value: 1u32.to_ne_bytes().to_vec(),
+        };
+        let empty = GetPropertyReply {
+            format: 32,
+            sequence: 0,
+            length: 0,
+            type_: 0,
+            bytes_after: 0,
+            value_len: 0,
+            value: Vec::new(),
+        };
+        assert_eq!(incr_reserve_hint(&invalid_format), 0);
+        assert_eq!(incr_reserve_hint(&empty), 0);
+    }
+
     struct MockX11 {
         display: String,
         connection: mpsc::Receiver<TcpStream>,
+        get_property_count: Arc<AtomicUsize>,
+        incr_atom: Arc<AtomicU32>,
     }
 
     impl MockX11 {
@@ -1694,17 +1746,23 @@ mod tests {
                 .unwrap();
             let display = format!("127.0.0.1:{}", listener.local_addr().unwrap().port() - 6000);
             let (sender, connection) = mpsc::channel();
+            let get_property_count = Arc::new(AtomicUsize::new(0));
+            let incr_atom = Arc::new(AtomicU32::new(0));
+            let server_get_property_count = get_property_count.clone();
+            let server_incr_atom = incr_atom.clone();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + LONG_TIMEOUT_DUR;
                 if wait_for_readable(listener.as_raw_fd(), deadline).unwrap() {
                     let (mut stream, _) = listener.accept().unwrap();
                     sender.send(stream.try_clone().unwrap()).unwrap();
-                    Self::serve(&mut stream);
+                    Self::serve(&mut stream, server_get_property_count, server_incr_atom);
                 }
             });
             Self {
                 display,
                 connection,
+                get_property_count,
+                incr_atom,
             }
         }
 
@@ -1713,7 +1771,11 @@ mod tests {
             stream.shutdown(Shutdown::Both).unwrap();
         }
 
-        fn serve(stream: &mut TcpStream) {
+        fn serve(
+            stream: &mut TcpStream,
+            get_property_count: Arc<AtomicUsize>,
+            incr_atom: Arc<AtomicU32>,
+        ) {
             use std::io::{Read, Write};
             use x11rb::protocol::xproto::*;
 
@@ -1750,6 +1812,19 @@ mod tests {
                 reply[0] = 1;
                 reply[2..4].copy_from_slice(&sequence.to_ne_bytes());
                 match opcode {
+                    GET_PROPERTY_REQUEST => {
+                        let count = get_property_count.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 {
+                            reply[1] = 32;
+                            reply[8..12]
+                                .copy_from_slice(&incr_atom.load(Ordering::Relaxed).to_ne_bytes());
+                            reply[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                            reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
+                            stream.write_all(&reply).unwrap();
+                            stream.write_all(&65536u32.to_ne_bytes()).unwrap();
+                            continue;
+                        }
+                    }
                     QUERY_EXTENSION_REQUEST
                     | GET_SELECTION_OWNER_REQUEST
                     | GET_INPUT_FOCUS_REQUEST => {}
@@ -1766,6 +1841,38 @@ mod tests {
                 stream.write_all(&reply).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn read_selection_notify_starts_incr_from_deleted_reply() {
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        mock.incr_atom
+            .store(clipboard.inner.atoms.INCR, Ordering::Relaxed);
+        let mut using_incr = false;
+        let mut incr_data = Vec::new();
+        let result = clipboard.inner.handle_read_selection_notify(
+            &clipboard.inner.server,
+            &mut using_incr,
+            &mut incr_data,
+            SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: 0,
+                requestor: clipboard.inner.server.win_id,
+                selection: clipboard.inner.atoms.CLIPBOARD,
+                target: clipboard.inner.atoms.UTF8_STRING,
+                property: clipboard.inner.atoms.UTF8_STRING,
+            },
+        );
+        assert!(matches!(result.unwrap(), ReadSelNotifyResult::IncrStarted));
+        assert!(using_incr);
+        assert!(incr_data.capacity() >= 65536);
+        assert_eq!(mock.get_property_count.load(Ordering::Relaxed), 1);
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
     }
 
     fn wait_until(done: impl Fn() -> bool) {
