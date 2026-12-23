@@ -1499,7 +1499,9 @@ impl WindowProfiler {
         if arrived_during_draw {
             self.mid_draw_events_dropped += 1;
         } else {
-            self.first_input_at.get_or_insert(started_at);
+            if self.first_input_at.is_none_or(|at| started_at < at) {
+                self.first_input_at = Some(started_at);
+            }
             self.pending_input_count += 1;
         }
     }
@@ -2867,6 +2869,11 @@ mod tests {
         let presented_at = first_input_at + Duration::from_millis(12);
 
         begin_input_at(&mut window_profiler, first_input_at);
+        begin_input_at(
+            &mut window_profiler,
+            first_input_at + Duration::from_millis(1),
+        );
+        window_profiler.end_input(true);
         window_profiler.end_input(true);
         begin_input_at(
             &mut window_profiler,
@@ -2880,7 +2887,7 @@ mod tests {
         assert_eq!(snapshot.latency_histogram.len(), 1);
         assert!(snapshot.latency_histogram.max() >= Duration::from_millis(12).as_nanos() as u64);
         assert_eq!(snapshot.events_per_frame_histogram.len(), 1);
-        assert_eq!(snapshot.events_per_frame_histogram.max(), 2);
+        assert_eq!(snapshot.events_per_frame_histogram.max(), 3);
         assert_eq!(snapshot.mid_draw_events_dropped, 0);
     }
 
