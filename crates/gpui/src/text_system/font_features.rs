@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::str::FromStr;
@@ -395,12 +396,18 @@ impl serde::Serialize for FontFeatures {
         use serde::ser::SerializeMap;
 
         let features = self.tag_value_list();
-        let mut map = serializer.serialize_map(Some(features.len()))?;
-
-        for (tag, value) in features {
-            map.serialize_entry(tag.as_ref(), value)?;
+        if !serializer.is_human_readable() || features.len() <= 1 {
+            return serializer
+                .collect_map(features.iter().map(|(tag, value)| (tag.as_ref(), value)));
         }
 
+        let mut values: HashMap<_, _> = features.iter().copied().collect();
+        let mut map = serializer.serialize_map(Some(values.len()))?;
+        for (tag, _) in features {
+            if let Some(value) = values.remove(tag) {
+                map.serialize_entry(tag.as_ref(), &value)?;
+            }
+        }
         map.end()
     }
 }
@@ -466,6 +473,29 @@ mod tests {
             serde_json::to_string(&features).unwrap(),
             r#"{"calt":0,"ss01":2}"#
         );
+    }
+
+    #[test]
+    fn serialization_writes_the_last_valid_value_once_per_tag() {
+        let features: FontFeatures =
+            serde_json::from_str(r#"{"calt":true,"ss01":2,"\u0063alt":0,"ss01":null,"calt":null}"#)
+                .unwrap();
+        assert_eq!(features.is_calt_enabled(), Some(false));
+
+        let expected = r#"{"calt":0,"ss01":2}"#;
+        let json = serde_json::to_string(&features).unwrap();
+        assert_eq!(json, expected);
+        let round_trip: FontFeatures = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            round_trip.tag_value_list(),
+            [(FontFeatureTag::CALT, 0), (FontFeatureTag(*b"ss01"), 2)]
+        );
+        assert_eq!(round_trip.is_calt_enabled(), Some(false));
+        assert_eq!(serde_json::to_string(&round_trip).unwrap(), expected);
+
+        let features = FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::CALT, 2)]);
+        assert_eq!(features.is_calt_enabled(), Some(true));
+        assert_eq!(serde_json::to_string(&features).unwrap(), r#"{"calt":2}"#);
     }
 
     #[test]
