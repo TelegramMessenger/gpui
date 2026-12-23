@@ -221,15 +221,20 @@ impl Clipboard {
     }
 
     /// The mime types to offer for `item`: its image's, then text.
-    pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
-        let mut types = Vec::new();
-        if let Some(image) = clipboard_image(item) {
-            types.push(image.format.mime_type().to_string());
-        }
-        if item.text().is_some() {
-            types.extend(TEXT_MIME_TYPES.map(str::to_owned));
-        }
-        types
+    pub(super) fn mime_types(item: &ClipboardItem) -> impl Iterator<Item = String> + use<> {
+        let image = clipboard_image(item).map(|image| image.format.mime_type().to_owned());
+        // ClipboardItem::text собирает строки и пути целиком. До запроса
+        // данных получателем достаточно проверить, есть ли непустой текст.
+        let has_text = item.entries().iter().any(|entry| match entry {
+            gpui::ClipboardEntry::String(text) => !text.text().is_empty(),
+            gpui::ClipboardEntry::ExternalPaths(paths) => paths
+                .paths()
+                .iter()
+                .any(|path| !path.as_os_str().is_empty()),
+            gpui::ClipboardEntry::Image(_) => false,
+        });
+        let text = has_text.then_some(TEXT_MIME_TYPES).into_iter().flatten();
+        image.into_iter().chain(text.map(str::to_owned))
     }
 
     pub(super) fn send(&self, mime_type: String, fd: OwnedFd) {
@@ -407,9 +412,41 @@ mod tests {
     fn an_image_is_offered_in_its_own_format_and_text_as_text() {
         let png = Image::from_bytes(ImageFormat::PNG, vec![1, 2, 3]);
         let image = ClipboardItem::new_image(&png);
-        assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
+        assert!(Clipboard::mime_types(&image).eq([png.format.mime_type()]));
         let text = ClipboardItem::new_string("hello".into());
-        assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+        assert!(Clipboard::mime_types(&text).eq(TEXT_MIME_TYPES));
+    }
+
+    #[test]
+    fn text_offers_match_the_text_that_can_be_sent() {
+        use gpui::{ClipboardEntry, ExternalPaths};
+
+        let paths = |values: &[&str]| {
+            ClipboardEntry::ExternalPaths(ExternalPaths(
+                values.iter().copied().map(Into::into).collect(),
+            ))
+        };
+        let empty = || ClipboardEntry::from(String::new());
+        let image = || ClipboardEntry::Image(Image::empty());
+        for entries in [
+            vec![],
+            vec![empty(), empty()],
+            vec![paths(&[])],
+            vec![paths(&["", ""]), empty(), image()],
+            vec![empty(), String::from(" ").into()],
+            vec![image(), paths(&["", "/файл"])],
+            vec![paths(&[""]), paths(&["/file"]), empty()],
+        ] {
+            let item = ClipboardItem { entries };
+            let offered = Clipboard::mime_types(&item).collect::<Vec<_>>();
+            for mime in TEXT_MIME_TYPES {
+                assert_eq!(
+                    offered.iter().any(|ty| ty == mime),
+                    item.text().is_some(),
+                    "{item:?}",
+                );
+            }
+        }
     }
 
     #[test]
