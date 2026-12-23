@@ -535,7 +535,7 @@ impl<T: Item> SumTree<T> {
         D: Dimension<'tree, T::Summary>,
         Target: SeekTarget<'tree, T::Summary, D>,
     {
-        let mut prev = None;
+        let mut prev_tree = None;
         'iterate: loop {
             match &*this.0 {
                 Node::Internal {
@@ -553,7 +553,7 @@ impl<T: Item> SumTree<T> {
                             this = child_tree;
                             continue 'iterate;
                         }
-                        prev = child_tree.last();
+                        prev_tree = Some(child_tree);
                         *position = child_end;
                     }
                 }
@@ -562,6 +562,7 @@ impl<T: Item> SumTree<T> {
                     item_summaries,
                     ..
                 } => {
+                    let mut prev = None;
                     for (item, item_summary) in items.iter().zip(item_summaries) {
                         let mut child_end = position.clone();
                         child_end.add_summary(item_summary, cx);
@@ -574,7 +575,11 @@ impl<T: Item> SumTree<T> {
                                 || (comparison == Ordering::Equal && bias == Bias::Left)
                         };
                         if entry_found {
-                            return Some((prev, item, child_end));
+                            return Some((
+                                prev.or_else(|| prev_tree.and_then(SumTree::last)),
+                                item,
+                                child_end,
+                            ));
                         }
 
                         prev = Some(item);
