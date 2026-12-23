@@ -515,6 +515,15 @@ impl LineLayout {
                 .is_some_and(|last| last.index < self.len)
     }
 
+    fn can_step_descending_caret(&self) -> bool {
+        self.is_rtl()
+            && self
+                .runs
+                .iter()
+                .find_map(|run| run.glyphs.first())
+                .is_some_and(|first| first.index < self.len)
+    }
+
     fn step_monotonic_ltr_caret(
         &self,
         index: usize,
@@ -758,6 +767,9 @@ impl LineLayout {
     ) -> Option<usize> {
         if self.is_monotonic_ltr_caret() {
             return self.step_monotonic_ltr_caret(index, direction, count);
+        }
+        if self.can_step_descending_caret() {
+            return self.step_descending_caret(index, direction, count);
         }
         let clusters = line_clusters(self);
         if clusters.paint.is_empty() {
@@ -2497,14 +2509,7 @@ impl WrappedLineLayout {
                 .unwrapped_layout
                 .step_monotonic_ltr_caret(index, direction, count);
         }
-        if self.unwrapped_layout.is_rtl()
-            && self
-                .unwrapped_layout
-                .runs
-                .iter()
-                .find_map(|run| run.glyphs.first())
-                .is_some_and(|first| first.index < self.unwrapped_layout.len)
-        {
+        if self.unwrapped_layout.can_step_descending_caret() {
             return self
                 .unwrapped_layout
                 .step_descending_caret(index, direction, count);
@@ -4595,6 +4600,16 @@ mod tests {
                 layout.visual_index_from(index, direction, 1)
             }),
             [6, 4, 2, 0]
+        );
+    }
+
+    #[test]
+    fn rtl_visual_step_skips_a_glyph_at_the_end_offset() {
+        let mut layout = make_layout(vec![glyph_at(0., 4), glyph_at(0., 2), glyph_at(10., 0)]);
+        layout.len = 4;
+        assert_eq!(
+            layout.visual_index_from(layout.len, VisualCaretDirection::Right, 1),
+            Some(2)
         );
     }
 
@@ -7989,7 +8004,8 @@ mod tests {
                 ShapedRun {
                     font_id: FontId(2),
                     glyphs: ShapedGlyphs::from_vec(vec![
-                        glyph_at(35., 4),
+                        glyph_at(20., 6),
+                        glyph_at(20., 4),
                         glyph_at(50., 2),
                         glyph_at(65., 0),
                     ]),
@@ -8001,7 +8017,7 @@ mod tests {
             unwrapped_layout: rtl_layout.clone(),
             wrap_boundaries: smallvec::smallvec![WrapBoundary {
                 run_ix: 2,
-                glyph_ix: 0,
+                glyph_ix: 1,
             }],
             wrap_width: Some(px(40.)),
         };
@@ -8013,7 +8029,7 @@ mod tests {
                 run_direction_from_clusters(&rtl_clusters, index, rtl_layout.len),
             );
             for direction in [VisualCaretDirection::Left, VisualCaretDirection::Right] {
-                for count in 0..=7 {
+                for count in (0..=7).chain([usize::MAX]) {
                     let expected = snap_cluster_index(&rtl_indices, index, rtl_layout.len)
                         .and_then(|current| {
                             if count == 0 {
@@ -8030,6 +8046,11 @@ mod tests {
                                 rtl_indices.get(target).copied()
                             }
                         });
+                    assert_eq!(
+                        rtl_layout.visual_index_from(index, direction, count),
+                        expected,
+                        "unwrapped RTL mismatch at index={index}, dir={direction:?}, count={count}"
+                    );
                     assert_eq!(
                         wrapped_rtl.visual_index_from(
                             index,

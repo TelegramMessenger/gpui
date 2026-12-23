@@ -567,6 +567,37 @@ fn visual_caret(case: &&str, cx: &mut BenchAppContext) {
     window.update(|window, _| window.remove_window());
 }
 
+#[gpui::bench(inputs = ["end", "middle-left", "middle-right", "skip"], input_name = "rtl_caret", group = "LineLayout")]
+fn rtl_caret(case: &&str, cx: &mut BenchAppContext) {
+    use gpui::{VisualCaretDirection, WrapAffinity};
+
+    let text = "אבגדהוזח".repeat(512);
+    let len = text.len();
+    let runs = [TextRun {
+        len,
+        font: font("Menlo"),
+        ..Default::default()
+    }];
+    let system = cx.read(|app| app.text_system().clone());
+    let line = WindowTextSystem::new(system)
+        .shape_text(text.into(), px(14.), &runs, None, None)
+        .unwrap()
+        .remove(0);
+    let (index, direction, count, expected) = match *case {
+        "end" => (len, VisualCaretDirection::Right, 1, len - 2),
+        "middle-left" => (len / 2, VisualCaretDirection::Left, 1, len / 2 + 2),
+        "middle-right" => (len / 2, VisualCaretDirection::Right, 1, len / 2 - 2),
+        "skip" => (len / 2, VisualCaretDirection::Right, 16, len / 2 - 32),
+        _ => unreachable!(),
+    };
+    let step =
+        || line.visual_index_from(black_box(index), direction, count, WrapAffinity::Upstream);
+    assert_eq!(step(), Some(expected));
+    cx.bench_iter(|_| {
+        black_box(step());
+    });
+}
+
 gpui::bench_group!(
     benches,
     cache_hits,
@@ -576,6 +607,7 @@ gpui::bench_group!(
     selection,
     query,
     visual_caret,
+    rtl_caret,
     styled_line,
     styled_paragraphs,
     glyph_bounds
