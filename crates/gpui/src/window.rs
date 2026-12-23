@@ -6590,8 +6590,16 @@ impl Window {
             if shadow.inset {
                 continue;
             }
+            let shape = bounds.dilate(shadow.spread_radius);
+            if shape.is_empty() {
+                continue;
+            }
+            // Measure the spread from the painted edges, as for inset shadows.
+            let snapped_bounds = self
+                .snap_bounds(bounds)
+                .map(|value| px(value.0 / scale_factor));
             let shape_bounds =
-                self.cover_bounds((bounds + shadow.offset).dilate(shadow.spread_radius));
+                self.cover_bounds((snapped_bounds + shadow.offset).dilate(shadow.spread_radius));
             if shape_bounds.is_empty() {
                 continue;
             }
@@ -6605,8 +6613,11 @@ impl Window {
                 corner_radii: Corners::default(),
                 color: shadow.color.opacity(opacity),
                 shape_bounds,
-                shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
-                    .scale(scale_factor),
+                shape_corner_radii: self.snap_corner_radii(
+                    Self::spread_corner_radii(corner_radii, shadow.spread_radius),
+                    shape.size,
+                    shape_bounds.size,
+                ),
                 inset: false.into(),
                 corner_curve: self.corner_curve,
                 pad: 0,
@@ -16346,6 +16357,28 @@ mod tests {
                     assert_eq!(hole.origin.y.0.fract(), 0., "{message}");
                 }
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_drop_shadow_matches_its_background(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(10.6), px(20.6)), size(px(17.1), px(17.1)));
+            let radii = Corners::all(px(8.55));
+            let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red());
+            window.clear_painted_scene();
+            window.paint_drop_shadows(bounds, radii, &[shadow]);
+            window.paint_quad(crate::fill(bounds, crate::blue()).corner_radii(radii));
+
+            let scale = window.scale_factor();
+            let scene = window.flatten_painted_scene();
+            let background = scene.quads.last().unwrap();
+            let shadow = &scene.shadows[0];
+            assert_eq!(shadow.shape_bounds, background.bounds, "scale={scale}");
+            assert_eq!(
+                shadow.shape_corner_radii, background.corner_radii,
+                "scale={scale}"
+            );
         });
     }
 
