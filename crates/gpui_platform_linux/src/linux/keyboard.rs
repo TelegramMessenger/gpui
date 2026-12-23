@@ -28,11 +28,14 @@ pub(crate) enum ImeInput {
 impl ImeInput {
     pub(crate) fn dispatch(self, handler: &mut gpui::PlatformInputHandler) {
         match self {
-            Self::InsertText(text) => handler.replace_text_in_range(None, &text),
-            Self::CommitOnPointerPress(text) => handler.commit_text_on_pointer_press(&text),
             Self::SetMarkedText(text, selection) => {
                 // Without marked text, an empty one would replace the selection.
-                if !text.is_empty() || handler.marked_text_range().is_some() {
+                let should_apply = if text.is_empty() {
+                    handler.marked_text_range().is_some()
+                } else {
+                    handler.query_accepts_text_input()
+                };
+                if should_apply {
                     handler.replace_and_mark_text_in_range(None, &text, selection);
                 }
             }
@@ -42,6 +45,14 @@ impl ImeInput {
                     handler.replace_text_in_range(Some(marked), "");
                 }
             }
+            // The backend has ended the composition even if the field declines the commit.
+            _ if !handler.query_accepts_text_input() => {
+                if handler.marked_text_range().is_some() {
+                    handler.unmark_text();
+                }
+            }
+            Self::InsertText(text) => handler.replace_text_in_range(None, &text),
+            Self::CommitOnPointerPress(text) => handler.commit_text_on_pointer_press(&text),
             #[cfg(feature = "wayland")]
             Self::ReplaceSurrounding {
                 before,
@@ -535,6 +546,7 @@ mod tests {
         text: String,
         selected: Range<usize>,
         marked: Option<Range<usize>>,
+        declines_input: bool,
     }
 
     impl TextField {
@@ -619,6 +631,14 @@ mod tests {
         ) -> Option<usize> {
             None
         }
+
+        fn text_length_utf16(&mut self, _: &mut Window, _: &mut App) -> Option<usize> {
+            Some(self.0.borrow().text.len())
+        }
+
+        fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+            !self.0.borrow().declines_input
+        }
     }
 
     #[gpui::test]
@@ -646,5 +666,100 @@ mod tests {
         preedit("").dispatch(&mut handler);
         assert_eq!(field.0.borrow().text, "kanaABCDE");
         assert_eq!(field.0.borrow().selected, 4..9);
+    }
+
+    #[gpui::test]
+    fn ime_edits_respect_accepts_text_input(cx: &mut TestAppContext) {
+        let field = TextField::default();
+        {
+            let mut state = field.0.borrow_mut();
+            state.text = "ABCDE".into();
+            state.selected = 2..2;
+            state.declines_input = true;
+        }
+        let mut handler = cx
+            .add_window(|_, _| Empty)
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(window.to_async(cx), Box::new(field.clone()))
+            })
+            .unwrap();
+
+        ImeInput::InsertText("x".into()).dispatch(&mut handler);
+        ImeInput::CommitOnPointerPress("y".into()).dispatch(&mut handler);
+        ImeInput::SetMarkedText("kana".into(), None).dispatch(&mut handler);
+        #[cfg(feature = "wayland")]
+        ImeInput::ReplaceSurrounding {
+            before: 1,
+            after: 1,
+            text: "z".into(),
+        }
+        .dispatch(&mut handler);
+
+        assert_eq!(field.0.borrow().text, "ABCDE");
+        assert_eq!(field.0.borrow().selected, 2..2);
+        assert_eq!(field.0.borrow().marked, None);
+
+        for cancel in [
+            ImeInput::SetMarkedText(String::new(), None),
+            ImeInput::DeleteText,
+        ] {
+            field.0.borrow_mut().declines_input = false;
+            ImeInput::SetMarkedText("kana".into(), None).dispatch(&mut handler);
+            assert_eq!(field.0.borrow().marked, Some(2..6));
+            field.0.borrow_mut().declines_input = true;
+            cancel.dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "ABCDE");
+            assert_eq!(field.0.borrow().marked, None);
+        }
+
+        for finish in [
+            ImeInput::CommitOnPointerPress("kana".into()),
+            ImeInput::InsertText("x".into()),
+            #[cfg(feature = "wayland")]
+            ImeInput::ReplaceSurrounding {
+                before: 1,
+                after: 1,
+                text: "z".into(),
+            },
+            ImeInput::UnmarkText,
+        ] {
+            {
+                let mut state = field.0.borrow_mut();
+                state.text = "ABCDE".into();
+                state.selected = 2..2;
+                state.declines_input = false;
+            }
+            ImeInput::SetMarkedText("kana".into(), None).dispatch(&mut handler);
+            assert_eq!(field.0.borrow().marked, Some(2..6));
+            field.0.borrow_mut().declines_input = true;
+            let click = matches!(finish, ImeInput::CommitOnPointerPress(_));
+            if click {
+                field.0.borrow_mut().selected = 9..9;
+            }
+            finish.dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "ABkanaCDE");
+            assert_eq!(field.0.borrow().marked, None);
+
+            if !click {
+                field.0.borrow_mut().selected = 9..9;
+            }
+            field.0.borrow_mut().declines_input = false;
+            ImeInput::InsertText("!".into()).dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "ABkanaCDE!");
+        }
+
+        ImeInput::CommitOnPointerPress("?".into()).dispatch(&mut handler);
+        assert_eq!(field.0.borrow().text, "ABkanaCDE!?");
+        #[cfg(feature = "wayland")]
+        {
+            field.0.borrow_mut().selected = 2..2;
+            ImeInput::ReplaceSurrounding {
+                before: 1,
+                after: 1,
+                text: "z".into(),
+            }
+            .dispatch(&mut handler);
+            assert_eq!(field.0.borrow().text, "AzanaCDE!?");
+        }
     }
 }
