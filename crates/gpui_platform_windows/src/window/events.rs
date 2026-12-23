@@ -179,15 +179,20 @@ impl WindowsWindowInner {
     fn handle_move_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         self.state.sync_geometry();
         // WM_MOVE can precede WM_SIZE, so the previous client size can't locate the new window.
-        // SAFETY: This is the live HWND receiving WM_MOVE.
+        self.update_display(handle)?;
+        self.state.notify_moved();
+        Some(0)
+    }
+
+    fn update_display(self: &Rc<Self>, handle: HWND) -> Option<()> {
+        // SAFETY: This is the live HWND receiving the message.
         let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if !monitor.is_invalid() && self.state.display.get().handle != monitor {
             self.set_display(WindowsDisplay::new(
                 WindowsDisplay::display_id_for_monitor(monitor),
             )?);
         }
-        self.state.notify_moved();
-        Some(0)
+        Some(())
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
@@ -230,6 +235,8 @@ impl WindowsWindowInner {
             self.refit_fullscreen_window();
         }
 
+        // A resize that keeps the top left corner sends no `WM_MOVE`.
+        self.update_display(self.hwnd);
         self.handle_size_change(should_resize_renderer);
         Some(0)
     }

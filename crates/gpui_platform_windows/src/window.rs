@@ -4871,6 +4871,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_resize_updates_the_display_of_a_window() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow},
+            UI::WindowsAndMessaging::{SendMessageW, WM_SIZE},
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let (reported, actual) = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                // A resize that keeps the top left corner moves most of the window
+                // to another monitor and sends no `WM_MOVE`.
+                let mut stale = inner.state.display.get();
+                stale.handle = Default::default();
+                inner.state.display.set(stale);
+                // SAFETY: The test owns this live HWND.
+                unsafe {
+                    SendMessageW(hwnd, WM_SIZE, None, None);
+                    (
+                        inner.state.display.get().handle,
+                        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL),
+                    )
+                }
+            },
+        )?;
+        assert_eq!(reported, actual);
+        Ok(())
+    }
+
+    #[test]
     fn a_display_change_refits_a_fullscreen_window() -> anyhow::Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowPlacement, GetWindowRect, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
