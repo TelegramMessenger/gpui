@@ -7628,6 +7628,92 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hoverable_tooltip_follows_the_pointer_when_its_element_is_not_painted(
+        cx: &mut TestAppContext,
+    ) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div().group("row").w(px(100.)).h(px(50.)).child(
+                        div()
+                            .invisible()
+                            .group_hover("row", |style| style.visible())
+                            .child(
+                                div()
+                                    .id("button")
+                                    .size(px(50.))
+                                    .hoverable_tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                            ),
+                    ),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        let move_to = |cx: &mut VisualTestContext, x, y| {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+        };
+        let is_shown = |cx: &mut VisualTestContext| cx.debug_bounds("tooltip").is_some();
+        let show = |cx: &mut VisualTestContext| {
+            // The first move paints the button, so only the second one reaches it.
+            move_to(cx, 20., 25.);
+            move_to(cx, 25., 25.);
+            wait(cx);
+            assert!(is_shown(cx));
+        };
+
+        // Outside the row, the button isn't painted and has no mouse listeners.
+        show(cx);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        assert!(is_shown(cx));
+        move_to(cx, 400., 400.);
+        wait(cx);
+        let kept_after_leaving = is_shown(cx);
+
+        // The pointer leaves the row before it enters the tooltip.
+        show(cx);
+        move_to(cx, 10., 60.);
+        move_to(cx, 150., 150.);
+        wait(cx);
+        let hidden_under_pointer = !is_shown(cx);
+
+        // The pointer leaves the window from the tooltip.
+        show(cx);
+        move_to(cx, 150., 150.);
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(150.), px(150.)),
+            pressed_button: None,
+            modifiers: Modifiers::none(),
+        });
+        wait(cx);
+        let kept_after_window_exit = is_shown(cx);
+
+        assert_eq!(
+            (
+                kept_after_leaving,
+                hidden_under_pointer,
+                kept_after_window_exit
+            ),
+            (false, false, false)
+        );
+    }
+
+    #[gpui::test]
     fn tooltip_is_not_shown_by_a_hover_during_a_drag(cx: &mut TestAppContext) {
         struct Preview;
 

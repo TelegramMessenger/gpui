@@ -863,6 +863,7 @@ impl TooltipId {
 pub(crate) struct TooltipBounds {
     id: TooltipId,
     bounds: Bounds<Pixels>,
+    contains_mouse: bool,
 }
 
 #[derive(Clone)]
@@ -4818,6 +4819,7 @@ impl Window {
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
+                contains_mouse: tooltip_bounds.contains(&self.mouse_position()),
             });
             return Some(element);
         }
@@ -7737,6 +7739,16 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            self.refresh();
+        }
+
+        // An element that isn't painted has no mouse listeners to update its hoverable tooltip, so
+        // draw again and let prepaint do it.
+        if event.is::<MouseMoveEvent>()
+            && self.tooltip_bounds.as_ref().is_some_and(|tooltip| {
+                tooltip.bounds.contains(&self.mouse_position()) != tooltip.contains_mouse
+            })
+        {
             self.refresh();
         }
 

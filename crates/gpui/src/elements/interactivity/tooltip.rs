@@ -363,8 +363,9 @@ fn handle_tooltip_check_visible_and_update(
         CancelHide(AnyTooltip),
     }
 
-    let is_hovered = check_is_hovered(window)
-        || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position()));
+    let is_hovered = !window.pointer_left
+        && (check_is_hovered(window)
+            || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position())));
     let action = match active_tooltip.borrow().as_ref() {
         Some(ActiveTooltip::Visible { tooltip, .. }) => {
             if is_hovered {
