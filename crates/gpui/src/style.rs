@@ -570,9 +570,22 @@ impl Hash for HighlightStyle {
 impl Style {
     /// Returns true if the style is visible and the background is opaque.
     pub fn has_opaque_background(&self) -> bool {
-        self.background
-            .as_ref()
-            .is_some_and(|fill| fill.color().is_some_and(|color| !color.is_transparent()))
+        use crate::color::BackgroundTag;
+
+        let Some(Fill::Color(background)) = &self.background else {
+            return false;
+        };
+
+        self.display != Display::None
+            && self.visibility == Visibility::Visible
+            && self.opacity.unwrap_or(1.) >= 1.
+            && match background.tag {
+                BackgroundTag::Solid => background.solid.a >= 1.,
+                BackgroundTag::LinearGradient => {
+                    background.colors.iter().all(|stop| stop.color.a >= 1.)
+                }
+                BackgroundTag::PatternSlash | BackgroundTag::Checkerboard => false,
+            }
     }
 
     /// Get the text style in this element style.
@@ -1190,6 +1203,47 @@ mod tests {
     use crate::{Styled, blue, green, px, red, yellow};
 
     use super::*;
+
+    #[test]
+    fn opaque_background_requires_visible_style_and_full_coverage() {
+        use crate::{checkerboard, linear_color_stop, linear_gradient, pattern_slash};
+
+        let mut style = Style::default();
+        assert!(!style.has_opaque_background());
+        style.background = Some(red().into());
+        assert!(style.has_opaque_background());
+
+        style.display = Display::None;
+        assert!(!style.has_opaque_background());
+        style.display = Display::Flex;
+        style.visibility = Visibility::Hidden;
+        assert!(!style.has_opaque_background());
+        style.visibility = Visibility::Visible;
+        for opacity in [-1., 0., 0.5, f32::NAN] {
+            style.opacity = Some(opacity);
+            assert!(!style.has_opaque_background());
+        }
+        style.opacity = Some(1.);
+        assert!(style.has_opaque_background());
+
+        let gradient =
+            |a, b| linear_gradient(90., linear_color_stop(a, 0.), linear_color_stop(b, 1.));
+        style.background = Some(gradient(red(), blue()).into());
+        assert!(style.has_opaque_background());
+        for background in [
+            Background::from(red().opacity(0.)),
+            red().opacity(0.5).into(),
+            red().opacity(f32::NAN).into(),
+            gradient(red().opacity(0.5), blue()),
+            gradient(red(), blue().opacity(0.)),
+            pattern_slash(red(), 2., 1.),
+            pattern_slash(red(), 2., 0.),
+            checkerboard(red(), 4.),
+        ] {
+            style.background = Some(background.into());
+            assert!(!style.has_opaque_background(), "{background:?}");
+        }
+    }
 
     #[test]
     fn test_basic_highlight_style_combination() {
