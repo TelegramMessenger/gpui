@@ -487,9 +487,7 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let required_limits = base_limits
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        let required_limits = required_limits(base_limits, &adapter.limits());
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -887,6 +885,43 @@ impl WgpuContext {
     }
 }
 
+/// The limits to request from an adapter that allows `adapter_limits`.
+///
+/// Some Vulkan drivers allow fewer color attachments, storage buffers and storage textures than
+/// `base_limits` has. GPUI doesn't need all of those, so it takes what the adapter allows.
+fn required_limits(base_limits: wgpu::Limits, adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    // The path shader reads this many.
+    const MIN_STORAGE_BUFFERS: u32 = 3;
+
+    let mut limits = base_limits
+        .using_resolution(adapter_limits.clone())
+        .using_alignment(adapter_limits.clone());
+    limits.max_color_attachments = limits
+        .max_color_attachments
+        .min(adapter_limits.max_color_attachments);
+    let storage_buffers = adapter_limits
+        .max_storage_buffers_per_shader_stage
+        .max(MIN_STORAGE_BUFFERS);
+    for limit in [
+        &mut limits.max_storage_buffers_per_shader_stage,
+        &mut limits.max_storage_buffers_in_vertex_stage,
+        &mut limits.max_storage_buffers_in_fragment_stage,
+    ] {
+        *limit = storage_buffers.min(*limit);
+    }
+    // Only backdrop effects write storage textures, and they check the limit of the device.
+    for limit in [
+        &mut limits.max_storage_textures_per_shader_stage,
+        &mut limits.max_storage_textures_in_vertex_stage,
+        &mut limits.max_storage_textures_in_fragment_stage,
+    ] {
+        *limit = adapter_limits
+            .max_storage_textures_per_shader_stage
+            .min(*limit);
+    }
+    limits
+}
+
 fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
     // The path shaders bind arrays of 56-byte tiles and 40-byte curves. Even
     // with storage in both stages, some GL adapters reject those binding sizes.
@@ -1025,7 +1060,7 @@ fn is_virtio_without_3d(device: &Path) -> bool {
 mod tests {
     use super::{
         CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
-        vulkan_choice_is_final,
+        required_limits, vulkan_choice_is_final,
     };
 
     #[test]
@@ -1037,6 +1072,44 @@ mod tests {
         assert!(gl_supports_instance_buffers(
             storage | Flags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
         ));
+    }
+
+    #[test]
+    fn devices_can_be_created_on_adapters_with_few_fragment_outputs() {
+        // What wgpu reports for lavapipe in Mesa 21.2. The driver allows 8 fragment outputs,
+        // which wgpu divides between color attachments, storage buffers and storage textures.
+        let old_lavapipe = |storage_buffers| wgpu::Limits {
+            max_color_attachments: 2,
+            max_storage_buffers_per_shader_stage: storage_buffers,
+            max_storage_buffers_in_vertex_stage: storage_buffers,
+            max_storage_buffers_in_fragment_stage: storage_buffers,
+            max_storage_textures_per_shader_stage: 3,
+            max_storage_textures_in_vertex_stage: 3,
+            max_storage_textures_in_fragment_stage: 3,
+            ..wgpu::Limits::defaults()
+        };
+        let request =
+            |adapter: &wgpu::Limits| required_limits(wgpu::Limits::downlevel_defaults(), adapter);
+
+        let adapter = old_lavapipe(3);
+        let mut exceeded = Vec::new();
+        request(&adapter).check_limits_with_fail_fn(&adapter, false, |name, _, _| {
+            exceeded.push(name);
+        });
+        assert_eq!(exceeded, Vec::<&str>::new());
+
+        // The path shader reads three storage buffers, so no device is created without them.
+        let adapter = old_lavapipe(2);
+        assert!(!request(&adapter).check_limits(&adapter));
+
+        // Other adapters still get the defaults.
+        let adapter = wgpu::Limits::defaults();
+        assert_eq!(
+            request(&adapter),
+            wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.clone())
+                .using_alignment(adapter)
+        );
     }
 
     #[test]
