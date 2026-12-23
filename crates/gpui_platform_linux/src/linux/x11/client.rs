@@ -1537,6 +1537,9 @@ impl X11Client {
                 // The wheel presses buttons too, but scrolling leaves a composition in place.
                 if matches!(button_or_scroll, Some(ButtonOrScroll::Button(_))) {
                     if state.composing && state.ximc.is_some() {
+                        if let Some(xim_handler) = state.xim_handler.as_mut() {
+                            xim_handler.keep_preedit(event.event);
+                        }
                         drop(state);
                         self.reset_ime();
                         window.handle_ime(ImeInput::UnmarkText);

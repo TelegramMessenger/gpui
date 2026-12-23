@@ -16,6 +16,9 @@ pub(crate) struct XimHandler {
     pub(super) window: xproto::Window,
     pub(super) last_callback_event: Option<XimCallbackEvent>,
     preedit: String,
+    /// The text of a composition that a click has ended, with its input context. The window keeps
+    /// it, and the server may still send it.
+    kept_preedit: Option<(u16, String)>,
     preedit_context: Option<(xproto::Window, u16)>,
 }
 
@@ -28,6 +31,7 @@ impl XimHandler {
             window: Default::default(),
             last_callback_event: None,
             preedit: String::new(),
+            kept_preedit: None,
             preedit_context: None,
         }
     }
@@ -38,6 +42,22 @@ impl XimHandler {
         let had_context = std::mem::replace(&mut self.connected, true);
         let previous = std::mem::replace(&mut self.ic_id, input_context_id);
         had_context.then_some(previous)
+    }
+
+    /// Call this when a click in the window ends its composition and leaves the text there.
+    pub(super) fn keep_preedit(&mut self, window: xproto::Window) {
+        if let Some((shown, ic_id)) = self.preedit_context
+            && shown == window
+        {
+            self.kept_preedit = Some((ic_id, std::mem::take(&mut self.preedit)));
+        }
+    }
+
+    fn take_kept_preedit(&mut self, input_context_id: u16) -> Option<String> {
+        let kept = self
+            .kept_preedit
+            .take_if(|(ic_id, _)| *ic_id == input_context_id);
+        kept.map(|(_, text)| text)
     }
 
     pub(super) fn clear_preedit(&mut self) {
@@ -56,6 +76,21 @@ impl XimHandler {
         }
     }
 
+    fn apply_commit(&mut self, input_context_id: u16, text: &str) {
+        self.clear_preedit();
+        if self.take_kept_preedit(input_context_id).as_deref() != Some(text) {
+            self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
+                self.window,
+                String::from(text),
+            ));
+        }
+    }
+
+    fn start_preedit(&mut self, input_context_id: u16) {
+        self.clear_preedit();
+        self.take_kept_preedit(input_context_id);
+    }
+
     fn apply_preedit_draw(
         &mut self,
         input_context_id: u16,
@@ -66,6 +101,9 @@ impl XimHandler {
         preedit_string: &str,
     ) {
         let context = (self.window, input_context_id);
+        if !preedit_string.is_empty() {
+            self.take_kept_preedit(input_context_id);
+        }
         if self.preedit_context != Some(context) {
             self.preedit.clear();
             self.preedit_context = Some(context);
@@ -133,14 +171,10 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
         text: &str,
     ) -> Result<(), ClientError> {
-        self.clear_preedit();
-        self.last_callback_event = Some(XimCallbackEvent::XimCommitEvent(
-            self.window,
-            String::from(text),
-        ));
+        self.apply_commit(input_context_id, text);
         Ok(())
     }
 
@@ -178,9 +212,9 @@ impl<C: Client<XEvent = xproto::KeyPressEvent>> ClientHandler<C> for XimHandler 
         &mut self,
         _client: &mut C,
         _input_method_id: u16,
-        _input_context_id: u16,
+        input_context_id: u16,
     ) -> Result<(), ClientError> {
-        self.clear_preedit();
+        self.start_preedit(input_context_id);
         Ok(())
     }
 
@@ -364,6 +398,54 @@ mod tests {
 
         handler.apply_preedit_draw(8, 1, 0, 0, xim::PreeditDrawStatus::NO_STRING, "");
         assert_preedit_event(&mut handler, 22, "", Some(0..0));
+    }
+
+    #[test]
+    fn a_click_during_a_composition_does_not_double_its_text() {
+        let mut handler = XimHandler::new();
+        handler.window = 11;
+        let compose = |handler: &mut XimHandler| {
+            handler.apply_preedit_draw(1, 1, 0, 0, xim::PreeditDrawStatus::empty(), "한");
+        };
+        let commit = |handler: &mut XimHandler, input_context_id, text| {
+            handler.last_callback_event = None;
+            handler.apply_commit(input_context_id, text);
+            handler.last_callback_event.is_some()
+        };
+
+        compose(&mut handler);
+        handler.keep_preedit(11);
+        handler.apply_preedit_draw(1, 0, 0, 1, xim::PreeditDrawStatus::NO_STRING, "");
+        assert!(!commit(&mut handler, 1, "한"));
+        assert!(commit(&mut handler, 1, "한"));
+
+        // This server drops the text, and the user composes the same again.
+        compose(&mut handler);
+        handler.keep_preedit(11);
+        compose(&mut handler);
+        assert!(commit(&mut handler, 1, "한"));
+
+        // This one starts a composition and then commits without showing it.
+        compose(&mut handler);
+        handler.keep_preedit(11);
+        handler.start_preedit(1);
+        assert!(commit(&mut handler, 1, "한"));
+
+        // The same text in another input context isn't a copy.
+        compose(&mut handler);
+        handler.keep_preedit(11);
+        assert!(commit(&mut handler, 2, "한"));
+        assert!(!commit(&mut handler, 1, "한"));
+
+        // Neither is another text.
+        compose(&mut handler);
+        handler.keep_preedit(11);
+        assert!(commit(&mut handler, 1, "글"));
+
+        // A click in a menu leaves the composition of the window below alone.
+        compose(&mut handler);
+        handler.keep_preedit(22);
+        assert!(commit(&mut handler, 1, "한"));
     }
 
     #[test]
