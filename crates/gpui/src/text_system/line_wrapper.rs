@@ -691,6 +691,7 @@ impl LineWrapper {
         let mut width = px(0.);
         let mut line = 0usize;
         let mut hard_line_start = 0;
+        let mut row_start = 0;
         let mut saw_content = false;
         let mut wrapping = WrapState::new(0);
         let mut truncate_ix = 0usize;
@@ -721,6 +722,7 @@ impl LineWrapper {
                 width = px(0.);
                 saw_content = false;
                 hard_line_start = ix + grapheme.len();
+                row_start = hard_line_start;
                 wrapping = WrapState::new(hard_line_start);
                 truncate_ix = hard_line_start;
                 continue;
@@ -740,6 +742,7 @@ impl LineWrapper {
                     break 'graphemes;
                 }
                 line += 1;
+                row_start = start;
                 width -= x;
                 item_start.1 -= x;
                 wrapping.start.1 = Pixels::ZERO;
@@ -782,7 +785,56 @@ impl LineWrapper {
             // Collapse blank lines, but keep the hard break when the first
             // grapheme on the last line doesn't fit beside the affix.
             let start = if saw_content { hard_line_start } else { 0 };
-            let cut = start + trim_truncation_end(&text[start..truncate_ix]).len();
+            let mut cut = start + trim_truncation_end(&text[start..truncate_ix]).len();
+            if cut <= row_start
+                && !self.wraps_within(
+                    &text,
+                    cut,
+                    truncation_affix,
+                    wrap_width,
+                    max_lines,
+                    TruncateFrom::End,
+                    &mut fonts,
+                )
+            {
+                if !saw_content
+                    && hard_line_start > cut
+                    && self.wraps_within(
+                        &text,
+                        hard_line_start,
+                        truncation_affix,
+                        wrap_width,
+                        max_lines,
+                        TruncateFrom::End,
+                        &mut fonts,
+                    )
+                {
+                    cut = hard_line_start;
+                } else {
+                    let mut last = cut;
+                    cut = text[..cut]
+                        .grapheme_indices(true)
+                        .rev()
+                        .find_map(|(ix, _)| {
+                            let candidate = trim_truncation_end(&text[..ix]).len();
+                            if candidate == last {
+                                return None;
+                            }
+                            last = candidate;
+                            self.wraps_within(
+                                &text,
+                                candidate,
+                                truncation_affix,
+                                wrap_width,
+                                max_lines,
+                                TruncateFrom::End,
+                                &mut fonts,
+                            )
+                            .then_some(candidate)
+                        })
+                        .unwrap_or(0);
+                }
+            }
             let result = SharedString::from(format!("{}{truncation_affix}", &text[..cut]));
             let removed = cut..text.len();
             let runs = truncate_runs(runs, removed.clone(), truncation_affix, TruncateFrom::End);
@@ -958,7 +1010,15 @@ impl LineWrapper {
         }
         if can_keep_all
             && (hard_cut == 0 || text[..hard_cut].trim().is_empty())
-            && self.wraps_within(&text, hard_cut, "", wrap_width, max_lines, &mut fonts)
+            && self.wraps_within(
+                &text,
+                hard_cut,
+                "",
+                wrap_width,
+                max_lines,
+                TruncateFrom::Start,
+                &mut fonts,
+            )
         {
             if hard_cut == 0 {
                 return (text, Cow::Borrowed(runs), SmallVec::new());
@@ -983,6 +1043,7 @@ impl LineWrapper {
                         truncation_affix,
                         wrap_width,
                         max_lines,
+                        TruncateFrom::Start,
                         &mut fonts,
                     )
             })
@@ -993,7 +1054,7 @@ impl LineWrapper {
         (result, Cow::Owned(runs), SmallVec::from_buf([removed]))
     }
 
-    /// Whether `text`, with everything before `cut` replaced by `affix`, wraps into `max_lines`.
+    /// Whether `text`, with one side of `cut` replaced by `affix`, wraps into `max_lines`.
     fn wraps_within(
         &mut self,
         text: &str,
@@ -1001,15 +1062,19 @@ impl LineWrapper {
         affix: &str,
         wrap_width: Pixels,
         max_lines: usize,
+        truncate_from: TruncateFrom,
         fonts: &mut RunFonts,
     ) -> bool {
-        let text = format!("{affix}{}", &text[cut..]);
+        let shown = match truncate_from {
+            TruncateFrom::Start => format!("{affix}{}", &text[cut..]),
+            TruncateFrom::End | TruncateFrom::Middle => format!("{}{affix}", &text[..cut]),
+        };
         let mut rows = 0;
         let mut next_line_start = 0;
         // Splitting inclusively omits the empty row after a final break.
-        let mut lines = text
+        let mut lines = shown
             .split_inclusive('\n')
-            .chain(text.ends_with('\n').then_some(""));
+            .chain(shown.ends_with('\n').then_some(""));
         lines.all(|line| {
             let line_start = next_line_start;
             next_line_start += line.len();
@@ -1023,10 +1088,15 @@ impl LineWrapper {
                     wrap_width,
                     IndentAdjustment::NoIndent,
                     |ix, grapheme| {
-                        // The affix takes the style of the last character it replaces.
-                        let source_ix = match (line_start + ix).checked_sub(affix.len()) {
-                            Some(kept_ix) => cut + kept_ix,
-                            None => cut.saturating_sub(1),
+                        let source_ix = match truncate_from {
+                            // The affix takes the style of the last character it replaces.
+                            TruncateFrom::Start => match (line_start + ix).checked_sub(affix.len())
+                            {
+                                Some(kept_ix) => cut + kept_ix,
+                                None => cut.saturating_sub(1),
+                            },
+                            // The affix takes the style of the first character it replaces.
+                            TruncateFrom::End | TruncateFrom::Middle => (line_start + ix).min(cut),
                         };
                         fonts.grapheme_width(source_ix, grapheme)
                     },
@@ -1637,21 +1707,26 @@ mod tests {
                         .sum::<usize>()
                 };
                 let original = rows(text.clone().into(), &runs);
-                for limit in 1..=3 {
-                    let (result, styles) = wrapper.truncate_wrapped_line(
-                        text.clone().into(),
-                        width,
-                        limit,
-                        "…",
-                        &runs,
-                        TruncateFrom::End,
-                    );
-                    let case = format!("{text:?}, {columns} columns, {limit} rows: {result:?}");
-                    if original <= limit {
-                        assert_eq!(result.as_ref(), text, "{case}");
-                    } else {
-                        assert!(result.ends_with('…'), "{case}");
-                        assert!(rows(result, &styles) <= limit, "{case}");
+                for affix in ["…", "..."] {
+                    let affix_rows = rows(affix.into(), &generate_test_runs(&[affix.len()]));
+                    for limit in affix_rows..=3 {
+                        let (result, styles) = wrapper.truncate_wrapped_line(
+                            text.clone().into(),
+                            width,
+                            limit,
+                            affix,
+                            &runs,
+                            TruncateFrom::End,
+                        );
+                        let case = format!(
+                            "{text:?}, {columns} columns, {limit} rows, affix {affix:?}: {result:?}"
+                        );
+                        if original <= limit {
+                            assert_eq!(result.as_ref(), text, "{case}");
+                        } else {
+                            assert!(result.ends_with(affix), "{case}");
+                            assert!(rows(result, &styles) <= limit, "{case}");
+                        }
                     }
                 }
             }
@@ -1789,6 +1864,127 @@ mod tests {
                 actual.len()
             );
         }
+    }
+
+    #[test]
+    fn wrapped_end_truncation_keeps_within_max_lines_when_last_row_has_no_kept_text() {
+        let (mut wrapper, system) = fixed_width_system();
+        let rows = |value: SharedString, width: Pixels, styles: &[TextRun]| {
+            system
+                .shape_text(value, px(10.), styles, Some(width), None)
+                .unwrap()
+                .iter()
+                .map(|line| line.row_count())
+                .sum::<usize>()
+        };
+
+        for (text, width, max_lines, affix, expected, expected_cut) in [
+            ("b cd\n\nx", px(24.), 2, "...", "b cd\n...", 5..7),
+            ("b cd\n  \nx", px(24.), 2, "...", "b cd\n...", 5..9),
+            ("a\nb cd\n\nx", px(24.), 3, "...", "a\nb cd\n...", 7..9),
+            ("b cd🦀xyz", px(24.), 2, "...", "b c...", 3..11),
+            ("ab\n\nx", px(12.), 2, "...", "a...", 1..5),
+            ("a!\n🦀z", px(12.), 2, "...", "a...", 1..8),
+            ("a\n\nx", px(24.), 2, "...", "a...", 1..4),
+        ] {
+            let runs = generate_test_runs(&[text.len()]);
+            let (actual, styles, cuts) = wrapper.truncate_wrapped_line_with_cuts(
+                text.into(),
+                width,
+                max_lines,
+                affix,
+                &runs,
+                TruncateFrom::End,
+            );
+            let actual_rows = rows(actual.clone(), width, &styles);
+            assert!(
+                actual_rows <= max_lines,
+                "{text:?} -> {actual:?} wrapped into {actual_rows} rows (max {max_lines})"
+            );
+            assert_eq!(actual, expected, "{text:?}");
+            assert_eq!(cuts.as_slice(), &[expected_cut], "{text:?}");
+            assert_eq!(
+                styles.iter().map(|run| run.len).sum::<usize>(),
+                actual.len(),
+                "{text:?}"
+            );
+        }
+
+        // `NoopTextSystem::layout_line` advances a full column for '\r', while real shapers
+        // and `LineWrapper` treat CRLF as a zero-width hard break, so verify CRLF rows via
+        // `LineWrapper::wrap_line` on each CRLF-delimited line.
+        let crlf_text = "b cd\r\n\r\nx";
+        let crlf_runs = generate_test_runs(&[crlf_text.len()]);
+        let (actual, styles, cuts) = wrapper.truncate_wrapped_line_with_cuts(
+            crlf_text.into(),
+            px(24.),
+            2,
+            "...",
+            &crlf_runs,
+            TruncateFrom::End,
+        );
+        let crlf_rows: usize = actual
+            .split("\r\n")
+            .map(|line| {
+                1 + wrapper
+                    .wrap_line(
+                        &[LineFragment::text(line)],
+                        px(24.),
+                        IndentAdjustment::NoIndent,
+                    )
+                    .count()
+            })
+            .sum();
+        assert!(
+            crlf_rows <= 2,
+            "{crlf_text:?} -> {actual:?} wrapped into {crlf_rows} rows (max 2)"
+        );
+        assert_eq!(actual, "b cd\r\n...");
+        assert_eq!(cuts.as_slice(), &[6..9]);
+        assert_eq!(
+            styles.iter().map(|run| run.len).sum::<usize>(),
+            actual.len()
+        );
+
+        let mut styled_runs = generate_test_runs(&[4, 3]);
+        styled_runs[0].color = crate::rgb(0xff0000).into();
+        styled_runs[1].color = crate::rgb(0x0000ff).into();
+        let (actual, styles, cuts) = wrapper.truncate_wrapped_line_with_cuts(
+            "b cd\n\nx".into(),
+            px(24.),
+            2,
+            "...",
+            &styled_runs,
+            TruncateFrom::End,
+        );
+        assert_eq!(actual, "b cd\n...");
+        assert_eq!(cuts.as_slice(), &[5..7]);
+        assert_eq!(
+            styles.iter().map(|run| (run.len, run.color)).collect_vec(),
+            [(4, styled_runs[0].color), (4, styled_runs[1].color)]
+        );
+
+        let (mut proportional, _) = fixed_width_system();
+        proportional.char_widths.ascii[b'i' as usize] = Some(px(2.));
+        proportional.char_widths.ascii[b' ' as usize] = Some(px(2.));
+        proportional.char_widths.ascii[b'w' as usize] = Some(px(10.));
+        proportional.char_widths.other.insert('…', px(10.));
+        let text = "i wwww\n\nx";
+        let runs = generate_test_runs(&[text.len()]);
+        let (actual, styles, cuts) = proportional.truncate_wrapped_line_with_cuts(
+            text.into(),
+            px(44.),
+            2,
+            "…",
+            &runs,
+            TruncateFrom::End,
+        );
+        assert_eq!(actual, "i wwww\n…");
+        assert_eq!(cuts.as_slice(), &[7..9]);
+        assert_eq!(
+            styles.iter().map(|run| run.len).sum::<usize>(),
+            actual.len()
+        );
     }
 
     fn assert_emergency_wrap_preserves_graphemes(wrapper: &mut LineWrapper) {
