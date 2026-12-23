@@ -71,8 +71,11 @@ impl DamageRegion {
         }
     }
 
-    /// How many pixels a region covers that isn't empty and was clipped to the target.
+    /// How many pixels a region clipped to the target covers.
     pub fn area(self) -> i64 {
+        if self.is_empty() {
+            return 0;
+        }
         (i64::from(self.right) - i64::from(self.left))
             * (i64::from(self.bottom) - i64::from(self.top))
     }
@@ -767,6 +770,22 @@ mod tests {
             region(-10, 0, i32::MAX, 2).area(),
             (i64::from(i32::MAX) + 10) * 2
         );
+    }
+
+    #[test]
+    fn empty_intersections_cover_zero_pixels() {
+        let original = region(0, 0, 20, 20);
+        for other in [
+            region(30, 0, 50, 20),
+            region(0, 30, 20, 50),
+            region(30, 30, 50, 50),
+            region(20, 0, 40, 20),
+        ] {
+            let overlap = original.intersect(other);
+            assert!(overlap.is_empty());
+            assert_eq!(overlap.area(), 0, "{overlap:?}");
+        }
+        assert_eq!(original.intersect(region(10, 5, 25, 30)).area(), 150);
     }
 
     #[test]
