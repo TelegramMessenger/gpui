@@ -535,7 +535,8 @@ impl AnyEntity {
 
 impl Clone for AnyEntity {
     fn clone(&self) -> Self {
-        if let Some(entity_map) = self.entity_map.upgrade() {
+        let entity_map = self.entity_map.upgrade();
+        if let Some(entity_map) = &entity_map {
             let entity_map = entity_map.read();
             let count = entity_map
                 .counts
@@ -550,13 +551,11 @@ impl Clone for AnyEntity {
             entity_type: self.entity_type,
             entity_map: self.entity_map.clone(),
             #[cfg(any(test, gpui_leak_detection))]
-            handle_id: self
-                .entity_map
-                .upgrade()
-                .unwrap()
-                .write()
-                .leak_detector
-                .handle_created(self.entity_id, None),
+            handle_id: entity_map.map_or_else(HandleId::default, |map| {
+                map.write()
+                    .leak_detector
+                    .handle_created(self.entity_id, None)
+            }),
         }
     }
 }
@@ -878,25 +877,20 @@ impl AnyWeakEntity {
     ///   (resources are retained until the end of the effect cycle).
     #[cfg(any(test, feature = "test-support", gpui_leak_detection))]
     pub fn assert_released(&self) {
-        #[cfg(any(test, gpui_leak_detection))]
-        self.entity_ref_counts
-            .upgrade()
-            .unwrap()
-            .write()
-            .leak_detector
-            .assert_released(self.entity_id);
+        if let Some(ref_counts) = self.entity_ref_counts.upgrade() {
+            #[cfg(any(test, gpui_leak_detection))]
+            ref_counts
+                .write()
+                .leak_detector
+                .assert_released(self.entity_id);
 
-        if self
-            .entity_ref_counts
-            .upgrade()
-            .and_then(|ref_counts| Some(ref_counts.read().counts.get(self.entity_id)?.load(SeqCst)))
-            .is_some()
-        {
-            panic!(
-                "entity is still alive, or was recently dropped and its resources are retained \
-                 until the end of the effect cycle. Build with GPUI_LEAK_DETECTION=1 to list \
-                 its live handles."
-            )
+            if ref_counts.read().counts.contains_key(self.entity_id) {
+                panic!(
+                    "entity is still alive, or was recently dropped and its resources are retained \
+                     until the end of the effect cycle. Build with GPUI_LEAK_DETECTION=1 to list \
+                     its live handles."
+                )
+            }
         }
     }
 
@@ -1633,6 +1627,20 @@ mod test {
                 .collect::<Vec<i32>>(),
             vec![1],
         );
+    }
+
+    #[test]
+    fn test_handles_without_entity_map() {
+        super::AnyWeakEntity::new_invalid().assert_released();
+
+        let mut map = EntityMap::new();
+        let entity = map.insert(map.reserve(), ());
+        let weak = entity.downgrade();
+        let teardown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(map)));
+        assert!(teardown.is_err());
+
+        weak.assert_released();
+        assert_eq!(entity.clone().entity_id(), entity.entity_id());
     }
 
     #[test]
