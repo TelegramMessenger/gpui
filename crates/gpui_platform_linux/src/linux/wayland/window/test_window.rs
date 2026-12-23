@@ -69,6 +69,7 @@ impl WaylandWindow {
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
             in_progress_configure: None,
+            deferred_configure: None,
             resize_throttle: false,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -270,4 +271,222 @@ fn a_zero_dimension_of_a_configure_leaves_only_that_one_to_the_window() {
     );
     assert_eq!(configure(4, 0, 700, &[]), size(px(520.), px(720.)));
     assert_eq!(configure(5, 0, 0, &[]), size(px(520.), px(720.)));
+}
+
+fn send_toplevel_configure(
+    window: &WaylandWindow,
+    width: i32,
+    height: i32,
+    states: &[xdg_toplevel::State],
+    serial: u32,
+) {
+    let state_bytes: Vec<u8> = states
+        .iter()
+        .flat_map(|state| (*state as u32).to_ne_bytes())
+        .collect();
+    window
+        .0
+        .handle_toplevel_event(xdg_toplevel::Event::Configure {
+            width,
+            height,
+            states: state_bytes,
+        });
+    window
+        .0
+        .handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+}
+
+fn ack_serials(client: &TestClient, xdg_surface: u32) -> Vec<u32> {
+    client
+        .requests(xdg_surface, xdg_surface::REQ_ACK_CONFIGURE_OPCODE)
+        .into_iter()
+        .map(|arguments| arguments[0])
+        .collect()
+}
+
+fn last_ack(client: &TestClient, xdg_surface: u32) -> Option<u32> {
+    client
+        .last_request(xdg_surface, xdg_surface::REQ_ACK_CONFIGURE_OPCODE)
+        .map(|arguments| arguments[0])
+}
+
+fn last_geometry(client: &TestClient, xdg_surface: u32) -> Option<Vec<u32>> {
+    client.last_request(xdg_surface, xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE)
+}
+
+#[test]
+fn throttled_resize_configure_applies_and_acks_on_next_frame() {
+    let client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let xdg_surface = window
+        .0
+        .xdg_surface()
+        .expect("an xdg_surface")
+        .id()
+        .protocol_id();
+    let observed_frames = Rc::new(RefCell::new(Vec::new()));
+
+    window.on_request_frame(Box::new({
+        let window = Rc::downgrade(&window);
+        let observed_frames = observed_frames.clone();
+        move |options| {
+            let window = window.upgrade().expect("window is alive");
+            observed_frames
+                .borrow_mut()
+                .push((window.content_size(), options.force_render));
+        }
+    }));
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    assert_eq!(window.content_size(), size(px(800.), px(600.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(1));
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 800, 600])
+    );
+
+    send_toplevel_configure(&window, 900, 700, &[xdg_toplevel::State::Resizing], 2);
+    assert_eq!(window.content_size(), size(px(900.), px(700.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 900, 700])
+    );
+
+    send_toplevel_configure(&window, 1000, 800, &[xdg_toplevel::State::Resizing], 3);
+    assert_eq!(window.content_size(), size(px(900.), px(700.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 900, 700])
+    );
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(window.content_size(), size(px(1000.), px(800.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(3));
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 1000, 800])
+    );
+    assert_eq!(
+        observed_frames.borrow().last().copied(),
+        Some((size(px(1000.), px(800.)), true))
+    );
+
+    send_toplevel_configure(&window, 1050, 820, &[xdg_toplevel::State::Resizing], 4);
+    send_toplevel_configure(&window, 1100, 840, &[xdg_toplevel::State::Resizing], 5);
+    assert_eq!(window.content_size(), size(px(1000.), px(800.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(3));
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(window.content_size(), size(px(1100.), px(840.)));
+    assert_eq!(ack_serials(&client, xdg_surface), vec![1, 2, 3, 5]);
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 1100, 840])
+    );
+}
+
+#[test]
+fn non_throttled_configure_cancels_deferred_resize_configure() {
+    let client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let xdg_surface = window
+        .0
+        .xdg_surface()
+        .expect("an xdg_surface")
+        .id()
+        .protocol_id();
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    send_toplevel_configure(&window, 900, 700, &[xdg_toplevel::State::Resizing], 2);
+    send_toplevel_configure(&window, 1000, 800, &[xdg_toplevel::State::Resizing], 3);
+    assert_eq!(window.content_size(), size(px(900.), px(700.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+
+    send_toplevel_configure(&window, 950, 750, &[xdg_toplevel::State::Activated], 4);
+    assert_eq!(window.content_size(), size(px(950.), px(750.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(4));
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 950, 750])
+    );
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert_eq!(window.content_size(), size(px(950.), px(750.)));
+    assert_eq!(ack_serials(&client, xdg_surface), vec![1, 2, 4]);
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 950, 750])
+    );
+}
+
+#[test]
+fn throttled_resize_configure_defers_state_mutations_until_frame() {
+    let client = TestClient::connect();
+    let window = Rc::new(client.open_window());
+    let xdg_surface = window
+        .0
+        .xdg_surface()
+        .expect("an xdg_surface")
+        .id()
+        .protocol_id();
+
+    send_toplevel_configure(&window, 800, 600, &[], 1);
+    send_toplevel_configure(&window, 900, 700, &[xdg_toplevel::State::Resizing], 2);
+
+    send_toplevel_configure(
+        &window,
+        950,
+        750,
+        &[
+            xdg_toplevel::State::Resizing,
+            xdg_toplevel::State::TiledLeft,
+        ],
+        3,
+    );
+    assert!(!window.is_maximized());
+    assert_eq!(
+        window.window_decorations(),
+        Decorations::Client {
+            tiling: Tiling::default(),
+        }
+    );
+    assert_eq!(window.content_size(), size(px(900.), px(700.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+
+    send_toplevel_configure(
+        &window,
+        1000,
+        800,
+        &[
+            xdg_toplevel::State::Resizing,
+            xdg_toplevel::State::Maximized,
+        ],
+        4,
+    );
+    assert!(!window.is_maximized());
+    assert_eq!(
+        window.window_decorations(),
+        Decorations::Client {
+            tiling: Tiling::default(),
+        }
+    );
+    assert_eq!(window.content_size(), size(px(900.), px(700.)));
+    assert_eq!(last_ack(&client, xdg_surface), Some(2));
+
+    window.0.frame(None, FrameRequestSource::NativeCallback);
+    assert!(window.is_maximized());
+    assert_eq!(
+        window.window_decorations(),
+        Decorations::Client {
+            tiling: Tiling::tiled(),
+        }
+    );
+    assert_eq!(window.content_size(), size(px(1000.), px(800.)));
+    assert_eq!(ack_serials(&client, xdg_surface), vec![1, 2, 4]);
+    assert_eq!(
+        last_geometry(&client, xdg_surface),
+        Some(vec![0, 0, 1000, 800])
+    );
 }

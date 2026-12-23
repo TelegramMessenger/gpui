@@ -194,14 +194,24 @@ impl TestClient {
         self.dispatch();
     }
 
-    /// The arguments of the last such request that the compositor received.
-    pub(super) fn last_request(&self, object: u32, opcode: u16) -> Option<Vec<u32>> {
+    /// The arguments of every such request that the compositor received, in order.
+    pub(in crate::linux::wayland) fn requests(&self, object: u32, opcode: u16) -> Vec<Vec<u32>> {
         self.connection().roundtrip().expect("round trip");
         let requests = self.requests.lock().expect("requests");
-        let request = requests
+        requests
             .iter()
-            .rfind(|request| (request.object, request.opcode) == (object, opcode))?;
-        Some(request.arguments.clone())
+            .filter(|request| (request.object, request.opcode) == (object, opcode))
+            .map(|request| request.arguments.clone())
+            .collect()
+    }
+
+    /// The arguments of the last such request that the compositor received.
+    pub(in crate::linux::wayland) fn last_request(
+        &self,
+        object: u32,
+        opcode: u16,
+    ) -> Option<Vec<u32>> {
+        self.requests(object, opcode).pop()
     }
 }
 
