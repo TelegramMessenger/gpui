@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: Resolve every grapheme in `FontFallbacks` order on Linux and the web, so a character covered by an earlier fallback font does not stay in a later fallback font used for the preceding character.

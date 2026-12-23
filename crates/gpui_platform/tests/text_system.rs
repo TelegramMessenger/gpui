@@ -2566,6 +2566,41 @@ fn fallback_fonts_shape_characters_the_font_lacks() -> Result<()> {
 }
 
 #[test]
+fn earlier_fallback_font_wins_after_a_later_fallback_font() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![
+        Cow::Borrowed(LILEX),
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FALLBACK_REGULAR),
+    ])?;
+    let font_id = text_system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "GpuiTestFallback".into(),
+            "Lilex".into(),
+        ])),
+        ..font("GpuiTestColor")
+    })?;
+    let fallback_id = text_system.font_id(&font("GpuiTestFallback"))?;
+    let lilex_id = text_system.font_id(&font("Lilex"))?;
+
+    for (text, b_index, y_index) in [("yb", 1, 0), ("by", 0, 1)] {
+        let layout = text_system.layout_line(text, px(16.), &[FontRun { font_id, len: 2 }]);
+
+        assert_eq!(
+            shaped_glyph_at(&*text_system, &layout, b_index),
+            expected_glyph(&*text_system, lilex_id, 'b'),
+            "{text:?}: 'b' uses the second fallback"
+        );
+        assert_eq!(
+            shaped_glyph_at(&*text_system, &layout, y_index),
+            expected_glyph(&*text_system, fallback_id, 'y'),
+            "{text:?}: 'y' uses the first fallback"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fallback_fonts_with_a_format_13_cmap_shape_characters_the_font_lacks() -> Result<()> {
     let text_system = gpui_platform::current_text_system();
     text_system.add_fonts(vec![

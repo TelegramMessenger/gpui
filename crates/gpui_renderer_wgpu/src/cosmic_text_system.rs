@@ -2987,16 +2987,10 @@ fn compute_run_spans_with_slots(
             if ascii_primary & bit != 0 {
                 None
             } else {
-                pick_fallback_slot(ch, span_slot, fallback_count, fallback_covers)
+                pick_fallback_slot(ch, fallback_count, fallback_covers)
             }
         } else {
-            pick_covering_slot(
-                ch,
-                span_slot,
-                fallback_count,
-                primary_covers,
-                fallback_covers,
-            )
+            pick_covering_slot(ch, fallback_count, primary_covers, fallback_covers)
         };
         // A span of its own would break the joining of an Arabic word.
         if grapheme.len() > ch.len_utf8() && !matches!(ch.script(), Script::Arabic | Script::Syriac)
@@ -3006,9 +3000,8 @@ fn compute_run_spans_with_slots(
                 Some(ix) => covers_grapheme(grapheme, |ch| fallback_covers(ix, ch)),
             };
             if !covered {
-                next_slot = span_slot
-                    .into_iter()
-                    .chain(0..fallback_count)
+                let start_slot = next_slot.map_or(0, |ix| ix + 1);
+                next_slot = (start_slot..fallback_count)
                     .find(|&ix| covers_grapheme(grapheme, |ch| fallback_covers(ix, ch)))
                     .or(next_slot);
             }
@@ -3066,22 +3059,14 @@ fn covers_grapheme(grapheme: &str, mut covers: impl FnMut(char) -> bool) -> bool
 
 fn pick_fallback_slot(
     ch: char,
-    current: Option<usize>,
     fallback_count: usize,
     fallback_covers: &mut impl FnMut(usize, char) -> bool,
 ) -> Option<usize> {
-    if let Some(ix) = current
-        && fallback_covers(ix, ch)
-    {
-        return Some(ix);
-    }
-
     (0..fallback_count).find(|&ix| fallback_covers(ix, ch))
 }
 
 fn pick_covering_slot(
     ch: char,
-    current: Option<usize>,
     fallback_count: usize,
     primary_covers: &mut impl FnMut(char) -> bool,
     fallback_covers: &mut impl FnMut(usize, char) -> bool,
@@ -3089,7 +3074,7 @@ fn pick_covering_slot(
     if primary_covers(ch) {
         return None;
     }
-    pick_fallback_slot(ch, current, fallback_count, fallback_covers)
+    pick_fallback_slot(ch, fallback_count, fallback_covers)
 }
 
 fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
@@ -5043,23 +5028,6 @@ mod tests {
     }
 
     #[test]
-    fn primary_wins_over_current_fallback_when_primary_covers() {
-        let primary = fid(0);
-        let fb = chain(&[1, 2]);
-        let covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
-        assert_eq!(
-            pick_covering_slot(
-                'a',
-                Some(0),
-                fb.len(),
-                &mut |ch| covers(primary, ch),
-                &mut |ix, ch| covers(fb[ix].0, ch),
-            ),
-            None
-        );
-    }
-
-    #[test]
     fn primary_preferred_over_fallback_when_both_cover() {
         let primary = fid(0);
         let fb = chain(&[1]);
@@ -5067,7 +5035,6 @@ mod tests {
         assert_eq!(
             pick_covering_slot(
                 'a',
-                None,
                 fb.len(),
                 &mut |ch| covers(primary, ch),
                 &mut |ix, ch| covers(fb[ix].0, ch),
@@ -5085,7 +5052,6 @@ mod tests {
         assert_eq!(
             pick_covering_slot(
                 '字',
-                None,
                 fb.len(),
                 &mut |ch| covers(primary, ch),
                 &mut |ix, ch| covers(fb[ix].0, ch),
@@ -5104,7 +5070,6 @@ mod tests {
         assert_eq!(
             pick_covering_slot(
                 '\u{1F600}',
-                Some(1),
                 fb.len(),
                 &mut |ch| covers(primary, ch),
                 &mut |ix, ch| covers(fb[ix].0, ch),
@@ -5121,12 +5086,46 @@ mod tests {
         assert_eq!(
             pick_covering_slot(
                 'a',
-                None,
                 fb.len(),
                 &mut |ch| covers(primary, ch),
                 &mut |ix, ch| covers(fb[ix].0, ch),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn run_spans_prefer_earlier_fallback_after_later_fallback() {
+        let primary = fid(0);
+        let fb = chain(&[1, 2]);
+        let covers = |id: FontId, ch: char| match id.0 {
+            0 => ch == 'a',
+            1 => matches!(ch, 'y' | 'γ' | 'a' | '\u{0301}'),
+            2 => matches!(ch, 'b' | 'y' | 'β' | 'γ' | 'a' | '\u{0301}'),
+            _ => false,
+        };
+        let spans = |text| compute_run_spans(text, 0, text.len(), primary, &fb, &covers);
+
+        assert_eq!(
+            spans("by").as_slice(),
+            &[span(0, 1, Some(1), fid(2)), span(1, 2, Some(0), fid(1))]
+        );
+        let beta = "β".len();
+        let gamma = "γ".len();
+        assert_eq!(
+            spans("βγ").as_slice(),
+            &[
+                span(0, beta, Some(1), fid(2)),
+                span(beta, beta + gamma, Some(0), fid(1)),
+            ]
+        );
+        let marked = "a\u{0301}".len();
+        assert_eq!(
+            spans("ba\u{0301}").as_slice(),
+            &[
+                span(0, 1, Some(1), fid(2)),
+                span(1, 1 + marked, Some(0), fid(1)),
+            ]
         );
     }
 
