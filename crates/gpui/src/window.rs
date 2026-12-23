@@ -2097,6 +2097,9 @@ pub struct Window {
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
     touch_gestures: TouchGestureRecognizer,
+    /// The bounds of the scroll container that moved last since a touch pan started. A fling is
+    /// caught on them, because hitbox ids change with every drawn frame.
+    pub(crate) scrolled_bounds: Option<Bounds<Pixels>>,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
@@ -3348,6 +3351,7 @@ impl Window {
                     .gestures()
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
+            scrolled_bounds: None,
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
@@ -7729,6 +7733,12 @@ impl Window {
         hitbox
     }
 
+    /// Inserts a hitbox between the content of a scroll container and what is in front of the
+    /// container, because a row can block the pointer just like an element that covers the row.
+    pub(crate) fn end_scrolled_content(&mut self, bounds: Bounds<Pixels>) {
+        self.insert_hitbox(bounds, HitboxBehavior::Normal);
+    }
+
     /// Registers an existing hitbox as a control area of the platform window.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
@@ -8421,6 +8431,14 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        // Only a touch on the content that a fling moves catches it. Anywhere else it stops the
+        // fling and can still tap.
+        if event.phase == crate::TouchPhase::Started
+            && !self.is_over_scrolled_content(event.position)
+            && let Some(scroll_end) = self.touch_gestures.end_momentum()
+        {
+            self.dispatch_recognized_touch_gesture(scroll_end, cx);
+        }
         let had_momentum = self.touch_gestures.has_momentum();
         let now = cx.background_executor().now();
         let recognized_gestures = self.touch_gestures.handle_event_at(&event, now);
@@ -8458,9 +8476,33 @@ impl Window {
         }
     }
 
+    /// Whether the scroll container that moved last is at `position`, with nothing in front of it
+    /// that takes the pointer. Every position counts if a listener moved the content itself, or if
+    /// the container has other bounds since then.
+    fn is_over_scrolled_content(&self, position: Point<Pixels>) -> bool {
+        let Some(scrolled_bounds) = self.scrolled_bounds else {
+            return true;
+        };
+        let mut is_over = true;
+        let mut is_covered = false;
+        self.rendered_frame.records.hitboxes_rev(|hitbox| {
+            if hitbox.behavior != HitboxBehavior::Normal {
+                is_covered |= hitbox.contains(position);
+            } else if hitbox.bounds == scrolled_bounds {
+                is_over = !is_covered && hitbox.contains(position);
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        is_over
+    }
+
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
             RecognizedTouchGesture::Scroll(mut scroll_wheel) => {
+                if scroll_wheel.touch_phase == crate::TouchPhase::Started {
+                    self.scrolled_bounds = None;
+                }
                 scroll_wheel.modifiers = self.modifiers;
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate();
@@ -16820,17 +16862,20 @@ mod tests {
     struct FlingPage {
         scroller: FlingScroller,
         clicks: Rc<Cell<usize>>,
+        rows_block_mouse: bool,
     }
 
     impl Render for FlingPage {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let clicks = self.clicks.clone();
+            let rows_block_mouse = self.rows_block_mouse;
             let row = move |ix: usize| {
                 let clicks = clicks.clone();
                 div()
                     .id(("row", ix))
                     .w(px(200.))
                     .h(px(50.))
+                    .when(rows_block_mouse, |row| row.block_mouse_except_scroll())
                     .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
             };
             match &self.scroller {
@@ -16866,10 +16911,7 @@ mod tests {
         }
     }
 
-    fn fling_window(
-        cx: &mut TestAppContext,
-        list: bool,
-    ) -> (crate::WindowHandle<FlingPage>, Rc<Cell<usize>>) {
+    fn fling_page(list: bool) -> (FlingPage, Rc<Cell<usize>>) {
         let clicks = Rc::new(Cell::new(0));
         let scroller = if list {
             FlingScroller::List(
@@ -16879,16 +16921,25 @@ mod tests {
         } else {
             FlingScroller::Div(crate::ScrollHandle::new())
         };
-        let window = cx.add_window({
-            let clicks = clicks.clone();
-            move |_, _| FlingPage { scroller, clicks }
-        });
-        (window, clicks)
+        let page = FlingPage {
+            scroller,
+            clicks: clicks.clone(),
+            rows_block_mouse: false,
+        };
+        (page, clicks)
+    }
+
+    fn fling_window(
+        cx: &mut TestAppContext,
+        list: bool,
+    ) -> (crate::WindowHandle<FlingPage>, Rc<Cell<usize>>) {
+        let (page, clicks) = fling_page(list);
+        (cx.add_window(|_, _| page), clicks)
     }
 
     /// One event of the test's finger at `y` on the page.
-    fn fling_touch(
-        window: crate::WindowHandle<FlingPage>,
+    fn fling_touch<T: 'static>(
+        window: crate::WindowHandle<T>,
         cx: &mut TestAppContext,
         phase: TouchPhase,
         y: f32,
@@ -16913,7 +16964,7 @@ mod tests {
 
     /// A hard flick of about 2000 px/s, 100 px down or up the page, which leaves
     /// its momentum running.
-    fn fling_flick(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, up: bool) {
+    fn fling_flick<T: 'static>(window: crate::WindowHandle<T>, cx: &mut TestAppContext, up: bool) {
         let ys = if up {
             [300., 267., 234., 201., 200.]
         } else {
@@ -16929,14 +16980,14 @@ mod tests {
         assert!(has_fling(window, cx), "the flick leaves a fling running");
     }
 
-    fn has_fling(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext) -> bool {
+    fn has_fling<T: 'static>(window: crate::WindowHandle<T>, cx: &mut TestAppContext) -> bool {
         window
             .update(cx, |_, window, _| window.touch_gestures.has_momentum())
             .unwrap()
     }
 
     /// Steps the fling's curve to its `n`th 16 ms frame, as the frame loop does.
-    fn fling_frame(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, n: u32) {
+    fn fling_frame<T: 'static>(window: crate::WindowHandle<T>, cx: &mut TestAppContext, n: u32) {
         cx.update_window(window.into(), |_, window, cx| {
             let (started, _) = window.touch_gestures.momentum_curve().expect("a fling");
             window.tick_touch_momentum(started + Duration::from_millis(16) * n, cx);
@@ -16945,7 +16996,7 @@ mod tests {
     }
 
     /// A touch down and up at `y` on the page, without movement.
-    fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
+    fn fling_tap<T: 'static>(window: crate::WindowHandle<T>, cx: &mut TestAppContext, y: f32) {
         let now = cx.executor().now();
         fling_touch(window, cx, TouchPhase::Started, y, now);
         fling_touch(window, cx, TouchPhase::Ended, y, now);
@@ -17021,6 +17072,198 @@ mod tests {
                 "{name}: a touch on a running fling catches it"
             );
         }
+    }
+
+    /// Only a touch on the content that a fling moves catches it, also if the rows block the
+    /// pointer. A button below the scroller, or one in front of it, gets the tap.
+    #[gpui::test]
+    fn a_tap_beside_a_running_fling_clicks(cx: &mut TestAppContext) {
+        struct Page {
+            fling: Entity<FlingPage>,
+            button_clicks: Rc<Cell<usize>>,
+            is_covered: bool,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |name, y: f32| {
+                    let clicks = self.button_clicks.clone();
+                    div()
+                        .id(name)
+                        .absolute()
+                        .top(px(y))
+                        .w(px(200.))
+                        .h(px(50.))
+                        .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                };
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(200.))
+                            .h(px(400.))
+                            .overflow_hidden()
+                            .child(self.fling.clone())
+                            .child(button("sibling", 100.).block_mouse_except_scroll()),
+                    )
+                    .child(crate::deferred(button("deferred", 150.).occlude()))
+                    .child(button("covering", 350.).occlude())
+                    .child(button("below", 400.))
+                    .when(self.is_covered, |page| {
+                        page.child(button("covering all", 0.).h(px(400.)).occlude())
+                    })
+            }
+        }
+
+        for (list, rows_block_mouse) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let name = if list { "list" } else { "div" };
+            for (y, is_covered, expected) in [
+                (425., false, (1, 0)),
+                (375., false, (1, 0)),
+                (175., false, (1, 0)),
+                (125., false, (1, 0)),
+                (25., true, (1, 0)),
+                (25., false, (0, 0)),
+            ] {
+                let button_clicks = Rc::new(Cell::new(0));
+                let (mut page, row_clicks) = fling_page(list);
+                page.rows_block_mouse = rows_block_mouse;
+                let window = cx.add_window({
+                    let button_clicks = button_clicks.clone();
+                    move |_, cx| Page {
+                        fling: cx.new(|_| page),
+                        button_clicks,
+                        is_covered: false,
+                    }
+                });
+                fling_flick(window, cx, true);
+                window
+                    .update(cx, |page, _, cx| {
+                        page.is_covered = is_covered;
+                        cx.notify();
+                    })
+                    .unwrap();
+                fling_frame(window, cx, 1);
+                assert!(has_fling(window, cx));
+                fling_tap(window, cx, y);
+                assert!(!has_fling(window, cx), "{name}: a touch stops the fling");
+                assert_eq!(
+                    (button_clicks.get(), row_clicks.get()),
+                    expected,
+                    "{name}: tap at {y}, covered: {is_covered}, rows block: {rows_block_mouse}"
+                );
+            }
+        }
+    }
+
+    /// Where the bounds of the container change with its scroll position, a touch on a row
+    /// still catches the fling.
+    #[gpui::test]
+    fn a_touch_catches_the_fling_under_a_shrinking_header(cx: &mut TestAppContext) {
+        struct Page {
+            scroll: crate::ScrollHandle,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                div()
+                    .w(px(200.))
+                    .child(div().h(px(100.) + self.scroll.offset().y * 0.1))
+                    .child(
+                        div()
+                            .id("scroller")
+                            .h(px(400.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .child(
+                                div()
+                                    .id("content")
+                                    .h(px(2000.))
+                                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                            ),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let clicks = clicks.clone();
+            move |_, _| Page {
+                scroll: crate::ScrollHandle::new(),
+                clicks,
+            }
+        });
+        fling_flick(window, cx, true);
+        fling_frame(window, cx, 1);
+        fling_tap(window, cx, 200.);
+        assert!(!has_fling(window, cx));
+        assert_eq!(clicks.get(), 0);
+    }
+
+    /// Content that a listener moves has no scroll container, so a touch on it still catches
+    /// its fling, also in front of a container that was flung before.
+    #[gpui::test]
+    fn a_touch_catches_the_fling_of_content_that_a_listener_moves(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Page {
+            shows_picture: bool,
+            offset: Pixels,
+            clicks: usize,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(200.))
+                    .h(px(400.))
+                    .child(
+                        div()
+                            .id("scroller")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(div().h(px(2000.))),
+                    )
+                    .when(self.shows_picture, |page| {
+                        let picture = div().id("picture").absolute().top_0().size_full();
+                        page.child(
+                            picture
+                                .occlude()
+                                .on_scroll(cx.listener(
+                                    |this, event: &crate::ScrollEvent, _, cx| {
+                                        this.offset += event.delta.pixel_delta(px(20.)).y;
+                                        cx.notify();
+                                    },
+                                ))
+                                .on_click(cx.listener(|this, _, _, _| this.clicks += 1)),
+                        )
+                    })
+            }
+        }
+
+        let window = cx.add_window(|_, _| Page::default());
+        for shows_picture in [false, true] {
+            window
+                .update(cx, |page, _, cx| {
+                    page.shows_picture = shows_picture;
+                    cx.notify();
+                })
+                .unwrap();
+            fling_flick(window, cx, true);
+            fling_frame(window, cx, 1);
+            assert!(has_fling(window, cx));
+        }
+        fling_tap(window, cx, 25.);
+        window
+            .update(cx, |page, _, _| {
+                assert!(page.offset < px(-100.), "the listener moved the content");
+                assert_eq!(page.clicks, 0);
+            })
+            .unwrap();
+        assert!(!has_fling(window, cx));
     }
 
     #[gpui::test]

@@ -2572,6 +2572,9 @@ impl Interactivity {
                         if pushed_group {
                             window.prepaint_group_hover.pop();
                         }
+                        if this.scroll_offset.is_some() {
+                            window.end_scrolled_content(bounds);
+                        }
                         result
                     },
                 )
@@ -3967,6 +3970,7 @@ impl Interactivity {
                             .clamp(-scroll_max.x, PrecisePixels::ZERO);
                     }
                     if *scroll_offset != old_scroll_offset {
+                        window.scrolled_bounds = Some(hitbox.bounds);
                         cx.notify(current_view);
                     }
                 }
