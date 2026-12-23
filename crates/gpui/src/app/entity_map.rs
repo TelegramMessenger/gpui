@@ -241,11 +241,16 @@ impl EntityMap {
     }
 
     #[inline(always)]
+    #[track_caller]
     pub(super) fn read<T: 'static>(&self, entity: &Entity<T>) -> &T {
         self.assert_valid_context(entity);
-        self.read_inner(entity.entity_id)
+        let Some(value) = self
+            .read_inner(entity.entity_id)
             .and_then(|entity| entity.downcast_ref())
-            .unwrap_or_else(|| double_lease_panic("read", type_name::<T>()))
+        else {
+            double_lease_panic("read", type_name::<T>())
+        };
+        value
     }
 
     #[track_caller]
@@ -256,11 +261,13 @@ impl EntityMap {
             .innermost()
             .entities
             .insert(pointer.entity_id);
-        let entity = self
+        let Some(entity) = self
             .entities
             .get_mut(pointer.entity_id)
             .and_then(Option::take)
-            .unwrap_or_else(|| double_lease_panic("update", entity_type));
+        else {
+            double_lease_panic("update", entity_type)
+        };
         LeaseInner {
             entity: Some(entity),
         }
@@ -690,12 +697,14 @@ impl<T: 'static> Entity<T> {
 
     /// Grab a reference to this entity from the context.
     #[inline]
+    #[track_caller]
     pub fn read<'a>(&self, cx: &'a App) -> &'a T {
         cx.entities.read(self)
     }
 
     /// Read the entity referenced by this handle with the given function.
     #[inline]
+    #[track_caller]
     pub fn read_with<R, C: AppContext>(&self, cx: &C, f: impl FnOnce(&T, &App) -> R) -> R {
         cx.read_entity(self, f)
     }
@@ -713,6 +722,7 @@ impl<T: 'static> Entity<T> {
 
     /// Updates the entity referenced by this handle with the given function.
     #[inline]
+    #[track_caller]
     pub fn as_mut<'a, C: AppContext>(&self, cx: &'a mut C) -> GpuiBorrow<'a, T> {
         cx.as_mut(self)
     }
@@ -1041,6 +1051,7 @@ impl<T: 'static> WeakEntity<T> {
     /// the referenced entity still exists. Returns an error if the entity has
     /// been released.
     #[inline(always)]
+    #[track_caller]
     pub fn read_with<C, R>(&self, cx: &C, read: impl FnOnce(&T, &App) -> R) -> Result<R>
     where
         C: AppContext,

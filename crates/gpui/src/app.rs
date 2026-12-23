@@ -3074,10 +3074,10 @@ impl App {
     /// Access the global of the given type. Panics if a global for that type has not been assigned.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
-        self.globals_by_type
-            .get(&TypeId::of::<G>())
-            .map(|any_state| any_state.downcast_ref::<G>().unwrap())
-            .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
+        let Some(any_state) = self.globals_by_type.get(&TypeId::of::<G>()) else {
+            panic!("no state of type {} exists", type_name::<G>());
+        };
+        any_state.downcast_ref::<G>().unwrap()
     }
 
     /// Access the global of the given type if a value has been assigned.
@@ -3092,10 +3092,10 @@ impl App {
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
-        self.globals_by_type
-            .get_mut(&global_type)
-            .and_then(|any_state| any_state.downcast_mut::<G>())
-            .unwrap_or_else(|| panic!("no state of type {} exists", type_name::<G>()))
+        let Some(any_state) = self.globals_by_type.get_mut(&global_type) else {
+            panic!("no state of type {} exists", type_name::<G>());
+        };
+        any_state.downcast_mut::<G>().unwrap()
     }
 
     /// Access the global of the given type mutably. A default value is assigned if a global of this type has not
@@ -3124,14 +3124,13 @@ impl App {
     }
 
     /// Remove the global of the given type from the app context. Does not notify global observers.
+    #[track_caller]
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
-        *self
-            .globals_by_type
-            .remove(&global_type)
-            .unwrap_or_else(|| panic!("no global added for {}", type_name::<G>()))
-            .downcast()
-            .unwrap()
+        let Some(any_state) = self.globals_by_type.remove(&global_type) else {
+            panic!("no global added for {}", type_name::<G>());
+        };
+        *any_state.downcast().unwrap()
     }
 
     /// Register a callback to be invoked when a global of the given type is updated.
@@ -3748,14 +3747,15 @@ impl App {
     }
 
     #[inline(never)]
+    #[track_caller]
     fn update_entity_erased(
         &mut self,
         handle: &AnyEntity,
         entity_type: &str,
         update: &mut dyn FnMut(&mut dyn Any, &mut App),
     ) {
+        let mut lease = self.entities.lease_erased(handle, entity_type);
         self.update(|cx| {
-            let mut lease = cx.entities.lease_erased(handle, entity_type);
             update(lease.entity.as_deref_mut().unwrap(), cx);
             cx.entities.end_lease_erased(handle.entity_id, lease);
         });
@@ -4039,9 +4039,10 @@ pub struct GpuiBorrow<'a, T> {
 }
 
 impl<'a, T: 'static> GpuiBorrow<'a, T> {
+    #[track_caller]
     fn new(inner: Entity<T>, app: &'a mut App) -> Self {
-        app.start_update();
         let lease = app.entities.lease(&inner);
+        app.start_update();
         Self {
             guard: DropGuard::new((lease, app), |(lease, app)| {
                 app.notify(lease.id);
@@ -5307,6 +5308,61 @@ mod test {
             app.borrow_origin.get().expect("new origin").0.line(),
             next_line
         );
+    }
+
+    #[gpui::test]
+    fn missing_globals_and_nested_updates_panic_at_the_caller(cx: &mut App) {
+        use crate::{Global, ReadGlobal as _};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        struct Missing;
+        impl Global for Missing {}
+
+        fn assert_panics(f: impl FnOnce()) {
+            assert!(catch_unwind(AssertUnwindSafe(f)).is_err());
+        }
+
+        let locations = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let test_thread = std::thread::current().id();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook({
+            let locations = locations.clone();
+            Box::new(move |info| {
+                if std::thread::current().id() == test_thread {
+                    let location = info.location().unwrap();
+                    locations
+                        .lock()
+                        .push((location.file().to_owned(), location.line()));
+                }
+                previous_hook(info);
+            })
+        });
+
+        let entity = cx.new(|_| ());
+        let globals_line = line!();
+        assert_panics(|| _ = cx.global::<Missing>());
+        assert_panics(|| _ = cx.global_mut::<Missing>());
+        assert_panics(|| _ = cx.remove_global::<Missing>());
+        assert_panics(|| _ = cx.read_global(|_: &Missing, _| ()));
+        assert_panics(|| _ = Missing::global(cx));
+        let entities_line = entity.update(cx, |_, cx| {
+            let line = line!();
+            assert_panics(|| _ = entity.read(cx));
+            assert_panics(|| entity.read_with(cx, |_, _| ()));
+            assert_panics(|| entity.downgrade().read_with(cx, |_, _| ()).unwrap());
+            assert_panics(|| entity.update(cx, |_, _| ()));
+            assert_panics(|| _ = entity.as_mut(cx));
+            line
+        });
+        _ = std::panic::take_hook();
+
+        let expected = (globals_line + 1..=globals_line + 5)
+            .chain(entities_line + 1..=entities_line + 5)
+            .map(|line| (file!().to_owned(), line))
+            .collect::<Vec<_>>();
+        let locations = std::mem::take(&mut *locations.lock());
+        assert_eq!(locations, expected);
     }
 
     struct RenderCounter(Rc<Cell<usize>>);

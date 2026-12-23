@@ -35,6 +35,7 @@ pub trait ReadGlobal {
 }
 
 impl<T: Global> ReadGlobal for T {
+    #[track_caller]
     fn global(cx: &App) -> &Self {
         cx.global::<T>()
     }

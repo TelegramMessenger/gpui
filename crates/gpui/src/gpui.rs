@@ -424,11 +424,13 @@ pub trait AppContext {
         T: 'static;
 
     /// Update a entity in the app context.
+    #[track_caller]
     fn as_mut<'a, T>(&'a mut self, handle: &Entity<T>) -> GpuiBorrow<'a, T>
     where
         T: 'static;
 
     /// Read a entity from the app context.
+    #[track_caller]
     fn read_entity<T, R>(&self, handle: &Entity<T>, read: impl FnOnce(&T, &App) -> R) -> R
     where
         T: 'static;
@@ -464,6 +466,7 @@ pub trait AppContext {
         R: Send + 'static;
 
     /// Read a global from this app context
+    #[track_caller]
     fn read_global<G, R>(&self, callback: impl FnOnce(&G, &App) -> R) -> R
     where
         G: Global;
