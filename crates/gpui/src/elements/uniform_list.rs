@@ -98,9 +98,8 @@ pub enum ScrollStrategy {
     /// May not be possible if there's not enough list items above the item scrolled to:
     /// in this case, the element will be placed at the closest possible position.
     Bottom,
-    /// If the element is not visible attempt to place it at:
-    /// - The top of the list's viewport if the target element is above currently visible elements.
-    /// - The bottom of the list's viewport if the target element is above currently visible elements.
+    /// Scroll just enough to show the whole item. If the item is taller than
+    /// the viewport, scroll just enough for the item to fill the viewport.
     Nearest,
 }
 
@@ -483,7 +482,7 @@ impl Element for UniformList {
 
                     if let Some(DeferredScrollToItem {
                         mut item_index,
-                        mut strategy,
+                        strategy,
                         offset,
                         scroll_strict,
                     }) = shared_scroll_to_item
@@ -510,23 +509,21 @@ impl Element for UniformList {
                         let is_below = item_bottom > scroll_top + bottom;
 
                         if scroll_strict || is_above || is_below {
-                            if strategy == ScrollStrategy::Nearest {
-                                if is_above {
-                                    strategy = ScrollStrategy::Top;
-                                } else if is_below {
-                                    strategy = ScrollStrategy::Bottom;
-                                }
-                            }
-
+                            let top_aligned = item_top - top;
+                            let bottom_aligned = item_bottom - bottom;
                             let target = match strategy {
-                                ScrollStrategy::Top => item_top - top,
+                                ScrollStrategy::Top => top_aligned,
                                 ScrollStrategy::Center => {
                                     let item_center = item_top + item_height / 2.0;
                                     let viewport_center = top + (bottom - top) / 2.0;
                                     item_center - viewport_center
                                 }
-                                ScrollStrategy::Bottom => item_bottom - bottom,
-                                ScrollStrategy::Nearest => scroll_top,
+                                ScrollStrategy::Bottom => bottom_aligned,
+                                ScrollStrategy::Nearest if bottom_aligned > item_top => {
+                                    scroll_top.clamp(item_top, bottom_aligned)
+                                }
+                                ScrollStrategy::Nearest => scroll_top
+                                    .clamp(bottom_aligned, top_aligned.max(bottom_aligned)),
                             };
                             scroll_offset.y = -target.clamp(PrecisePixels::ZERO, max_scroll_offset);
                         }
@@ -1322,6 +1319,36 @@ mod test {
             assert_eq!(handle.is_scrollable(), end.is_some());
             assert_eq!(handle.is_scrolled_to_end(), end);
         }
+    }
+
+    #[gpui::test]
+    fn nearest_scroll_stays_inside_a_row_taller_than_the_viewport(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let draw = |cx: &mut VisualTestContext| draw_list(cx, &handle, 5, px(60.), px(100.), false);
+
+        handle.scroll_to_item_strict(2, ScrollStrategy::Center);
+        assert_eq!(draw(cx), [(2, px(-20.))]);
+        for (target, top) in [(2, -20.), (3, 0.), (3, 0.), (2, -40.), (2, -40.)] {
+            handle.scroll_to_item(target, ScrollStrategy::Nearest);
+            assert_eq!(draw(cx), [(target, px(top))]);
+        }
+    }
+
+    #[gpui::test]
+    fn nearest_scroll_keeps_the_target_visible_when_the_offset_no_longer_fits(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let handle = UniformListScrollHandle::new();
+        let draw = |cx: &mut VisualTestContext, height| {
+            handle.scroll_to_item_with_offset(6, ScrollStrategy::Nearest, 3);
+            draw_list(cx, &handle, 10, px(height), px(20.), false)
+        };
+
+        assert_eq!(draw(cx, 100.).last(), Some(&(6, px(80.))));
+        assert_eq!(draw(cx, 60.).last(), Some(&(6, px(40.))));
+        assert_eq!(draw(cx, 60.).last(), Some(&(6, px(40.))));
     }
 
     #[gpui::test]
