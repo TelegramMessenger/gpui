@@ -2,7 +2,8 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{ToTokens, format_ident, quote};
+use std::collections::HashSet;
 use syn::{
     DeriveInput, Field, FieldsNamed, PredicateType, TraitBound, Type, TypeParamBound, WhereClause,
     WherePredicate, parse_macro_input, parse_quote,
@@ -22,6 +23,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
     let mut derives_serialize = false;
     let mut derives_deserialize = false;
     let mut refinement_traits_to_derive = vec![];
+    let mut seen_derives = HashSet::new();
 
     for refineable_attr in attrs
         .iter()
@@ -30,7 +32,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         let _ = refineable_attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("Debug") {
                 impl_debug_on_refinement = true;
-            } else {
+            } else if seen_derives.insert(meta.path.to_token_stream().to_string()) {
                 if is_serde_derive(&meta.path, "Serialize") {
                     derives_serialize = true;
                 }
