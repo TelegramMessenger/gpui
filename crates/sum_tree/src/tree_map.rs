@@ -139,11 +139,8 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
     }
 
     pub fn iter_from<'a>(&'a self, from: &K) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
-        let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
-        let from_key = MapKeyRef(Some(from));
-        cursor.seek(&from_key, Bias::Left);
-
-        cursor.map(|map_entry| (&map_entry.key, &map_entry.value))
+        crate::Iter::from_summary(&self.0, |summary| summary.0.as_ref() >= Some(from))
+            .map(|entry| (&entry.key, &entry.value))
     }
 
     pub fn update<F, T>(&mut self, key: &K, f: F) -> Option<T>
@@ -575,6 +572,22 @@ mod tests {
             TreeMap::from_ordered_entries(visited.into_iter().step_by(3))
         );
         assert_eq!(snapshot.get(&1), Some(&2));
+    }
+
+    #[test]
+    fn iter_from_across_leaves() {
+        let map = TreeMap::from_ordered_entries((0..80).map(|i| (2 * (i / 5), i)));
+        let set = TreeSet::from_ordered_entries((0..80).map(|i| 2 * i));
+        for start in -1..=161 {
+            assert!(
+                map.iter_from(&start)
+                    .eq(map.iter().filter(|&(k, _)| *k >= start))
+            );
+            assert!(
+                set.iter_from(&start)
+                    .eq(set.iter().filter(|&&k| k >= start))
+            );
+        }
     }
 
     #[test]

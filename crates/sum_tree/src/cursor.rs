@@ -599,6 +599,30 @@ impl<'a, T: Item> Iter<'a, T> {
             items: &[],
         }
     }
+
+    pub(crate) fn from_summary(
+        mut tree: &'a SumTree<T>,
+        matches: impl Fn(&T::Summary) -> bool,
+    ) -> Self {
+        let mut iter = Self {
+            root: None,
+            stack: Default::default(),
+            items: &[],
+        };
+        while let Some(index) = tree.0.child_summaries().iter().position(&matches) {
+            match tree.0.as_ref() {
+                Node::Internal { child_trees, .. } => {
+                    iter.stack.push(&child_trees[index + 1..]).unwrap_oob();
+                    tree = &child_trees[index];
+                }
+                Node::Leaf { items, .. } => {
+                    iter.items = &items[index..];
+                    break;
+                }
+            }
+        }
+        iter
+    }
 }
 
 impl<'a, T: Item> Iterator for Iter<'a, T> {
