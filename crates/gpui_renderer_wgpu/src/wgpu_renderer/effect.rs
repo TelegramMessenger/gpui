@@ -404,11 +404,7 @@ impl Effects {
                 .iter()
                 .position(|pooled| !pooled.in_use && pooled.description == *description);
             let index = free.unwrap_or_else(|| {
-                let mut usage =
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-                if description.format != EffectFormat::R8Unorm {
-                    usage |= wgpu::TextureUsages::STORAGE_BINDING;
-                }
+                let usage = effect_texture_usage(description.format);
                 self.pool.push(PooledTexture {
                     description: *description,
                     texture: new_texture(device, description, usage),
@@ -566,11 +562,7 @@ impl Effects {
                     Some(description),
                     steps,
                 )?;
-                let mut usage =
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
-                if description.format != EffectFormat::R8Unorm {
-                    usage |= wgpu::TextureUsages::STORAGE_BINDING;
-                }
+                let usage = effect_texture_usage(description.format);
                 let texture = new_texture(device, &description, usage);
                 let (allocated, indices) = self.allocate(device, textures)?;
                 for (step, pipeline) in steps.iter().zip(&pipelines) {
@@ -1250,6 +1242,17 @@ fn effect_render_pass<'a>(
     })
 }
 
+fn effect_texture_usage(format: EffectFormat) -> wgpu::TextureUsages {
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING;
+    if matches!(format, EffectFormat::Rgba8Unorm | EffectFormat::Rgba16Float) {
+        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
+    if format != EffectFormat::R8Unorm {
+        usage |= wgpu::TextureUsages::STORAGE_BINDING;
+    }
+    usage
+}
+
 fn texture_bytes(texture: EffectTexture) -> u64 {
     (0..texture.mip_levels)
         .map(|mip| {
@@ -1488,6 +1491,53 @@ mod tests {
             assert_eq!(pixel(&rendered, 48, 32), GREEN);
         }
         Ok(())
+    }
+
+    #[test]
+    fn r32_effect_textures_are_valid_compute_targets() -> anyhow::Result<()> {
+        const WRITE_R32: EffectShader = EffectShader {
+            label: "test_write_r32",
+            source: "
+                @group(0) @binding(0) var target_texture: texture_storage_2d<r32float, write>;
+
+                @compute @workgroup_size(8, 8)
+                fn write_r32(@builtin(global_invocation_id) id: vec3<u32>) {
+                    textureStore(target_texture, id.xy, vec4<f32>(1.0, 0.0, 0.0, 1.0));
+                }
+            ",
+            half_source: None,
+        };
+        let mut scene = Scene::default();
+        paint(
+            &mut scene,
+            BackdropEffect {
+                bounds: pixels(0., 0., 64., 64.),
+                textures: vec![EffectTexture {
+                    size: SIZE,
+                    format: EffectFormat::R32Float,
+                    mip_levels: 1,
+                }],
+                steps: vec![EffectStep::Compute {
+                    shader: WRITE_R32,
+                    entry: "write_r32",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: SIZE.map(|side| side.div_ceil(8)),
+                }],
+            },
+            64.,
+        );
+        scene.finish();
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        renderer.render_scene_to_image(&scene, size())?;
+        Ok(())
+    }
+
+    fn pixels(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: gpui::point(ScaledPixels(x), ScaledPixels(y)),
+            size: gpui::size(ScaledPixels(width), ScaledPixels(height)),
+        }
     }
 
     #[test]
