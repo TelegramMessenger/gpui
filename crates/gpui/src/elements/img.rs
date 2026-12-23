@@ -411,8 +411,10 @@ impl Element for Img {
                                     || style.max_size.height == Length::Auto
                                     || both_auto);
                             if resolve_now && width == Length::Auto {
-                                match height {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                match style.size.height {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if image_size.height > Pixels::ZERO =>
+                                    {
                                         let height_px = abs_length.to_pixels(window.rem_size());
                                         width = Length::Definite(
                                             px(image_size.width.0 * height_px.0
@@ -421,6 +423,7 @@ impl Element for Img {
                                         );
                                         style_modified = true;
                                     }
+                                    Length::Definite(DefiniteLength::Absolute(_)) => {}
                                     Length::Definite(DefiniteLength::Fraction(_)) => {}
                                     Length::Auto => {
                                         width = Length::Definite(image_size.width.into());
@@ -430,8 +433,10 @@ impl Element for Img {
                             }
 
                             if resolve_now && height == Length::Auto {
-                                match width {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                match style.size.width {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if image_size.width > Pixels::ZERO =>
+                                    {
                                         let width_px = abs_length.to_pixels(window.rem_size());
                                         height = Length::Definite(
                                             px(image_size.height.0 * width_px.0
@@ -440,6 +445,7 @@ impl Element for Img {
                                         );
                                         style_modified = true;
                                     }
+                                    Length::Definite(DefiniteLength::Absolute(_)) => {}
                                     Length::Definite(DefiniteLength::Fraction(_)) => {}
                                     Length::Auto => {
                                         height = Length::Definite(image_size.height.into());
@@ -717,7 +723,12 @@ fn fit_within(
         .into_iter()
         .fold(1.0_f32, |scale, (max, side)| match max {
             Length::Definite(DefiniteLength::Absolute(max)) => {
-                scale.min(max.to_pixels(rem_size) / side)
+                let max = max.to_pixels(rem_size).max(Pixels::ZERO);
+                if side > Pixels::ZERO {
+                    scale.min(max / side)
+                } else {
+                    scale
+                }
             }
             Length::Definite(DefiniteLength::Fraction(_)) | Length::Auto => scale,
         });
@@ -1203,6 +1214,89 @@ mod tests {
                 rendered_tile_bounds.size.height.0,
             ),
             (50, 0, 100, 100),
+        );
+    }
+
+    #[gpui::test]
+    fn zero_max_size_keeps_image_and_sibling_layout_finite(cx: &mut TestAppContext) {
+        let image = test_image_with_size(40, 20);
+        let negative_max = size(
+            Length::Definite(DefiniteLength::Absolute(px(-10.).into())),
+            Length::Auto,
+        );
+        assert_eq!(
+            fit_within(size(px(40.), px(20.)), &negative_max, px(16.)),
+            size(px(0.), px(0.))
+        );
+
+        for max_size in [
+            (
+                "max-width",
+                img(ImageSource::Render(image.clone())).max_w(px(0.)),
+            ),
+            (
+                "max-height",
+                img(ImageSource::Render(image.clone())).max_h(px(0.)),
+            ),
+            (
+                "negative max-width",
+                img(ImageSource::Render(image.clone())).max_w(px(-10.)),
+            ),
+            (
+                "negative max-height",
+                img(ImageSource::Render(image)).max_h(px(-10.)),
+            ),
+        ] {
+            let window = cx.add_empty_window();
+            window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
+                div()
+                    .flex()
+                    .child(max_size.1.debug_selector(|| "image".into()))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .debug_selector(|| "sibling".into()),
+                    )
+            });
+
+            let image_bounds = window.debug_bounds("image").unwrap();
+            let sibling_bounds = window.debug_bounds("sibling").unwrap();
+            assert_eq!(image_bounds.size, size(px(0.), px(0.)), "{0}", max_size.0);
+            assert_eq!(
+                sibling_bounds.origin,
+                point(px(0.), px(0.)),
+                "{0}",
+                max_size.0
+            );
+            assert!(sibling_bounds.origin.x.0.is_finite() && sibling_bounds.origin.y.0.is_finite());
+        }
+
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
+            div().child(
+                img(ImageSource::Render(test_image_with_size(400, 200)))
+                    .max_w(px(100.))
+                    .debug_selector(|| "ordinary".into()),
+            )
+        });
+        assert_eq!(
+            window.debug_bounds("ordinary").unwrap().size,
+            size(px(100.), px(50.))
+        );
+
+        let window = cx.add_empty_window();
+        window.draw(point(px(0.), px(0.)), size(px(200.), px(100.)), |_, _| {
+            div().child(
+                img(ImageSource::Render(test_image_with_size(40, 20)))
+                    .w(px(100.))
+                    .max_h(px(0.))
+                    .debug_selector(|| "fixed-width".into()),
+            )
+        });
+        assert_eq!(
+            window.debug_bounds("fixed-width").unwrap().size,
+            size(px(0.), px(0.))
         );
     }
 
