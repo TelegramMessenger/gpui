@@ -577,39 +577,23 @@ impl Element for StyledText {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let text_style = window.text_style();
         let font_family_overrides = self.delayed_font_family_overrides.take();
-        let mut runs = self.runs.take().or_else(|| {
-            self.delayed_highlights
-                .take()
-                .and_then(|delayed_highlights| {
-                    if delayed_highlights.is_empty() {
-                        return None;
-                    }
-                    let mut run_count = 0usize;
-                    let mut ix = 0usize;
-                    for (range, _) in &delayed_highlights {
-                        if ix < range.start {
-                            run_count += 1;
-                        }
-                        run_count += 1;
-                        ix = range.end;
-                    }
-                    if ix < self.text.len() {
-                        run_count += 1;
-                    }
-                    Some(Self::compute_runs_with_capacity(
-                        &self.text,
-                        &text_style,
-                        delayed_highlights,
-                        run_count,
-                    ))
-                })
-        });
+        let highlights = self.delayed_highlights.take();
+        let mut runs = match self.runs.take() {
+            Some(runs) => Some(MeasuredRuns::Explicit(runs)),
+            None => highlights
+                .filter(|highlights| !highlights.is_empty())
+                .map(MeasuredRuns::Highlights),
+        };
 
         if let Some(ref overrides) = font_family_overrides
             && !overrides.is_empty()
         {
-            let runs = runs.get_or_insert_with(|| vec![text_style.to_run(self.text.len())]);
-            Self::apply_font_family_overrides(runs, overrides);
+            let mut explicit = match runs {
+                Some(runs) => runs.resolve(&self.text, &text_style).into_owned(),
+                None => vec![text_style.to_run(self.text.len())],
+            };
+            Self::apply_font_family_overrides(&mut explicit, overrides);
+            runs = Some(MeasuredRuns::Explicit(explicit));
         }
 
         let layout_id =
@@ -683,11 +667,46 @@ struct TextPlacement {
     align: TextAlign,
 }
 
+#[derive(PartialEq)]
+enum MeasuredRuns {
+    Explicit(Vec<TextRun>),
+    /// Highlights over the inherited style. They only become runs when the text is measured,
+    /// so text that hasn't changed since the last frame doesn't build any.
+    Highlights(Vec<(Range<usize>, HighlightStyle)>),
+}
+
+impl MeasuredRuns {
+    fn resolve(&self, text: &str, text_style: &TextStyle) -> Cow<'_, [TextRun]> {
+        let highlights = match self {
+            Self::Explicit(runs) => return Cow::Borrowed(runs),
+            Self::Highlights(highlights) => highlights,
+        };
+        let mut run_count = 0;
+        let mut ix = 0;
+        for (range, _) in highlights {
+            if ix < range.start {
+                run_count += 1;
+            }
+            run_count += 1;
+            ix = range.end;
+        }
+        if ix < text.len() {
+            run_count += 1;
+        }
+        Cow::Owned(StyledText::compute_runs_with_capacity(
+            text,
+            text_style,
+            highlights.iter().cloned(),
+            run_count,
+        ))
+    }
+}
+
 /// What a text element's size depends on, and where its measurement is stored for
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Option<Vec<TextRun>>,
+    runs: Option<MeasuredRuns>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -814,11 +833,15 @@ impl TextMeasure {
         }
 
         let default_run;
+        let resolved_runs;
         let runs: &[TextRun] = if text_style.line_clamp == Some(0) {
             &[]
         } else {
             match runs {
-                Some(runs) => runs.as_slice(),
+                Some(runs) => {
+                    resolved_runs = runs.resolve(text, text_style);
+                    &resolved_runs
+                }
                 None => {
                     default_run = [text_style.to_run(text.len())];
                     &default_run
@@ -1155,7 +1178,7 @@ impl TextLayout {
     fn layout(
         &self,
         text: SharedString,
-        runs: Option<Vec<TextRun>>,
+        runs: Option<MeasuredRuns>,
         window: &mut Window,
         cx: &mut App,
     ) -> LayoutId {
@@ -1166,7 +1189,7 @@ impl TextLayout {
     fn layout_with_style(
         &self,
         text: SharedString,
-        runs: Option<Vec<TextRun>>,
+        runs: Option<MeasuredRuns>,
         text_style: TextStyle,
         window: &mut Window,
         _: &mut App,
@@ -1186,13 +1209,18 @@ impl TextLayout {
         runs: Option<Vec<TextRun>>,
         window: &Window,
     ) -> TextMeasure {
-        self.measurement_with_style(text, runs, window.text_style(), window)
+        self.measurement_with_style(
+            text,
+            runs.map(MeasuredRuns::Explicit),
+            window.text_style(),
+            window,
+        )
     }
 
     fn measurement_with_style(
         &self,
         text: SharedString,
-        runs: Option<Vec<TextRun>>,
+        runs: Option<MeasuredRuns>,
         text_style: TextStyle,
         window: &Window,
     ) -> TextMeasure {
@@ -3708,6 +3736,67 @@ mod tests {
             StyledText::compute_runs("abc", &default_style, []),
             vec![default_style.to_run(3)]
         );
+    }
+
+    #[crate::test]
+    fn highlighted_text_follows_highlights_and_inherited_style(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Highlighted {
+            color: crate::Hsla,
+            highlights: Vec<(Range<usize>, HighlightStyle)>,
+            layout: TextLayout,
+        }
+
+        impl Render for Highlighted {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("let x = 1;").with_highlights(self.highlights.clone());
+                self.layout = text.layout().clone();
+                div().text_color(self.color).child(text)
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Highlighted::default());
+        let keyword = vec![(0..3, HighlightStyle::color(crate::blue()))];
+        let faded = vec![(
+            0..3,
+            HighlightStyle {
+                fade_out: Some(0.5),
+                ..Default::default()
+            },
+        )];
+        let both = vec![keyword[0].clone(), (8..9, crate::green().into())];
+        for (color, highlights) in [
+            (crate::red(), keyword.clone()),
+            (crate::red(), keyword.clone()),
+            (crate::black(), keyword),
+            (crate::black(), faded.clone()),
+            (crate::red(), faded),
+            (crate::red(), both),
+            (crate::red(), Vec::new()),
+        ] {
+            view.update(cx, |view, cx| {
+                view.color = color;
+                view.highlights = highlights.clone();
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let style = TextStyle {
+                color,
+                ..Default::default()
+            };
+            let expected = StyledText::compute_runs("let x = 1;", &style, highlights)
+                .into_iter()
+                .map(|run| (run.len, run.color))
+                .collect::<Vec<_>>();
+            let layout = view.read_with(cx, |view, _| view.layout.clone());
+            let painted = layout.0.borrow().as_ref().unwrap().lines[0]
+                .decoration_runs
+                .iter()
+                .map(|run| (run.len as usize, run.color))
+                .collect::<Vec<_>>();
+            assert_eq!(painted, expected);
+        }
     }
 
     #[crate::test]
