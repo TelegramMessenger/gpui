@@ -264,4 +264,38 @@ mod tests {
             [Event::ParentCapture, Event::Mutated, Event::ParentBubble]
         );
     }
+
+    #[gpui::test]
+    fn action_reaches_an_element_that_was_just_shown_and_focused(cx: &mut TestAppContext) {
+        struct View {
+            search_focus: FocusHandle,
+            search_shown: bool,
+            handled_by: Vec<&'static str>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .on_action(cx.listener(|this, _: &Probe, _, _| this.handled_by.push("view")))
+                    .when(self.search_shown, |view| {
+                        view.child(div().track_focus(&self.search_focus).on_action(
+                            cx.listener(|this, _: &Probe, _, _| this.handled_by.push("search")),
+                        ))
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            search_focus: cx.focus_handle(),
+            search_shown: false,
+            handled_by: Vec::new(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.search_shown = true;
+            cx.notify();
+            window.focus(&view.search_focus, cx);
+            window.dispatch_action(Box::new(Probe), cx);
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.handled_by, ["search"]));
+    }
 }

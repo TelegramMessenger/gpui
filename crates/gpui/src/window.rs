@@ -3260,6 +3260,15 @@ impl Window {
         cx.defer(move |cx| {
             window
                 .update(cx, |_, window, cx| {
+                    // An element that was shown and focused just now has not been drawn yet.
+                    if window.invalidator.is_dirty()
+                        && focus_id.is_some_and(|focus_id| {
+                            let dispatch_tree = &window.rendered_frame.dispatch_tree;
+                            dispatch_tree.focusable_node_id(focus_id).is_none()
+                        })
+                    {
+                        window.draw(cx).clear(cx);
+                    }
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
                     window.dispatch_action_on_node(node_id, action.as_ref(), cx);
                 })
