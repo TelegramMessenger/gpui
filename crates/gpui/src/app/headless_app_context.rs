@@ -167,7 +167,10 @@ impl HeadlessAppContext {
         f: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
     ) -> Result<R> {
         let mut app = self.app.borrow_mut();
-        app.update_window(window, f)
+        app.update_window(window, |view, window, cx| {
+            window.mark_dirty();
+            f(view, window, cx)
+        })
     }
 
     /// Captures a screenshot from a window.

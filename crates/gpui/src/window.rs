@@ -3600,7 +3600,7 @@ impl Window {
     }
 
     /// Schedules a frame that keeps cached views unless they were notified.
-    fn mark_dirty(&self) {
+    pub(crate) fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]

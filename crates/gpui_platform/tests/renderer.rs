@@ -810,6 +810,41 @@ fn scaled_premultiplied_sprites_keep_their_edge_color() -> Result<()> {
 // leave off.
 #[cfg(feature = "test-support")]
 #[test]
+fn headless_window_update_draws_before_capture() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, Modifiers, Render, Styled as _,
+        Window, div,
+    };
+
+    struct ShiftIndicator;
+
+    impl Render for ShiftIndicator {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let color = if window.modifiers().shift {
+                gpui::white()
+            } else {
+                gpui::black()
+            };
+            div().size_full().bg(color)
+        }
+    }
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        std::sync::Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let window = cx.open_window(size(px(32.), px(32.)), |_, cx| cx.new(|_| ShiftIndicator))?;
+    assert_pixel(&cx.capture_screenshot(window.into())?, 16, 16, BLACK);
+    cx.update_window(window.into(), |_, window, _| {
+        window.set_modifiers(Modifiers::shift());
+    })?;
+    assert_pixel(&cx.capture_screenshot(window.into())?, 16, 16, WHITE);
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn enlarged_images_hide_the_color_of_transparent_pixels() -> Result<()> {
     use gpui::{
         AppContext as _, Context, HeadlessAppContext, ImageFrame, IntoElement, ParentElement as _,
