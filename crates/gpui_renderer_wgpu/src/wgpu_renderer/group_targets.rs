@@ -66,7 +66,9 @@ impl GroupTargetPool {
                 continue;
             };
             let id = if let Some(index) = self.free[..available].iter().position(|target| {
-                target.texture.width() == width && target.texture.height() == height
+                target.texture.width() == width
+                    && target.texture.height() == height
+                    && target.texture.format() == format
             }) {
                 available -= 1;
                 self.free.swap(index, available);
@@ -252,11 +254,8 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[test]
-    fn resizing_groups_preserves_matches_after_misses_in_paint_order() -> anyhow::Result<()> {
-        let (context, format) = crate::WgpuContext::new_headless()?;
-        let mut pool = GroupTargetPool::new();
-        let group = |width| CompositeGroup {
+    fn group(width: f32) -> CompositeGroup {
+        CompositeGroup {
             clip: None,
             opacity: 0.75,
             content_bounds: bounds(width, 10.),
@@ -264,7 +263,39 @@ mod tests {
             hidden: false,
             depth: 1,
             parent: None,
-        };
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn group_targets_reuse_only_matching_formats() -> anyhow::Result<()> {
+        let (context, _) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
+        let groups = [group(12.)];
+        let format_a = wgpu::TextureFormat::Bgra8Unorm;
+        let format_b = wgpu::TextureFormat::Rgba8Unorm;
+
+        pool.prepare(&context.device, format_a, 8192, &groups)?;
+        let first_id = pool.live[0].id;
+        assert_eq!(pool.live[0].texture.format(), format_a);
+        pool.release_unsubmitted();
+
+        pool.prepare(&context.device, format_a, 8192, &groups)?;
+        assert_eq!(pool.live[0].id, first_id);
+        assert_eq!(pool.live[0].texture.format(), format_a);
+        pool.release_unsubmitted();
+
+        pool.prepare(&context.device, format_b, 8192, &groups)?;
+        assert_eq!(pool.live[0].texture.format(), format_b);
+        assert_ne!(pool.live[0].id, first_id);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn resizing_groups_preserves_matches_after_misses_in_paint_order() -> anyhow::Result<()> {
+        let (context, format) = crate::WgpuContext::new_headless()?;
+        let mut pool = GroupTargetPool::new();
         let draw = |pool: &mut GroupTargetPool, widths: &[f32]| -> anyhow::Result<Vec<u64>> {
             let groups: Vec<_> = widths.iter().copied().map(group).collect();
             pool.prepare(&context.device, format, 8192, &groups)?;
