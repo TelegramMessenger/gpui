@@ -1558,6 +1558,10 @@ fn correct_for_endpoint(endpoint: vec2<f32>, step: f32, reference: vec2<f32>, ce
 
 @fragment
 fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
+    return path_tile_color(input, input.curve_range);
+}
+
+fn path_tile_color(input: PathTileVarying, curve_range: vec2<u32>) -> vec4<f32> {
     let tag = input.styles.x;
     let center = floor(input.position.xy) + 0.5;
     if (tag <= 1u && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
@@ -1576,8 +1580,8 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
 
     var winding = vec2<f32>(f32(input.backdrop));
     var weight = vec2<f32>(0.0);
-    for (var i = 0u; i < input.curve_range.y; i++) {
-        let curve = load_path_curve(input.curve_range.x + i);
+    for (var i = 0u; i < curve_range.y; i++) {
+        let curve = load_path_curve(curve_range.x + i);
         if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
             break;
         }

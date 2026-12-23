@@ -1,3 +1,4 @@
+use crate::wgpu_context::subgroups_hold_one_triangle;
 use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
@@ -30,6 +31,13 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
+);
+
+/// Shader variant for software adapters of Vulkan with subgroup operations.
+const SUBGROUP_STORAGE_BUFFER_SHADERS: &str = concat!(
+    include_str!("shaders.wgsl"),
+    include_str!("shaders_storage.wgsl"),
+    include_str!("shaders_subgroup.wgsl"),
 );
 
 /// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
@@ -1511,10 +1519,14 @@ impl WgpuPipelines {
         let mut compiled_count = 0u64;
 
         if missing.intersects(PipelineMask::MAIN_SHADERS) {
-            let shader_source = if self.uses_texture_instance_data {
-                WEBGL_SHADERS
+            let one_tile_per_subgroup = subgroups_hold_one_triangle(&device.adapter_info())
+                && device.features().contains(wgpu::Features::SUBGROUP);
+            let (shader_source, path_tile_entry) = if self.uses_texture_instance_data {
+                (WEBGL_SHADERS, "fs_path_tile")
+            } else if one_tile_per_subgroup {
+                (SUBGROUP_STORAGE_BUFFER_SHADERS, "fs_path_tile_shared")
             } else {
-                STORAGE_BUFFER_SHADERS
+                (STORAGE_BUFFER_SHADERS, "fs_path_tile")
             };
             let shader_module = LazyCell::new(|| {
                 device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1596,7 +1608,7 @@ impl WgpuPipelines {
                 self.path_tiles = Some(create_pipeline(
                     "path_tiles",
                     "vs_path_tile",
-                    "fs_path_tile",
+                    path_tile_entry,
                     &layouts.globals,
                     &layouts.path_tiles,
                     None,
@@ -5661,6 +5673,105 @@ mod tests {
     #[test]
     fn storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn subgroup_storage_buffer_shader_is_valid_wgsl() {
+        validate_wgsl(
+            SUBGROUP_STORAGE_BUFFER_SHADERS,
+            naga::valid::Capabilities::SUBGROUP,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn paths_look_the_same_with_and_without_subgroups() -> anyhow::Result<()> {
+        use gpui::{point, px};
+
+        let (context, format) = WgpuContext::create_headless()?;
+        let subgroups = wgpu::Features::SUBGROUP;
+        let adapter = context.adapter.get_info();
+        assert_eq!(
+            context.device.features().contains(subgroups),
+            adapter.device_type == wgpu::DeviceType::Cpu
+                && adapter.backend == wgpu::Backend::Vulkan
+                && context.adapter.features().contains(subgroups)
+        );
+        // With the other choice, a software adapter reads the curves for each pixel, and a GPU has
+        // subgroups that it must not use.
+        let (device, queue) =
+            gpui::block_on(context.adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: context.device.features()
+                    ^ (context.adapter.features() & subgroups),
+                required_limits: context.device.limits(),
+                ..Default::default()
+            }))?;
+        let other = WgpuContext::from_native_adapter_and_device(
+            context.instance.clone(),
+            context.adapter.clone(),
+            device,
+            queue,
+            context.supports_dual_source_blending(),
+            context.color_texture_format(),
+        );
+
+        // Neighboring tiles of a few pixels read different curves, and the strokes cross many.
+        let mut scene = Scene::default();
+        let mask = ContentMask {
+            bounds: Bounds::new(point(px(0.), px(0.)), gpui::size(px(256.), px(192.))),
+        };
+        for index in 0..48 {
+            let origin = point(
+                px(4.3 + 31.7 * (index % 8) as f32),
+                px(3.6 + 31.2 * (index / 8) as f32),
+            );
+            let at = |x: f32, y: f32| origin + point(px(x), px(y));
+            let mut builder = if index % 2 == 0 {
+                gpui::PathBuilder::stroke(px(1.3 + 0.2 * (index % 5) as f32))
+            } else {
+                gpui::PathBuilder::fill().with_style(gpui::PathStyle::Fill(gpui::FillOptions {
+                    fill_rule: if index % 3 == 0 {
+                        gpui::FillRule::EvenOdd
+                    } else {
+                        gpui::FillRule::NonZero
+                    },
+                }))
+            };
+            for ring in 0..3 {
+                let inset = 3.7 * ring as f32;
+                let (low, high) = (inset, 27.4 - inset);
+                builder.move_to(at(low, 13.));
+                builder.cubic_bezier_to(at(high, 13.), at(low, low), at(high, low));
+                builder.cubic_bezier_to(at(low, 13.), at(high, high), at(low, high));
+                builder.close();
+            }
+            let background = match index % 4 {
+                0 => gpui::blue().into(),
+                1 => gpui::red().opacity(0.5).into(),
+                2 => gpui::checkerboard(gpui::green(), 3.),
+                _ => linear_gradient(
+                    30.,
+                    linear_color_stop(gpui::red(), 0.),
+                    linear_color_stop(gpui::blue(), 1.),
+                ),
+            };
+            scene.insert_primitive(PaintedPath::new(builder.build()?, 1., mask, background));
+        }
+        scene.finish();
+
+        let size = device_size(256, 192);
+        let image = WgpuHeadlessRenderer::with_context(context, format)
+            .render_scene_to_image(&scene, size)?;
+        let other_image = WgpuHeadlessRenderer::with_context(other, format)
+            .render_scene_to_image(&scene, size)?;
+        assert!(image == other_image);
+        assert!(
+            image
+                .pixels()
+                .iter()
+                .any(|pixel| *pixel != image.pixels()[0])
+        );
+        Ok(())
     }
 
     #[test]

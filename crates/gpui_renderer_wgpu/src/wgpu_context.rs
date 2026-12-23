@@ -476,6 +476,10 @@ impl WgpuContext {
         }
         // Backdrop effects ship shaders in 16-bit floats for GPUs that have them.
         required_features |= adapter.features() & wgpu::Features::SHADER_F16;
+        // For the path shader, see `shaders_subgroup.wgsl`.
+        if subgroups_hold_one_triangle(&adapter.get_info()) {
+            required_features |= adapter.features() & wgpu::Features::SUBGROUP;
+        }
         if dual_source_blending {
             required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
         } else {
@@ -984,6 +988,12 @@ fn headless_vulkan_precedes_gl(info: &wgpu::AdapterInfo) -> bool {
         info.device_type,
         wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
     )
+}
+
+/// Whether all pixels of a subgroup belong to one triangle. Mesa's llvmpipe, a software adapter of
+/// Vulkan, shades one triangle at a time. A GPU can put pixels of several into one subgroup.
+pub(crate) fn subgroups_hold_one_triangle(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu && info.backend == wgpu::Backend::Vulkan
 }
 
 /// An environment variable, and the value of it that keeps the Vulkan loader from loading
