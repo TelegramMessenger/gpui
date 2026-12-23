@@ -14455,6 +14455,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_follows_added_fonts(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div().size_full().child("text").into_any_element()
+                });
+                FnView(Box::new(move |_, _| cached_box(&child, 40.)))
+            }
+        });
+        // Notifies the root, so the child is drawn again only if it can't be reused.
+        let draw = |cx: &mut crate::VisualTestContext| {
+            root.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            renders.get()
+        };
+        let initial = draw(cx);
+        assert_eq!(draw(cx), initial);
+
+        cx.update(|_, cx| cx.text_system().add_fonts(Vec::new()))
+            .unwrap();
+        assert_eq!(draw(cx), initial + 1);
+        assert_eq!(draw(cx), initial + 1);
+    }
+
+    #[gpui::test]
     fn cached_view_follows_the_text_rendering_mode(cx: &mut TestAppContext) {
         let renders = Rc::new(Cell::new(0));
         let (root, cx) = cx.add_window_view({
@@ -14489,34 +14517,6 @@ mod tests {
         cx.update(|_, cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
         assert_eq!(draw(cx), initial + 2);
         assert_eq!(draw(cx), initial + 2);
-    }
-
-    #[gpui::test]
-    fn cached_view_follows_added_fonts(cx: &mut TestAppContext) {
-        let renders = Rc::new(Cell::new(0));
-        let (root, cx) = cx.add_window_view({
-            let renders = renders.clone();
-            move |_, cx| {
-                let child = fn_view(cx, move |_, _| {
-                    renders.set(renders.get() + 1);
-                    div().size_full().child("text").into_any_element()
-                });
-                FnView(Box::new(move |_, _| cached_box(&child, 40.)))
-            }
-        });
-        // Notifies the root, so the child is drawn again only if it can't be reused.
-        let draw = |cx: &mut crate::VisualTestContext| {
-            root.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
-            renders.get()
-        };
-        let initial = draw(cx);
-        assert_eq!(draw(cx), initial);
-
-        cx.update(|_, cx| cx.text_system().add_fonts(Vec::new()))
-            .unwrap();
-        assert_eq!(draw(cx), initial + 1);
-        assert_eq!(draw(cx), initial + 1);
     }
 
     #[gpui::test]
