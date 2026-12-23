@@ -806,12 +806,7 @@ float4 bordered_quad_color(QuadFragmentInput input) {
                 // border doesn't cut into the ends of its neighbors' dashes.
                 bool is_horizontal =
                     straight_border_inner_corner_to_point.x < straight_border_inner_corner_to_point.y;
-                // Choosing the right border width for dashed borders.
-                float2 dashed_border = float2(
-                    max(quad.border_widths.bottom, quad.border_widths.top),
-                    max(quad.border_widths.right, quad.border_widths.left)
-                );
-                float border_width = is_horizontal ? dashed_border.x : dashed_border.y;
+                float border_width = is_horizontal ? border.y : border.x;
                 dash_velocity = dv_numerator / border_width;
                 t = is_horizontal ? the_point.x : the_point.y;
                 t *= dash_velocity;

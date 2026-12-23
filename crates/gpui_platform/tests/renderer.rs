@@ -413,6 +413,30 @@ fn underlines_apply_their_color_alpha_once() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn opposite_sides_space_their_dashes_by_their_own_width() -> Result<()> {
+    // 112 pixels fit both patterns exactly, including a dash at either end.
+    let mut quad = solid_quad(0., 0., 112., 112., gpui::black());
+    quad.border_style = BorderStyle::Dashed;
+    quad.border_color = gpui::white();
+    quad.border_widths = Edges {
+        top: ScaledPixels(2.),
+        right: ScaledPixels(8.),
+        bottom: ScaledPixels(8.),
+        left: ScaledPixels(2.),
+    };
+    let image = render_on_black(quad, 112)?;
+
+    // A thin side has a 4 px dash and a 2 px gap, a thick one 16 and 8.
+    for (offset, thin, thick) in [(10, BLACK, WHITE), (18, WHITE, BLACK)] {
+        assert_pixel(&image, offset, 0, thin);
+        assert_pixel(&image, offset, 111, thick);
+        assert_pixel(&image, 0, offset, thin);
+        assert_pixel(&image, 111, offset, thick);
+    }
+    Ok(())
+}
+
 // The Metal shader doesn't have this fix yet.
 #[cfg(not(target_os = "macos"))]
 #[test]
