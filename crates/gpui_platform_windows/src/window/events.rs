@@ -218,16 +218,11 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
-        let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
-
+        let minimum = self.state.minimum_tracking_size()?;
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            // Rounded like the size a window is created and resized with.
-            let min_size = min_size.to_device_pixels(scale_factor);
-            minmax_info.ptMinTrackSize.x = min_size.width.0 + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.0 + boarder_offset.height_offset.get();
+            minmax_info.ptMinTrackSize.x = minimum.width.0;
+            minmax_info.ptMinTrackSize.y = minimum.height.0;
         }
         Some(0)
     }

@@ -513,6 +513,14 @@ impl WindowsWindowState {
     fn content_size(&self) -> Size<Pixels> {
         self.client_size.get().to_pixels(self.scale_factor.get())
     }
+
+    fn minimum_tracking_size(&self) -> Option<Size<DevicePixels>> {
+        let minimum = self.min_size?.to_device_pixels(self.scale_factor.get());
+        Some(size(
+            DevicePixels(minimum.width.0 + self.border_offset.width_offset.get()),
+            DevicePixels(minimum.height.0 + self.border_offset.height_offset.get()),
+        ))
+    }
 }
 
 impl WindowsWindowInner {
@@ -625,10 +633,17 @@ impl WindowsWindowInner {
         if self.state.is_fullscreen() {
             return Ok(());
         }
-        let rect = self
+        let mut rect = self
             .state
             .border_offset
             .window_rect_for_frame(frame, thickness);
+        if self.is_resizable
+            && !self.state.is_maximized()
+            && let Some(minimum) = self.state.minimum_tracking_size()
+        {
+            rect.right = rect.right.max(rect.left + minimum.width.0);
+            rect.bottom = rect.bottom.max(rect.top + minimum.height.0);
+        }
         let mut placement = self.state.placement()?;
         let style = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as _);
         let info = get_monitor_info(self.state.display.get().handle)?;
@@ -2697,6 +2712,50 @@ pub(crate) mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn windowed_restore_placement_respects_the_initial_content_minimum() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, TitlebarOptions, WindowBounds, WindowOptions};
+
+        let (bounds, viewport, minimum, control_bounds) = inspect_window(
+            WindowBounds::Windowed,
+            Some(TitlebarOptions::default()),
+            async |cx, _, initial| -> anyhow::Result<_> {
+                let minimum = size(px(500.), px(120.));
+                let control_bounds = cx.update(|window, _| window.bounds())?;
+                let window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(initial)),
+                            window_min_size: Some(minimum),
+                            focus: false,
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                Ok(window.update(cx, |_, window, _| {
+                    let scale = window.scale_factor();
+                    (
+                        window.bounds().to_device_pixels(scale),
+                        window.viewport_size().to_device_pixels(scale),
+                        minimum.to_device_pixels(scale),
+                        control_bounds.to_device_pixels(scale),
+                    )
+                })?)
+            },
+        )??;
+
+        assert_eq!(
+            viewport.width, minimum.width,
+            "restored window content width"
+        );
+        assert_eq!(bounds.origin, control_bounds.origin);
+        assert_eq!(bounds.size.height, control_bounds.size.height);
+        assert!(viewport.height >= minimum.height);
+        Ok(())
+    }
 
     #[test]
     fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {
