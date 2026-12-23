@@ -1,9 +1,6 @@
 use crate::{Action, App, CursorHideMode, DispatchPhase, Window, key_dispatch::DispatchNodeId};
 use smallvec::SmallVec;
-use std::{
-    any::{Any, TypeId},
-    rc::Rc,
-};
+use std::{any::Any, rc::Rc};
 
 type ActionListener = Rc<dyn Fn(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
 
@@ -15,29 +12,26 @@ impl Window {
         cx: &mut App,
     ) {
         let path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let action_type = action.as_any().type_id();
+        // A handler can redraw the window, which replaces the nodes of this path.
+        let mut listeners = SmallVec::<[(DispatchNodeId, ActionListener); 4]>::new();
+        for node_id in path {
+            let node = self.rendered_frame.dispatch_tree.node(node_id);
+            for listener in &node.action_listeners {
+                if listener.action_type == action_type {
+                    listeners.push((node_id, Rc::clone(&listener.listener)));
+                }
+            }
+        }
+
         cx.propagate();
         cx.dispatch_global_action_phase(action, DispatchPhase::Capture, Some(self));
-        if cx.is_propagating() && !path.is_empty() {
-            let action_type = action.as_any().type_id();
-            let mut listeners = SmallVec::new();
-            self.dispatch_action_phase(
-                action,
-                action_type,
-                DispatchPhase::Capture,
-                path.iter().copied(),
-                &mut listeners,
-                cx,
-            );
-            if cx.is_propagating() {
-                self.dispatch_action_phase(
-                    action,
-                    action_type,
-                    DispatchPhase::Bubble,
-                    path.iter().rev().copied(),
-                    &mut listeners,
-                    cx,
-                );
-            }
+        if cx.is_propagating() {
+            self.dispatch_action_phase(action, DispatchPhase::Capture, listeners.iter(), cx);
+        }
+        if cx.is_propagating() {
+            let by_node = listeners.chunk_by(|(a, _), (b, _)| a == b);
+            self.dispatch_action_phase(action, DispatchPhase::Bubble, by_node.rev().flatten(), cx);
         }
         if cx.is_propagating() {
             cx.dispatch_global_action_phase(action, DispatchPhase::Bubble, Some(self));
@@ -51,35 +45,17 @@ impl Window {
         }
     }
 
-    fn dispatch_action_phase(
+    fn dispatch_action_phase<'a>(
         &mut self,
         action: &dyn Action,
-        action_type: TypeId,
         phase: DispatchPhase,
-        path: impl Iterator<Item = DispatchNodeId>,
-        listeners: &mut SmallVec<[ActionListener; 4]>,
+        listeners: impl Iterator<Item = &'a (DispatchNodeId, ActionListener)>,
         cx: &mut App,
     ) {
-        listeners.clear();
-        for node_id in path {
-            for listener in &self
-                .rendered_frame
-                .dispatch_tree
-                .node(node_id)
-                .action_listeners
-            {
-                if listener.action_type == action_type {
-                    listeners.push(Rc::clone(&listener.listener));
-                }
-            }
-            if listeners.is_empty() {
-                continue;
-            }
-            for listener in listeners.drain(..) {
-                self.invoke_action_handler(action, phase, cx, &*listener);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for (_, listener) in listeners {
+            self.invoke_action_handler(action, phase, cx, &**listener);
+            if !cx.is_propagating() {
+                return;
             }
         }
     }
@@ -105,8 +81,13 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Context, FocusHandle, IntoElement, Render, TestAppContext, div, prelude::*};
-    use std::cell::{Cell, RefCell};
+    use crate::{
+        Context, FocusHandle, IntoElement, Keystroke, Render, TestAppContext, div, prelude::*,
+    };
+    use std::{
+        any::TypeId,
+        cell::{Cell, RefCell},
+    };
 
     actions!(window_dispatch_test, [Probe, Nested, Other]);
 
@@ -297,5 +278,84 @@ mod tests {
             window.dispatch_action(Box::new(Probe), cx);
         });
         view.read_with(cx, |view, _| assert_eq!(view.handled_by, ["search"]));
+    }
+
+    #[gpui::test]
+    fn ancestors_get_a_key_and_its_action_after_a_listener_redraws(cx: &mut TestAppContext) {
+        struct RemappedKeys {
+            focus_handle: FocusHandle,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for RemappedKeys {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name: &'static str| {
+                    let events = self.events.clone();
+                    move |key: &str| events.borrow_mut().push(format!("{name} {key}"))
+                };
+                let (parent_key, child_key) = (record("parent key"), record("child key"));
+                let (parent_modifiers, child_modifiers) = (record("parent"), record("child"));
+                let (parent_action, child_action) = (record("parent"), record("child"));
+                div()
+                    .on_key_down(move |event, _, _| parent_key(&event.keystroke.key))
+                    .on_modifiers_changed(move |_, _, _| parent_modifiers("modifiers"))
+                    .on_action(move |_: &Probe, _, _| parent_action("probe"))
+                    .child(
+                        div()
+                            .track_focus(&self.focus_handle)
+                            .on_key_down(move |event, window, cx| {
+                                child_key(&event.keystroke.key);
+                                if event.keystroke.key == "a" {
+                                    window.refresh();
+                                    window.dispatch_keystroke(Keystroke::parse("b").unwrap(), cx);
+                                }
+                            })
+                            .on_modifiers_changed(move |_, window, cx| {
+                                child_modifiers("modifiers");
+                                window.refresh();
+                                window.dispatch_keystroke(Keystroke::parse("b").unwrap(), cx);
+                            })
+                            .on_action(move |_: &Probe, window, cx| {
+                                child_action("probe");
+                                window.refresh();
+                                window.dispatch_keystroke(Keystroke::parse("b").unwrap(), cx);
+                                cx.propagate();
+                            }),
+                    )
+            }
+        }
+
+        cx.update(|cx| cx.bind_keys([crate::KeyBinding::new("c", Probe, None)]));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            RemappedKeys {
+                focus_handle,
+                events: events.clone(),
+            }
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("a");
+        assert_eq!(
+            events.take(),
+            ["child key a", "child key b", "parent key b", "parent key a"]
+        );
+        cx.simulate_modifiers_change(crate::Modifiers::shift());
+        assert_eq!(
+            events.take(),
+            [
+                "child modifiers",
+                "child key b",
+                "parent key b",
+                "parent modifiers",
+            ]
+        );
+        cx.simulate_keystrokes("c");
+        assert_eq!(
+            events.take(),
+            ["child probe", "child key b", "parent key b", "parent probe"]
+        );
     }
 }

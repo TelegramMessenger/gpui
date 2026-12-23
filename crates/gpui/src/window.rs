@@ -9121,33 +9121,25 @@ impl Window {
         dispatch_path: &SmallVec<[DispatchNodeId; 32]>,
         cx: &mut App,
     ) {
-        // Capture phase
-        for node_id in dispatch_path {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
+        // A listener can redraw the window, which replaces the nodes of this path.
+        let listeners = dispatch_path
+            .iter()
+            .filter_map(|&node_id| {
+                let node = self.rendered_frame.dispatch_tree.node(node_id);
+                Some(node.keyboard_listeners.as_ref()?.keys.clone())
+            })
+            .collect::<SmallVec<[_; 8]>>();
 
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for key_listener in listeners.keys.clone() {
-                key_listener(event, DispatchPhase::Capture, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for key_listener in listeners.iter().flatten() {
+            key_listener(event, DispatchPhase::Capture, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
-
-        // Bubble phase
-        for node_id in dispatch_path.iter().rev() {
-            // Handle low level key events
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for key_listener in listeners.keys.clone() {
-                key_listener(event, DispatchPhase::Bubble, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        for key_listener in listeners.iter().rev().flatten() {
+            key_listener(event, DispatchPhase::Bubble, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
     }
@@ -9161,16 +9153,18 @@ impl Window {
         let Some(event) = event.downcast_ref::<ModifiersChangedEvent>() else {
             return;
         };
-        for node_id in dispatch_path.iter().rev() {
-            let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            let Some(listeners) = &node.keyboard_listeners else {
-                continue;
-            };
-            for listener in listeners.modifiers.clone() {
-                listener(event, self, cx);
-                if !cx.is_propagating() {
-                    return;
-                }
+        let listeners = dispatch_path
+            .iter()
+            .rev()
+            .filter_map(|&node_id| {
+                let node = self.rendered_frame.dispatch_tree.node(node_id);
+                Some(node.keyboard_listeners.as_ref()?.modifiers.clone())
+            })
+            .collect::<SmallVec<[_; 8]>>();
+        for listener in listeners.iter().flatten() {
+            listener(event, self, cx);
+            if !cx.is_propagating() {
+                return;
             }
         }
     }
