@@ -507,6 +507,7 @@ fn handle_tooltip_check_visible_and_update(
 ) -> bool {
     let drag_generation = cx.drag_generation();
     if cx.has_active_drag()
+        || window.pointer_left
         || active_tooltip
             .borrow()
             .as_ref()
@@ -528,9 +529,8 @@ fn handle_tooltip_check_visible_and_update(
         CancelHide(AnyTooltip),
     }
 
-    let is_hovered = !window.pointer_left
-        && (check_is_hovered(window)
-            || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position())));
+    let is_hovered = check_is_hovered(window)
+        || (tooltip_is_hoverable && tooltip_bounds.contains(&window.mouse_position()));
     let action = match active_tooltip.borrow().as_ref() {
         Some(ActiveTooltip::Visible { tooltip, .. }) => {
             if is_hovered {

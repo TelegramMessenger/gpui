@@ -8901,6 +8901,13 @@ mod tests {
         let move_to = |cx: &mut VisualTestContext, x, y| {
             cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
         };
+        let exit_at = |cx: &mut VisualTestContext, x, y| {
+            cx.simulate_event(MouseExitEvent {
+                position: point(px(x), px(y)),
+                pressed_button: None,
+                modifiers: Modifiers::none(),
+            });
+        };
         let wait = |cx: &mut VisualTestContext| {
             cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
             cx.run_until_parked();
@@ -8933,21 +8940,29 @@ mod tests {
         // The pointer leaves the window from the tooltip.
         show(cx);
         move_to(cx, 150., 150.);
-        cx.simulate_event(MouseExitEvent {
-            position: point(px(150.), px(150.)),
-            pressed_button: None,
-            modifiers: Modifiers::none(),
-        });
-        wait(cx);
+        assert!(is_shown(cx));
+        exit_at(cx, 150., 150.);
         let kept_after_window_exit = is_shown(cx);
+
+        // The pointer leaves the window while hiding is already pending.
+        show(cx);
+        move_to(cx, 150., 150.);
+        move_to(cx, 400., 400.);
+        assert!(is_shown(cx));
+        exit_at(cx, 400., 400.);
+        let kept_after_waiting_hide_exit = is_shown(cx);
+
+        // Re-entering the window restores normal tooltip display.
+        show(cx);
 
         assert_eq!(
             (
                 kept_after_leaving,
                 hidden_under_pointer,
-                kept_after_window_exit
+                kept_after_window_exit,
+                kept_after_waiting_hide_exit
             ),
-            (false, false, false)
+            (false, false, false, false)
         );
     }
 
