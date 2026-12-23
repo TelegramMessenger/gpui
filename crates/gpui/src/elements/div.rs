@@ -229,7 +229,11 @@ impl Element for Div {
             let content_start = bounds.origin + point(insets.left, insets.top);
             let mut child_max = content_start;
             if report_bounds {
-                children_bounds.reserve_exact(request_layout.child_layout_ids.len());
+                let child_count = request_layout.child_layout_ids.len();
+                if let Some(handle) = scroll_handle {
+                    children_bounds = handle.take_child_bounds_buffer(child_count);
+                }
+                children_bounds.reserve_exact(child_count);
             }
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
@@ -378,9 +382,15 @@ mod tests {
         }
 
         let heights = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), ScrollHandle::new()));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
+        let handle = ScrollHandle::new();
+        let (_, cx) = cx.add_window_view(|_, _| View(heights.clone(), handle.clone()));
+        for _ in 0..2 {
+            heights.borrow_mut().clear();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(*heights.borrow(), [px(10.), px(20.)]);
+            assert_eq!(handle.children_count(), 2);
+            assert_eq!(handle.bounds_for_item(1).unwrap().size.height, px(20.));
+        }
     }
 
     #[gpui::test]

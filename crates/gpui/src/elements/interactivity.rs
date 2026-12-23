@@ -4814,6 +4814,20 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    pub(super) fn take_child_bounds_buffer(&self, child_count: usize) -> Vec<Bounds<Pixels>> {
+        let mut state = self.0.borrow_mut();
+        // При сокращении списка прежний большой буфер будет освобождён.
+        if let ChildBounds::Explicit(bounds) = &mut state.child_bounds
+            && bounds.capacity() == child_count
+        {
+            let mut buffer = std::mem::take(bounds);
+            buffer.clear();
+            buffer
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(super) fn set_children(
         &self,
         children: Vec<Bounds<Pixels>>,
@@ -7971,6 +7985,33 @@ mod tests {
             assert_eq!(column.handle.offset().y, -distance);
             column.origin = point(px(7.), px(31.));
         }
+    }
+
+    #[gpui::test]
+    fn scroll_handle_reuses_child_bounds_for_the_same_child_count(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(100.),
+            ..Default::default()
+        };
+        let draw = |heights: &[Pixels], cx: &mut VisualTestContext| {
+            column.draw(cx, heights);
+            let state = column.handle.0.borrow();
+            let ChildBounds::Explicit(bounds) = &state.child_bounds else {
+                panic!("у Div должен быть список границ детей");
+            };
+            (bounds.as_ptr(), bounds.capacity())
+        };
+
+        let (first_buffer, _) = draw(&[px(10.), px(20.), px(30.)], cx);
+        let (second_buffer, _) = draw(&[px(21.), px(11.), px(37.)], cx);
+        assert_eq!(first_buffer, second_buffer);
+
+        let (_, smaller_capacity) = draw(&[px(40.)], cx);
+        assert_eq!(smaller_capacity, 1);
+        let (_, empty_capacity) = draw(&[], cx);
+        assert_eq!(empty_capacity, 0);
+        draw(&[px(3.), px(5.)], cx);
     }
 
     #[gpui::test]
