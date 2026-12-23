@@ -146,11 +146,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   bool2 from_start = select(center_to_point, start_distance - end_distance, on_edge) < 0.0;
   float2 border = select(end_widths, start_widths, from_start);
 
-  // 0-width borders are reduced so that `inner_sdf >= antialias_threshold`.
-  // The purpose of this is to not draw antialiasing pixels in this case.
-  float2 reduced_border = float2(
-    border.x == 0.0 ? -antialias_threshold : border.x,
-    border.y == 0.0 ? -antialias_threshold : border.y);
+  // Move a missing side out of the antialiasing band along its straight edge.
+  bool2 has_side = border != 0.0;
+  float2 reduced_border = select(float2(-antialias_threshold), border, has_side);
 
   // Vector from the corner of the quad bounds to the point, after mirroring
   // the point into the bottom right quadrant. Both components are <= 0.
@@ -230,7 +228,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
   float edge = continuous ? 1.0 : edge_width(corner_center_to_point, corner_radius);
 
   float4 color = background;
-  if (border_sdf < antialias_threshold * edge) {
+  if (any(has_side) && border_sdf < antialias_threshold * edge) {
     float4 border_color = input.border_color;
 
     // Dashed border logic when border_style == 1

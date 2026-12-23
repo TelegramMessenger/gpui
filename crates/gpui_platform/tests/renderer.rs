@@ -367,6 +367,23 @@ fn continuous_corners_match_core_animation() -> Result<()> {
 }
 
 #[test]
+fn a_bottom_border_leaves_the_top_corners_clear() -> Result<()> {
+    let mut quad = solid_quad(0., 0., 12., 12., gpui::transparent_black());
+    quad.corner_radii = Corners::all(ScaledPixels(3.));
+    quad.border_widths.bottom = ScaledPixels(2.);
+    quad.border_color = gpui::white();
+
+    let image = render_on_black(quad, 12)?;
+    for y in 0..3 {
+        for x in 0..12 {
+            assert_pixel(&image, x, y, BLACK);
+        }
+    }
+    assert_pixel(&image, 6, 11, WHITE);
+    Ok(())
+}
+
+#[test]
 fn wide_borders_extend_past_the_middle_of_a_quad() -> Result<()> {
     let mut renderer = headless_renderer()?;
     for (curve, radius) in [
