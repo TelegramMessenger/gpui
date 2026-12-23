@@ -1,13 +1,12 @@
 use crate::elements::interactivity::tooltip::{
     ActiveTooltip, rebuild_visible_tooltip, register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
-use crate::window::ClipBounds;
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
-    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
-    WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
+    Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
+    Size, TextAlign, TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window,
+    WrapAffinity, WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -1345,9 +1344,9 @@ pub struct InteractiveTextState {
     hovered_index: Rc<Cell<Option<usize>>>,
     active_tooltip: Rc<RefCell<Option<ActiveTooltip>>>,
     long_press_tooltip_active: Rc<Cell<bool>>,
-    /// The text and its visible bounds from the latest prepaint. A tooltip is checked
-    /// and built after the frame that scheduled it, when the text may have moved.
-    tooltip_source: Rc<RefCell<Option<(TextLayout, ClipBounds)>>>,
+    /// The text and its hitbox from the latest prepaint. A tooltip is checked and built
+    /// after the frame that scheduled it, when the text may have moved or been covered.
+    tooltip_source: Rc<RefCell<Option<(TextLayout, HitboxId)>>>,
 }
 
 /// InteractiveTest is a wrapper around StyledText that adds mouse interactions.
@@ -1464,10 +1463,8 @@ impl Element for InteractiveText {
                 if self.tooltip_builder.is_some()
                     && let Some(interactive_state) = interactive_state
                 {
-                    *interactive_state.tooltip_source.borrow_mut() = Some((
-                        self.text.layout().clone(),
-                        window.content_clip().intersect(bounds.into()),
-                    ));
+                    *interactive_state.tooltip_source.borrow_mut() =
+                        Some((self.text.layout().clone(), hitbox.id));
                 }
                 hitbox
             },
@@ -1624,15 +1621,16 @@ impl Element for InteractiveText {
                         }
                     });
 
-                    // Use bounds instead of testing hitbox since this is called during prepaint.
+                    // This is called during prepaint, before the window's hit test is updated,
+                    // so test the hitboxes of this frame.
                     let check_is_hovered_during_prepaint = Rc::new({
                         let tooltip_source = interactive_state.tooltip_source.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
                             let position = window.mouse_position();
                             tooltip_source.borrow().as_ref().is_some_and(
-                                |(text_layout, visible_clip)| {
-                                    visible_clip.contains(position)
+                                |(text_layout, hitbox_id)| {
+                                    hitbox_id.is_hovered_at(position, window)
                                         && text_layout.index_for_position(position).is_ok()
                                 },
                             ) && pending_mouse_down.get().is_none()
@@ -2444,6 +2442,74 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_some());
         move_text(&view, cx, px(200.));
         assert!(cx.debug_bounds("tooltip").is_none());
+    }
+
+    #[crate::test]
+    fn interactive_text_tooltip_is_not_shown_over_an_element_that_covers_it(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{AppContext as _, InteractiveElement as _, prelude::FluentBuilder as _};
+        use std::time::Duration;
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        #[derive(Default)]
+        struct View {
+            menu_open: bool,
+            layout: TextLayout,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                let text = StyledText::new("some text");
+                self.layout = text.layout().clone();
+                div()
+                    .size_full()
+                    .child(
+                        InteractiveText::new("text", text)
+                            .tooltip(|_, _, cx| Some(cx.new(|_| Tooltip).into())),
+                    )
+                    .when(self.menu_open, |this| {
+                        this.child(crate::deferred(
+                            div().absolute().top_0().size(px(100.)).occlude(),
+                        ))
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View::default());
+        let position = view.read_with(cx, |view, _| {
+            view.layout.position_for_index(1).unwrap() + point(px(1.), px(1.))
+        });
+        let set_menu_open = |cx: &mut crate::VisualTestContext, menu_open| {
+            view.update(cx, |view, cx| {
+                view.menu_open = menu_open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut crate::VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+
+        cx.simulate_mouse_move(position, None, Default::default());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        set_menu_open(cx, true);
+        assert!(cx.debug_bounds("tooltip").is_none(), "kept over the menu");
+
+        set_menu_open(cx, false);
+        cx.simulate_mouse_move(position + point(px(1.), px(0.)), None, Default::default());
+        set_menu_open(cx, true);
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
     }
 
     #[crate::test]
