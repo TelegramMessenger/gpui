@@ -3870,7 +3870,7 @@ impl Interactivity {
             .group_drag_over_styles
             .iter()
             .filter(|(state_type, _)| *state_type == dragged_type)
-            .filter_map(|(_, style)| GroupHitboxes::get(&style.group, window, cx))
+            .filter_map(|(_, style)| self.styling_group(&style.group, Some(hitbox), window, cx))
             .collect();
         if !styles_element && group_hitboxes.is_empty() {
             return;
@@ -4145,7 +4145,7 @@ impl Interactivity {
                 }
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox) =
-                        GroupHitboxes::get(&group_drag_style.group, window, cx)
+                        self.styling_group(&group_drag_style.group, Some(hitbox), window, cx)
                         && *state_type == dragged_type
                     {
                         // A group outside the cached view is checked before the view is reused.
@@ -11944,6 +11944,47 @@ mod tests {
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
         assert!(paints.get() > 0);
+    }
+
+    #[gpui::test]
+    fn group_drag_over_styles_the_element_that_declares_the_group(cx: &mut TestAppContext) {
+        struct DropZone;
+
+        impl Render for DropZone {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().child(
+                    div()
+                        .group("dropzone")
+                        .size(px(100.))
+                        .group_drag_over::<ExternalPaths>("dropzone", |style| {
+                            style.bg(crate::red())
+                        }),
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| DropZone);
+        let highlighted = |window: &mut Window| {
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background.as_solid() == Some(crate::red()))
+        };
+        cx.simulate_event(FileDropEvent::Entered {
+            position: point(px(150.), px(50.)),
+            paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
+        });
+        assert!(!cx.update(|window, _| highlighted(window)));
+
+        cx.simulate_event(FileDropEvent::Pending {
+            position: point(px(50.), px(50.)),
+        });
+        assert!(cx.update(|window, _| highlighted(window)));
+
+        cx.simulate_event(FileDropEvent::Pending {
+            position: point(px(150.), px(50.)),
+        });
+        assert!(!cx.update(|window, _| highlighted(window)));
     }
 
     #[gpui::test]
