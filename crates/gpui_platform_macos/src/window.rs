@@ -944,7 +944,9 @@ impl MacWindowState {
                 };
                 let data = self.native_view.as_ptr() as *mut c_void;
                 frame_source
-                    .get_or_insert_with(|| WindowFrameSource::new(data, step))
+                    .get_or_insert_with(|| {
+                        WindowFrameSource::new(data, step, DispatchQueue::main())
+                    })
                     .start(display_id)
                     .log_err();
             }
