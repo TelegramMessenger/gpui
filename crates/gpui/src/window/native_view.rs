@@ -166,7 +166,7 @@ struct NativeViewElement(NativeView);
 
 impl Element for NativeViewElement {
     type RequestLayoutState = ();
-    /// `None` in a window other than the one the view is attached to.
+    /// `None` when the view won't be painted in this window.
     type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<ElementId> {
@@ -200,7 +200,7 @@ impl Element for NativeViewElement {
         _cx: &mut App,
     ) -> Option<Hitbox> {
         let state = &self.0.0;
-        if state.window != window.handle {
+        if state.window != window.handle || window.in_invisible_element {
             return None;
         }
         // The view is only where it is painted first, so only the first visible
@@ -883,6 +883,120 @@ mod tests {
         assert_eq!(w.update(&mut cx, |v, _, _| v.1).unwrap(), 0);
         cx.simulate_click(point(px(40.), px(40.)), Modifiers::none());
         assert_eq!(w.update(&mut cx, |v, _, _| v.1).unwrap(), 1);
+    }
+
+    #[gpui::test]
+    fn invisible_native_view_does_not_block_hover_while_painting(cx: &mut TestAppContext) {
+        struct HoverTiles {
+            view: NativeView,
+            show_visible: bool,
+            renders: usize,
+        }
+
+        impl Render for HoverTiles {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let idle = rgb(0x0000ff);
+                let hovered = rgb(0xff0000);
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("behind-invisible")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(100.))
+                            .bg(idle)
+                            .hover(move |style| style.bg(hovered)),
+                    )
+                    .child(
+                        div()
+                            .id("behind-visible")
+                            .absolute()
+                            .top_0()
+                            .left(px(200.))
+                            .size(px(100.))
+                            .bg(idle)
+                            .hover(move |style| style.bg(hovered)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size(px(100.))
+                            .invisible()
+                            .child(self.view.clone()),
+                    )
+                    .when(self.show_visible, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(200.))
+                                .size(px(100.))
+                                .child(self.view.clone()),
+                        )
+                    })
+            }
+        }
+
+        let w = cx.add_window(|w, cx| HoverTiles {
+            view: new_native_view(w, cx),
+            show_visible: false,
+            renders: 0,
+        });
+        cx.run_until_parked();
+        let mut cx = VisualTestContext::from_window(w.into(), cx);
+        let tile_colors = |cx: &mut VisualTestContext| {
+            w.update(cx, |_, window, _| {
+                let scale = window.scale_factor();
+                let color_at = |x: f32| {
+                    let origin_x = ScaledPixels(x * scale);
+                    window
+                        .rendered_frame
+                        .scene
+                        .quads
+                        .iter()
+                        .find(|quad| quad.bounds.origin.x == origin_x)
+                        .expect("tile quad should be painted")
+                        .background
+                };
+                (color_at(0.), color_at(200.))
+            })
+            .unwrap()
+        };
+        let idle = crate::Background::from(rgb(0x0000ff));
+        let hovered = crate::Background::from(rgb(0xff0000));
+
+        cx.simulate_mouse_move(point(px(40.), px(40.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(tile_colors(&mut cx), (hovered, idle));
+        let renders = w.update(&mut cx, |v, _, _| v.renders).unwrap();
+        cx.simulate_mouse_move(point(px(41.), px(40.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(w.update(&mut cx, |v, _, _| v.renders).unwrap(), renders);
+        assert_eq!(tile_colors(&mut cx), (hovered, idle));
+
+        w.update(&mut cx, |v, _, cx| {
+            v.show_visible = true;
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(240.), px(40.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(tile_colors(&mut cx), (idle, idle));
+        let renders = w.update(&mut cx, |v, _, _| v.renders).unwrap();
+        cx.simulate_mouse_move(point(px(241.), px(40.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(w.update(&mut cx, |v, _, _| v.renders).unwrap(), renders);
+        assert_eq!(tile_colors(&mut cx), (idle, idle));
+
+        cx.simulate_mouse_move(point(px(40.), px(40.)), None, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(tile_colors(&mut cx), (hovered, idle));
     }
 
     #[gpui::test]
