@@ -4429,11 +4429,33 @@ async fn synthetic_drag(
             lock.synthetic_drag_counter += 1;
             break;
         }
+        let control_click = lock.left_mouse_down_control == Some(true);
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
-            callback(PlatformInput::MouseMove(event.clone()));
+            callback(PlatformInput::MouseMove(replayed_drag(
+                &event,
+                control_click,
+                current_modifiers(),
+            )));
             window_state.lock().event_callback = Some(callback);
         }
+    }
+}
+
+/// The drag to dispatch again while the pointer rests. Keys can be pressed or let go in the
+/// meantime, and GPUI takes the window's modifiers from every move.
+fn replayed_drag(
+    event: &MouseMoveEvent,
+    control_click: bool,
+    mut modifiers: Modifiers,
+) -> MouseMoveEvent {
+    if control_click {
+        // The held control key made this a right click. Don't report it if the drag didn't.
+        modifiers.control &= event.modifiers.control;
+    }
+    MouseMoveEvent {
+        modifiers,
+        ..event.clone()
     }
 }
 
@@ -4795,6 +4817,27 @@ mod tests {
             assert_eq!(up.click_count, if down_control { 1 } else { 2 });
             assert_eq!(left_mouse_down_control, None);
         }
+    }
+
+    #[test]
+    fn replayed_drag_has_the_modifiers_held_now() {
+        let drag = MouseMoveEvent {
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::shift(),
+            ..Default::default()
+        };
+        for held in [Modifiers::none(), Modifiers::alt(), Modifiers::control()] {
+            let replayed = replayed_drag(&drag, false, held);
+            assert_eq!(replayed.modifiers, held);
+            assert_eq!(replayed.pressed_button, drag.pressed_button);
+        }
+
+        let held = Modifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(replayed_drag(&drag, true, held).modifiers, Modifiers::alt());
     }
 
     #[test]
