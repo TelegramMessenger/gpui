@@ -2819,15 +2819,23 @@ impl Interactivity {
                     let origin = hitbox.origin;
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
+                            // The button may have been released while the pointer was outside.
+                            if event.pressed_button.is_none()
+                                && pending_mouse_down.borrow_mut().take().is_some()
+                            {
+                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                                window.refresh();
+                            }
                             return;
                         }
 
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                        if let Some(mouse_down) = pending_mouse_down.clone()
+                        if event.dragging()
+                            && let Some(mouse_down) = pending_mouse_down.clone()
+                            && mouse_down.button == MouseButton::Left
                             && !cx.has_active_drag()
                             && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
-                            && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
                             let cursor_offset = mouse_down.position - origin;
@@ -8059,6 +8067,50 @@ mod tests {
         assert_eq!(element_width.get(), px(20.), "active style while pressed");
         release(cx, point(px(5.), px(5.)));
         assert_eq!(element_width.get(), px(10.));
+    }
+
+    #[gpui::test]
+    fn a_missed_release_does_not_start_a_drag_on_reentry(cx: &mut TestAppContext) {
+        struct Row;
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("row")
+                    .size(px(50.))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Row);
+        let left = MouseButton::Left;
+        let inside = point(px(10.), px(10.));
+        let moved = point(px(30.), px(30.));
+        let outside = point(px(100.), px(100.));
+        let exit = MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        };
+
+        cx.simulate_mouse_down(inside, left, Modifiers::none());
+        cx.simulate_event(exit.clone());
+        cx.simulate_mouse_move(moved, None, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+
+        cx.simulate_mouse_down(outside, left, Modifiers::none());
+        cx.simulate_mouse_move(moved, Some(left), Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, left, Modifiers::none());
+
+        cx.simulate_mouse_down(inside, left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_move(moved, Some(MouseButton::Right), Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_event(exit);
+        cx.simulate_mouse_move(point(px(-20.), px(10.)), Some(left), Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
     }
 
     #[gpui::test]
