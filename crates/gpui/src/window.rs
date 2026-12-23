@@ -2003,6 +2003,7 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    native_close_requested: Rc<Cell<bool>>,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -2744,10 +2745,13 @@ impl Window {
                 .detach();
         }
 
+        let native_close_requested = Rc::new(Cell::new(false));
         platform_window.on_close(Box::new({
+            let native_close_requested = native_close_requested.clone();
             let window_id = handle.window_id();
             let cx = cx.to_async();
             move || {
+                native_close_requested.set(true);
                 // Native destruction can re-enter while the app is borrowed.
                 // Schedule both operations without borrowing the app here.
                 cx.spawn(async move |cx| {
@@ -3271,6 +3275,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            native_close_requested,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -3606,6 +3611,10 @@ impl Window {
             #[cfg(feature = "profiler")]
             || self.window_profiler.now(),
         );
+    }
+
+    pub(crate) fn is_native_close_requested(&self) -> bool {
+        self.native_close_requested.get()
     }
 
     /// Close this window.

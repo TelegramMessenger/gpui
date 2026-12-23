@@ -94,7 +94,12 @@ impl AppContext for AsyncApp {
         if lock.quitting {
             bail!("app is quitting");
         }
-        lock.update_window(window, f)
+        lock.update_window(window, |root, window, cx| {
+            if window.is_native_close_requested() {
+                bail!("window is closing");
+            }
+            Ok(f(root, window, cx))
+        })?
     }
 
     #[inline(always)]
@@ -662,5 +667,36 @@ mod tests {
                 .read_window(&other_window, |view, app| view.read(app).0)
                 .is_err()
         );
+    }
+
+    #[gpui::test]
+    async fn async_update_rejects_a_window_after_native_close(cx: &mut TestAppContext) {
+        let closing = cx.add_window(|_, _| TestView(0));
+        let remaining = cx.add_window(|_, _| TestView(0));
+        let native_window = cx.platform().expect_window(closing.into());
+        let (started, waiting) = oneshot::channel();
+        let (complete, result) = oneshot::channel();
+
+        let update = closing
+            .update(cx, |_, window, cx| {
+                window.spawn(cx, async move |cx| {
+                    started.send(()).unwrap();
+                    result.await.unwrap();
+
+                    let closed = closing.update(cx, |view, _, _| view.0 += 1);
+                    if closed.is_err() {
+                        remaining.update(cx, |view, _, _| view.0 += 1).unwrap();
+                    }
+                    closed
+                })
+            })
+            .unwrap();
+
+        waiting.await.unwrap();
+        complete.send(()).unwrap();
+        native_window.simulate_close();
+
+        assert!(update.await.is_err());
+        assert_eq!(remaining.read_with(cx, |view, _| view.0).unwrap(), 1);
     }
 }
