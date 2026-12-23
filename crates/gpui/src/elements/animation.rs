@@ -119,7 +119,9 @@ impl Animation {
         let delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
         let next = match self.max_fps {
             Some(fps) if fps.is_finite() && fps > 0.0 => {
-                NextFrame::At(now + Duration::from_secs_f32(1.0 / fps))
+                // A tiny rate must not overflow `Duration` or the deadline.
+                let interval = (1.0 / f64::from(fps)).min(f64::from(u32::MAX));
+                NextFrame::At(now + Duration::from_secs_f64(interval))
             }
             _ => NextFrame::Immediate,
         };
@@ -1197,6 +1199,18 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(105));
         cx.run_until_parked();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
+    }
+
+    #[gpui::test]
+    fn tiny_max_fps_waits_instead_of_panicking(cx: &mut TestAppContext) {
+        let spin =
+            crate::TimedTransformation::new(Duration::from_secs(1)).with_max_fps(f32::MIN_POSITIVE);
+        assert!(spin.min_frame_interval() > Some(Duration::from_secs(86_400)));
+
+        let capped = one_second().with_max_fps(f32::MIN_POSITIVE);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+        assert_eq!(*deltas.borrow(), [0.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
     }
 
     #[gpui::test]
