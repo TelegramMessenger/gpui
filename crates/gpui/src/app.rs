@@ -2189,7 +2189,9 @@ impl App {
 
     /// Sets the text rendering mode for the application.
     pub fn set_text_rendering_mode(&mut self, mode: TextRenderingMode) {
-        self.text_rendering_mode.set(mode);
+        if self.text_rendering_mode.replace(mode) != mode {
+            self.refresh_windows();
+        }
     }
 
     /// Returns the current text rendering mode for the application.

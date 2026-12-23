@@ -14492,6 +14492,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn changing_the_text_rendering_mode_redraws_an_idle_window(cx: &mut TestAppContext) {
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    renders.set(renders.get() + 1);
+                    div().child("text").into_any_element()
+                }))
+            }
+        });
+        cx.run_until_parked();
+        let initial = renders.get();
+
+        for _ in 0..2 {
+            // Nothing is notified, so only the setter can ask for a frame.
+            cx.update(|_, cx| cx.set_text_rendering_mode(crate::TextRenderingMode::Grayscale));
+            cx.run_until_parked();
+            assert_eq!(renders.get(), initial + 1);
+        }
+    }
+
+    #[gpui::test]
     fn test_drag_cursor_applies_before_next_paint(cx: &mut TestAppContext) {
         struct ResizeHandle;
 
