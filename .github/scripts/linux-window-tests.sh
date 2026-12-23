@@ -56,7 +56,7 @@ if [[ "$1" == x11 ]]; then
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests
     # Openbox runs its startup command after it takes over the display.
-    openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
+    openbox --sm-disable --startup 'sh -c "touch \"\$XDG_RUNTIME_DIR/openbox-ready\""' &
     wm_pid=$!
     for _ in {1..100}; do
         if [[ -f "$XDG_RUNTIME_DIR/openbox-ready" ]]; then
