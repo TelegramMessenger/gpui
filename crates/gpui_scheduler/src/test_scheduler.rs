@@ -559,7 +559,14 @@ impl TestScheduler {
                 }
 
                 let remaining = effective_deadline.saturating_duration_since(now);
-                let park_duration = remaining.min(PARK_INTERVAL);
+                let mut park_duration = remaining.min(PARK_INTERVAL);
+                {
+                    let state = self.state.lock();
+                    let now = self.clock.now();
+                    if let Some(timer) = state.timers.iter().find(|timer| timer.expiration > now) {
+                        park_duration = park_duration.min(timer.expiration - now);
+                    }
+                }
                 let before_park = Instant::now();
                 thread::park_timeout(park_duration);
                 let elapsed = before_park.elapsed();

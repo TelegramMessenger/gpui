@@ -685,6 +685,24 @@ fn test_block_with_parking() {
 }
 
 #[test]
+fn parking_wakes_for_each_timer_before_the_timeout() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig {
+        allow_parking: true,
+        timeout_ticks: 1000..=1000,
+        ..Default::default()
+    }));
+    let background = scheduler.background();
+    let result = scheduler
+        .foreground()
+        .block_with_timeout(Duration::from_millis(500), async {
+            for _ in 0..10 {
+                background.timer(Duration::from_millis(1)).await;
+            }
+        });
+    assert!(result.is_ok());
+}
+
+#[test]
 fn block_with_timeout_polls_the_future_without_any_ticks() {
     TestScheduler::once(async |scheduler| {
         scheduler.set_timeout_ticks(0..=0);
