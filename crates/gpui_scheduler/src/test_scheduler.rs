@@ -34,6 +34,7 @@ const PENDING_TRACES_VAR_NAME: &str = "PENDING_TRACES";
 pub struct TestScheduler {
     clock: Arc<TestClock>,
     rng: Arc<Mutex<StdRng>>,
+    randomize_order: bool,
     state: Arc<Mutex<SchedulerState>>,
     thread: Thread,
 }
@@ -114,8 +115,6 @@ impl TestScheduler {
         });
         let waker = unsafe { Waker::new(Box::into_raw(waker) as *const (), &WAKER_VTABLE) };
         let max_ticks = if timeout.is_some() {
-            // Release `state` before locking `rng`: `schedule_*` lock `state` then `rng` and
-            // can be called from other threads, so holding `rng` while locking `state` deadlocks.
             let timeout_ticks = self.state.lock().timeout_ticks.clone();
             self.rng.lock().random_range(timeout_ticks)
         } else {
@@ -161,13 +160,13 @@ impl TestScheduler {
     pub fn new(config: TestSchedulerConfig) -> Self {
         crate::TEST_SCHEDULER_CREATED.store(true, std::sync::atomic::Ordering::Relaxed);
         Self {
+            randomize_order: config.randomize_order,
             rng: Arc::new(Mutex::new(StdRng::seed_from_u64(config.seed))),
             state: Arc::new(Mutex::new(SchedulerState {
                 runnables: VecDeque::new(),
                 timers: Vec::new(),
                 endless_timers: Vec::new(),
                 blocked_sessions: Vec::new(),
-                randomize_order: config.randomize_order,
                 allow_parking: config.allow_parking,
                 blocking: BlockingTasks::default(),
                 timeout_ticks: config.timeout_ticks,
@@ -333,6 +332,17 @@ impl TestScheduler {
         self.step_filtered(StepFilter::All)
     }
 
+    // SharedRng::lock callers can query pending tasks, so always take the RNG before state.
+    fn lock_queue(
+        &self,
+    ) -> (
+        MutexGuard<'_, SchedulerState>,
+        Option<MutexGuard<'_, StdRng>>,
+    ) {
+        let rng = self.randomize_order.then(|| self.rng.lock());
+        (self.state.lock(), rng)
+    }
+
     fn step_filtered(&self, filter: StepFilter) -> bool {
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
@@ -363,7 +373,10 @@ impl TestScheduler {
         }
 
         let runnable = {
-            let state = &mut *self.state.lock();
+            if self.randomize_order && self.state.lock().eligible(filter).next().is_none() {
+                return false;
+            }
+            let (mut state, rng) = self.lock_queue();
 
             // Find candidate tasks:
             // - For foreground tasks (with session_id), only the first task from each session
@@ -373,32 +386,18 @@ impl TestScheduler {
             // - With `StepFilter::BackgroundOnly`, skip foreground tasks entirely
             let mut seen_sessions = HashSet::new();
             let candidate_indices: Vec<usize> = state
-                .runnables
-                .iter()
-                .enumerate()
+                .eligible(filter)
                 .filter(|(_, runnable)| {
-                    if let Some(session_id) = runnable.session_id {
-                        match filter {
-                            StepFilter::All => {}
-                            StepFilter::BackgroundOnly => return false,
-                        }
-                        // Exclude tasks from blocked sessions
-                        if state.blocked_sessions.contains(&session_id) {
-                            return false;
-                        }
-                        // Only include first task from each session (insert returns true if new)
-                        seen_sessions.insert(session_id)
-                    } else {
-                        // Background tasks are always candidates
-                        true
-                    }
+                    runnable
+                        .session_id
+                        .is_none_or(|id| seen_sessions.insert(id))
                 })
                 .map(|(ix, _)| ix)
                 .collect();
 
             if candidate_indices.is_empty() {
                 None
-            } else if state.randomize_order {
+            } else if let Some(mut rng) = rng {
                 // Use priority-weighted random selection
                 let weights: Vec<u32> = candidate_indices
                     .iter()
@@ -408,10 +407,10 @@ impl TestScheduler {
 
                 if total_weight == 0 {
                     // Fallback to uniform random if all weights are zero
-                    let choice = self.rng.lock().random_range(0..candidate_indices.len());
+                    let choice = rng.random_range(0..candidate_indices.len());
                     state.runnables.remove(candidate_indices[choice])
                 } else {
-                    let mut target = self.rng.lock().random_range(0..total_weight);
+                    let mut target = rng.random_range(0..total_weight);
                     let mut selected_idx = 0;
                     for (i, &weight) in weights.iter().enumerate() {
                         if target < weight {
@@ -666,16 +665,14 @@ impl Scheduler for TestScheduler {
         _policy: LocalDispatch,
     ) {
         assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
+        let (mut state, rng) = self.lock_queue();
+        let ix = if let Some(mut rng) = rng {
             let start_ix = state
                 .runnables
                 .iter()
                 .rposition(|task| task.session_id == Some(session_id))
                 .map_or(0, |ix| ix + 1);
-            self.rng
-                .lock()
-                .random_range(start_ix..=state.runnables.len())
+            rng.random_range(start_ix..=state.runnables.len())
         } else {
             state.runnables.len()
         };
@@ -698,9 +695,9 @@ impl Scheduler for TestScheduler {
         priority: Priority,
     ) {
         assert_correct_thread(&self.thread, &self.state);
-        let mut state = self.state.lock();
-        let ix = if state.randomize_order {
-            self.rng.lock().random_range(0..=state.runnables.len())
+        let (mut state, rng) = self.lock_queue();
+        let ix = if let Some(mut rng) = rng {
+            rng.random_range(0..=state.runnables.len())
         } else {
             state.runnables.len()
         };
@@ -858,6 +855,20 @@ enum StepFilter {
     BackgroundOnly,
 }
 
+impl SchedulerState {
+    fn eligible(&self, filter: StepFilter) -> impl Iterator<Item = (usize, &ScheduledRunnable)> {
+        self.runnables
+            .iter()
+            .enumerate()
+            .filter(move |(_, runnable)| {
+                runnable.session_id.is_none_or(|id| match filter {
+                    StepFilter::All => !self.blocked_sessions.contains(&id),
+                    StepFilter::BackgroundOnly => false,
+                })
+            })
+    }
+}
+
 struct ScheduledRunnable {
     session_id: Option<SessionId>,
     priority: Priority,
@@ -891,7 +902,6 @@ struct SchedulerState {
     /// Timers that end after the last instant the clock can represent, so they never elapse.
     endless_timers: Vec<oneshot::Sender<()>>,
     blocked_sessions: Vec<SessionId>,
-    randomize_order: bool,
     allow_parking: bool,
     blocking: BlockingTasks,
     timeout_ticks: RangeInclusive<usize>,

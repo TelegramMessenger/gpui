@@ -1113,6 +1113,29 @@ fn test_nondeterministic_waker_drop_detection() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore)]
+fn background_tick_allows_reading_queue_counts_with_the_rng_locked() {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+        scheduler.background().spawn(async {}).detach();
+        let observer = scheduler.clone();
+        let (start, ready) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let rng = observer.rng();
+            let _guard = rng.lock();
+            start.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            observer.pending_task_counts()
+        });
+        ready.recv().unwrap();
+        assert!(scheduler.tick_background_only());
+        done.send(reader.join().unwrap()).unwrap();
+    });
+    assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), (0, 1));
+}
+
+#[test]
 fn test_background_priority_scheduling() {
     use parking_lot::Mutex;
 
