@@ -73,6 +73,7 @@ pub struct PathBuilder {
     /// PathStyle of the PathBuilder
     pub style: PathStyle,
     dash_array: Option<Vec<Pixels>>,
+    non_finite: bool,
 }
 
 impl From<lyon_path::Builder> for PathBuilder {
@@ -124,6 +125,7 @@ impl Default for PathBuilder {
             style: PathStyle::Fill(FillOptions::default()),
             transform: None,
             dash_array: None,
+            non_finite: false,
         }
     }
 }
@@ -171,19 +173,22 @@ impl PathBuilder {
     /// Move the current point to the given point.
     #[inline]
     pub fn move_to(&mut self, to: Point<Pixels>) {
-        self.raw.move_to(to.into());
+        let to = self.finite(to);
+        self.raw.move_to(to);
     }
 
     /// Draw a straight line from the current point to the given point.
     #[inline]
     pub fn line_to(&mut self, to: Point<Pixels>) {
-        self.raw.line_to(to.into());
+        let to = self.finite(to);
+        self.raw.line_to(to);
     }
 
     /// Draw a curve from the current point to the given point, using the given control point.
     #[inline]
     pub fn curve_to(&mut self, to: Point<Pixels>, ctrl: Point<Pixels>) {
-        self.raw.quadratic_bezier_to(ctrl.into(), to.into());
+        let (to, ctrl) = (self.finite(to), self.finite(ctrl));
+        self.raw.quadratic_bezier_to(ctrl, to);
     }
 
     /// Adds a cubic Bézier to the [`Path`] given its two control points
@@ -195,8 +200,12 @@ impl PathBuilder {
         control_a: Point<Pixels>,
         control_b: Point<Pixels>,
     ) {
-        self.raw
-            .cubic_bezier_to(control_a.into(), control_b.into(), to.into());
+        let (to, control_a, control_b) = (
+            self.finite(to),
+            self.finite(control_a),
+            self.finite(control_b),
+        );
+        self.raw.cubic_bezier_to(control_a, control_b, to);
     }
 
     /// Adds an elliptical arc.
@@ -208,6 +217,14 @@ impl PathBuilder {
         sweep: bool,
         to: Point<Pixels>,
     ) {
+        let finite_input = [radii, to]
+            .iter()
+            .all(|point| point.x.0.is_finite() && point.y.0.is_finite())
+            && x_rotation.0.is_finite();
+        if !finite_input {
+            self.non_finite = true;
+            return;
+        }
         let arc = SvgArc {
             from: self.raw.current_position(),
             to: to.into(),
@@ -244,7 +261,10 @@ impl PathBuilder {
 
     /// Adds a polygon.
     pub fn add_polygon(&mut self, points: &[Point<Pixels>], closed: bool) {
-        let points = points.iter().copied().map(|p| p.into()).collect::<Vec<_>>();
+        let points = points
+            .iter()
+            .map(|point| self.finite(*point))
+            .collect::<Vec<_>>();
         self.raw.add_polygon(Polygon {
             points: points.as_ref(),
             closed,
@@ -300,6 +320,15 @@ impl PathBuilder {
         }
     }
 
+    fn finite(&mut self, point: Point<Pixels>) -> lyon_path::math::Point {
+        if point.x.0.is_finite() && point.y.0.is_finite() {
+            point.into()
+        } else {
+            self.non_finite = true;
+            lyon_path::math::Point::default()
+        }
+    }
+
     /// Builds into a [`Path`].
     pub fn build(self) -> Result<Path, Error> {
         let (curves, fill_rule) = self.outline()?;
@@ -308,6 +337,9 @@ impl PathBuilder {
 
     /// The closed contours to fill, and the rule to fill them by.
     fn outline(self) -> Result<(Vec<PathCurve>, FillRule), Error> {
+        if self.non_finite {
+            bail!("path has a non-finite point");
+        }
         let path = if let Some(transform) = self.transform {
             self.raw.build().transformed(&transform)
         } else {
@@ -874,6 +906,46 @@ mod tests {
             .map(|p| (p.x - center_x).hypot(p.y - center_y))
             .fold(0.0, f32::max);
         assert!((outer - (radius + width / 2.0)).abs() < 0.2, "{outer}");
+    }
+
+    #[test]
+    fn non_finite_input_fails_the_build_instead_of_panicking() {
+        let start = point(px(0.), px(0.));
+        let end = point(px(10.), px(10.));
+        let cases: [(&str, fn(&mut PathBuilder, Point<Pixels>)); 8] = [
+            ("move_to", |b, bad| b.move_to(bad)),
+            ("line_to", |b, bad| b.line_to(bad)),
+            ("curve_to", |b, bad| b.curve_to(bad, point(px(5.), px(0.)))),
+            ("cubic_bezier_to", |b, bad| {
+                b.cubic_bezier_to(point(px(5.), px(0.)), bad, point(px(5.), px(0.)))
+            }),
+            ("add_polygon", |b, bad| {
+                b.add_polygon(&[point(px(0.), px(0.)), bad], true)
+            }),
+            ("arc_to radii", |b, bad| {
+                b.arc_to(bad, px(0.), false, true, point(px(20.), px(0.)))
+            }),
+            ("arc_to end", |b, bad| {
+                b.arc_to(point(px(5.), px(5.)), px(0.), false, true, bad)
+            }),
+            ("relative_arc_to", |b, bad| {
+                b.relative_arc_to(point(px(5.), px(5.)), px(0.), false, true, bad)
+            }),
+        ];
+
+        for (label, add) in cases {
+            for value in [f32::NAN, f32::INFINITY] {
+                for mut builder in [PathBuilder::fill(), PathBuilder::stroke(px(2.))] {
+                    builder.move_to(start);
+                    add(&mut builder, point(px(value), px(1.)));
+                    builder.line_to(end);
+                    let Err(error) = builder.build() else {
+                        panic!("{label} {value}: build should fail");
+                    };
+                    assert_eq!(error.to_string(), "path has a non-finite point", "{label}");
+                }
+            }
+        }
     }
 
     #[test]
