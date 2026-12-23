@@ -71,6 +71,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -267,6 +268,7 @@ pub(crate) struct Globals {
     gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
     pub(super) dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
     pub(super) system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
     pub(super) executor: ForegroundExecutor,
     pub(super) frame_ping: Ping,
 }
@@ -325,6 +327,8 @@ impl Globals {
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+            // Since version 3, `wl_output.done` ends its updates too.
+            xdg_output_manager: globals.bind(&qh, 3..=3, ()).ok(),
             executor,
             qh,
             frame_ping,
@@ -338,6 +342,8 @@ struct InProgressOutput {
     scale: Option<i32>,
     position: Option<Point<Pixels>>,
     size: Option<Size<DevicePixels>>,
+    logical_size: Option<Size<Pixels>>,
+    xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
     /// Whether the output is turned by 90 or 270 degrees.
     on_its_side: bool,
     subpixel: Option<wl_output::Subpixel>,
@@ -405,11 +411,17 @@ impl InProgressOutput {
             } else {
                 mode_size
             };
+            // In its physical layout mode, Mutter gives the logical size in physical pixels,
+            // also for a scaled output.
+            let logical_size = self
+                .logical_size
+                .filter(|logical_size| *logical_size != size.to_pixels(1.0));
             Some(Output {
                 name: self.name.clone(),
                 scale,
                 position,
                 size,
+                logical_size,
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
             })
@@ -426,13 +438,19 @@ pub(crate) struct Output {
     /// In the compositor's logical coordinates, which the scale does not apply to.
     position: Point<Pixels>,
     size: Size<DevicePixels>,
+    /// The size in the compositor's logical coordinates, when it tells it.
+    logical_size: Option<Size<Pixels>>,
     pub(super) subpixel: Option<wl_output::Subpixel>,
     pub(super) refresh_interval: Option<Duration>,
 }
 
 impl Output {
     pub(super) fn bounds(&self, scale: f32) -> Bounds<Pixels> {
-        Bounds::new(self.position, self.size.to_pixels(scale))
+        // `wl_output` rounds a fractional scale up, so dividing by it makes the output too small.
+        let size = self
+            .logical_size
+            .unwrap_or_else(|| self.size.to_pixels(scale));
+        Bounds::new(self.position, size)
     }
 }
 
@@ -1399,6 +1417,15 @@ impl WaylandConnection {
         )
         .context("failed to bind required Wayland globals")?;
 
+        if let Some(manager) = &globals.xdg_output_manager {
+            for (id, output) in &wl_outputs {
+                if let Some(in_progress_output) = in_progress_outputs.get_mut(id) {
+                    in_progress_output.xdg_output =
+                        Some(manager.get_xdg_output(output, &qh, id.clone()));
+                }
+            }
+        }
+
         let data_device = globals
             .data_device_manager
             .as_ref()
@@ -2010,9 +2037,18 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     };
                     let output = registry.bind::<wl_output::WlOutput, _, _>(name, version, qh, ());
 
-                    state
-                        .in_progress_outputs
-                        .insert(output.id(), InProgressOutput::default());
+                    let xdg_output = state
+                        .globals
+                        .xdg_output_manager
+                        .as_ref()
+                        .map(|manager| manager.get_xdg_output(&output, qh, output.id()));
+                    state.in_progress_outputs.insert(
+                        output.id(),
+                        InProgressOutput {
+                            xdg_output,
+                            ..InProgressOutput::default()
+                        },
+                    );
                     state.output_globals.insert(name, output.id());
                     state.wl_outputs.insert(output.id(), output);
                 }
@@ -2035,7 +2071,13 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     return;
                 };
                 let was_complete = state.outputs.remove(&id).is_some();
-                state.in_progress_outputs.remove(&id);
+                if let Some(xdg_output) = state
+                    .in_progress_outputs
+                    .remove(&id)
+                    .and_then(|output| output.xdg_output)
+                {
+                    xdg_output.destroy();
+                }
                 if let Some(output) = state.wl_outputs.remove(&id)
                     && output.version() >= wl_output::REQ_RELEASE_SINCE
                 {
@@ -2057,6 +2099,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
@@ -2159,6 +2202,25 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             window.handle_output_changed(&id, &complete);
         }
         this.report_displays_changed();
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        output_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event
+            && let Some(output) = state.in_progress_outputs.get_mut(output_id)
+        {
+            output.logical_size = Some(size(px(width as f32), px(height as f32)));
+        }
     }
 }
 
@@ -4054,6 +4116,63 @@ mod tests {
             displays[0].bounds(),
             Bounds::new(point(px(1920.), px(0.)), size(px(1920.), px(1080.)))
         );
+    }
+
+    #[test]
+    fn a_fractionally_scaled_output_has_its_logical_size() {
+        const XDG_OUTPUT_MANAGER: RegistryEvent =
+            RegistryEvent::Global(6, "zxdg_output_manager_v1", 3);
+
+        // A 3840x2160 monitor, for which `wl_output` reports the scale 2.
+        for (logical, expected) in [
+            // At 150%.
+            ((2560, 1440), size(px(2560.), px(1440.))),
+            // At 200% in Mutter's physical layout mode.
+            ((3840, 2160), size(px(1920.), px(1080.))),
+        ] {
+            let client = TestClient::connect_with(&[XDG_OUTPUT_MANAGER], &[]);
+            let (id, output, xdg_output) = {
+                let state = client.state();
+                let (id, output) = state.wl_outputs.iter().next().expect("an output");
+                let xdg_output = state.in_progress_outputs[id].xdg_output.clone();
+                (
+                    id.clone(),
+                    output.clone(),
+                    xdg_output.expect("an xdg_output"),
+                )
+            };
+            for event in [
+                wl_output::Event::Geometry {
+                    x: 0,
+                    y: 0,
+                    physical_width: 600,
+                    physical_height: 340,
+                    subpixel: WEnum::Value(wl_output::Subpixel::Unknown),
+                    make: String::new(),
+                    model: String::new(),
+                    transform: WEnum::Value(wl_output::Transform::Normal),
+                },
+                wl_output::Event::Mode {
+                    flags: WEnum::Value(wl_output::Mode::Current),
+                    width: 3840,
+                    height: 2160,
+                    refresh: 60_000,
+                },
+                wl_output::Event::Scale { factor: 2 },
+            ] {
+                client.send(&output, event);
+            }
+            let (width, height) = logical;
+            client.send_with_data(
+                &xdg_output,
+                zxdg_output_v1::Event::LogicalSize { width, height },
+                &id,
+            );
+            client.send(&output, wl_output::Event::Done);
+
+            let displays = client.wayland.displays();
+            assert_eq!(displays[0].bounds().size, expected, "{logical:?}");
+        }
     }
 
     #[test]

@@ -90,13 +90,22 @@ impl TestClient {
         P: Proxy + 'static,
         WaylandClientStatePtr: Dispatch<P, ()>,
     {
+        self.send_with_data(proxy, event, &());
+    }
+
+    /// Like `send`, for an object that was created with `data`.
+    pub(super) fn send_with_data<P, D>(&self, proxy: &P, event: P::Event, data: &D)
+    where
+        P: Proxy + 'static,
+        WaylandClientStatePtr: Dispatch<P, D>,
+    {
         let queue = self.state().globals.qh.clone();
         let mut client = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
-        <WaylandClientStatePtr as Dispatch<P, ()>>::event(
+        <WaylandClientStatePtr as Dispatch<P, D>>::event(
             &mut client,
             proxy,
             event,
-            &(),
+            data,
             &self.connection(),
             &queue,
         );
