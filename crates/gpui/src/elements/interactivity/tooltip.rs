@@ -79,12 +79,16 @@ fn clear_active_tooltip_for_drag(
     }
 }
 
-fn clear_active_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>, window: &mut Window) {
+fn clear_active_tooltip(
+    active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
+    current_view: EntityId,
+    cx: &mut App,
+) {
     let previous = active_tooltip.borrow_mut().take();
     match previous {
         None | Some(ActiveTooltip::WaitingForShow { .. }) => {}
         Some(ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. }) => {
-            window.refresh();
+            cx.notify(current_view);
         }
     }
 }
@@ -92,7 +96,9 @@ fn clear_active_tooltip(active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>, win
 fn clear_active_tooltip_if_dismissible(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     tooltip_id: Option<TooltipId>,
-    window: &mut Window,
+    current_view: EntityId,
+    window: &Window,
+    cx: &mut App,
 ) {
     let should_clear = match active_tooltip.borrow().as_ref() {
         Some(ActiveTooltip::WaitingForShow { .. }) => true,
@@ -103,7 +109,7 @@ fn clear_active_tooltip_if_dismissible(
         _ => false,
     };
     if should_clear {
-        clear_active_tooltip(active_tooltip, window);
+        clear_active_tooltip(active_tooltip, current_view, cx);
     }
 }
 
@@ -179,10 +185,16 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
                 );
                 // A press or scroll changes the target under the pointer, so cancel any pending
                 // tooltip and dismiss non-hoverable tooltips when the tooltip itself isn't hovered.
-                clear_active_tooltip_if_dismissible(&active_tooltip, tooltip_id, window);
+                clear_active_tooltip_if_dismissible(
+                    &active_tooltip,
+                    tooltip_id,
+                    current_view,
+                    window,
+                    cx,
+                );
             } else if event_type == TypeId::of::<MouseExitEvent>() {
                 // No mouse move reports that the pointer left the window.
-                clear_active_tooltip(&active_tooltip, window);
+                clear_active_tooltip(&active_tooltip, current_view, cx);
             } else if event_type == TypeId::of::<LongPressEvent>()
                 && phase.bubble()
                 && let Some(event) = event.downcast_ref::<LongPressEvent>()
@@ -447,14 +459,15 @@ fn show_tooltip(
                     None | Some(ActiveTooltip::WaitingForShow { .. }) => false,
                 };
                 if is_long_press_tooltip {
-                    clear_active_tooltip(&active_tooltip, window);
+                    active_tooltip.borrow_mut().take();
+                    window.refresh();
                 }
             }
         });
     }
     let did_show = new_tooltip.is_some();
     *active_tooltip.borrow_mut() = new_tooltip;
-    window.refresh();
+    cx.notify(current_view);
     did_show
 }
 
@@ -572,7 +585,7 @@ fn handle_tooltip_check_visible_and_update(
                         return;
                     };
                     if active_tooltip.borrow_mut().take().is_some() {
-                        cx.update(|window, _cx| window.refresh()).ok();
+                        cx.update(move |_, cx| cx.notify(current_view)).ok();
                     }
                 }
             });
@@ -701,6 +714,94 @@ mod tests {
             [(true, 0), (true, 0)],
             "(released, extra renders) on pointer leave and cover"
         );
+    }
+
+    #[gpui::test]
+    fn tooltips_redraw_only_the_cached_view_they_belong_to(cx: &mut TestAppContext) {
+        struct Label;
+
+        impl Render for Label {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct Button {
+            hoverable: bool,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = div().id("button").size_full();
+                if self.hoverable {
+                    button.hoverable_tooltip(|_, cx| cx.new(|_| Label).into())
+                } else {
+                    button.tooltip(|_, cx| cx.new(|_| Label).into())
+                }
+            }
+        }
+
+        struct Content(usize);
+
+        impl Render for Content {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div().size_full()
+            }
+        }
+
+        struct Root {
+            button: crate::Entity<Button>,
+            content: crate::Entity<Content>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let style = || crate::StyleRefinement::default().size(px(50.));
+                div()
+                    .size_full()
+                    .child(self.button.clone().cached(style()))
+                    .child(self.content.clone().cached(style()))
+            }
+        }
+
+        for hoverable in [false, true] {
+            let content = cx.new(|_| Content(0));
+            let (_, cx) = cx.add_window_view(|_, cx| Root {
+                button: cx.new(|_| Button { hoverable }),
+                content: content.clone(),
+            });
+            let position = point(px(10.), px(10.));
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            let renders =
+                |cx: &mut crate::VisualTestContext| content.read_with(cx, |view, _| view.0);
+            let before = renders(cx);
+
+            cx.background_executor
+                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tooltip").is_some());
+            let shown = renders(cx);
+
+            if hoverable {
+                cx.simulate_mouse_move(point(px(300.), px(300.)), None, Modifiers::none());
+                cx.background_executor
+                    .advance_clock(HOVERABLE_TOOLTIP_HIDE_DELAY);
+                cx.run_until_parked();
+            } else {
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-1.))),
+                    ..Default::default()
+                });
+            }
+            assert!(cx.debug_bounds("tooltip").is_none());
+            assert_eq!(
+                (shown, renders(cx)),
+                (before, before),
+                "the other view was drawn again, hoverable: {hoverable}"
+            );
+        }
     }
 
     #[gpui::test]
