@@ -415,6 +415,19 @@ impl PlatformTextSystem for CosmicTextSystem {
         let lock = self.0.read();
         let loaded = lock.loaded_font(font_id);
         let metrics = loaded.font.as_swash().metrics(&loaded.coords);
+        let bounds = loaded.font.metrics().bounds;
+        drop(lock);
+
+        // Fonts declare these heights only since version 2 of the OS/2 table, and swash returns
+        // zero for older ones. Measure a letter instead, as the OpenType specification suggests.
+        let height = |declared: f32, letter| {
+            if declared != 0. {
+                return declared;
+            }
+            self.glyph_for_char(font_id, letter)
+                .and_then(|glyph| self.typographic_bounds(font_id, glyph).ok())
+                .map_or(declared, |bounds| bounds.bottom())
+        };
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -423,9 +436,9 @@ impl PlatformTextSystem for CosmicTextSystem {
             line_gap: metrics.leading,
             underline_position: metrics.underline_offset,
             underline_thickness: metrics.stroke_size,
-            cap_height: metrics.cap_height,
-            x_height: metrics.x_height,
-            bounding_box: match loaded.font.metrics().bounds {
+            cap_height: height(metrics.cap_height, 'H'),
+            x_height: height(metrics.x_height, 'x'),
+            bounding_box: match bounds {
                 Some(b) if b.x_min < b.x_max && b.y_min < b.y_max => {
                     Bounds::from_corners(point(b.x_min, b.y_min), point(b.x_max, b.y_max))
                 }
@@ -2563,6 +2576,30 @@ mod tests {
             assert_eq!(
                 system.font_metrics(id).bounding_box,
                 Bounds::from_corners(min, max)
+            );
+        }
+        Ok(())
+    }
+
+    /// The OS/2 table has cap and x heights since version 2. DejaVu, for example, has version 1.
+    #[test]
+    fn fonts_without_cap_and_x_heights_use_the_heights_of_their_letters() -> Result<()> {
+        let mut font = rename_family(IBM_PLEX, "IBM Plex Sans", "IBM Plex Old1");
+        let record = font
+            .windows(4)
+            .position(|tag| tag == b"OS/2")
+            .context("missing OS/2 table")?;
+        let offset = u32::from_be_bytes(font[record + 8..record + 12].try_into()?) as usize;
+        font[offset..offset + 2].copy_from_slice(&1u16.to_be_bytes());
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Owned(font)])?;
+
+        for family in ["IBM Plex Sans", "IBM Plex Old1"] {
+            let metrics = system.font_metrics(system.font_id(&gpui::font(family))?);
+            assert_eq!(
+                (metrics.cap_height, metrics.x_height),
+                (698., 516.),
+                "{family}"
             );
         }
         Ok(())
