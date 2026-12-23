@@ -3257,6 +3257,8 @@ impl Occluder {
             return None;
         }
         // Intersect with content_mask and inset by 1 px so subpixel / AA edge pixels are never culled.
+        // A plain rectangle fills every pixel up to an edge on the pixel grid, so it needs no inset
+        // there and can hide a background with the same bounds.
         let corners = quad.corner_radii;
         let radius = corners
             .top_left
@@ -3276,10 +3278,16 @@ impl Occluder {
             (0., reach)
         };
         let mask = quad.content_mask.bounds;
-        let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
-        let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
-        let right = (bounds.right().0 - inset_x.max(border.right.0)).min(mask.right().0) - 1.;
-        let bottom = (bounds.bottom().0 - inset_y.max(border.bottom.0)).min(mask.bottom().0) - 1.;
+        let is_plain = radius == 0. && !border.any(|width| width.0 > 0.);
+        let edge_inset = |edge: f32| if is_plain && edge.fract() == 0. { 0. } else { 1. };
+        let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0);
+        let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0);
+        let right = (bounds.right().0 - inset_x.max(border.right.0)).min(mask.right().0);
+        let bottom = (bounds.bottom().0 - inset_y.max(border.bottom.0)).min(mask.bottom().0);
+        let left = left + edge_inset(left);
+        let top = top + edge_inset(top);
+        let right = right - edge_inset(right);
+        let bottom = bottom - edge_inset(bottom);
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
@@ -4192,7 +4200,8 @@ mod tests {
         scene.finish();
         let xs: Vec<_> = scene.quads.iter().map(|q| q.bounds.origin.x.0).collect();
         assert_eq!(xs, [210., 200., 120., 0.]);
-        assert_eq!(scene.culled_primitives(), 1);
+        assert!(scene.underlines.is_empty());
+        assert_eq!(scene.culled_primitives(), 2);
     }
 
     #[test]
@@ -4359,6 +4368,75 @@ mod tests {
     }
 
     #[test]
+    fn plain_quads_on_the_pixel_grid_hide_backgrounds_with_the_same_bounds() {
+        let culled = |cover: Quad, behind: Quad| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(behind);
+            scene.insert_primitive(cover);
+            scene.finish();
+            scene.culled_primitives()
+        };
+        let quad = test_quad(10., 20., 120., 100., 1.);
+        assert_eq!(culled(quad, quad), 1);
+
+        let clipped = |x, width| {
+            let mut quad = test_quad(0., 20., 300., 100., 1.);
+            quad.content_mask.bounds = test_quad(x, 0., width, 200., 1.).bounds;
+            quad
+        };
+        assert_eq!(culled(clipped(10., 120.), clipped(10., 120.)), 1);
+
+        // Each of these leaves some of the pixels at its edge to what is behind it.
+        for (x, y, width, height) in [
+            (10.25, 20., 119.75, 100.),
+            (10., 20.25, 120., 99.75),
+            (10., 20., 119.75, 100.),
+            (10., 20., 120., 99.75),
+        ] {
+            let quad = test_quad(x, y, width, height, 1.);
+            assert_eq!(culled(quad, quad), 0, "{quad:?}");
+        }
+        assert_eq!(culled(clipped(10.25, 119.75), clipped(10.25, 119.75)), 0);
+        let mut rounded = quad;
+        rounded.corner_radii.top_left = ScaledPixels(4.);
+        assert_eq!(culled(rounded, quad), 0);
+        let mut bordered = quad;
+        bordered.border_widths.left = ScaledPixels(1.);
+        assert_eq!(culled(bordered, quad), 0);
+    }
+
+    #[gpui::test]
+    fn nested_full_size_backgrounds_leave_one_quad(cx: &mut crate::TestAppContext) {
+        use crate::{AppContext as _, IntoElement, ParentElement as _, Styled as _, div};
+
+        struct Nested;
+        impl crate::Render for Nested {
+            fn render(
+                &mut self,
+                _: &mut crate::Window,
+                _: &mut crate::Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().bg(crate::red()).child(
+                    div()
+                        .size_full()
+                        .bg(crate::green())
+                        .child(div().size_full().bg(crate::blue())),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, _| Nested);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let quads = &window.rendered_frame.scene.quads;
+            assert_eq!(quads.len(), 1);
+            assert_eq!(quads[0].background, crate::blue().into());
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn rounded_corners_borders_and_translucent_fills_do_not_occlude() {
         let mut scene = Scene::default();
         scene.insert_primitive(test_quad(50., 50., 40., 40., 0.5));
@@ -4408,12 +4486,12 @@ mod tests {
     #[test]
     fn partially_overlapping_and_edge_primitives_are_kept() {
         let mut scene = Scene::default();
-        // Crosses the left edge of the 1 px inset occluder (x=101).
-        scene.insert_primitive(test_quad(100., 120., 20., 20., 0.5));
-        // Completely inside the 1 px inset occluder [101..199, 101..199].
+        // Crosses the left edge of the 1 px inset occluder (x=101.5).
+        scene.insert_primitive(test_quad(101., 120., 20., 20., 0.5));
+        // Completely inside the 1 px inset occluder [101.5..198.5, 101.5..198.5].
         scene.insert_primitive(test_quad(102., 120., 20., 20., 0.5));
-        // Opaque occluder [100..200, 100..200].
-        scene.insert_primitive(test_quad(100., 100., 100., 100., 1.0));
+        // Opaque occluder [100.5..199.5, 100.5..199.5], whose edges are between pixels.
+        scene.insert_primitive(test_quad(100.5, 100.5, 99., 99., 1.0));
         scene.finish();
 
         assert_eq!(scene.culled_primitives(), 1);

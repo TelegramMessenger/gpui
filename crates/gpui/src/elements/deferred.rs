@@ -458,7 +458,7 @@ mod tests {
                                     let mut overlay = div()
                                         .w(bounds.size.width)
                                         .h(bounds.size.height)
-                                        .bg(crate::blue())
+                                        .bg(crate::blue().opacity(0.5))
                                         .into_any_element();
                                     overlay.layout_as_root(AvailableSpace::min_size(), window, cx);
                                     window.defer_draw(overlay, bounds.origin, 2, None);
@@ -513,11 +513,15 @@ mod tests {
                 painted_colors_at(window, target)
             })
         };
-        let colors_without_drag = [crate::green(), crate::red().opacity(0.5), crate::blue()];
+        let colors_without_drag = [
+            crate::green(),
+            crate::red().opacity(0.5),
+            crate::blue().opacity(0.5),
+        ];
         let colors_with_drag = [
             crate::green().opacity(0.25),
             crate::red().opacity(0.125),
-            crate::blue().opacity(0.25),
+            crate::blue().opacity(0.125),
         ];
         assert_eq!(colors(cx), colors_without_drag);
 
@@ -896,15 +900,24 @@ mod tests {
                 .with_priority(self.target_priority);
                 let mut parent = div().child(popup);
                 if self.occlude_parent {
-                    parent = parent.size(px(160.)).bg(crate::blue()).occlude();
+                    parent = parent
+                        .size(px(160.))
+                        .bg(crate::blue().opacity(0.5))
+                        .occlude();
                 }
                 let mut root = div()
                     .size_full()
                     .child(deferred(parent).with_priority(self.parent_priority));
                 if let Some(priority) = self.backdrop_priority {
                     root = root.child(
-                        deferred(div().absolute().inset_0().bg(crate::blue()).occlude())
-                            .with_priority(priority),
+                        deferred(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(crate::blue().opacity(0.5))
+                                .occlude(),
+                        )
+                        .with_priority(priority),
                     );
                 }
                 root
@@ -912,9 +925,30 @@ mod tests {
         }
 
         let cases = [
-            (0, 1, Some(20), false, [crate::red(), crate::blue()], 0),
-            (0, 30, Some(20), false, [crate::blue(), crate::red()], 1),
-            (20, 1, None, true, [crate::red(), crate::blue()], 0),
+            (
+                0,
+                1,
+                Some(20),
+                false,
+                [crate::red(), crate::blue().opacity(0.5)],
+                0,
+            ),
+            (
+                0,
+                30,
+                Some(20),
+                false,
+                [crate::blue().opacity(0.5), crate::red()],
+                1,
+            ),
+            (
+                20,
+                1,
+                None,
+                true,
+                [crate::red(), crate::blue().opacity(0.5)],
+                0,
+            ),
         ];
         let target = point(px(40.), px(40.));
         for (
@@ -996,8 +1030,14 @@ mod tests {
                 );
                 if let Some(priority) = self.backdrop_priority {
                     root = root.child(
-                        deferred(div().absolute().inset_0().bg(crate::blue()).occlude())
-                            .with_priority(priority),
+                        deferred(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(crate::blue().opacity(0.5))
+                                .occlude(),
+                        )
+                        .with_priority(priority),
                     );
                 }
                 root
@@ -1021,10 +1061,10 @@ mod tests {
         let target = point(px(40.), px(40.));
         let steps: &[(Option<usize>, usize, &[crate::Hsla], usize)] = &[
             (None, 0, &[crate::red()], 1),
-            (Some(20), 2, &[crate::red(), crate::blue()], 1),
-            (Some(10), 0, &[crate::blue(), crate::red()], 2),
-            (Some(5), 3, &[crate::blue(), crate::red()], 3),
-            (Some(20), 1, &[crate::red(), crate::blue()], 3),
+            (Some(20), 2, &[crate::red(), crate::blue().opacity(0.5)], 1),
+            (Some(10), 0, &[crate::blue().opacity(0.5), crate::red()], 2),
+            (Some(5), 3, &[crate::blue().opacity(0.5), crate::red()], 3),
+            (Some(20), 1, &[crate::red(), crate::blue().opacity(0.5)], 3),
             (None, 0, &[crate::red()], 4),
         ];
         for &(backdrop_priority, extra_hitboxes, colors, expected_clicks) in steps {
