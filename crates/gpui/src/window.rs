@@ -3119,6 +3119,14 @@ impl Window {
                             for generation in window.pressed_buttons.values_mut() {
                                 *generation = window.button_press_sequence;
                             }
+                            // Without a timeout, the binding would still wait when the user comes back.
+                            if window
+                                .pending_input
+                                .as_ref()
+                                .is_some_and(|pending| pending.timeout.is_none())
+                            {
+                                window.clear_pending_keystrokes(cx);
+                            }
                         }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {

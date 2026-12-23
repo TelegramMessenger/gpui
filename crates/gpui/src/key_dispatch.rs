@@ -3069,6 +3069,40 @@ mod tests {
     }
 
     #[crate::test]
+    fn deactivating_the_window_ends_a_binding_without_a_timeout(cx: &mut TestAppContext) {
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        let reactivate = |cx: &mut VisualTestContext| {
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        };
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+            cx.bind_keys([
+                KeyBinding::new("j k", TestAction, None),
+                KeyBinding::new("ctrl-x k", TestAction, None),
+            ]);
+        });
+
+        cx.simulate_keystrokes("ctrl-x");
+        reactivate(cx);
+        cx.update(|window, _| assert!(window.pending_input_is_none()));
+        cx.simulate_keystrokes("k");
+        test.read_with(cx, |test, _| {
+            assert_eq!(test.text.borrow().as_str(), "k");
+            assert_eq!(test.action_count.get(), 0);
+        });
+
+        // A waiting character is still typed when its timeout ends.
+        cx.simulate_keystrokes("j");
+        reactivate(cx);
+        cx.executor().advance_clock(PENDING_INPUT_TIMEOUT);
+        cx.run_until_parked();
+        test.read_with(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "kj"));
+    }
+
+    #[crate::test]
     fn dispatched_characters_respect_text_input_acceptance(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
