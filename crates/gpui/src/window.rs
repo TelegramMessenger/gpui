@@ -13471,8 +13471,18 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
                 .size_full()
-                .child(div().w(px(50.)).h(px(50.)).track_focus(&self.a))
-                .child(div().w(px(50.)).h(px(50.)).track_focus(&self.b))
+                .child(
+                    div()
+                        .size(px(50.))
+                        .track_focus(&self.a)
+                        .on_key_down(|_, window, cx| window.blur(cx)),
+                )
+                .child(
+                    div()
+                        .size(px(50.))
+                        .track_focus(&self.b)
+                        .focus(|style| style.bg(crate::red())),
+                )
         }
     }
 
@@ -13519,6 +13529,78 @@ mod tests {
             })
             .unwrap();
         assert_eq!(b_focus_count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn focus_restored_after_explicit_blur_is_rendered(cx: &mut TestAppContext) {
+        for forward_back in [false, true] {
+            let count = Rc::new(Cell::new(0));
+            let (view, cx) = cx.add_window_view({
+                let count = count.clone();
+                move |window, cx| {
+                    let a = cx.focus_handle();
+                    let b = cx.focus_handle();
+                    window.focus(&a, cx);
+                    cx.on_focus_lost(window, |this: &mut FocusForwarder, window, cx| {
+                        window.focus(&this.b, cx);
+                    })
+                    .detach();
+                    cx.on_focus(&b, window, move |this, window, cx| {
+                        count.set(count.get() + 1);
+                        if forward_back {
+                            window.focus(&this.a, cx);
+                        }
+                    })
+                    .detach();
+                    FocusForwarder { a, b }
+                }
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("escape");
+            let platform = cx.platform_window();
+            for _ in 0..20 {
+                platform.simulate_scheduled_frame();
+            }
+            assert!(!platform.frame_scheduled(), "the window keeps redrawing");
+            cx.update(|window, cx| {
+                let view = view.read(cx);
+                let target = if forward_back { &view.a } else { &view.b };
+                assert!(target.is_focused(window));
+                assert_eq!(count.get(), 1);
+                let focus_style = crate::red().into();
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(
+                    quads.iter().any(|quad| quad.background == focus_style),
+                    !forward_back
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn restoring_focus_to_a_missing_element_after_blur_does_not_request_a_frame(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let a = cx.focus_handle();
+            let missing = cx.focus_handle();
+            window.focus(&a, cx);
+            cx.on_focus_lost(window, move |_, window, cx| window.focus(&missing, cx))
+                .detach();
+            FocusForwarder {
+                a,
+                b: cx.focus_handle(),
+            }
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.blur(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.focused(cx).is_some());
+            assert!(!window.invalidator.is_dirty());
+        });
     }
 
     struct InlineEditor {
@@ -13599,6 +13681,7 @@ mod tests {
 
     #[gpui::test]
     fn test_restored_focus_that_is_lost_again_does_not_redraw_forever(cx: &mut TestAppContext) {
+        close_inline_editor(cx, |_, window, cx| window.blur(cx));
         close_inline_editor(cx, |this, window, cx| window.focus(&this.editor, cx));
         close_inline_editor(cx, |_, window, cx| {
             cx.defer_in(window, |this, window, cx| window.focus(&this.editor, cx));
