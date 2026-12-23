@@ -1,8 +1,8 @@
 use refineable::Refineable as _;
 
 use crate::{
-    App, Bounds, Display, Element, ElementId, GlobalElementId, InspectorElementId, Pixels, Style,
-    StyleRefinement, Styled, Visibility, Window,
+    App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
+    InspectorElementId, Pixels, Style, StyleRefinement, Styled, Visibility, Window,
     element::{ElementBox, element_box},
 };
 
@@ -15,6 +15,7 @@ pub fn canvas<T>(
     Canvas {
         callbacks: element_box!((Some(prepaint), Some(paint)), dyn CanvasCallbacks<T>),
         style: StyleRefinement::default(),
+        cursor_hitbox: None,
     }
 }
 
@@ -23,6 +24,7 @@ pub fn canvas<T>(
 pub struct Canvas<T> {
     callbacks: ElementBox<dyn CanvasCallbacks<T>>,
     style: StyleRefinement,
+    cursor_hitbox: Option<Hitbox>,
 }
 
 trait CanvasCallbacks<T> {
@@ -82,6 +84,9 @@ impl<T: 'static> Element for Canvas<T> {
             return None;
         }
 
+        if style.mouse_cursor.is_some() {
+            self.cursor_hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        }
         let invisible = style.visibility == Visibility::Hidden;
         Some(window.with_invisible_contents(invisible, |window| {
             window.with_element_opacity(style.opacity, |window| {
@@ -110,6 +115,12 @@ impl<T: 'static> Element for Canvas<T> {
         match style.visibility {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
+                    if let Some((cursor, hitbox)) =
+                        style.mouse_cursor.zip(self.cursor_hitbox.as_ref())
+                        && !cx.has_active_drag()
+                    {
+                        window.set_cursor_style(cursor, hitbox);
+                    }
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_clip(window.overflow_clip(bounds, style), |window| {
                             self.callbacks.paint(bounds, prepaint, window, cx)
@@ -131,8 +142,54 @@ impl<T> Styled for Canvas<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{TestAppContext, black, fill, point, px, size};
+    use crate::{
+        AnyElement, Context, CursorStyle, IntoElement as _, Modifiers, ParentElement as _, Render,
+        TestAppContext, black, container_query, div, fill, image_cache, point, px, retain_all,
+        size,
+    };
     use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn elements_without_listeners_show_their_cursor_style(cx: &mut TestAppContext) {
+        struct Page(fn() -> AnyElement);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl crate::IntoElement {
+                (self.0)()
+            }
+        }
+
+        let elements: [fn() -> AnyElement; 3] = [
+            || {
+                canvas(|_, _, _| {}, |_, _, _, _| {})
+                    .size(px(50.))
+                    .cursor_crosshair()
+                    .into_any_element()
+            },
+            || {
+                container_query(|_, _, _| div())
+                    .size(px(50.))
+                    .cursor_crosshair()
+                    .into_any_element()
+            },
+            || {
+                image_cache(retain_all("images"))
+                    .size(px(50.))
+                    .child(div())
+                    .cursor_crosshair()
+                    .into_any_element()
+            },
+        ];
+        for element in elements {
+            let (_, cx) = cx.add_window_view(|_, _| Page(element));
+            let mut cursor_at = |x: f32| {
+                cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::default());
+                cx.update(|window, _| window.rendered_frame.cursor_style(window))
+            };
+            assert_eq!(cursor_at(10.), Some(CursorStyle::Crosshair));
+            assert_eq!(cursor_at(60.), None);
+        }
+    }
 
     #[gpui::test]
     fn invisible_canvas_is_not_painted(cx: &mut TestAppContext) {

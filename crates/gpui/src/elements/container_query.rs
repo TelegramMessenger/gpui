@@ -6,8 +6,8 @@ use refineable::Refineable as _;
 
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Display, Edges, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style, StyleRefinement, Styled,
-    Visibility, Window, relative,
+    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Pixels, Size, Style,
+    StyleRefinement, Styled, Visibility, Window, relative,
 };
 
 /// Construct a container query element with the given render callback.
@@ -45,6 +45,7 @@ where
             render(size, window, cx).into_any_element()
         })),
         style: base_style,
+        cursor_hitbox: None,
     }
 }
 
@@ -52,6 +53,7 @@ where
 pub struct ContainerQuery {
     render: Option<Box<dyn FnOnce(Size<Pixels>, &mut Window, &mut App) -> AnyElement>>,
     style: StyleRefinement,
+    cursor_hitbox: Option<Hitbox>,
 }
 
 impl Element for ContainerQuery {
@@ -138,6 +140,9 @@ impl Element for ContainerQuery {
                 );
             }
         }
+        if style.mouse_cursor.is_some() {
+            self.cursor_hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        }
         let clip = window.overflow_clip(bounds, style);
         let invisible = style.visibility == Visibility::Hidden;
         window.with_invisible_contents(invisible, |window| {
@@ -174,6 +179,12 @@ impl Element for ContainerQuery {
         match style.visibility {
             Visibility::Visible => window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
+                    if let Some((cursor, hitbox)) =
+                        style.mouse_cursor.zip(self.cursor_hitbox.as_ref())
+                        && !cx.has_active_drag()
+                    {
+                        window.set_cursor_style(cursor, hitbox);
+                    }
                     let clip = window.overflow_clip(bounds, style);
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_clip(clip, |window| child.paint(window, cx))

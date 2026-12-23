@@ -1,7 +1,7 @@
 use crate::{
-    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, ImageCacheProvider,
-    InspectorElementId, LayoutId, ParentElement, Pixels, Style, StyleRefinement, Styled,
-    Visibility, Window,
+    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
+    ImageCacheProvider, InspectorElementId, LayoutId, ParentElement, Pixels, Style,
+    StyleRefinement, Styled, Visibility, Window,
 };
 use refineable::Refineable;
 use smallvec::SmallVec;
@@ -13,6 +13,7 @@ pub fn image_cache(image_cache_provider: impl ImageCacheProvider) -> ImageCacheE
         image_cache_provider: Box::new(image_cache_provider),
         style: StyleRefinement::default(),
         children: SmallVec::default(),
+        cursor_hitbox: None,
     }
 }
 
@@ -21,6 +22,7 @@ pub struct ImageCacheElement {
     image_cache_provider: Box<dyn ImageCacheProvider>,
     style: StyleRefinement,
     children: SmallVec<[AnyElement; 2]>,
+    cursor_hitbox: Option<Hitbox>,
 }
 
 impl ParentElement for ImageCacheElement {
@@ -85,6 +87,9 @@ impl Element for ImageCacheElement {
             return;
         }
 
+        if style.mouse_cursor.is_some() {
+            self.cursor_hitbox = Some(window.insert_hitbox(bounds, HitboxBehavior::Normal));
+        }
         let image_cache = self.image_cache_provider.provide(window, cx);
         let clip = window.overflow_clip(bounds, &style);
         let invisible = style.visibility == Visibility::Hidden;
@@ -123,6 +128,12 @@ impl Element for ImageCacheElement {
         window.with_image_cache(Some(image_cache), |window| {
             window.with_element_opacity(style.opacity, |window| {
                 style.paint(bounds, window, cx, |window, cx| {
+                    if let Some((cursor, hitbox)) =
+                        style.mouse_cursor.zip(self.cursor_hitbox.as_ref())
+                        && !cx.has_active_drag()
+                    {
+                        window.set_cursor_style(cursor, hitbox);
+                    }
                     let clip = window.overflow_clip(bounds, &style);
                     window.with_text_style(style.text_style().cloned(), |window| {
                         window.with_content_clip(clip, |window| {
