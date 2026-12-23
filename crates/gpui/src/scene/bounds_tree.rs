@@ -102,6 +102,9 @@ pub(super) struct BoundsTree {
     tiers: [PageTree; TIER_COUNT],
     /// The union of every bounds in `tiers`.
     scene_bounds: Option<NodeBounds>,
+    /// Cached tier half-perimeter thresholds derived from `scene_bounds`.
+    scene_large_threshold: f32,
+    scene_medium_threshold: f32,
     /// The bounds and key of a stored bounds with the greatest key, which answers
     /// any query that intersects it without searching.
     max_leaf: Option<(NodeBounds, Key)>,
@@ -147,6 +150,11 @@ impl Key {
 
     fn ordering(self) -> u32 {
         (self.0 >> 8) as u32
+    }
+
+    #[inline(always)]
+    fn kind(self) -> u8 {
+        self.0 as u8
     }
 }
 
@@ -216,6 +224,7 @@ struct NodeBounds {
 }
 
 impl NodeBounds {
+    #[inline(always)]
     fn from_bounds(bounds: &Bounds<ScaledPixels>) -> Self {
         let max_x = bounds.origin.x + bounds.size.width;
         let max_y = bounds.origin.y + bounds.size.height;
@@ -295,13 +304,6 @@ impl BoundsLanes {
         self.max_y[slot] = bounds.max_y;
     }
 
-    fn swap(&mut self, a: usize, b: usize) {
-        self.min_x.swap(a, b);
-        self.min_y.swap(a, b);
-        self.max_x.swap(a, b);
-        self.max_y.swap(a, b);
-    }
-
     /// Returns a bit per slot, including unused slots, set when the slot
     /// intersects `query`.
     #[inline(always)]
@@ -311,8 +313,8 @@ impl BoundsLanes {
         // vectorized across all lanes.
         for slot in 0..PAGE_CAPACITY {
             let hit = (self.min_x[slot] < query.max_x)
-                & (self.max_x[slot] > query.min_x)
                 & (self.min_y[slot] < query.max_y)
+                & (self.max_x[slot] > query.min_x)
                 & (self.max_y[slot] > query.min_y);
             mask |= (hit as u8) << slot;
         }
@@ -383,14 +385,7 @@ impl<Child: Copy + Default> Page<Child> {
         self.lanes.intersection_mask(query) & used_slots
     }
 
-    fn entry(&self, slot: usize) -> Entry<Child> {
-        Entry {
-            bounds: self.lanes.get(slot),
-            key: self.keys[slot],
-            child: self.children[slot],
-        }
-    }
-
+    #[cfg(test)]
     fn bounds(&self) -> NodeBounds {
         let mut bounds = self.lanes.get(0);
         for slot in 1..self.len() {
@@ -399,87 +394,184 @@ impl<Child: Copy + Default> Page<Child> {
         bounds
     }
 
-    fn swap_slots(&mut self, a: usize, b: usize) {
-        self.lanes.swap(a, b);
-        self.keys.swap(a, b);
-        self.children.swap(a, b);
+    #[inline(always)]
+    fn copy_slot(&mut self, src: usize, dst: usize) {
+        self.lanes.min_x[dst] = self.lanes.min_x[src];
+        self.lanes.min_y[dst] = self.lanes.min_y[src];
+        self.lanes.max_x[dst] = self.lanes.max_x[src];
+        self.lanes.max_y[dst] = self.lanes.max_y[src];
+        self.keys[dst] = self.keys[src];
+        self.children[dst] = self.children[src];
     }
 
-    fn restore_key_order(&mut self, mut slot: usize) {
-        while slot > 0 && self.keys[slot - 1] > self.keys[slot] {
-            self.swap_slots(slot - 1, slot);
-            slot -= 1;
-        }
-        while slot + 1 < self.len() && self.keys[slot + 1] < self.keys[slot] {
-            self.swap_slots(slot, slot + 1);
-            slot += 1;
-        }
-    }
-
-    fn update_slot(&mut self, slot: usize, bounds: NodeBounds, key: Key) {
+    #[inline(always)]
+    fn write_slot(&mut self, slot: usize, bounds: NodeBounds, key: Key, child: Child) {
         self.lanes.set(slot, bounds);
         self.keys[slot] = key;
-        self.restore_key_order(slot);
+        self.children[slot] = child;
     }
 
+    #[inline(never)]
+    fn shift_slot_down(&mut self, mut slot: usize, bounds: NodeBounds, key: Key, child: Child) {
+        loop {
+            self.copy_slot(slot - 1, slot);
+            slot -= 1;
+            if slot == 0 || self.keys[slot - 1] <= key {
+                break;
+            }
+        }
+        self.write_slot(slot, bounds, key, child);
+    }
+
+    #[inline(never)]
+    fn shift_slot_up(&mut self, mut slot: usize, bounds: NodeBounds, key: Key, child: Child) {
+        let len = self.len();
+        loop {
+            self.copy_slot(slot + 1, slot);
+            slot += 1;
+            if slot + 1 >= len || self.keys[slot + 1] >= key {
+                break;
+            }
+        }
+        self.write_slot(slot, bounds, key, child);
+    }
+
+    #[inline(always)]
+    fn update_slot(&mut self, slot: usize, bounds: NodeBounds, key: Key) {
+        if slot > 0 && self.keys[slot - 1] > key {
+            self.shift_slot_down(slot, bounds, key, self.children[slot]);
+        } else if slot + 1 < self.len() && self.keys[slot + 1] < key {
+            self.shift_slot_up(slot, bounds, key, self.children[slot]);
+        } else {
+            self.lanes.set(slot, bounds);
+            self.keys[slot] = key;
+        }
+    }
+
+    #[inline(always)]
+    fn update_slot_increasing(&mut self, slot: usize, bounds: NodeBounds, key: Key) {
+        if slot + 1 < self.len() && self.keys[slot + 1] < key {
+            self.shift_slot_up(slot, bounds, key, self.children[slot]);
+        } else {
+            self.lanes.set(slot, bounds);
+            self.keys[slot] = key;
+        }
+    }
+
+    #[inline(always)]
     fn push(&mut self, entry: Entry<Child>) {
         debug_assert!(!self.is_full());
         let slot = self.len();
-        self.lanes.set(slot, entry.bounds);
-        self.keys[slot] = entry.key;
-        self.children[slot] = entry.child;
         self.len += 1;
-        self.restore_key_order(slot);
+        if slot > 0 && self.keys[slot - 1] > entry.key {
+            self.shift_slot_down(slot, entry.bounds, entry.key, entry.child);
+        } else {
+            self.write_slot(slot, entry.bounds, entry.key, entry.child);
+        }
     }
 
     /// Splits this full page and `extra` along the longer axis of their union,
     /// keeping [`SPLIT_LEFT_LEN`] entries here and returning the rest as a new page.
-    fn split(&mut self, extra: Entry<Child>) -> Self {
+    #[cold]
+    #[inline(never)]
+    fn split(&mut self, extra: Entry<Child>) -> (Self, NodeBounds, NodeBounds) {
         debug_assert!(self.is_full());
-        let mut entries: [Entry<Child>; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
-            if slot < PAGE_CAPACITY {
-                self.entry(slot)
-            } else {
-                extra
-            }
-        });
-
-        let mut union = entries[0].bounds;
-        for entry in &entries[1..] {
-            union = union.union(&entry.bounds);
+        let lanes = &self.lanes;
+        let mut umin_x = extra.bounds.min_x;
+        let mut umin_y = extra.bounds.min_y;
+        let mut umax_x = extra.bounds.max_x;
+        let mut umax_y = extra.bounds.max_y;
+        for slot in 0..PAGE_CAPACITY {
+            umin_x = umin_x.min(lanes.min_x[slot]);
+            umin_y = umin_y.min(lanes.min_y[slot]);
+            umax_x = umax_x.max(lanes.max_x[slot]);
+            umax_y = umax_y.max(lanes.max_y[slot]);
         }
-        let width = heuristic_extent(union.min_x, union.max_x);
-        let height = heuristic_extent(union.min_y, union.max_y);
+        let width = heuristic_extent(umin_x, umax_x);
+        let height = heuristic_extent(umin_y, umax_y);
         let split_along_x = height.partial_cmp(&width) != Some(Ordering::Greater);
-        let mut centers: [f32; PAGE_CAPACITY + 1] = std::array::from_fn(|slot| {
-            let bounds = &entries[slot].bounds;
-            if split_along_x {
-                heuristic_center(bounds.min_x, bounds.max_x)
-            } else {
-                heuristic_center(bounds.min_y, bounds.max_y)
-            }
-        });
 
-        // Insertion sort with `total_cmp` handles NaN centers without panicking.
-        for start in 1..entries.len() {
-            let mut slot = start;
-            while slot > 0 && centers[slot - 1].total_cmp(&centers[slot]) == Ordering::Greater {
-                centers.swap(slot - 1, slot);
-                entries.swap(slot - 1, slot);
-                slot -= 1;
+        let (mins, maxs, extra_min, extra_max) = if split_along_x {
+            (
+                &lanes.min_x,
+                &lanes.max_x,
+                extra.bounds.min_x,
+                extra.bounds.max_x,
+            )
+        } else {
+            (
+                &lanes.min_y,
+                &lanes.max_y,
+                extra.bounds.min_y,
+                extra.bounds.max_y,
+            )
+        };
+        let mut ordered = [0u32; PAGE_CAPACITY];
+        for slot in 0..PAGE_CAPACITY {
+            let center = heuristic_center(mins[slot], maxs[slot]);
+            ordered[slot] = (total_order_bits(center.to_bits() as i32) as u32) ^ 0x8000_0000;
+        }
+        let extra_center = heuristic_center(extra_min, extra_max);
+        let extra_ord = (total_order_bits(extra_center.to_bits() as i32) as u32) ^ 0x8000_0000;
+
+        let mut ranked = [0u64; PAGE_CAPACITY + 1];
+        for slot in 0..PAGE_CAPACITY {
+            ranked[slot] = (u64::from(ordered[slot]) << 4) | (slot as u64);
+        }
+        ranked[PAGE_CAPACITY] = (u64::from(extra_ord) << 4) | (PAGE_CAPACITY as u64);
+
+        // Select the SPLIT_LEFT_LEN smallest centers (ties broken by original slot,
+        // matching stable insertion sort with f32::total_cmp).
+        for i in 0..SPLIT_LEFT_LEN {
+            for j in (i + 1)..(PAGE_CAPACITY + 1) {
+                if ranked[j] < ranked[i] {
+                    ranked.swap(i, j);
+                }
             }
         }
-
-        let mut entries = entries.into_iter();
-        self.len = 0;
-        for entry in entries.by_ref().take(SPLIT_LEFT_LEN) {
-            self.push(entry);
+        let mut left_mask = 0u16;
+        for &r in &ranked[..SPLIT_LEFT_LEN] {
+            left_mask |= 1u16 << (r & 0xf);
         }
+
+        // Slots 0..PAGE_CAPACITY are already sorted by key, so partitioning them
+        // in ascending slot order keeps both pages sorted with only one push for `extra`.
         let mut sibling = Self::new();
-        for entry in entries {
-            sibling.push(entry);
+        let mut left_len = 0usize;
+        let mut right_len = 0usize;
+        let mut left_bounds = NodeBounds {
+            min_x: i32::MAX,
+            min_y: i32::MAX,
+            max_x: i32::MIN,
+            max_y: i32::MIN,
+        };
+        let mut right_bounds = left_bounds;
+        for slot in 0..PAGE_CAPACITY {
+            let b = self.lanes.get(slot);
+            let k = self.keys[slot];
+            let c = self.children[slot];
+            if (left_mask & (1u16 << slot)) != 0 {
+                if left_len != slot {
+                    self.write_slot(left_len, b, k, c);
+                }
+                left_bounds = left_bounds.union(&b);
+                left_len += 1;
+            } else {
+                sibling.write_slot(right_len, b, k, c);
+                right_bounds = right_bounds.union(&b);
+                right_len += 1;
+            }
         }
-        sibling
+        self.len = left_len as u8;
+        sibling.len = right_len as u8;
+        if (left_mask & (1u16 << PAGE_CAPACITY)) != 0 {
+            self.push(extra);
+            left_bounds = left_bounds.union(&extra.bounds);
+        } else {
+            sibling.push(extra);
+            right_bounds = right_bounds.union(&extra.bounds);
+        }
+        (sibling, left_bounds, right_bounds)
     }
 }
 
@@ -488,6 +580,7 @@ impl LeafPage {
     ///
     /// Best effort: other pages aren't checked and only the first match is
     /// replaced, so redundant bounds can remain.
+    #[inline(always)]
     fn subsumed_slot(&self, bounds: &NodeBounds, key: Key) -> Option<usize> {
         let mut mask = 0u8;
         for slot in 0..PAGE_CAPACITY {
@@ -515,52 +608,88 @@ impl LeafPage {
         if self.keys[slot] > best.key {
             best.key = self.keys[slot];
             best.location = Some(WinnerLocation::Leaf {
-                tier,
-                page_index,
-                slot,
+                tier: tier as u8,
+                page_index: page_index as u32,
+                slot: slot as u8,
             });
         }
     }
 }
 
 impl InternalPage {
-    fn choose_subtree(&self, bounds: &NodeBounds) -> usize {
+    #[inline(always)]
+    fn choose_subtree_lanes<const N: usize>(
+        &self,
+        bounds: &NodeBounds,
+        [bx0, by0, bx1, by1]: [f32; 4],
+    ) -> usize {
         let lanes = &self.lanes;
-        let half_perimeters: [f32; PAGE_CAPACITY] = std::array::from_fn(|slot| {
-            heuristic_extent(lanes.min_x[slot], lanes.max_x[slot])
-                + heuristic_extent(lanes.min_y[slot], lanes.max_y[slot])
-        });
-        let enlargements: [f32; PAGE_CAPACITY] = std::array::from_fn(|slot| {
-            let union_width = heuristic_extent(
-                lanes.min_x[slot].min(bounds.min_x),
-                lanes.max_x[slot].max(bounds.max_x),
-            );
-            let union_height = heuristic_extent(
-                lanes.min_y[slot].min(bounds.min_y),
-                lanes.max_y[slot].max(bounds.max_y),
-            );
-            union_width + union_height - half_perimeters[slot]
-        });
-
-        let mut best_slot = 0;
-        for slot in 1..self.len() {
-            let is_better = match enlargements[slot].partial_cmp(&enlargements[best_slot]) {
-                Some(Ordering::Less) => true,
-                Some(Ordering::Equal) => half_perimeters[slot] < half_perimeters[best_slot],
-                _ => false,
+        let mut ordered_enlargements = [0u32; N];
+        let mut hp_bits = [0u32; N];
+        for slot in 0..N {
+            let lx0 = decode_scaled_pixels(lanes.min_x[slot]);
+            let ly0 = decode_scaled_pixels(lanes.min_y[slot]);
+            let lx1 = decode_scaled_pixels(lanes.max_x[slot]);
+            let ly1 = decode_scaled_pixels(lanes.max_y[slot]);
+            let hp = clamped_extent(lx0, lx1) + clamped_extent(ly0, ly1);
+            let ux0 = if lanes.min_x[slot] < bounds.min_x {
+                lx0
+            } else {
+                bx0
             };
-            if is_better {
+            let ux1 = if lanes.max_x[slot] > bounds.max_x {
+                lx1
+            } else {
+                bx1
+            };
+            let uy0 = if lanes.min_y[slot] < bounds.min_y {
+                ly0
+            } else {
+                by0
+            };
+            let uy1 = if lanes.max_y[slot] > bounds.max_y {
+                ly1
+            } else {
+                by1
+            };
+            let e = clamped_extent(ux0, ux1) + clamped_extent(uy0, uy1) - hp;
+            // Adding +0.0 turns -0.0 into +0.0 in round-to-nearest-even without branching.
+            let bits = (e + 0.0).to_bits() as i32;
+            let ordered = (total_order_bits(bits) as u32) ^ 0x8000_0000;
+            // Map every NaN (including negative NaN from inf - inf) to u32::MAX, strictly above +inf.
+            ordered_enlargements[slot] = if e.is_nan() { u32::MAX } else { ordered };
+            hp_bits[slot] = hp.to_bits();
+        }
+        if ordered_enlargements[0] == u32::MAX {
+            return 0;
+        }
+        let len = self.len().min(N);
+        let mut best_slot = 0;
+        let mut best_rank = (u64::from(ordered_enlargements[0]) << 32) | u64::from(hp_bits[0]);
+        for slot in 1..len {
+            let rank = (u64::from(ordered_enlargements[slot]) << 32) | u64::from(hp_bits[slot]);
+            if rank < best_rank {
+                best_rank = rank;
                 best_slot = slot;
             }
         }
         best_slot
+    }
+
+    #[inline(always)]
+    fn choose_subtree(&self, bounds: &NodeBounds, bounds_f: [f32; 4]) -> usize {
+        if self.len <= 4 {
+            self.choose_subtree_lanes::<4>(bounds, bounds_f)
+        } else {
+            self.choose_subtree_lanes::<PAGE_CAPACITY>(bounds, bounds_f)
+        }
     }
 }
 
 #[inline(always)]
 fn highest_slot(mask: u8) -> usize {
     debug_assert_ne!(mask, 0, "callers skip pages with no intersecting slots");
-    7 - mask.leading_zeros() as usize
+    (31 - (mask as u32).leading_zeros()) as usize
 }
 
 /// Where the bounds with the greatest intersecting key is stored.
@@ -568,15 +697,8 @@ fn highest_slot(mask: u8) -> usize {
 enum WinnerLocation {
     MaxLeaf,
     Backdrop,
-    PaintOrder {
-        page_index: usize,
-        slot: usize,
-    },
-    Leaf {
-        tier: usize,
-        page_index: usize,
-        slot: usize,
-    },
+    PaintOrder { page_index: u32, slot: u8 },
+    Leaf { tier: u8, page_index: u32, slot: u8 },
 }
 
 struct SearchResult {
@@ -589,18 +711,44 @@ struct SearchResult {
 ///
 /// Elements that are painted one after the other are usually close to each other,
 /// so the pages are compact without choosing a place for each bounds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PaintOrderIndex {
     /// A bounds that is kept out of the pages, until one that contains it takes
     /// its place. This is usually the background of the window, which would
     /// otherwise make every query visit its page.
     backdrop: Option<(NodeBounds, Key)>,
-    /// The pages of single bounds, then each level above, up to a single page.
+    /// Union of bounds across all completed pages in `levels[0]`.
+    indexed_bounds: NodeBounds,
+    /// Greatest key across all completed pages in `levels[0]`.
+    indexed_max_key: Key,
+    /// Pages of single bounds in `levels[0]`, then each summary level above
+    /// (covering completed pages only).
     levels: Vec<PaintOrderLevel>,
-    /// The number of bounds in the pages.
+    /// Total number of bounds in `levels[0]`.
     len: usize,
+    /// Number of completed `levels[0]` pages summarized in `levels[1..]`.
+    indexed_pages: usize,
     /// How many pages the queries visited.
     visits: usize,
+}
+
+impl Default for PaintOrderIndex {
+    fn default() -> Self {
+        Self {
+            backdrop: None,
+            indexed_bounds: NodeBounds {
+                min_x: i32::MAX,
+                min_y: i32::MAX,
+                max_x: i32::MIN,
+                max_y: i32::MIN,
+            },
+            indexed_max_key: Key::MIN,
+            levels: Vec::new(),
+            len: 0,
+            indexed_pages: 0,
+            visits: 0,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -630,9 +778,49 @@ impl PaintOrderPage {
         }
     }
 
-    fn include(&mut self, slot: usize, bounds: &NodeBounds, key: Key) {
-        self.lanes.set(slot, self.lanes.get(slot).union(bounds));
-        self.keys[slot] = self.keys[slot].max(key);
+    #[inline(always)]
+    fn set(&mut self, slot: usize, bounds: NodeBounds, key: Key) {
+        self.lanes.set(slot, bounds);
+        self.keys[slot] = key;
+    }
+
+    #[inline(always)]
+    fn include_changed(&mut self, slot: usize, bounds: &NodeBounds, key: Key) -> bool {
+        let cur = self.lanes.get(slot);
+        let cur_key = self.keys[slot];
+        if key <= cur_key && cur.contains(bounds) {
+            return false;
+        }
+        self.lanes.set(slot, cur.union(bounds));
+        self.keys[slot] = cur_key.max(key);
+        true
+    }
+
+    #[inline(always)]
+    fn scan(
+        &self,
+        page_index: usize,
+        query: &NodeBounds,
+        max_key: Key,
+        best: &mut SearchResult,
+    ) -> bool {
+        let mut mask = self.lanes.intersection_mask(query);
+        while mask != 0 {
+            let slot = highest_slot(mask);
+            mask ^= 1u8 << slot;
+            let key = self.keys[slot];
+            if key > best.key {
+                best.key = key;
+                best.location = Some(WinnerLocation::PaintOrder {
+                    page_index: page_index as u32,
+                    slot: slot as u8,
+                });
+                if key == max_key {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -644,6 +832,16 @@ impl PaintOrderIndex {
             shrink_vec(pages, retention, used);
         }
         self.backdrop = None;
+        if self.indexed_pages != 0 {
+            self.indexed_bounds = NodeBounds {
+                min_x: i32::MAX,
+                min_y: i32::MAX,
+                max_x: i32::MIN,
+                max_y: i32::MIN,
+            };
+            self.indexed_max_key = Key::MIN;
+            self.indexed_pages = 0;
+        }
         self.len = 0;
         self.visits = 0;
     }
@@ -660,6 +858,66 @@ impl PaintOrderIndex {
         self.visits > (self.len + PAGE_CAPACITY) * MAX_PAINT_ORDER_VISITS
     }
 
+    fn summarize_page(page: &PaintOrderPage) -> (NodeBounds, Key) {
+        let mut bounds = page.lanes.get(0);
+        let mut key = page.keys[0];
+        for slot in 1..PAGE_CAPACITY {
+            bounds = bounds.union(&page.lanes.get(slot));
+            key = key.max(page.keys[slot]);
+        }
+        (bounds, key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_new_leaf_page(&mut self, bounds: NodeBounds, key: Key) {
+        if self.levels.is_empty() {
+            self.levels.push(PaintOrderLevel::default());
+        }
+        let mut page = PaintOrderPage::new();
+        page.set(0, bounds, key);
+        self.levels[0].pages.push(page);
+    }
+
+    #[inline(never)]
+    fn index_completed_page(&mut self, completed_page_index: usize) {
+        let (bounds, key) = Self::summarize_page(&self.levels[0].pages[completed_page_index]);
+        self.indexed_bounds = self.indexed_bounds.union(&bounds);
+        self.indexed_max_key = self.indexed_max_key.max(key);
+        self.indexed_pages = completed_page_index + 1;
+        if completed_page_index == 0 {
+            return;
+        }
+        let mut index = completed_page_index;
+        for depth in 1.. {
+            if depth == self.levels.len() {
+                self.levels.push(PaintOrderLevel::default());
+            }
+            let (below, level) = self.levels.split_at_mut(depth);
+            let pages = &mut level[0].pages;
+            let slot = index & (PAGE_CAPACITY - 1);
+            index >>= 3;
+            if pages.is_empty() {
+                let mut page = PaintOrderPage::new();
+                let (b0, k0) = Self::summarize_page(&below[depth - 1].pages[0]);
+                page.set(0, b0, k0);
+                pages.push(page);
+            }
+            if index == pages.len() {
+                pages.push(PaintOrderPage::new());
+            }
+            if depth == 1 {
+                pages[index].set(slot, bounds, key);
+            } else if !pages[index].include_changed(slot, &bounds, key) && pages.len() > 1 {
+                return;
+            }
+            if pages.len() == 1 {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
     fn push(&mut self, bounds: NodeBounds, key: Key) {
         // Every query that intersects the old backdrop also intersects a bounds
         // that contains it, and that has a key at least as great.
@@ -672,91 +930,106 @@ impl PaintOrderIndex {
             return;
         }
 
-        let mut index = self.len;
-        self.len += 1;
-        for depth in 0.. {
-            if depth == self.levels.len() {
-                self.levels.push(PaintOrderLevel::default());
-            }
-            let (below, level) = self.levels.split_at_mut(depth);
-            let pages = &mut level[0].pages;
-            let slot = index % PAGE_CAPACITY;
-            index /= PAGE_CAPACITY;
-            if pages.is_empty() {
-                let mut page = PaintOrderPage::new();
-                // A level starts once the one below has a second page.
-                if let Some(first) = below.last().map(|below| &below.pages[0]) {
-                    for slot in 0..PAGE_CAPACITY {
-                        page.include(0, &first.lanes.get(slot), first.keys[slot]);
-                    }
-                }
-                pages.push(page);
-            }
-            if index == pages.len() {
-                pages.push(PaintOrderPage::new());
-            }
-            pages[index].include(slot, &bounds, key);
-            if pages.len() == 1 {
-                return;
-            }
+        let index = self.len;
+        self.len = index + 1;
+        let slot0 = index & (PAGE_CAPACITY - 1);
+        let page_index = index >> 3;
+        if slot0 == 0 {
+            self.push_new_leaf_page(bounds, key);
+            return;
+        }
+        self.levels[0].pages[page_index].set(slot0, bounds, key);
+        if slot0 == PAGE_CAPACITY - 1 {
+            self.index_completed_page(page_index);
         }
     }
 
     #[inline(always)]
-    fn find_max_key(&mut self, query: &NodeBounds, max_key: Key) -> Option<(Key, WinnerLocation)> {
-        let mut best_key = Key::MIN;
-        let mut winner = None;
+    fn find_max_key(&mut self, query: &NodeBounds, max_key: Key) -> SearchResult {
+        let mut best = SearchResult {
+            key: Key::MIN,
+            location: None,
+        };
         if let Some((backdrop, key)) = &self.backdrop
             && backdrop.intersects(query)
         {
-            best_key = *key;
-            winner = Some((*key, WinnerLocation::Backdrop));
+            best.key = *key;
+            best.location = Some(WinnerLocation::Backdrop);
+            if *key == max_key {
+                return best;
+            }
         }
-        let Some(top) = self
-            .levels
-            .iter()
-            .rposition(|level| !level.pages.is_empty())
-        else {
-            return winner;
-        };
+        let mut visits = 0usize;
+        if self.len & (PAGE_CAPACITY - 1) != 0 {
+            let tail_index = self.len >> 3;
+            visits += 1;
+            if self.levels[0].pages[tail_index].scan(tail_index, query, max_key, &mut best) {
+                self.visits += visits;
+                return best;
+            }
+        }
+        if self.indexed_max_key <= best.key || !self.indexed_bounds.intersects(query) {
+            self.visits += visits;
+            return best;
+        }
+        let n = self.indexed_pages;
+        if n == 1 {
+            visits += 1;
+            self.levels[0].pages[0].scan(0, query, max_key, &mut best);
+            self.visits += visits;
+            return best;
+        }
 
-        let mut masks = [0u8; MAX_PAINT_ORDER_LEVELS];
+        let top = ((usize::BITS - 1 - (n - 1).leading_zeros()) as usize) / 3 + 1;
+        let mut stack_page = [0u32; MAX_PAINT_ORDER_LEVELS];
+        let mut stack_mask = [0u8; MAX_PAINT_ORDER_LEVELS];
+        let mut stack_depth = [0u8; MAX_PAINT_ORDER_LEVELS];
+        let mut stack_len = 0usize;
         let mut depth = top;
-        let mut page_index = 0;
+        let mut page_index = 0usize;
         let mut page = &self.levels[top].pages[0];
         let mut mask = page.lanes.intersection_mask(query);
-        self.visits += 1;
+        visits += 1;
         loop {
-            while mask == 0 {
-                if depth == top {
-                    return winner;
+            if mask == 0 {
+                if stack_len == 0 {
+                    self.visits += visits;
+                    return best;
                 }
-                depth += 1;
-                page_index /= PAGE_CAPACITY;
+                stack_len -= 1;
+                depth = stack_depth[stack_len] as usize;
+                page_index = stack_page[stack_len] as usize;
+                mask = stack_mask[stack_len];
                 page = &self.levels[depth].pages[page_index];
-                mask = masks[depth];
+                continue;
             }
             // The latest bounds are usually on top.
             let slot = highest_slot(mask);
-            mask &= !(1 << slot);
+            mask ^= 1u8 << slot;
             let key = page.keys[slot];
-            if key <= best_key {
+            if key <= best.key {
                 continue;
             }
-            if depth == 0 {
-                best_key = key;
-                winner = Some((key, WinnerLocation::PaintOrder { page_index, slot }));
-                if key == max_key {
-                    return winner;
+            let child_index = (page_index << 3) | slot;
+            if depth == 1 {
+                visits += 1;
+                if self.levels[0].pages[child_index].scan(child_index, query, max_key, &mut best) {
+                    self.visits += visits;
+                    return best;
                 }
                 continue;
             }
-            masks[depth] = mask;
+            if mask != 0 {
+                stack_depth[stack_len] = depth as u8;
+                stack_page[stack_len] = page_index as u32;
+                stack_mask[stack_len] = mask;
+                stack_len += 1;
+            }
             depth -= 1;
-            page_index = page_index * PAGE_CAPACITY + slot;
+            page_index = child_index;
             page = &self.levels[depth].pages[page_index];
             mask = page.lanes.intersection_mask(query);
-            self.visits += 1;
+            visits += 1;
         }
     }
 }
@@ -868,80 +1141,153 @@ impl PageTree {
             }
             PageIndex::Internal(index) => index,
         };
+        let mut max_depth = 0usize;
         let mut mask = self.internal_pages[page_index].intersection_mask(query);
         'search: loop {
-            let page = &self.internal_pages[page_index];
-            while mask != 0 {
-                let slot = highest_slot(mask);
-                // A child's result may rule out all remaining siblings.
-                if page.keys[slot] <= best.key {
-                    break;
-                }
-                mask &= !(1 << slot);
-                match page.children[slot].page_index() {
-                    PageIndex::Leaf(index) => self.leaf_pages[index].scan(tier, index, query, best),
-                    PageIndex::Internal(index) => {
-                        // Save one mask per branch, not one entry per child.
-                        // A single matching child needs no stack traffic.
-                        if mask != 0 {
-                            search_stack.push((page_index, mask));
-                            *peak_search_stack = (*peak_search_stack).max(search_stack.len());
+            if mask != 0 {
+                let page = &self.internal_pages[page_index];
+                if page.children[0].is_leaf_page() {
+                    loop {
+                        let slot = highest_slot(mask);
+                        if page.keys[slot] <= best.key {
+                            break;
                         }
-                        page_index = index;
-                        mask = self.internal_pages[index].intersection_mask(query);
+                        let index = page.children[slot].index();
+                        self.leaf_pages[index].scan(tier, index, query, best);
+                        mask ^= 1u8 << slot;
+                        if mask == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    let slot = highest_slot(mask);
+                    if page.keys[slot] > best.key {
+                        mask ^= 1u8 << slot;
+                        let child_index = page.children[slot].index();
+                        if mask != 0 && page.keys[highest_slot(mask)] > best.key {
+                            search_stack.push((page_index, mask));
+                            max_depth = max_depth.max(search_stack.len());
+                        }
+                        page_index = child_index;
+                        mask = self.internal_pages[child_index].intersection_mask(query);
                         continue 'search;
                     }
                 }
             }
             if best.key == self.root_max_key {
                 search_stack.clear();
+                *peak_search_stack = (*peak_search_stack).max(max_depth);
                 return;
             }
             let Some(parent) = search_stack.pop() else {
+                *peak_search_stack = (*peak_search_stack).max(max_depth);
                 return;
             };
             (page_index, mask) = parent;
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn insert_root(&mut self, bounds: NodeBounds, key: Key) {
+        let mut page = LeafPage::new();
+        page.push(Entry {
+            bounds,
+            key,
+            child: (),
+        });
+        self.root = Some(NodeId::leaf_page(self.leaf_pages.len()));
+        self.root_bounds = bounds;
+        self.root_max_key = key;
+        self.leaf_pages.push(page);
+    }
+
     #[inline(always)]
-    fn insert(&mut self, bounds: NodeBounds, key: Key, insert_path: &mut Vec<PathStep>) {
+    fn update_ancestors(&mut self, path: &[PathStep], bounds: NodeBounds, key: Key) {
+        for &PathStep { page_index, slot } in path.iter().rev() {
+            let page = &mut self.internal_pages[page_index];
+            if key <= page.keys[slot] {
+                if page.lanes.slot_contains(slot, &bounds) {
+                    break;
+                }
+                page.lanes.set(slot, page.lanes.get(slot).union(&bounds));
+            } else {
+                let merged_bounds = page.lanes.get(slot).union(&bounds);
+                page.update_slot_increasing(slot, merged_bounds, key);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_split(&mut self, mut split: Split, path: &[PathStep], bounds: NodeBounds, key: Key) {
+        for (idx, &PathStep { page_index, slot }) in path.iter().enumerate().rev() {
+            let page = &mut self.internal_pages[page_index];
+            let Split { left, right } = split;
+            page.update_slot(slot, left.bounds, left.key);
+            if !page.is_full() {
+                page.push(right);
+                self.update_ancestors(&path[..idx], bounds, key);
+                return;
+            }
+            let (sibling, left_bounds, right_bounds) = page.split(right);
+            let left = Entry {
+                bounds: left_bounds,
+                key: page.max_key(),
+                child: NodeId::internal_page(page_index),
+            };
+            let right = Entry {
+                bounds: right_bounds,
+                key: sibling.max_key(),
+                child: NodeId::internal_page(self.internal_pages.len()),
+            };
+            self.internal_pages.push(sibling);
+            split = Split { left, right };
+        }
+
+        let mut new_root = InternalPage::new();
+        new_root.push(split.left);
+        new_root.push(split.right);
+        self.root = Some(NodeId::internal_page(self.internal_pages.len()));
+        self.internal_pages.push(new_root);
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, bounds: NodeBounds, key: Key, path: &mut Vec<PathStep>) {
         let Some(root) = self.root else {
-            let mut page = LeafPage::new();
-            page.push(Entry {
-                bounds,
-                key,
-                child: (),
-            });
-            self.root = Some(NodeId::leaf_page(self.leaf_pages.len()));
-            self.root_bounds = bounds;
-            self.root_max_key = key;
-            self.leaf_pages.push(page);
+            self.insert_root(bounds, key);
             return;
         };
         self.root_bounds = self.root_bounds.union(&bounds);
         self.root_max_key = cmp::max(self.root_max_key, key);
 
-        insert_path.clear();
-        let mut node = root;
-        let leaf_index = loop {
-            match node.page_index() {
-                PageIndex::Leaf(page_index) => break page_index,
-                PageIndex::Internal(page_index) => {
+        path.clear();
+        let leaf_index = match root.page_index() {
+            PageIndex::Leaf(page_index) => page_index,
+            PageIndex::Internal(mut page_index) => {
+                let bounds_f = [
+                    decode_scaled_pixels(bounds.min_x),
+                    decode_scaled_pixels(bounds.min_y),
+                    decode_scaled_pixels(bounds.max_x),
+                    decode_scaled_pixels(bounds.max_y),
+                ];
+                loop {
                     let page = &self.internal_pages[page_index];
-                    let slot = page.choose_subtree(&bounds);
-                    insert_path.push(PathStep { page_index, slot });
-                    node = page.children[slot];
+                    let slot = page.choose_subtree(&bounds, bounds_f);
+                    path.push(PathStep { page_index, slot });
+                    match page.children[slot].page_index() {
+                        PageIndex::Leaf(leaf_index) => break leaf_index,
+                        PageIndex::Internal(next_index) => page_index = next_index,
+                    }
                 }
             }
         };
 
-        let mut split = None;
         let leaf_page = &mut self.leaf_pages[leaf_index];
         // The overwritten bounds is contained in the new one, whose key is at
         // least as great, so it can never decide a future query.
         if let Some(slot) = leaf_page.subsumed_slot(&bounds, key) {
-            leaf_page.update_slot(slot, bounds, key);
+            leaf_page.update_slot_increasing(slot, bounds, key);
         } else if !leaf_page.is_full() {
             leaf_page.push(Entry {
                 bounds,
@@ -949,68 +1295,27 @@ impl PageTree {
                 child: (),
             });
         } else {
-            let sibling = leaf_page.split(Entry {
+            let (sibling, left_bounds, right_bounds) = leaf_page.split(Entry {
                 bounds,
                 key,
                 child: (),
             });
             let left = Entry {
-                bounds: leaf_page.bounds(),
+                bounds: left_bounds,
                 key: leaf_page.max_key(),
                 child: NodeId::leaf_page(leaf_index),
             };
             let right = Entry {
-                bounds: sibling.bounds(),
+                bounds: right_bounds,
                 key: sibling.max_key(),
                 child: NodeId::leaf_page(self.leaf_pages.len()),
             };
             self.leaf_pages.push(sibling);
-            split = Some(Split { left, right });
+            self.finish_split(Split { left, right }, path, bounds, key);
+            return;
         }
 
-        for step in insert_path.iter().rev() {
-            let page = &mut self.internal_pages[step.page_index];
-            let Some(Split { left, right }) = split.take() else {
-                // Neither this child's bounds nor its max key change, so no
-                // ancestor's does either.
-                if key <= page.keys[step.slot] && page.lanes.slot_contains(step.slot, &bounds) {
-                    break;
-                }
-                // Pages below only redistributed their contents, so this page
-                // gains exactly the new bounds.
-                let merged_bounds = page.lanes.get(step.slot).union(&bounds);
-                let merged_key = cmp::max(page.keys[step.slot], key);
-                page.update_slot(step.slot, merged_bounds, merged_key);
-                continue;
-            };
-
-            page.update_slot(step.slot, left.bounds, left.key);
-            if !page.is_full() {
-                page.push(right);
-                continue;
-            }
-            let sibling = page.split(right);
-            let left = Entry {
-                bounds: page.bounds(),
-                key: page.max_key(),
-                child: NodeId::internal_page(step.page_index),
-            };
-            let right = Entry {
-                bounds: sibling.bounds(),
-                key: sibling.max_key(),
-                child: NodeId::internal_page(self.internal_pages.len()),
-            };
-            self.internal_pages.push(sibling);
-            split = Some(Split { left, right });
-        }
-
-        if let Some(Split { left, right }) = split {
-            let mut new_root = InternalPage::new();
-            new_root.push(left);
-            new_root.push(right);
-            self.root = Some(NodeId::internal_page(self.internal_pages.len()));
-            self.internal_pages.push(new_root);
-        }
+        self.update_ancestors(path, bounds, key);
     }
 }
 
@@ -1085,10 +1390,44 @@ impl BoundsTree {
             return 1;
         }
         if self.max_leaf.is_some() {
-            self.insert_indexed(new_bounds, kind, max_shared_kind)
+            self.dispatch_indexed(new_bounds, kind, max_shared_kind)
         } else {
             self.insert_initial(new_bounds, kind, max_shared_kind)
         }
+    }
+
+    #[inline(always)]
+    fn dispatch_indexed(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        if self.uses_tiers {
+            self.insert_tiers(NodeBounds::from_bounds(&new_bounds), kind, max_shared_kind)
+        } else {
+            self.insert_paint_order(new_bounds, kind, max_shared_kind)
+        }
+    }
+
+    #[inline(never)]
+    fn insert_paint_order(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        self.insert_indexed::<false>(NodeBounds::from_bounds(&new_bounds), kind, max_shared_kind)
+    }
+
+    #[inline(never)]
+    fn insert_tiers(
+        &mut self,
+        new_bounds: NodeBounds,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        self.insert_indexed::<true>(new_bounds, kind, max_shared_kind)
     }
 
     fn insert_initial(
@@ -1097,49 +1436,64 @@ impl BoundsTree {
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
-        if self.defer(new_bounds, kind, max_shared_kind) {
+        if self.defer(&new_bounds, kind, max_shared_kind) {
             return 1;
         }
-        for index in 0..self.pending.len() {
-            self.insert_indexed(self.pending[index], self.pending_kind, self.pending_kind);
-        }
-        self.clear_pending();
-        self.insert_indexed(new_bounds, kind, max_shared_kind)
+        self.flush_pending(new_bounds, kind, max_shared_kind)
     }
 
-    fn defer(
+    #[cold]
+    #[inline(never)]
+    fn flush_pending(
         &mut self,
         new_bounds: Bounds<ScaledPixels>,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        for index in 0..self.pending.len() {
+            self.dispatch_indexed(self.pending[index], self.pending_kind, self.pending_kind);
+        }
+        self.clear_pending();
+        self.dispatch_indexed(new_bounds, kind, max_shared_kind)
+    }
+
+    fn defer(
+        &mut self,
+        new_bounds: &Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
     ) -> bool {
+        let can_share = kind == self.pending_kind && kind <= max_shared_kind;
+        if let Some(next) = self.next_repeat {
+            if !can_share || self.pending[next] != *new_bounds {
+                return false;
+            }
+            let next = next + 1;
+            self.next_repeat = Some(if next == self.pending.len() { 0 } else { next });
+            return true;
+        }
+
         // The first primitive gets order one. More of its kind get the
         // same order regardless of overlap if they can share that kind.
         if self.pending.is_empty() {
             self.pending_kind = kind;
-            self.pending.push(new_bounds);
+            self.pending.push(*new_bounds);
             return true;
         }
-        if kind != self.pending_kind || kind > max_shared_kind {
+        if !can_share {
             return false;
-        }
-        if let Some(next) = self.next_repeat {
-            if self.pending[next] != new_bounds {
-                return false;
-            }
-            self.next_repeat = Some((next + 1) % self.pending.len());
-            return true;
         }
 
         let last = self.pending.len() - 1;
-        if new_bounds.is_contained_within(&self.pending[last]) {
+        let last_bounds = self.pending[last];
+        if new_bounds.is_contained_within(&last_bounds) {
             return true;
         }
-        if self.pending[last].is_contained_within(&new_bounds) {
-            self.pending[last] = new_bounds;
+        if last_bounds.is_contained_within(new_bounds) {
+            self.pending[last] = *new_bounds;
             return true;
         }
-        if last > 0 && self.pending[0] == new_bounds {
+        if last > 0 && self.pending[0] == *new_bounds {
             self.next_repeat = Some(1);
             return true;
         }
@@ -1154,24 +1508,22 @@ impl BoundsTree {
         {
             return false;
         }
-        self.pending.push(new_bounds);
+        self.pending.push(*new_bounds);
         true
     }
 
-    fn insert_indexed(
+    #[inline(always)]
+    fn insert_indexed<const TIERS: bool>(
         &mut self,
-        new_bounds: Bounds<ScaledPixels>,
+        new_bounds: NodeBounds,
         kind: PrimitiveKind,
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
-        let new_bounds = NodeBounds::from_bounds(&new_bounds);
-        let max_intersecting = self.find_max_key(&new_bounds);
-        let ordering = match &max_intersecting {
+        let best = self.find_max_key::<TIERS>(&new_bounds);
+        let ordering = match best.location {
             None => 1,
-            Some((max_key, _)) if *max_key <= Key::new(max_key.ordering(), max_shared_kind) => {
-                max_key.ordering()
-            }
-            Some((max_key, _)) => max_key.ordering() + 1,
+            Some(_) if best.key.kind() <= max_shared_kind as u8 => best.key.ordering(),
+            Some(_) => best.key.ordering() + 1,
         };
         let key = Key::new(ordering, kind);
 
@@ -1179,9 +1531,9 @@ impl BoundsTree {
         // whose key is at least as great, so storing the new bounds changes nothing.
         // This holds later too: the winner is only overwritten by bounds that
         // contain it with a key at least as great.
-        if let Some((max_key, winner)) = max_intersecting
-            && key <= max_key
-            && self.winner_contains(winner, &new_bounds)
+        if let Some(winner) = best.location
+            && key <= best.key
+            && self.winner_contains::<TIERS>(winner, &new_bounds)
         {
             return ordering;
         }
@@ -1193,7 +1545,7 @@ impl BoundsTree {
         if is_new_max {
             self.max_leaf = Some((new_bounds, key));
         }
-        if self.uses_tiers {
+        if TIERS {
             self.insert_into_tier(new_bounds, key);
         } else {
             self.paint_order.push(new_bounds, key);
@@ -1218,66 +1570,84 @@ impl BoundsTree {
         }
     }
 
+    #[inline(never)]
     fn insert_into_tier(&mut self, bounds: NodeBounds, key: Key) {
-        let scene_bounds = match &self.scene_bounds {
-            None => bounds,
-            Some(scene_bounds) => scene_bounds.union(&bounds),
+        match self.scene_bounds {
+            Some(scene_bounds) if scene_bounds.contains(&bounds) => {}
+            prev => {
+                let updated = match prev {
+                    None => bounds,
+                    Some(scene_bounds) => scene_bounds.union(&bounds),
+                };
+                self.scene_bounds = Some(updated);
+                let scene_half_perimeter = updated.heuristic_half_perimeter();
+                self.scene_large_threshold = scene_half_perimeter * LARGE_TIER_MIN_FRACTION;
+                self.scene_medium_threshold = scene_half_perimeter * MEDIUM_TIER_MIN_FRACTION;
+            }
+        }
+        let half_perimeter = bounds.heuristic_half_perimeter();
+        let tier = if half_perimeter > self.scene_large_threshold {
+            0
+        } else if half_perimeter > self.scene_medium_threshold {
+            1
+        } else {
+            2
         };
-        self.scene_bounds = Some(scene_bounds);
-        let tier = Self::tier_for(&bounds, &scene_bounds);
         self.tiers[tier].insert(bounds, key, &mut self.insert_path);
         self.frame_peak_insert_path = self.frame_peak_insert_path.max(self.insert_path.len());
     }
 
-    fn tier_for(bounds: &NodeBounds, scene_bounds: &NodeBounds) -> usize {
-        let half_perimeter = bounds.heuristic_half_perimeter();
-        let scene_half_perimeter = scene_bounds.heuristic_half_perimeter();
-        if half_perimeter > scene_half_perimeter * LARGE_TIER_MIN_FRACTION {
-            0
-        } else if half_perimeter > scene_half_perimeter * MEDIUM_TIER_MIN_FRACTION {
-            1
-        } else {
-            2
-        }
-    }
-
-    fn winner_contains(&self, winner: WinnerLocation, inner: &NodeBounds) -> bool {
+    #[inline(always)]
+    fn winner_contains<const TIERS: bool>(
+        &self,
+        winner: WinnerLocation,
+        inner: &NodeBounds,
+    ) -> bool {
         match winner {
             WinnerLocation::MaxLeaf => self
                 .max_leaf
                 .as_ref()
                 .is_some_and(|(bounds, _)| bounds.contains(inner)),
-            WinnerLocation::Backdrop => self
+            WinnerLocation::Backdrop if !TIERS => self
                 .paint_order
                 .backdrop
                 .as_ref()
                 .is_some_and(|(bounds, _)| bounds.contains(inner)),
-            WinnerLocation::PaintOrder { page_index, slot } => self.paint_order.levels[0].pages
-                [page_index]
+            WinnerLocation::PaintOrder { page_index, slot } if !TIERS => self.paint_order.levels[0]
+                .pages[page_index as usize]
                 .lanes
-                .slot_contains(slot, inner),
+                .slot_contains(slot as usize, inner),
             WinnerLocation::Leaf {
                 tier,
                 page_index,
                 slot,
-            } => self.tiers[tier].leaf_pages[page_index]
+            } if TIERS => self.tiers[tier as usize].leaf_pages[page_index as usize]
                 .lanes
-                .slot_contains(slot, inner),
+                .slot_contains(slot as usize, inner),
+            _ => false,
         }
     }
 
     /// Finds the maximum key among all bounds that intersect with the query,
     /// along with where the bounds that has it is stored.
-    fn find_max_key(&mut self, query: &NodeBounds) -> Option<(Key, WinnerLocation)> {
-        let (global_max_bounds, global_max_key) = self.max_leaf.as_ref()?;
+    #[inline(always)]
+    fn find_max_key<const TIERS: bool>(&mut self, query: &NodeBounds) -> SearchResult {
+        let Some((global_max_bounds, global_max_key)) = self.max_leaf.as_ref() else {
+            return SearchResult {
+                key: Key::MIN,
+                location: None,
+            };
+        };
         if global_max_bounds.intersects(query) {
-            return Some((*global_max_key, WinnerLocation::MaxLeaf));
+            return SearchResult {
+                key: *global_max_key,
+                location: Some(WinnerLocation::MaxLeaf),
+            };
         }
         let global_max_key = *global_max_key;
-        if !self.uses_tiers {
+        if !TIERS {
             return self.paint_order.find_max_key(query, global_max_key);
         }
-
         let mut best = SearchResult {
             key: Key::MIN,
             location: None,
@@ -1294,7 +1664,7 @@ impl BoundsTree {
                 break;
             }
         }
-        Some((best.key, best.location?))
+        best
     }
 }
 
@@ -1515,25 +1885,42 @@ mod tests {
         let index = &tree.paint_order;
         let mut max_key = index.backdrop.as_ref().map(|(_, key)| *key);
         let mut expected_pages = index.len.div_ceil(PAGE_CAPACITY);
+        let mut indexed_at_depth = index.indexed_pages;
+        let mut prev_indexed = 0usize;
+        assert_eq!(index.indexed_pages, index.len / PAGE_CAPACITY, "{label}");
         for (depth, level) in index.levels.iter().enumerate() {
             assert_eq!(level.pages.len(), expected_pages, "{label} level {depth}");
             for (page_index, page) in level.pages.iter().enumerate() {
                 max_key = cmp::max(max_key, page.keys.iter().copied().max());
+                if depth == 0 && page_index >= index.indexed_pages {
+                    continue;
+                }
+                if depth == 0 {
+                    for slot in 0..PAGE_CAPACITY {
+                        assert!(
+                            covers(&index.indexed_bounds, &page.lanes.get(slot)),
+                            "{label} indexed_bounds"
+                        );
+                        assert!(
+                            index.indexed_max_key >= page.keys[slot],
+                            "{label} indexed_max_key"
+                        );
+                    }
+                }
                 let Some(parent) = index
                     .levels
                     .get(depth + 1)
                     .and_then(|parents| parents.pages.get(page_index / PAGE_CAPACITY))
                 else {
-                    assert!(level.pages.len() <= 1, "{label} level {depth}");
+                    assert!(indexed_at_depth <= 1, "{label} level {depth}");
                     continue;
                 };
                 let slot = page_index % PAGE_CAPACITY;
                 assert_eq!(Some(parent.keys[slot]), page.keys.iter().copied().max());
                 let used = if depth == 0 {
-                    (index.len - page_index * PAGE_CAPACITY).min(PAGE_CAPACITY)
+                    PAGE_CAPACITY
                 } else {
-                    (index.levels[depth - 1].pages.len() - page_index * PAGE_CAPACITY)
-                        .min(PAGE_CAPACITY)
+                    (prev_indexed - page_index * PAGE_CAPACITY).min(PAGE_CAPACITY)
                 };
                 for child in 0..used {
                     assert!(
@@ -1542,11 +1929,13 @@ mod tests {
                     );
                 }
             }
-            expected_pages = if expected_pages > 1 {
-                expected_pages.div_ceil(PAGE_CAPACITY)
+            prev_indexed = indexed_at_depth;
+            expected_pages = if indexed_at_depth > 1 {
+                indexed_at_depth.div_ceil(PAGE_CAPACITY)
             } else {
                 0
             };
+            indexed_at_depth = expected_pages;
         }
         (index.len + usize::from(index.backdrop.is_some()), max_key)
     }
