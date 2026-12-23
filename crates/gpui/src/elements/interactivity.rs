@@ -3766,12 +3766,17 @@ impl Interactivity {
                     return;
                 }
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
-                    if let Some(group_hitbox_id) =
+                    if let Some(group_hitbox) =
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
                         && *state_type == dragged_type
-                        && group_hitbox_id.is_hovered(window)
                     {
-                        style.refine(&group_drag_style.style);
+                        // A group outside the cached view is checked before the view is reused.
+                        if let GroupHitbox::Static(group_hitbox_id) = group_hitbox {
+                            window.record_drag_over_hover(group_hitbox_id, dragged_type);
+                        }
+                        if group_hitbox.is_hovered(window) {
+                            style.refine(&group_drag_style.style);
+                        }
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
@@ -10620,6 +10625,70 @@ mod tests {
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
         assert!(paints.get() > 0);
+    }
+
+    #[gpui::test]
+    fn group_drag_over_in_a_cached_view_clears_under_a_new_overlay(cx: &mut TestAppContext) {
+        struct Target;
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().group("dropzone").size_full().child(
+                    div()
+                        .size_full()
+                        .group_drag_over::<ExternalPaths>("dropzone", |style| {
+                            style.bg(crate::red())
+                        }),
+                )
+            }
+        }
+
+        struct Root {
+            target: crate::Entity<Target>,
+            covered: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(100.))
+                    .child(
+                        crate::AnyView::from(self.target.clone())
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+                    .when(self.covered, |this| {
+                        this.child(div().absolute().top_0().left_0().size_full().occlude())
+                    })
+            }
+        }
+
+        let (root, cx) = cx.add_window_view(|_, cx| Root {
+            target: cx.new(|_| Target),
+            covered: false,
+        });
+        let highlighted = |window: &mut Window| {
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background.as_solid() == Some(crate::red()))
+        };
+        cx.simulate_event(FileDropEvent::Entered {
+            position: point(px(50.), px(50.)),
+            paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
+        });
+        assert!(cx.update(|window, _| highlighted(window)));
+
+        // The overlay appears while the pointer does not move.
+        root.update(cx, |root, cx| {
+            root.covered = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.update(|window, _| highlighted(window)));
     }
 
     #[gpui::test]
