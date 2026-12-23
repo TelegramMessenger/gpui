@@ -1299,6 +1299,42 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_image_that_failed_to_allocate_is_drawn_later() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(
+            &mut scene,
+            test_effects::image_over(test_effects::green_image(), [32., 0., 32., 64.], SIZE),
+            64.,
+        );
+        scene.finish();
+        renderer.render_scene_to_image(&scene, size())?;
+
+        // wgpu returns a texture like this one when it runs out of memory, too.
+        let description = EffectTexture {
+            size: SIZE,
+            format: EffectFormat::Rgba8Unorm,
+            mip_levels: 1,
+        };
+        let failed = new_texture(
+            &renderer.context.device,
+            &description,
+            wgpu::TextureUsages::empty(),
+        );
+        assert!(renderer.check_gpu_errors().is_err());
+        renderer.render_scene_to_image(&scene, size())?;
+        for image in renderer.core.effects.images.values_mut() {
+            image.texture = failed.clone();
+        }
+
+        assert!(renderer.render_scene_to_image(&scene, size()).is_err());
+        let rendered = renderer.render_scene_to_image(&scene, size())?;
+        assert_eq!(pixel(&rendered, 48, 32), GREEN);
+        Ok(())
+    }
+
+    #[test]
     fn a_damaged_frame_with_an_effect_is_drawn_in_full() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         renderer.render_scene(&scene(gpui::red(), 64.), size())?;

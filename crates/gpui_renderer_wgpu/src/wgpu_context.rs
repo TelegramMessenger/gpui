@@ -203,7 +203,7 @@ impl WgpuContext {
     }
 
     #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
-    fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+    pub(crate) fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
         let device_id_filter = Self::device_id_filter();
         #[cfg(target_os = "linux")]
         if device_id_filter.is_none() {

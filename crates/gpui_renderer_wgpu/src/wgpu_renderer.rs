@@ -1595,6 +1595,8 @@ impl WgpuRenderer {
                 self.failed_frame_count
             );
 
+            core.discard_allocations();
+
             // TBD. Does retrying more actually help?
             if self.failed_frame_count > 10 {
                 panic!("Too many consecutive GPU errors. Last error: {error}");
@@ -3220,6 +3222,15 @@ impl WgpuRendererCore {
         self.path_scratch.release();
         self.effects.release_temporaries();
     }
+
+    /// Drops the textures and buffers that frames share, after a GPU error. When one can't be
+    /// allocated, wgpu still returns an object of the requested size, and every frame that uses
+    /// it fails.
+    fn discard_allocations(&mut self) {
+        self.release_surface_attachments();
+        self.effects.discard_images();
+        self.reallocate_instance_data(self.min_instance_data_capacity);
+    }
 }
 
 impl WgpuRenderer {
@@ -3655,6 +3666,10 @@ impl QueryPool {
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
+        Ok(Self::with_context(context, target_format))
+    }
+
+    fn with_context(context: WgpuContext, target_format: wgpu::TextureFormat) -> Self {
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
         let observed_error_generation = context.errors().current_generation();
@@ -3668,14 +3683,14 @@ impl WgpuHeadlessRenderer {
             wgpu::CompositeAlphaMode::Opaque,
         );
 
-        Ok(Self {
+        Self {
             context,
             core,
             render_target: None,
             observed_error_generation,
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
-        })
+        }
     }
 
     fn ensure_render_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {
@@ -3734,6 +3749,8 @@ impl WgpuHeadlessRenderer {
             .errors()
             .observe_error(&mut self.observed_error_generation)
         {
+            self.core.discard_allocations();
+            self.render_target = None;
             anyhow::bail!("GPU error during headless rendering: {error}");
         }
         Ok(())
@@ -5090,6 +5107,64 @@ mod tests {
         let damage = Bounds::new(Point::default(), device_size(1, 1));
         renderer.render_scene_damaged(&scene, viewport, Some(damage))?;
         assert_eq!(renderer.read_image()?.pixels()[63], [0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn drawing_resumes_after_a_failed_depth_texture_allocation() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        let viewport = device_size(8, 8);
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+
+        // Like a texture that ran out of memory, this one is invalid but reports the size
+        // that was asked for.
+        let texture = renderer
+            .context
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH16_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+        assert!(renderer.check_gpu_errors().is_err());
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.core.depth_texture = Some(DepthTexture { texture, view });
+
+        assert!(renderer.render_scene_to_image(&scene, viewport).is_err());
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.pixels()[0], [0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn drawing_resumes_after_a_failed_instance_data_allocation() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        let viewport = device_size(8, 8);
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+
+        // More than the device allows, so the allocation fails like one without enough memory.
+        let too_much = renderer.context.device.limits().max_buffer_size + 4;
+        renderer.core.reallocate_instance_data(too_much);
+
+        assert!(renderer.render_scene_to_image(&scene, viewport).is_err());
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.pixels()[0], [0, 0, 255, 255]);
         Ok(())
     }
 

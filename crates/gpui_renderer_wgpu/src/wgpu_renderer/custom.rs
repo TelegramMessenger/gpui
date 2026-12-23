@@ -51,6 +51,13 @@ impl WgpuHeadlessRenderer {
         self.core.paint_custom(scene, pass, input)
     }
 
+    /// Tests share the usual device, and an error on it would fail whichever of them draws next.
+    #[cfg(test)]
+    pub fn with_own_device() -> Result<Self> {
+        let (context, target_format) = WgpuContext::create_headless()?;
+        Ok(Self::with_context(context, target_format))
+    }
+
     #[cfg(test)]
     pub fn group_target_frame(&self) -> Vec<(u64, u32, u32)> {
         self.core
