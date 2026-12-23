@@ -2713,7 +2713,7 @@ impl PlatformInputHandler {
         };
         let marked = self.marked_text_range();
         let around = marked.as_ref().unwrap_or(&selection.range);
-        let Some(bounds) = self.surrounding_text_bounds(&selection.range, around, Some(around.end))
+        let Some(bounds) = self.surrounding_text_bounds(&selection.range, around, Some(usize::MAX))
         else {
             return;
         };

@@ -968,4 +968,131 @@ mod tests {
             self.configuration.clone()
         }
     }
+
+    #[gpui::test]
+    fn replacing_surrounding_text_without_bounds_uses_the_end_of_text(cx: &mut TestAppContext) {
+        let (view, mut handler) = unbounded_text_input(cx, "Lé😀日R", 5..5, Some(4..5));
+        handler.replace_surrounding_text(0, 100, "x");
+        view.read_with(cx, |view, _| assert_eq!(view.text, "Lé😀x"));
+    }
+
+    #[gpui::test]
+    fn replacing_surrounding_text_without_bounds_rounds_utf16_ranges(cx: &mut TestAppContext) {
+        let (view, mut handler) = unbounded_text_input(cx, "abc😀", 0..0, None);
+        handler.replace_surrounding_text(0, 4, "X");
+        view.read_with(cx, |view, _| assert_eq!(view.text, "X😀"));
+    }
+
+    #[gpui::test]
+    fn replacing_surrounding_text_without_bounds_uses_both_sides(cx: &mut TestAppContext) {
+        let (view, mut handler) = unbounded_text_input(cx, "Lé😀日R", 4..4, None);
+        handler.replace_surrounding_text(4, 3, "x");
+        view.read_with(cx, |view, _| assert_eq!(view.text, "LéxR"));
+    }
+
+    fn unbounded_text_input(
+        cx: &mut TestAppContext,
+        text: &str,
+        selection: Range<usize>,
+        marked: Option<Range<usize>>,
+    ) -> (Entity<TextTestView>, crate::PlatformInputHandler) {
+        let (view, _) = bounded_text_input(cx);
+        view.update(cx, |view, _| {
+            view.text = text.into();
+            view.selection = selection;
+            view.marked = marked;
+            view.editable = None;
+        });
+        let input = ElementInputHandler::new(Bounds::default(), view.clone());
+        let window = crate::AsyncWindowContext::new_context(cx.to_async(), cx.windows()[0]);
+        let mut handler = crate::PlatformInputHandler::new(window, Box::new(UnboundedInput(input)));
+        assert_eq!(handler.text_length_utf16(), None);
+        assert_eq!(handler.text_input_editable_range(), None);
+        (view, handler)
+    }
+
+    struct UnboundedInput(ElementInputHandler<TextTestView>);
+
+    impl InputHandler for UnboundedInput {
+        fn text_for_range(
+            &mut self,
+            range: Range<usize>,
+            adjusted: &mut Option<Range<usize>>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Option<String> {
+            let text = &self.0.view.read(cx).text;
+            let round = |offset| {
+                let mut units = 0;
+                for ch in text.chars() {
+                    if units >= offset {
+                        break;
+                    }
+                    units += ch.len_utf16();
+                }
+                units
+            };
+            let actual = round(range.start)..round(range.end);
+            *adjusted = Some(actual.clone());
+            self.0.text_for_range(actual, adjusted, window, cx)
+        }
+
+        fn selected_text_range(
+            &mut self,
+            ignore_disabled_input: bool,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Option<UTF16Selection> {
+            self.0
+                .selected_text_range(ignore_disabled_input, window, cx)
+        }
+
+        fn marked_text_range(&mut self, window: &mut Window, cx: &mut App) -> Option<Range<usize>> {
+            self.0.marked_text_range(window, cx)
+        }
+
+        fn unmark_text(&mut self, window: &mut Window, cx: &mut App) {
+            self.0.unmark_text(window, cx)
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            range: Option<Range<usize>>,
+            text: &str,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            self.0.replace_text_in_range(range, text, window, cx)
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            range: Option<Range<usize>>,
+            text: &str,
+            selection: Option<Range<usize>>,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            self.0
+                .replace_and_mark_text_in_range(range, text, selection, window, cx)
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            range: Range<usize>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Option<Bounds<Pixels>> {
+            self.0.bounds_for_range(range, window, cx)
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            point: crate::Point<Pixels>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Option<usize> {
+            self.0.character_index_for_point(point, window, cx)
+        }
+    }
 }
