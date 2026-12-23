@@ -40,6 +40,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
 
     let refinement_ident = format_ident!("{}Refinement", ident);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let struct_where_clause = where_clause;
 
     let fields = match data {
         syn::Data::Struct(syn::DataStruct {
@@ -394,7 +395,9 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         /// A refinable version of [`#ident`], see that documentation for details.
         #[derive(Clone)]
         #derive_stream
-        pub struct #refinement_ident #impl_generics {
+        pub struct #refinement_ident #impl_generics
+            #struct_where_clause
+        {
             #(
                 #[allow(missing_docs)]
                 #field_attributes
