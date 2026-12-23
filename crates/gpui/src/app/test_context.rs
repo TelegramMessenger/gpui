@@ -1,11 +1,11 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, Decorations, DisplayId,
-    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Observation, Pixels, Platform, PlatformTextSystem, Point, Render, Result, SharedString, Size,
-    SystemNotification, SystemNotificationResponse, Task, TestDispatcher, TextSystem,
-    VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
+    Element, Empty, EntityId, EventEmitter, ForegroundExecutor, Global, InputEvent, KeyUpEvent,
+    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Observation, Pixels, Platform, PlatformTextSystem, Point, Render, Result,
+    SharedString, Size, SystemNotification, SystemNotificationResponse, Task, TestDispatcher,
+    TextSystem, VisualContext, Window, WindowBounds, WindowHandle, WindowOptions, WindowVisibility,
     app::GpuiMode,
     platform::{TestPlatform, TestWindow},
 };
@@ -15,6 +15,26 @@ use futures::{StreamExt, channel::oneshot};
 use std::{
     cell::RefCell, future::Future, ops::Deref, path::PathBuf, rc::Rc, sync::Arc, time::Duration,
 };
+
+/// Presses and releases a key, with the effects of the press in between.
+pub(super) fn type_keystroke(
+    cx: &mut impl AppContext,
+    window: AnyWindowHandle,
+    keystroke: Keystroke,
+) -> Result<()> {
+    let release = KeyUpEvent {
+        keystroke: keystroke.clone(),
+    };
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_keystroke(keystroke, cx);
+    })?;
+    // The press can close the window, and then nothing receives the release.
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(release.to_platform_input(), cx);
+    })
+    .ok();
+    Ok(())
+}
 
 /// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
 /// an implementation of `Context` with additional methods that are useful in tests.
@@ -665,12 +685,11 @@ impl TestAppContext {
         self.background_executor.run_until_parked()
     }
 
-    /// dispatches a single Keystroke (see also `simulate_keystrokes` and `simulate_input`)
+    /// Presses and releases a key (see also `simulate_keystrokes` and `simulate_input`). To hold a
+    /// key down, pass a [`KeyDownEvent`](crate::KeyDownEvent) to
+    /// [`VisualTestContext::simulate_event`].
     pub fn dispatch_keystroke(&mut self, window: AnyWindowHandle, keystroke: Keystroke) {
-        self.update_window(window, |_, window, cx| {
-            window.dispatch_keystroke(keystroke, cx)
-        })
-        .unwrap();
+        type_keystroke(self, window, keystroke).unwrap();
     }
 
     /// Returns a stream of notifications whenever the entity calls [`Context::notify`].
@@ -1313,6 +1332,66 @@ mod tests {
         assert!(cx.platform().window(window.into()).is_none());
         assert_eq!(cx.platform().active_window(), None);
         drop(inspection);
+    }
+
+    #[gpui::test]
+    fn simulated_keys_are_released_before_the_next_press(cx: &mut TestAppContext) {
+        use crate::{FocusHandle, Window, prelude::*};
+
+        struct Button {
+            focus_handle: FocusHandle,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [downs, ups, clicks] = std::array::from_fn(|_| self.events.clone());
+                crate::div()
+                    .id("button")
+                    .track_focus(&self.focus_handle)
+                    .on_key_down(move |event, window, _| {
+                        let key = &event.keystroke.key;
+                        downs.borrow_mut().push(format!("{key} down"));
+                        if key == "escape" {
+                            window.remove_window();
+                        }
+                    })
+                    .on_key_up(move |event, _, _| {
+                        ups.borrow_mut().push(format!("{} up", event.keystroke.key))
+                    })
+                    .on_click(move |_, _, _| clicks.borrow_mut().push("click".into()))
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, window_cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle, cx);
+            Button {
+                focus_handle,
+                events: events.clone(),
+            }
+        });
+
+        window_cx.simulate_keystrokes("enter space");
+        assert_eq!(
+            events.take(),
+            [
+                "enter down",
+                "enter up",
+                "click",
+                "space down",
+                "space up",
+                "click"
+            ]
+        );
+        window_cx.simulate_input("ab");
+        assert_eq!(events.take(), ["a down", "a up", "b down", "b up"]);
+
+        // Nothing receives the release if the press closes the window.
+        window_cx.simulate_keystrokes("escape");
+        assert_eq!(events.take(), ["escape down"]);
+        assert!(cx.windows().is_empty());
     }
 
     #[gpui::test]

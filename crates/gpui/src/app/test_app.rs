@@ -24,6 +24,7 @@
 //! }
 //! ```
 
+use super::test_context::type_keystroke;
 use crate::{
     AnyWindowHandle, App, AppCell, AppContext, AsyncApp, BackgroundExecutor, BorrowAppContext,
     Bounds, ClipboardItem, Context, Entity, ForegroundExecutor, Global, InputEvent, Keystroke,
@@ -373,18 +374,11 @@ impl<V: 'static + Render> TestAppWindow<V> {
         self.platform.window(self.handle.into())?.title()
     }
 
-    /// Simulate a keystroke.
+    /// Simulate pressing and releasing a key.
     pub fn simulate_keystroke(&mut self, keystroke: &str) {
         let os = self.app.borrow().platform_info().os;
         let keystroke = Keystroke::parse_with_os(keystroke, os).unwrap();
-        {
-            let mut app = self.app.borrow_mut();
-            let any_handle: AnyWindowHandle = self.handle.into();
-            app.update_window(any_handle, |_, window, cx| {
-                window.dispatch_keystroke(keystroke, cx);
-            })
-            .unwrap();
-        }
+        type_keystroke(&mut **self.app.borrow_mut(), self.handle.into(), keystroke).unwrap();
         self.background_executor.run_until_parked();
     }
 
@@ -536,8 +530,12 @@ mod tests {
     }
 
     impl Render for Counter {
-        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div().child(format!("Count: {}", self.count))
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("counter")
+                .track_focus(&self.focus_handle)
+                .on_click(cx.listener(|counter, _, _, cx| counter.increment(cx)))
+                .child(format!("Count: {}", self.count))
         }
     }
 
@@ -557,6 +555,16 @@ mod tests {
 
         drop(window);
         app.update(|cx| cx.shutdown());
+    }
+
+    #[test]
+    fn simulated_keystroke_releases_the_key() {
+        let mut app = TestApp::new();
+        let mut window = app.open_window(Counter::new);
+        window.update(|counter, window, cx| window.focus(&counter.focus_handle, cx));
+
+        window.simulate_keystrokes("enter space");
+        assert_eq!(window.read(|counter, _| counter.count), 2);
     }
 
     #[test]

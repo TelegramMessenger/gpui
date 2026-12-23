@@ -497,8 +497,6 @@ mod tests {
 
     #[gpui::test]
     fn fallback_prompt_buttons_can_be_chosen_with_the_keyboard(cx: &mut TestAppContext) {
-        use crate::{KeyUpEvent, Keystroke};
-
         let cx = cx.add_empty_window();
         let previous = cx.update(|window, cx| {
             cx.set_prompt_builder(fallback_prompt_renderer);
@@ -517,11 +515,8 @@ mod tests {
             });
             cx.run_until_parked();
             cx.simulate_keystrokes(navigation);
-            cx.simulate_keystrokes(activation);
             assert_eq!(answer.try_recv(), Ok(None));
-            cx.simulate_event(KeyUpEvent {
-                keystroke: Keystroke::parse(activation).unwrap(),
-            });
+            cx.simulate_keystrokes(activation);
             assert_eq!(answer.try_recv(), Ok(Some(expected)), "{navigation}");
             cx.update(|window, _| {
                 assert!(!window.has_active_prompt());
