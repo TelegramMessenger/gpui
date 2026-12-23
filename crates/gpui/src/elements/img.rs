@@ -488,6 +488,19 @@ impl Element for Img {
                                 let image_size = data.render_size(frame_index);
                                 return request_limited_image_layout(image_size, style, window);
                             }
+                            if style.aspect_ratio.is_none()
+                                && both_auto
+                                && height_can_follow_width(style)
+                                && image_ratio.is_finite()
+                                && image_ratio > 0.
+                            {
+                                return request_natural_image_layout(
+                                    image_size,
+                                    image_ratio,
+                                    style,
+                                    window,
+                                );
+                            }
                             if style_modified {
                                 let mut layout_style = style.clone();
                                 layout_style.aspect_ratio = aspect_ratio;
@@ -720,11 +733,13 @@ impl InteractiveElement for Img {
 
 impl StatefulInteractiveElement for Img {}
 
+fn is_percentage(length: Length) -> bool {
+    matches!(length, Length::Definite(DefiniteLength::Fraction(_)))
+}
+
 /// Whether both sides have a maximum and at least one of them is only known during layout.
 /// Images with a percentage minimum are left out, since layout enlarges them by their ratio.
 fn has_percentage_limits(style: &Style) -> bool {
-    let is_percentage =
-        |side: Length| matches!(side, Length::Definite(DefiniteLength::Fraction(_)));
     let (min, max) = (style.min_size, style.max_size);
     max.width != Length::Auto
         && max.height != Length::Auto
@@ -746,17 +761,13 @@ fn request_limited_image_layout(
     let scale_factor = window.scale_factor();
     let image_size =
         image_size.map(|side| px(round_to_device_pixel(side.0, scale_factor) / scale_factor));
-    let min_size = style.min_size.map(|min| match min {
-        Length::Definite(DefiniteLength::Absolute(min)) => min.to_pixels(window.rem_size()),
-        Length::Definite(DefiniteLength::Fraction(_)) | Length::Auto => Pixels::ZERO,
-    });
+    let min_size = without_automatic_minimum(style.min_size);
     let has_fixed_height = matches!(
         style.max_size.height,
         Length::Definite(DefiniteLength::Absolute(_))
     );
-    // Measuring the image must not keep flex and grid items from shrinking it.
     let mut layout_style = style.clone();
-    layout_style.min_size = min_size.map(Length::from);
+    layout_style.min_size = min_size;
     window.request_keyed_measure(
         LayoutRequest {
             style: &layout_style,
@@ -772,21 +783,108 @@ fn request_limited_image_layout(
                 AvailableSpace::MinContent | AvailableSpace::MaxContent => Length::Auto,
             });
             let size = fit_within(image_size, &limits, window.rem_size());
-            let scale = [(min_size.width, size.width), (min_size.height, size.height)]
-                .into_iter()
-                .filter(|(_, side)| *side > Pixels::ZERO)
-                .fold(1.0_f32, |scale, (min, side)| scale.max(min / side));
+            let size = grow_to(&min_size, size, window.rem_size());
             // Layout may measure one side after setting the other to this size. Rounding it up
             // keeps it from limiting the image any further.
             let scale_factor = window.scale_factor();
             LeafMeasurement {
-                size: size.map(|side| {
-                    px(ceil_to_device_pixel(side.0 * scale, scale_factor) / scale_factor)
-                }),
+                size: size
+                    .map(|side| px(ceil_to_device_pixel(side.0, scale_factor) / scale_factor)),
                 first_baseline: None,
             }
         },
     )
+}
+
+/// Whether [`request_natural_image_layout`] can lay out an image with automatic sides. A
+/// percentage limit that has to limit the other side too needs the ratio in the style. Only a
+/// maximum width doesn't, as long as no flex column can set the height.
+fn height_can_follow_width(style: &Style) -> bool {
+    let column_sets_height = style.flex_grow > 0. || style.flex_basis != Length::Auto;
+    !is_percentage(style.min_size.width)
+        && !is_percentage(style.min_size.height)
+        && !is_percentage(style.max_size.height)
+        && !(is_percentage(style.max_size.width) && column_sets_height)
+}
+
+/// Lays out a loaded image with automatic sides at its own width. A flex row can still change
+/// that width, so the height is measured from the width that the image ends up with.
+fn request_natural_image_layout(
+    image_size: crate::Size<Pixels>,
+    ratio: f32,
+    style: &Style,
+    window: &mut Window,
+) -> LayoutId {
+    use crate::taffy::{LayoutRequest, LeafMeasurement};
+    use crate::util::round_to_device_pixel;
+
+    let rem_size = window.rem_size();
+    let image_size = grow_to(&style.min_size, image_size, rem_size);
+    // Layout doesn't know the ratio, so a limit of one side has to limit both.
+    let limit_both = |limits: crate::Size<Length>| match (limits.width, limits.height) {
+        (Length::Definite(DefiniteLength::Absolute(width)), Length::Auto) => {
+            size(limits.width, (width.to_pixels(rem_size) / ratio).into())
+        }
+        (Length::Auto, Length::Definite(DefiniteLength::Absolute(height))) => {
+            size((height.to_pixels(rem_size) * ratio).into(), limits.height)
+        }
+        (Length::Auto, Length::Auto | Length::Definite(DefiniteLength::Fraction(_)))
+        | (Length::Definite(DefiniteLength::Fraction(_)), Length::Auto)
+        | (Length::Definite(_), Length::Definite(_)) => limits,
+    };
+    let mut layout_style = style.clone();
+    layout_style.size.width = image_size.width.into();
+    layout_style.min_size = without_automatic_minimum(limit_both(style.min_size));
+    layout_style.max_size = limit_both(style.max_size);
+    window.request_keyed_measure(
+        LayoutRequest {
+            style: &layout_style,
+            is_replaced: true,
+            sides_follow_ratio: false,
+        },
+        (image_size, ratio),
+        |key, previous| key == previous,
+        |&(image_size, ratio), _, available_space, _, window, _| {
+            let scale_factor = window.scale_factor();
+            let to_device = |side: Pixels| round_to_device_pixel(side.0, scale_factor);
+            let mut height = image_size.height;
+            // Rounding the width must not change the height of an image at its own width.
+            if let AvailableSpace::Definite(width) = available_space.width
+                && to_device(width) != to_device(image_size.width)
+            {
+                height = width / ratio;
+            }
+            LeafMeasurement {
+                size: size(image_size.width, height).map(|side| px(to_device(side) / scale_factor)),
+                first_baseline: None,
+            }
+        },
+    )
+}
+
+/// Measuring an image must not keep flex and grid items from shrinking it.
+fn without_automatic_minimum(min_size: crate::Size<Length>) -> crate::Size<Length> {
+    min_size.map(|min| match min {
+        Length::Auto => Pixels::ZERO.into(),
+        Length::Definite(_) => min,
+    })
+}
+
+/// Enlarges `size`, keeping its ratio, until it reaches the sides of `min_size` set as lengths.
+fn grow_to(
+    min_size: &crate::Size<Length>,
+    size: crate::Size<Pixels>,
+    rem_size: Pixels,
+) -> crate::Size<Pixels> {
+    let scale = [(min_size.width, size.width), (min_size.height, size.height)]
+        .into_iter()
+        .fold(1.0_f32, |scale, (min, side)| match min {
+            Length::Definite(DefiniteLength::Absolute(min)) if side > Pixels::ZERO => {
+                scale.max(min.to_pixels(rem_size) / side)
+            }
+            Length::Definite(_) | Length::Auto => scale,
+        });
+    size.map(|side| side * scale)
 }
 
 /// Shrinks `size`, keeping its ratio, until it fits the sides of `max_size` set as lengths.
@@ -1528,6 +1626,130 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn image_of_automatic_size_takes_its_height_from_its_width(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image =
+            || img(ImageSource::Render(test_image_with_size(200, 100))).object_fit(ObjectFit::Fill);
+        let row = |width: f32| div().flex().w(px(width)).h(px(80.));
+        let column = |width: f32| row(width).flex_col();
+        let rigid = || div().flex_none().size(px(60.));
+        for (case, parent, expected) in [
+            // These keep their own size, or layout knows their ratio.
+            ("wide row", row(300.).child(image()), (200., 100.)),
+            ("rigid", row(100.).child(image().flex_none()), (200., 100.)),
+            (
+                "absolute",
+                row(100.).child(image().absolute().inset_0()),
+                (200., 100.),
+            ),
+            (
+                "minimum height",
+                row(400.).child(image().min_h(px(150.))),
+                (300., 150.),
+            ),
+            (
+                "minimum height in percent",
+                row(400.).child(image().min_h(relative(2.))),
+                (320., 160.),
+            ),
+            (
+                "maximum height in percent",
+                row(400.).child(image().max_h_full()),
+                (160., 80.),
+            ),
+            (
+                "minimum width in a low column",
+                column(400.).child(image().min_w(px(300.))),
+                (300., 150.),
+            ),
+            (
+                "minimum width in percent in a low column",
+                column(300.).child(image().min_w_full()),
+                (300., 150.),
+            ),
+            (
+                "maximum width in percent in a column",
+                column(100.)
+                    .items_start()
+                    .child(image().flex_grow(1.).max_w_full()),
+                (100., 50.),
+            ),
+            (
+                "maximum width in percent and a flex basis in a column",
+                column(100.)
+                    .items_start()
+                    .child(image().flex_basis(px(70.)).max_w_full()),
+                (100., 50.),
+            ),
+            // The height of these follows from the width that the row gives them.
+            ("narrow row", row(100.).child(image()), (100., 50.)),
+            (
+                "narrow wrapping row",
+                row(100.).flex_wrap().child(image()),
+                (100., 50.),
+            ),
+            (
+                "next to a rigid item",
+                row(100.).child(rigid()).child(image()),
+                (40., 20.),
+            ),
+            (
+                "maximum width in percent",
+                row(100.).child(rigid()).child(image().max_w_full()),
+                (40., 20.),
+            ),
+            (
+                "maxima in pixels",
+                row(100.)
+                    .child(rigid())
+                    .child(image().max_w(px(120.)).max_h(px(30.))),
+                (40., 20.),
+            ),
+            ("stretched", row(400.).child(image().flex_1()), (400., 200.)),
+            (
+                "stretched up to a maximum height",
+                row(400.).child(image().flex_1().max_h(px(50.))),
+                (100., 50.),
+            ),
+            // Both sides of this one grow until they reach their minima.
+            (
+                "minima of both sides",
+                row(400.).child(image().min_w(px(210.)).min_h(px(150.))),
+                (300., 150.),
+            ),
+        ] {
+            window.draw(point(px(0.), px(0.)), size(px(1000.), px(1000.)), |_, _| {
+                div().size_full().flex().items_start().child(parent)
+            });
+            window.update(|window, _| {
+                let bounds = window.rendered_frame.scene.polychrome_sprites[0].bounds;
+                let expected = size(px(expected.0), px(expected.1)).scale(window.scale_factor());
+                assert_eq!(bounds.size, expected, "{case}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn image_of_automatic_size_rounds_each_natural_side_to_device_pixels(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        window.simulate_scale_factor_change(1.25);
+        window.draw(point(px(0.), px(0.)), size(px(1000.), px(1000.)), |_, _| {
+            div()
+                .flex()
+                .child(img(ImageSource::Render(test_image_with_size(3, 401))))
+        });
+        window.update(|window, _| {
+            // 3.75 by 501.25 device pixels
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0]
+                    .bounds
+                    .size,
+                size(px(4.), px(501.)).scale(1.)
+            );
+        });
     }
 
     #[gpui::test]
