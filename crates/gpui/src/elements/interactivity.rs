@@ -2006,6 +2006,8 @@ pub struct Interactivity {
     pub(crate) active_style: Option<ConditionalStyle>,
     pub(crate) group_active_style: Option<GroupStyle>,
     resolved_style: Option<ElementBox<ResolvedStyle>>,
+    /// Whether layout applied the `in_focus` style. `None` if this wasn't laid out.
+    laid_out_in_focus: Option<bool>,
     pub(crate) mouse_listeners: SmallVec<[Box<ElementMouseListener>; 1]>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
@@ -2064,7 +2066,9 @@ impl Interactivity {
             window,
             cx,
             |this, element_state, window, cx| {
-                let style = this.compute_style_internal(None, element_state, window, cx);
+                let conditions = this.style_conditions(None, element_state, window, cx);
+                this.laid_out_in_focus = Some(conditions.in_focus);
+                let style = this.compute_style_for(conditions, None, window, cx);
                 f(style, window, cx)
             },
         )
@@ -2090,6 +2094,7 @@ impl Interactivity {
             cx,
             |this, element_state, window, cx| {
                 let conditions = this.style_conditions(None, element_state, window, cx);
+                this.laid_out_in_focus = Some(conditions.in_focus);
                 let mut resolved = ElementBox::new_with(|| ResolvedStyle {
                     style: Style::default(),
                     conditions,
@@ -2558,6 +2563,21 @@ impl Interactivity {
             |element_state, window| {
                 let conditions =
                     self.style_conditions(hitbox, element_state.as_deref(), window, cx);
+                // Layout asks the last frame whether the element is inside the focused one, which
+                // is wrong in the frame it appears or moves. Lay it out again if the next layout
+                // gets another answer. It doesn't when another element tracks the same handle
+                // elsewhere, and then this must not redraw forever.
+                if let Some(laid_out_in_focus) = self.laid_out_in_focus
+                    && laid_out_in_focus != conditions.in_focus
+                    && let Some(handle) = self.tracked_focus_handle.clone()
+                {
+                    let current_view = window.current_view();
+                    window.defer(cx, move |window, cx| {
+                        if handle.within_focused(window, cx) != laid_out_in_focus {
+                            cx.notify(current_view);
+                        }
+                    });
+                }
                 let resolved = self.take_resolved_style(conditions, cx);
                 let computed;
                 let style = if let Some(resolved) = &resolved {
@@ -9184,6 +9204,137 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+
+    #[gpui::test]
+    fn in_focus_styles_lay_out_an_element_that_just_appeared(cx: &mut TestAppContext) {
+        struct Panel {
+            panel: FocusHandle,
+            row: FocusHandle,
+            show_row: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.panel)
+                    .size_full()
+                    .when(self.show_row, |panel| {
+                        panel.child(
+                            div()
+                                .debug_selector(|| "row".into())
+                                .track_focus(&self.row)
+                                .size(px(20.))
+                                .in_focus(|row| row.h(px(40.))),
+                        )
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.focus_handle();
+            window.focus(&panel, cx);
+            Panel {
+                panel,
+                row: cx.focus_handle(),
+                show_row: false,
+            }
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.show_row = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("row").unwrap().size.height, px(40.));
+    }
+
+    #[gpui::test]
+    fn in_focus_styles_lay_out_a_uniform_list_that_just_appeared(cx: &mut TestAppContext) {
+        struct Panel {
+            panel: FocusHandle,
+            list: FocusHandle,
+            show_list: bool,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.panel)
+                    .size_full()
+                    .when(self.show_list, |panel| {
+                        panel.child(
+                            crate::uniform_list("list", 1, |_, _, _| vec![div().h(px(10.))])
+                                .debug_selector(|| "list".into())
+                                .track_focus(&self.list)
+                                .size(px(20.))
+                                .in_focus(|list| list.h(px(40.))),
+                        )
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.focus_handle();
+            window.focus(&panel, cx);
+            Panel {
+                panel,
+                list: cx.focus_handle(),
+                show_list: false,
+            }
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.show_list = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("list").unwrap().size.height, px(40.));
+    }
+
+    #[gpui::test]
+    fn in_focus_styles_of_a_handle_tracked_twice_stop_redrawing(cx: &mut TestAppContext) {
+        const MAX_RENDERS: usize = 20;
+
+        struct Page {
+            panel: FocusHandle,
+            row: FocusHandle,
+            renders: usize,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                // Without the style the test ends instead of hanging.
+                let styled = self.renders < MAX_RENDERS;
+                let row = || {
+                    div()
+                        .track_focus(&self.row)
+                        .size(px(20.))
+                        .when(styled, |row| row.in_focus(|row| row.h(px(40.))))
+                };
+                div()
+                    .size_full()
+                    .child(div().track_focus(&self.panel).child(row()))
+                    .child(row())
+            }
+        }
+
+        let (page, cx) = cx.add_window_view(|window, cx| {
+            let panel = cx.focus_handle();
+            window.focus(&panel, cx);
+            Page {
+                panel,
+                row: cx.focus_handle(),
+                renders: 0,
+            }
+        });
+        for _ in 0..MAX_RENDERS {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        let renders = page.read_with(cx, |page, _| page.renders);
+        assert!(renders <= 3, "rendered {renders} times");
     }
 
     #[gpui::test]
