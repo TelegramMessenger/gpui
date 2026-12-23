@@ -673,7 +673,16 @@ impl PaintOrderIndex {
         }
 
         let mut index = self.len;
-        self.len += 1;
+        if let Some(last) = self.len.checked_sub(1)
+            && self.levels[0].pages[last / PAGE_CAPACITY]
+                .lanes
+                .get(last % PAGE_CAPACITY)
+                == bounds
+        {
+            index = last;
+        } else {
+            self.len += 1;
+        }
         for depth in 0.. {
             if depth == self.levels.len() {
                 self.levels.push(PaintOrderLevel::default());
@@ -2099,6 +2108,38 @@ mod tests {
         assert!(!tree.pending.spilled());
         assert_eq!(tree.insert(item(0), shadow, shadow), 1);
         assert_eq!(tree.insert(item(1), shadow, shadow), 1);
+    }
+
+    #[test]
+    fn repeated_indexed_bounds_reuse_the_last_entry() {
+        let mut tree = BoundsTree::default();
+        let sprite = PrimitiveKind::MonochromeSprite;
+        let underline = PrimitiveKind::Underline;
+        let item = |index: usize| bounds(index as f32 * 10.0, 0.0, 5.0, 5.0);
+        for index in 0..70 {
+            assert_eq!(tree.insert(item(index), sprite, underline), 1);
+        }
+
+        for order in 2..=257 {
+            assert_eq!(tree.insert(item(69), sprite, underline), order);
+        }
+        assert_eq!(tree.paint_order.len, 69);
+        assert_eq!(
+            tree.paint_order.levels[2].pages[0].keys[1],
+            Key::new(257, sprite)
+        );
+
+        assert_eq!(
+            tree.insert(bounds(694.0, 0.0, 5.0, 5.0), sprite, underline),
+            258
+        );
+        assert_eq!(tree.paint_order.len, 70);
+        assert!(!tree.uses_tiers);
+        assert_eq!(
+            tree.insert(bounds(690.0, 0.0, 2.0, 5.0), sprite, underline),
+            258
+        );
+        assert_eq!(tree.insert(item(68), sprite, underline), 2);
     }
 
     #[test]
