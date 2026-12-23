@@ -597,6 +597,7 @@ impl LineWrapper {
 
         let mut width = px(0.);
         let mut line = 0usize;
+        let mut hard_line_start = 0;
         let mut saw_content = false;
         let mut wrapping = WrapState::new(0);
         let mut truncate_ix = 0usize;
@@ -626,8 +627,9 @@ impl LineWrapper {
                 line += 1;
                 width = px(0.);
                 saw_content = false;
-                wrapping = WrapState::new(ix + grapheme.len());
-                truncate_ix = ix + grapheme.len();
+                hard_line_start = ix + grapheme.len();
+                wrapping = WrapState::new(hard_line_start);
+                truncate_ix = hard_line_start;
                 continue;
             }
 
@@ -677,9 +679,12 @@ impl LineWrapper {
 
         drop(break_indices);
         if needs_truncation {
-            let truncated = trim_truncation_end(&text[..truncate_ix]);
-            let result = SharedString::from(format!("{truncated}{truncation_affix}"));
-            let removed = truncated.len()..text.len();
+            // Collapse blank lines, but keep the hard break when the first
+            // grapheme on the last line doesn't fit beside the affix.
+            let start = if saw_content { hard_line_start } else { 0 };
+            let cut = start + trim_truncation_end(&text[start..truncate_ix]).len();
+            let result = SharedString::from(format!("{}{truncation_affix}", &text[..cut]));
+            let removed = cut..text.len();
             let runs = truncate_runs(runs, removed.clone(), truncation_affix, TruncateFrom::End);
             (result, Cow::Owned(runs), SmallVec::from_buf([removed]))
         } else {
