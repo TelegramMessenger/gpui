@@ -318,7 +318,7 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
 }
 
 #[inline]
-fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
+pub(crate) fn is_virtual_key_pressed(vkey: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(vkey.0 as i32) < 0 }
 }
 

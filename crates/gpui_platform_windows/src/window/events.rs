@@ -19,7 +19,9 @@ use windows::{
 use crate::display::{WindowsDisplay, get_monitor_info};
 #[cfg(feature = "d3d11")]
 use crate::graphics::GraphicsSession;
-use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
+use crate::keyboard::{
+    current_capslock, current_modifiers, is_virtual_key_pressed, parse_normal_key,
+};
 #[cfg(feature = "d3d11")]
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
@@ -1256,9 +1258,26 @@ impl WindowsWindowInner {
         self.state.mouse_position.set(position);
 
         let mut func = self.state.callbacks.input.take()?;
+        // WM_NCMOUSEMOVE carries a hit-test code instead of the button flags
+        // in WM_MOUSEMOVE. Use the button state at the time of the message.
+        let pressed_button = [
+            (VK_LBUTTON, MouseButton::Left),
+            (VK_RBUTTON, MouseButton::Right),
+            (VK_MBUTTON, MouseButton::Middle),
+            (
+                VK_XBUTTON1,
+                MouseButton::Navigate(NavigationDirection::Back),
+            ),
+            (
+                VK_XBUTTON2,
+                MouseButton::Navigate(NavigationDirection::Forward),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(key, button)| is_virtual_key_pressed(key).then_some(button));
         let input = PlatformInput::MouseMove(MouseMoveEvent {
             position,
-            pressed_button: None,
+            pressed_button,
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;

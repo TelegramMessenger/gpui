@@ -128,6 +128,75 @@ fn capture_lasts_until_the_last_button_is_released() -> anyhow::Result<()> {
 }
 
 #[test]
+fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
+    use gpui::{
+        AppContext, Context, Empty, InteractiveElement, IntoElement, Render,
+        StatefulInteractiveElement, Styled, WindowControlArea, div,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardState, SetKeyboardState, VK_LBUTTON,
+    };
+
+    struct Tab;
+    impl Render for Tab {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("tab")
+                .size_full()
+                .window_control_area(WindowControlArea::Drag)
+                .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+        }
+    }
+
+    let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+    let dragging = inspect_window_on(
+        platform.clone(),
+        WindowBounds::Windowed,
+        None,
+        async move |cx, hwnd, _| {
+            cx.update(|window, cx| {
+                window.replace_root(cx, |_, _| Tab);
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+            // Deliver the press to GPUI without entering the native window move loop.
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let mut dispatch = inner.state.callbacks.input.take().unwrap();
+            inner.state.callbacks.input.set(Some(Box::new(move |event| {
+                let mut result = dispatch(event);
+                result.propagate = false;
+                result
+            })));
+
+            let caption = Some(WPARAM(HTCAPTION as usize));
+            let screen = |x| {
+                let mut point = POINT { x, y: 32 };
+                // SAFETY: The test HWND is live and point is writable.
+                unsafe { ClientToScreen(hwnd, &mut point).ok().unwrap() };
+                LPARAM((point.x as u16 as u32 | (point.y as u32) << 16) as isize)
+            };
+            let (down, moved) = (screen(32), screen(96));
+            // SendMessageW does not update the thread's keyboard state.
+            // SAFETY: Both arrays have 256 entries. Only this thread's input state
+            // changes and both messages target its own live HWND.
+            unsafe {
+                let mut saved = [0; 256];
+                GetKeyboardState(&mut saved).unwrap();
+                let mut held = saved;
+                held[VK_LBUTTON.0 as usize] |= 0x80;
+                SetKeyboardState(&held).unwrap();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, caption, Some(down));
+                SendMessageW(hwnd, WM_NCMOUSEMOVE, caption, Some(moved));
+                SetKeyboardState(&saved).unwrap();
+            }
+            cx.update(|_, cx| cx.has_active_drag()).unwrap()
+        },
+    )?;
+    assert!(dragging);
+    Ok(())
+}
+
+#[test]
 fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> anyhow::Result<()> {
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
