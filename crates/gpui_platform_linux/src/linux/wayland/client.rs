@@ -4316,6 +4316,63 @@ mod tests {
     }
 
     #[test]
+    fn a_new_client_inset_moves_the_window_geometry() {
+        use wayland_protocols::xdg::shell::client::xdg_surface;
+        use zxdg_toplevel_decoration_v1::Mode;
+
+        fn configure(client: &mut TestClient, window: &WaylandWindow, width: u32, height: u32) {
+            let toplevel = window.0.toplevel().expect("a toplevel").id();
+            let xdg_surface = window.0.xdg_surface().expect("an xdg_surface").id();
+            client.emit(
+                toplevel.protocol_id(),
+                xdg_toplevel::EVT_CONFIGURE_OPCODE,
+                &[width, height, 0],
+            );
+            client.emit(
+                xdg_surface.protocol_id(),
+                xdg_surface::EVT_CONFIGURE_OPCODE,
+                &[1],
+            );
+        }
+
+        let mut client = TestClient::connect_with(
+            &[RegistryEvent::Global(100, "zxdg_decoration_manager_v1", 1)],
+            &[],
+        );
+        let window = client.open_window();
+        let decoration_manager = client.state().globals.decoration_manager.clone();
+        let decoration = client
+            .last_request(
+                decoration_manager.expect("a manager").id().protocol_id(),
+                zxdg_decoration_manager_v1::REQ_GET_TOPLEVEL_DECORATION_OPCODE,
+            )
+            .expect("a decoration")[0];
+
+        // GPUI asks for server decorations, but the compositor leaves them to the window.
+        window.request_decorations(gpui::WindowDecorations::Server);
+        window.set_client_inset(px(0.));
+        client.emit(
+            decoration,
+            zxdg_toplevel_decoration_v1::EVT_CONFIGURE_OPCODE,
+            &[Mode::ClientSide.into()],
+        );
+        configure(&mut client, &window, 0, 0);
+        // The next frame draws a shadow.
+        window.set_client_inset(px(10.));
+
+        let xdg_surface = window.0.xdg_surface().expect("an xdg_surface").id();
+        let geometry = client.last_request(
+            xdg_surface.protocol_id(),
+            xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE,
+        );
+        assert_eq!(geometry, Some(vec![10, 10, 780, 580]));
+
+        // When the window is focused, the compositor repeats the size it knows.
+        configure(&mut client, &window, 780, 580);
+        assert_eq!(window.content_size(), size(px(800.), px(600.)));
+    }
+
+    #[test]
     fn windows_opened_from_a_popup_belong_to_the_window_below_it() {
         // A window with a menu open, and a submenu open from that menu.
         let popup_parent = |window: &&str| match *window {

@@ -766,6 +766,28 @@ impl WaylandWindowState {
         (has_ready_output || self.outputs.is_empty()).then_some(scale)
     }
 
+    /// Tells the compositor which part of a surface of `size` is the window. The rest is the
+    /// shadow around it.
+    fn set_window_geometry(&self, size: Size<Pixels>) {
+        let window_geometry = inset_by_tiling(
+            Bounds {
+                origin: Point::default(),
+                size,
+            },
+            self.inset(),
+            self.tiling,
+        )
+        .map(|v| f32::from(v) as i32)
+        .map_size(|v| if v <= 0 { 1 } else { v });
+
+        self.surface_state.set_geometry(
+            window_geometry.origin.x,
+            window_geometry.origin.y,
+            window_geometry.size.width,
+            window_geometry.size.height,
+        );
+    }
+
     pub(super) fn inset(&self) -> Pixels {
         match self.decorations {
             WindowDecorations::Server => px(0.0),
@@ -1291,20 +1313,7 @@ impl WaylandWindowStatePtr {
             let state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
-            let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
-                state.inset(),
-                state.tiling,
-            )
-            .map(|v| f32::from(v) as i32)
-            .map_size(|v| if v <= 0 { 1 } else { v });
-
-            state.surface_state.set_geometry(
-                window_geometry.origin.x,
-                window_geometry.origin.y,
-                window_geometry.size.width,
-                window_geometry.size.height,
-            );
+            state.set_window_geometry(state.bounds.size);
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
@@ -1920,23 +1929,7 @@ impl PlatformWindow for WaylandWindow {
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
-        let window_geometry = inset_by_tiling(
-            Bounds {
-                origin: Point::default(),
-                size,
-            },
-            state.inset(),
-            state.tiling,
-        )
-        .map(|v| f32::from(v) as i32)
-        .map_size(|v| if v <= 0 { 1 } else { v });
-
-        state.surface_state.set_geometry(
-            window_geometry.origin.x,
-            window_geometry.origin.y,
-            window_geometry.size.width,
-            window_geometry.size.height,
-        );
+        state.set_window_geometry(size);
 
         state
             .globals
@@ -2406,6 +2399,10 @@ impl PlatformWindow for WaylandWindow {
         let mut state = self.borrow_mut();
         if Some(inset) != state.client_inset {
             state.client_inset = Some(inset);
+            // The first configure sets the geometry of a window that is still opening.
+            if self.0.is_configured() {
+                state.set_window_geometry(state.bounds.size);
+            }
             update_window(state);
             self.0.request_redraw();
         }
