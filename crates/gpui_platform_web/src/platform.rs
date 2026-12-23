@@ -39,7 +39,6 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     backend_preference: WebBackendPreference,
-    wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
     cursor_visible: Rc<Cell<bool>>,
@@ -83,6 +82,7 @@ impl PlatformGestures for WebGestures {
 
 struct PreparedWebWindow {
     canvas: web_sys::HtmlCanvasElement,
+    context: WgpuContext,
     surface: wgpu::Surface<'static>,
 }
 
@@ -198,7 +198,6 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             backend_preference,
-            wgpu_context: Rc::new(RefCell::new(None)),
             prepared_window: Rc::new(RefCell::new(None)),
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
             cursor_visible,
@@ -318,7 +317,6 @@ impl Platform for WebPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
-        let wgpu_context = self.wgpu_context.clone();
         let prepared_window = self.prepared_window.clone();
         let window_lifecycle = self.window_lifecycle.clone();
         let browser_window = self.browser_window.clone();
@@ -330,8 +328,11 @@ impl Platform for WebPlatform {
                         "Browser graphics initialized successfully with {:?}",
                         context.backend()
                     );
-                    *wgpu_context.borrow_mut() = Some(context);
-                    *prepared_window.borrow_mut() = Some(PreparedWebWindow { canvas, surface });
+                    *prepared_window.borrow_mut() = Some(PreparedWebWindow {
+                        canvas,
+                        context,
+                        surface,
+                    });
                     on_finish_launching();
                 }
                 Err(error) => {
@@ -396,25 +397,24 @@ impl Platform for WebPlatform {
             WebWindowLifecycle::Available => {}
         }
 
-        let context_ref = self.wgpu_context.borrow();
-        let context = context_ref
-            .as_ref()
-            .ok_or(WebWindowError::GraphicsInitializationPending)?;
-        let prepared_window = self
+        let PreparedWebWindow {
+            canvas,
+            context,
+            surface,
+        } = self
             .prepared_window
             .borrow_mut()
             .take()
             .ok_or(WebWindowError::GraphicsInitializationPending)?;
-        let canvas = prepared_window.canvas;
         let canvas_for_cleanup = canvas.clone();
 
         let window_bounds = params.window_bounds;
         let window = WebWindow::new(
             handle,
             params,
-            context,
+            &context,
             canvas,
-            prepared_window.surface,
+            surface,
             self.browser_window.clone(),
             self.window_lifecycle.clone(),
             self.active_window.clone(),

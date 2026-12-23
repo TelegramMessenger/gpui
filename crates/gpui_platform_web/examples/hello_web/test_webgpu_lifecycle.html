@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>GPUI WebGPU window lifecycle test</title>
+<style>
+    html, body {
+        height: 100%;
+        margin: 0;
+    }
+    #result {
+        position: fixed;
+        inset: 0 auto auto 0;
+    }
+</style>
+<output id="result">Running WebGPU window lifecycle test</output>
+<script type="module">
+    const records = [];
+    const fixtures = [];
+    const byDevice = new WeakMap();
+    const requestDevice = GPUAdapter.prototype.requestDevice;
+    const destroy = GPUDevice.prototype.destroy;
+    const createBuffer = GPUDevice.prototype.createBuffer;
+    const configure = GPUCanvasContext.prototype.configure;
+    const result = document.querySelector("#result");
+    const state = window.webgpuLifecycle = {};
+
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+        const device = await requestDevice.apply(this, args);
+        const record = { configured: false, bufferBytes: 0, destroys: 0 };
+        record.lost = device.lost.then(info => {
+            record.reason = info.reason;
+        });
+        byDevice.set(device, record);
+        records.push(record);
+        return device;
+    };
+
+    GPUDevice.prototype.destroy = function (...args) {
+        destroy.apply(this, args);
+        const record = byDevice.get(this);
+        if (record) record.destroys++;
+    };
+
+    GPUCanvasContext.prototype.configure = function (configuration) {
+        configure.call(this, configuration);
+        const record = byDevice.get(configuration.device);
+        if (record) record.configured = true;
+    };
+
+    GPUDevice.prototype.createBuffer = function (...args) {
+        const buffer = createBuffer.apply(this, args);
+        const record = byDevice.get(this);
+        if (record) record.bufferBytes += buffer.size;
+        return buffer;
+    };
+
+    const check = (condition, message) => {
+        if (!condition) throw new Error(message);
+    };
+
+    try {
+        const bindings = await import("./webgpu-lifecycle-test.js");
+        await bindings.default();
+
+        const cycles = 12;
+        for (let cycle = 0; cycle < cycles; cycle++) {
+            const fixture = await bindings.WebGpuWindow.mount();
+            fixtures.push(fixture);
+            check(records.length === cycle + 1, "Expected one new WebGPU device per mount");
+            const record = records[cycle];
+            const canvas = document.querySelector("canvas");
+            check(canvas, "Mount did not attach a canvas");
+            check(record.configured && record.bufferBytes > 0,
+                "Mount did not configure the canvas and allocate a GPU buffer");
+            check(!record.reason, "Device was lost before unmount");
+            check(record.destroys === 0, "Mount destroyed its device before unmount");
+            fixture.unmount();
+            check(!canvas.isConnected, "Unmount left the canvas attached");
+            record.destroyedAtUnmount = record.destroys;
+        }
+
+        state.cycles = cycles;
+        state.configured = records.filter(record => record.configured).length;
+        state.bufferBytes = records.map(record => record.bufferBytes);
+        state.destroyedAtUnmount = records.map(record => record.destroyedAtUnmount);
+        check(state.destroyedAtUnmount.every(count => count === 1),
+            "Each window must destroy its WebGPU device exactly once when unmounted");
+
+        await Promise.all(records.map(record => record.lost));
+        state.lossReasons = records.map(record => record.reason);
+        check(state.lossReasons.every(reason => reason === "destroyed"),
+            "WebGPU did not report explicit destruction");
+        state.done = true;
+        result.value = JSON.stringify(state);
+    } catch (error) {
+        state.error = String(error);
+        result.value = state.error;
+    } finally {
+        for (const fixture of fixtures) fixture.free();
+        GPUAdapter.prototype.requestDevice = requestDevice;
+        GPUDevice.prototype.destroy = destroy;
+        GPUDevice.prototype.createBuffer = createBuffer;
+        GPUCanvasContext.prototype.configure = configure;
+    }
+</script>

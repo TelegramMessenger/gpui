@@ -5,7 +5,7 @@ use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use crate::reentrant_slot::ReentrantSlot;
 use crate::viewport::WebViewport;
-use std::{cell::Cell, cell::RefCell, rc::Rc};
+use std::{cell::Cell, cell::RefCell, rc::Rc, sync::Arc};
 
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult,
@@ -15,7 +15,7 @@ use gpui::{
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
     WindowParams, WindowVisibility, px,
 };
-use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{WgpuBackend, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -104,6 +104,15 @@ pub struct WebWindow {
     _safe_area_observer: Option<web_sys::ResizeObserver>,
     _safe_area_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
     _event_listeners: WebEventListeners,
+    webgpu_device: Option<WebGpuDevice>,
+}
+
+struct WebGpuDevice(Arc<wgpu::Device>);
+
+impl Drop for WebGpuDevice {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
 }
 
 impl WebWindow {
@@ -154,6 +163,8 @@ impl WebWindow {
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
     ) -> anyhow::Result<Self> {
+        let webgpu_device = (context.backend() == WgpuBackend::BrowserWebGpu)
+            .then(|| WebGpuDevice(context.device.clone()));
         let document = browser_window
             .document()
             .ok_or_else(|| anyhow::anyhow!("No `document` found on window"))?;
@@ -283,6 +294,7 @@ impl WebWindow {
             _event_listeners: event_listeners,
             _safe_area_observer: safe_area_observer,
             _safe_area_observer_closure: safe_area_observer_closure,
+            webgpu_device,
         })
     }
 
@@ -659,6 +671,11 @@ impl Drop for WebWindow {
         // stored inside the inner itself, forming a reference cycle; take it
         // out so the inner can actually be freed.
         self.inner.mql_handle.borrow_mut().take();
+
+        if let Some(device) = self.webgpu_device.take() {
+            self.inner.state.borrow_mut().renderer.destroy();
+            drop(device);
+        }
 
         let canvas: &web_sys::Element = self.inner.canvas.as_ref();
         canvas.remove();
