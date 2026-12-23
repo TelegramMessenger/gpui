@@ -3,14 +3,14 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     Action, AnyDrag, AnyElement, AnyView, App, BackGestureEvent, Bounds, ClickEvent, DispatchPhase,
-    Display, Edges, Element, ElementId, Entity, ExternalDragPayload, ExternalDragPayloadSource,
-    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
-    InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
-    KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
-    MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
-    OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility,
-    Window, WindowControlArea,
+    Display, Edges, Element, ElementId, Entity, EntityId, ExternalDragPayload,
+    ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
+    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
+    KeyboardButton, KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton,
+    MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent,
+    MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render,
+    ScrollEvent, ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId,
+    Visibility, Window, WindowControlArea,
     element::ElementBox,
     geometry::PrecisePixels,
     point, size,
@@ -109,7 +109,9 @@ fn record_active_press(
     event: &MouseDownEvent,
     group_hovered: bool,
     element_hovered: bool,
-    window: &mut Window,
+    current_view: EntityId,
+    window: &Window,
+    cx: &mut App,
 ) {
     active_press.set(Some(ActivePress {
         generation: window.mouse_press_generation,
@@ -120,13 +122,15 @@ fn record_active_press(
             element: element_hovered,
         },
     }));
-    window.refresh();
+    cx.notify(current_view);
 }
 
 fn record_pending_mouse_down(
     pending_mouse_down: &RefCell<Option<PendingMouseDown>>,
     event: &MouseDownEvent,
-    window: &mut Window,
+    current_view: EntityId,
+    window: &Window,
+    cx: &mut App,
 ) {
     let mut pending_mouse_down = pending_mouse_down.borrow_mut();
     let left_is_pending = pending_mouse_down.as_ref().is_some_and(|press| {
@@ -139,7 +143,7 @@ fn record_pending_mouse_down(
             event: event.clone(),
             generation: window.button_press_generation(event.button),
         });
-        window.refresh();
+        cx.notify(current_view);
     }
 }
 
@@ -153,6 +157,7 @@ fn handle_click_and_active_mouse_up(
     captured_mouse_down: &mut Option<MouseDownEvent>,
     click_listeners: &[ClickListener],
     aux_click_listeners: &[ClickListener],
+    current_view: EntityId,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -161,7 +166,7 @@ fn handle_click_and_active_mouse_up(
         // so that it happens even if another event handler stops propagation.
         DispatchPhase::Capture => {
             if active_press.take().is_some() {
-                window.refresh();
+                cx.notify(current_view);
             }
             // A stopped release never reaches the bubble phase to take this.
             *captured_mouse_down = None;
@@ -184,7 +189,7 @@ fn handle_click_and_active_mouse_up(
             if is_current && !cx.has_active_drag() && hitbox.is_hovered(window) {
                 *captured_mouse_down = press.map(|press| press.event);
             }
-            window.refresh();
+            cx.notify(current_view);
         }
         // Fire click handlers during the bubble phase.
         DispatchPhase::Bubble => {
@@ -3181,6 +3186,7 @@ impl Interactivity {
 
         if let Some(element_state) = element_state {
             if tracks_active {
+                let current_view = window.current_view();
                 let active_press = element_state
                     .active_press
                     .get_or_insert_with(Default::default)
@@ -3204,13 +3210,27 @@ impl Interactivity {
                         let pending_mouse_down = pending_mouse_down.clone();
                         let active_press = active_press.clone();
                         let hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                                 if !window.default_prevented() {
-                                    record_active_press(&active_press, event, false, true, window);
+                                    record_active_press(
+                                        &active_press,
+                                        event,
+                                        false,
+                                        true,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 if event.button == MouseButton::Left || has_aux_click_listeners {
-                                    record_pending_mouse_down(&pending_mouse_down, event, window);
+                                    record_pending_mouse_down(
+                                        &pending_mouse_down,
+                                        event,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             }
                         });
@@ -3231,7 +3251,9 @@ impl Interactivity {
                                             event,
                                             group_hovered,
                                             element_hovered,
+                                            current_view,
                                             window,
+                                            cx,
                                         );
                                     }
                                 }
@@ -3239,7 +3261,13 @@ impl Interactivity {
                                     && (event.button == MouseButton::Left
                                         || has_aux_click_listeners)
                                 {
-                                    record_pending_mouse_down(&pending_mouse_down, event, window);
+                                    record_pending_mouse_down(
+                                        &pending_mouse_down,
+                                        event,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 if element_hovered
                                     && !window.default_prevented()
@@ -3264,7 +3292,7 @@ impl Interactivity {
                                     && pending_mouse_down.borrow_mut().take().is_some()
                                 {
                                     active_press.set(None);
-                                    window.refresh();
+                                    cx.notify(current_view);
                                 }
                                 return;
                             }
@@ -3417,6 +3445,7 @@ impl Interactivity {
                                 &mut captured_mouse_down,
                                 &click_listeners,
                                 &aux_click_listeners,
+                                current_view,
                                 window,
                                 cx,
                             );
@@ -3434,6 +3463,7 @@ impl Interactivity {
                                 &mut captured_mouse_down,
                                 &click_listeners,
                                 &aux_click_listeners,
+                                current_view,
                                 window,
                                 cx,
                             );
@@ -3452,9 +3482,9 @@ impl Interactivity {
                 } else {
                     if drop_listeners.is_empty() {
                         let active_press = active_press.clone();
-                        window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+                        window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && active_press.take().is_some() {
-                                window.refresh();
+                                cx.notify(current_view);
                             }
                         });
                     } else {
@@ -3464,7 +3494,7 @@ impl Interactivity {
                             match phase {
                                 DispatchPhase::Capture => {
                                     if active_press.take().is_some() {
-                                        window.refresh();
+                                        cx.notify(current_view);
                                     }
                                 }
                                 DispatchPhase::Bubble => {
@@ -3494,7 +3524,9 @@ impl Interactivity {
                                     event,
                                     group_hovered,
                                     element_hovered,
+                                    current_view,
                                     window,
+                                    cx,
                                 );
                             }
                             if element_hovered && let Some(focus_handle) = &merged_focus_handle {
@@ -3736,12 +3768,13 @@ impl Interactivity {
             .active_press
             .get_or_insert_with(Default::default)
             .clone();
+        let current_view = window.current_view();
 
         {
             let active_press = active_press.clone();
-            window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Capture && active_press.take().is_some() {
-                    window.refresh();
+                    cx.notify(current_view);
                 }
             });
         }
@@ -3751,7 +3784,7 @@ impl Interactivity {
                 self.styling_group(&group_active.group, hitbox, window, cx)
             });
             let hitbox = hitbox.cloned();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && !window.default_prevented() {
                     let group_hovered = active_group_hitbox
                         .as_ref()
@@ -3769,7 +3802,7 @@ impl Interactivity {
                                 element: element_hovered,
                             },
                         }));
-                        window.refresh();
+                        cx.notify(current_view);
                     }
                 }
             });
@@ -6289,6 +6322,125 @@ mod tests {
 
         source.simulate_event(FileDropEvent::Exited);
         assert!(other.debug_bounds("preview").is_some());
+    }
+
+    #[gpui::test]
+    fn presses_redraw_only_the_cached_view_they_restyle(cx: &mut TestAppContext) {
+        struct Button {
+            renders: usize,
+            clicks: usize,
+            hides_group_style: bool,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let group_style = div().id("group").w_full().h(px(20.));
+                let group_style = if self.hides_group_style {
+                    group_style.invisible()
+                } else {
+                    group_style
+                };
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("button")
+                            .w_full()
+                            .h(px(20.))
+                            .active(|style| style.bg(crate::red()))
+                            .on_click(cx.listener(|this, _, _, _| this.clicks += 1)),
+                    )
+                    .child(
+                        div()
+                            .id("highlight")
+                            .w_full()
+                            .h(px(20.))
+                            .active(|style| style.bg(crate::blue())),
+                    )
+                    .child(
+                        group_style
+                            .group_active("page", |style| style.visible().bg(crate::green())),
+                    )
+            }
+        }
+
+        struct Page {
+            button: crate::Entity<Button>,
+            group_member: crate::Entity<Button>,
+            hidden_group_member: crate::Entity<Button>,
+            content: crate::Entity<Button>,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let full = || StyleRefinement::default().size_full();
+                div()
+                    .flex()
+                    .size(px(200.))
+                    .child(
+                        div()
+                            .group("page")
+                            .flex()
+                            .size(px(100.))
+                            .child(self.button.clone().cached(full()))
+                            .child(self.group_member.clone().cached(full()))
+                            .child(self.hidden_group_member.clone().cached(full())),
+                    )
+                    .child(
+                        div()
+                            .size(px(100.))
+                            .child(self.content.clone().cached(full())),
+                    )
+            }
+        }
+
+        let new_button = |hides_group_style, cx: &mut App| {
+            cx.new(|_| Button {
+                renders: 0,
+                clicks: 0,
+                hides_group_style,
+            })
+        };
+        let (page, cx) = cx.add_window_view(|_, cx| Page {
+            button: new_button(false, cx),
+            group_member: new_button(false, cx),
+            hidden_group_member: new_button(true, cx),
+            content: new_button(false, cx),
+        });
+        let (button, content) =
+            page.read_with(cx, |page, _| (page.button.clone(), page.content.clone()));
+        let painted = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let quads = &window.rendered_frame.scene.quads;
+                quads
+                    .iter()
+                    .map(|quad| (quad.bounds, quad.background))
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        for (y, pressed_quads) in [(10., 4), (30., 4), (50., 3)] {
+            let position = point(px(10.), px(y));
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            let before = content.read_with(cx, |content, _| content.renders);
+
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+            let pressed = painted(cx);
+            let after_press = content.read_with(cx, |content, _| content.renders);
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            let released = painted(cx);
+            let after_release = content.read_with(cx, |content, _| content.renders);
+
+            assert_eq!(pressed.len(), pressed_quads, "pressed at {y}");
+            assert_eq!(released.len(), 0, "released at {y}");
+            assert_eq!(
+                (after_press, after_release),
+                (before, before),
+                "the other view was drawn again for a press at {y}"
+            );
+        }
+        assert_eq!(button.read_with(cx, |button, _| button.clicks), 1);
     }
 
     #[gpui::test]
