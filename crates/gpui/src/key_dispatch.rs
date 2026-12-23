@@ -1007,9 +1007,15 @@ impl DispatchTree {
 
 impl DispatchNode {
     fn clear_paint_state(&mut self) {
-        self.keyboard_listeners = None;
-        self.action_listeners.clear();
-        self.context = None;
+        if self.keyboard_listeners.is_some() {
+            self.keyboard_listeners = None;
+        }
+        if !self.action_listeners.is_empty() {
+            self.action_listeners.clear();
+        }
+        if self.context.is_some() {
+            self.context = None;
+        }
     }
 }
 
