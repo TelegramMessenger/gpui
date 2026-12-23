@@ -1,1 +1,1 @@
-gpui_platform_web: Only report and exit fullscreen when the GPUI canvas is the fullscreen element, not when another element on the page is fullscreen.
+gpui_platform_web: Scope fullscreen status and toggling to the GPUI canvas and preserve its last windowed bounds in `Window::window_bounds()` while fullscreen.

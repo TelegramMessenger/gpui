@@ -37,6 +37,7 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) renderer: WgpuRenderer,
     background_appearance: WindowBackgroundAppearance,
     pub(crate) bounds: Bounds<Pixels>,
+    restore_bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
     pub(crate) input_handler: ReentrantSlot<PlatformInputHandler>,
@@ -192,6 +193,7 @@ impl WebWindow {
             renderer,
             background_appearance: WindowBackgroundAppearance::Opaque,
             bounds: initial_bounds,
+            restore_bounds: params.window_bounds.get_bounds(),
             scale_factor: dpr,
             max_texture_dimension,
             input_handler: ReentrantSlot::new(),
@@ -287,6 +289,7 @@ impl WebWindow {
     fn create_resize_observer_closure(
         inner: Rc<WebWindowInner>,
     ) -> Closure<dyn FnMut(js_sys::Array)> {
+        let document = inner.browser_window.document();
         Closure::new(move |entries: js_sys::Array| {
             let entry: web_sys::ResizeObserverEntry = match entries.get(0).dyn_into().ok() {
                 Some(entry) => entry,
@@ -374,9 +377,15 @@ impl WebWindow {
                 s.scale_factor = dpr_f32;
             }
 
-            let new_size = Size {
-                width: px(logical_width),
-                height: px(logical_height),
+            let new_size = {
+                let mut s = inner.state.borrow_mut();
+                if !document
+                    .as_ref()
+                    .is_some_and(|document| inner.canvas_is_fullscreen(document))
+                {
+                    s.restore_bounds = s.bounds;
+                }
+                s.bounds.size
             };
 
             inner.with_callback(
@@ -747,7 +756,11 @@ impl PlatformWindow for WebWindow {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        WindowBounds::Windowed(self.bounds())
+        if self.is_fullscreen() {
+            WindowBounds::Fullscreen(self.inner.state.borrow().restore_bounds)
+        } else {
+            WindowBounds::Windowed(self.bounds())
+        }
     }
 
     fn content_size(&self) -> Size<Pixels> {
