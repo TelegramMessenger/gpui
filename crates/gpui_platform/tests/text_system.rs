@@ -1456,6 +1456,28 @@ fn walk_layout(
     seen
 }
 
+/// Digits between Hebrew letters read from left to right, also the first one.
+#[test]
+fn numbers_between_hebrew_words_read_from_left_to_right() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW)])?;
+    let text = "אבג 15 דה";
+    let layout = layout_with_script_fallbacks(&*text_system, text, &["Noto Sans Hebrew"])?;
+    for (index, c) in text.char_indices() {
+        let expected = if c.is_ascii_digit() {
+            gpui::WritingDirection::LeftToRight
+        } else {
+            gpui::WritingDirection::RightToLeft
+        };
+        assert_eq!(
+            layout.run_direction_for_index(index),
+            Some(expected),
+            "{c:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Run direction and visual caret movement come from shaped clusters, including
 /// Arabic mixed with European digits.
 #[test]

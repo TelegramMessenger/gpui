@@ -2227,11 +2227,9 @@ fn cluster_writing_direction(clusters: &CaretClusters, index: usize) -> Option<W
 
 /// Direction of a mixed or single-cluster run, taken from neighboring paint-order indices.
 ///
-/// A cluster is right-to-left when its logical index decreases toward the next painted
-/// cluster, or when it continues a decreasing sequence. A local peak is left-to-right
-/// only when the drop continues into a longer right-to-left stretch, as with European
-/// digits before Arabic letters. Otherwise the peak is the first painted cluster of a
-/// right-to-left run.
+/// Where the indices turn, as at both ends of a number in Arabic text, only one neighbor reads in
+/// the same direction as the cluster. It is the one closer to it in the text, because the other
+/// neighbor is beyond the far end of the number.
 fn direction_in_paint_order(
     order: GlyphIndexOrder,
     paint_ix: usize,
@@ -2243,24 +2241,14 @@ fn direction_in_paint_order(
         GlyphIndexOrder::Ascending => return WritingDirection::LeftToRight,
         GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {}
     }
-    let incoming_decreases = paint_ix
-        .checked_sub(1)
-        .and_then(&index_at)
-        .is_some_and(|previous| previous > index);
-    if incoming_decreases {
-        return WritingDirection::RightToLeft;
-    }
-    let Some(next) = index_at(paint_ix + 1) else {
-        return WritingDirection::LeftToRight;
+    let previous = paint_ix.checked_sub(1).and_then(&index_at);
+    let next = index_at(paint_ix + 1);
+    let is_ltr = match (previous, next) {
+        (Some(previous), Some(next)) if (previous < index) != (index < next) => next < previous,
+        (_, Some(next)) => index <= next,
+        (previous, None) => previous.is_none_or(|previous| previous < index),
     };
-    if next >= index {
-        return WritingDirection::LeftToRight;
-    }
-    if paint_ix == 0 {
-        return WritingDirection::RightToLeft;
-    }
-    let decrease_continues = index_at(paint_ix + 2).is_some_and(|after_next| after_next < next);
-    if decrease_continues {
+    if is_ltr {
         WritingDirection::LeftToRight
     } else {
         WritingDirection::RightToLeft
@@ -2305,12 +2293,8 @@ fn visual_caret_stops(
             points.push((x, len));
         }
     }
-    points.sort_by(|left, right| {
-        left.0
-            .partial_cmp(&right.0)
-            .unwrap_or(cmp::Ordering::Equal)
-            .then(left.1.cmp(&right.1))
-    });
+    // Stops at the same position keep the order in which their clusters are painted.
+    points.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(cmp::Ordering::Equal));
     points.into_iter().map(|(_, offset)| offset).collect()
 }
 
@@ -6218,6 +6202,64 @@ mod tests {
     }
 
     #[test]
+    fn letters_beside_text_in_the_other_direction_read_like_their_word() {
+        for (text, painted) in [
+            ("abc אבג", &[0, 1, 2, 3, 8, 6, 4][..]),
+            ("אב cde", &[5, 6, 7, 4, 2, 0]),
+            ("אבג 15 דה", &[12, 10, 9, 7, 8, 6, 4, 2, 0]),
+            ("ab אב12 cd", &[0, 1, 2, 7, 8, 5, 3, 9, 10, 11]),
+        ] {
+            for width in [100., 60.] {
+                let layout = wrap_fixture(text, painted, width, None);
+                assert_eq!(layout.row_count() > 1, painted.len() as f32 * 10. > width);
+                for (index, c) in text.char_indices().filter(|(_, c)| c.is_alphanumeric()) {
+                    let direction = if c.is_ascii() {
+                        WritingDirection::LeftToRight
+                    } else {
+                        WritingDirection::RightToLeft
+                    };
+                    assert_eq!(
+                        layout.run_direction_for_index(index),
+                        Some(direction),
+                        "{c} in {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_carets_step_through_the_letters_in_paint_order() {
+        for (text, painted, end_x, expected) in [
+            (
+                "abc אבג",
+                &[0, 1, 2, 3, 8, 6, 4][..],
+                40.,
+                &[0, 1, 2, 3, 10, 8, 6, 4][..],
+            ),
+            (
+                "אבג 15 דה",
+                &[12, 10, 9, 7, 8, 6, 4, 2, 0],
+                0.,
+                &[14, 12, 10, 9, 7, 8, 6, 4, 2, 0],
+            ),
+        ] {
+            let line = wrap_fixture(text, painted, 100., None).unwrapped_layout;
+            let end = line.caret_bounds_for_index(line.len, px(16.)).unwrap();
+            assert_eq!(end.origin.x, px(end_x), "{text}");
+            let walk = |start, direction| {
+                walk_visual(start, direction, |index, direction| {
+                    line.visual_index_from(index, direction, 1)
+                })
+            };
+            let mut expected = expected.to_vec();
+            assert_eq!(walk(expected[0], VisualCaretDirection::Right), expected);
+            expected.reverse();
+            assert_eq!(walk(expected[0], VisualCaretDirection::Left), expected);
+        }
+    }
+
+    #[test]
     fn visual_steps_keep_the_first_occurrence_of_each_cluster() {
         let mut glyphs = (0..128)
             .map(|index| glyph_at(index as f32 * 10., index * 2))
@@ -6755,13 +6797,13 @@ mod tests {
                 walk_visual(7, VisualCaretDirection::Right, |index, direction| {
                     leading_digits.visual_index_from(index, direction, 1, affinity)
                 }),
-                [7, 5, 3, 0, 2, 1]
+                [7, 5, 3, 2, 0, 1]
             );
             assert_eq!(
                 walk_visual(1, VisualCaretDirection::Left, |index, direction| {
                     leading_digits.visual_index_from(index, direction, 1, affinity)
                 }),
-                [1, 2, 0, 3, 5, 7]
+                [1, 0, 2, 3, 5, 7]
             );
         }
 
@@ -6886,7 +6928,7 @@ mod tests {
                 (0, WritingDirection::LeftToRight),
                 (1, WritingDirection::RightToLeft),
                 (2, WritingDirection::RightToLeft),
-                (3, WritingDirection::LeftToRight),
+                (3, WritingDirection::RightToLeft),
             ] {
                 assert_eq!(layout.run_direction_for_index(index), Some(direction));
             }
@@ -7142,7 +7184,7 @@ mod tests {
             .runs()
             .map(|(_, glyphs)| glyphs.iter().map(|glyph| glyph.index).collect_vec())
             .collect_vec();
-        assert_eq!(runs, [vec![8, 7, 6, 5, 3, 1], vec![2]]);
+        assert_eq!(runs, [vec![8, 7, 6, 5, 3], vec![1, 2]]);
     }
 
     #[test]
