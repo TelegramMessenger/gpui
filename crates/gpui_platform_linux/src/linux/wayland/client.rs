@@ -2917,6 +2917,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.mouse_focused_window = Some(window.clone());
 
                     state.enter_token = None;
+                    // A blocked window ignores the synthetic mouse move, and no Motion may follow.
+                    if window.is_blocked() {
+                        state.cursor_style = Some(CursorStyle::Arrow);
+                    }
                     state.restore_cursor_after_hide();
                     if let Some(style) = state.cursor_style {
                         if let Some(cursor_shape_device) = &state.cursor_shape_device {
@@ -4511,6 +4515,62 @@ mod tests {
         assert_eq!(held.pressed_button(), Some(MouseButton::Left));
         held.release(MouseButton::Left);
         assert_eq!(held.pressed_button(), None);
+    }
+
+    #[test]
+    fn entering_a_blocked_window_restores_the_arrow_before_motion() {
+        let cursor = |globals| {
+            let client = TestClient::connect_with(globals, &[]);
+            let seat = client.state().wl_seat.clone();
+            client.send(
+                &seat,
+                wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+                },
+            );
+            let pointer = client.state().wl_pointer.clone().expect("pointer");
+            let parent = client.open_window();
+            let dialog = client.open_window();
+            parent.0.add_child(dialog.0.surface().id(), true);
+            let enter = |window: &WaylandWindow, serial| {
+                client.send(
+                    &pointer,
+                    wl_pointer::Event::Enter {
+                        serial,
+                        surface: window.0.surface(),
+                        surface_x: 15.,
+                        surface_y: 20.,
+                    },
+                );
+            };
+            enter(&dialog, 1);
+            client.wayland.set_cursor_style(CursorStyle::IBeam);
+            assert_eq!(client.state().cursor_style, Some(CursorStyle::IBeam));
+            client.send(
+                &pointer,
+                wl_pointer::Event::Leave {
+                    serial: 2,
+                    surface: dialog.0.surface(),
+                },
+            );
+            enter(&parent, 3);
+            let on_enter = client.state().cursor_style;
+            client.send(
+                &pointer,
+                wl_pointer::Event::Motion {
+                    time: 1,
+                    surface_x: 16.,
+                    surface_y: 20.,
+                },
+            );
+            let on_motion = client.state().cursor_style;
+            [on_enter, on_motion]
+        };
+        const SHAPE: RegistryEvent = RegistryEvent::Global(6, "wp_cursor_shape_manager_v1", 1);
+        assert_eq!(
+            [cursor(&[SHAPE]), cursor(&[])],
+            [[Some(CursorStyle::Arrow); 2]; 2]
+        );
     }
 
     #[test]
