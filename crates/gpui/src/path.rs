@@ -328,19 +328,17 @@ impl PathBuilder {
         options: &StrokeOptions,
         dash_array: Option<&[Pixels]>,
     ) -> Result<Vec<PathCurve>, Error> {
-        let outline = skia_path(path)
-            .map(|skia_path| match dash_array {
+        let outline = skia_path(path)?
+            .and_then(|skia_path| match dash_array {
                 Some(dash_array) => {
                     let array = dash_array.iter().map(|length| length.0).collect();
                     match tiny_skia_path::StrokeDash::new(array, 0.0) {
-                        Some(dash) => skia_path
-                            .dash(&dash, STROKE_RESOLUTION_SCALE)
-                            .unwrap_or(skia_path),
+                        Some(dash) => skia_path.dash(&dash, STROKE_RESOLUTION_SCALE),
                         // An invalid dash array strokes undashed, as in SVG.
-                        None => skia_path,
+                        None => Some(skia_path),
                     }
                 }
-                None => skia_path,
+                None => Some(skia_path),
             })
             .and_then(|skia_path| {
                 skia_path.stroke(
@@ -724,17 +722,40 @@ fn downward(from: Point<f32>, to: Point<f32>) -> (Point<f32>, Point<f32>, f32) {
 /// logical pixels.
 const STROKE_RESOLUTION_SCALE: f32 = 2.0;
 
-/// Returns [`None`] for empty geometry.
-fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
+fn finite_point(point: lyon_path::math::Point) -> Result<(f32, f32), Error> {
+    if point.x.is_finite() && point.y.is_finite() {
+        Ok((point.x, point.y))
+    } else {
+        bail!("path has a non-finite point");
+    }
+}
+
+/// Returns [`None`] for empty or overflowing geometry.
+fn skia_path(path: &lyon_path::Path) -> Result<Option<tiny_skia_path::Path>, Error> {
     let mut builder = tiny_skia_path::PathBuilder::new();
     for event in path.iter() {
         match event {
-            Event::Begin { at } => builder.move_to(at.x, at.y),
-            Event::Line { to, .. } => builder.line_to(to.x, to.y),
-            Event::Quadratic { ctrl, to, .. } => builder.quad_to(ctrl.x, ctrl.y, to.x, to.y),
+            Event::Begin { at } => {
+                let (x, y) = finite_point(at)?;
+                builder.move_to(x, y);
+            }
+            Event::Line { to, .. } => {
+                let (x, y) = finite_point(to)?;
+                builder.line_to(x, y);
+            }
+            Event::Quadratic { ctrl, to, .. } => {
+                let (cx, cy) = finite_point(ctrl)?;
+                let (x, y) = finite_point(to)?;
+                builder.quad_to(cx, cy, x, y);
+            }
             Event::Cubic {
                 ctrl1, ctrl2, to, ..
-            } => builder.cubic_to(ctrl1.x, ctrl1.y, ctrl2.x, ctrl2.y, to.x, to.y),
+            } => {
+                let (c1x, c1y) = finite_point(ctrl1)?;
+                let (c2x, c2y) = finite_point(ctrl2)?;
+                let (x, y) = finite_point(to)?;
+                builder.cubic_to(c1x, c1y, c2x, c2y, x, y);
+            }
             Event::End { close, .. } => {
                 if close {
                     builder.close();
@@ -742,7 +763,7 @@ fn skia_path(path: &lyon_path::Path) -> Option<tiny_skia_path::Path> {
             }
         }
     }
-    builder.finish()
+    Ok(builder.finish())
 }
 
 #[cfg(test)]
@@ -853,5 +874,183 @@ mod tests {
             .map(|p| (p.x - center_x).hypot(p.y - center_y))
             .fold(0.0, f32::max);
         assert!((outer - (radius + width / 2.0)).abs() < 0.2, "{outer}");
+    }
+
+    #[test]
+    fn stroked_path_rejects_non_finite_points() {
+        const HUGE: f32 = f32::MAX;
+        let cases: [(&str, fn(PathBuilder) -> PathBuilder); 9] = [
+            ("move inf", |mut b| {
+                b.move_to(point(px(HUGE), px(0.)));
+                b.line_to(point(px(10.), px(0.)));
+                b.scale(2.);
+                b
+            }),
+            ("single move inf", |mut b| {
+                b.move_to(point(px(HUGE), px(0.)));
+                b.scale(2.);
+                b
+            }),
+            ("overwritten move inf", |mut b| {
+                b.move_to(point(px(HUGE), px(0.)));
+                b.move_to(point(px(0.), px(0.)));
+                b.line_to(point(px(10.), px(0.)));
+                b.scale(2.);
+                b
+            }),
+            ("line inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.line_to(point(px(HUGE), px(0.)));
+                b.scale(2.);
+                b
+            }),
+            ("quad ctrl inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.curve_to(point(px(10.), px(0.)), point(px(HUGE), px(5.)));
+                b.scale(2.);
+                b
+            }),
+            ("quad to inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.curve_to(point(px(HUGE), px(0.)), point(px(5.), px(5.)));
+                b.scale(2.);
+                b
+            }),
+            ("cubic ctrl1 inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.cubic_bezier_to(
+                    point(px(10.), px(0.)),
+                    point(px(HUGE), px(5.)),
+                    point(px(8.), px(5.)),
+                );
+                b.scale(2.);
+                b
+            }),
+            ("cubic ctrl2 inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.cubic_bezier_to(
+                    point(px(10.), px(0.)),
+                    point(px(3.), px(5.)),
+                    point(px(HUGE), px(5.)),
+                );
+                b.scale(2.);
+                b
+            }),
+            ("cubic to inf", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.cubic_bezier_to(
+                    point(px(HUGE), px(0.)),
+                    point(px(3.), px(5.)),
+                    point(px(8.), px(5.)),
+                );
+                b.scale(2.);
+                b
+            }),
+        ];
+
+        for (label, build_path) in cases {
+            let Err(fill_err) = build_path(PathBuilder::fill()).build() else {
+                panic!("{label}: fill should fail");
+            };
+            let Err(stroke_err) = build_path(PathBuilder::stroke(px(2.))).build() else {
+                panic!("{label}: stroke should fail");
+            };
+            assert_eq!(stroke_err.to_string(), fill_err.to_string(), "{label}");
+        }
+
+        let nan_cases: [(&str, fn(PathBuilder) -> PathBuilder); 4] = [
+            ("move nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.translate(point(px(f32::NAN), px(0.)));
+                b
+            }),
+            ("line nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.line_to(point(px(10.), px(0.)));
+                b.translate(point(px(f32::NAN), px(0.)));
+                b
+            }),
+            ("quad nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.curve_to(point(px(10.), px(0.)), point(px(5.), px(5.)));
+                b.translate(point(px(f32::NAN), px(0.)));
+                b
+            }),
+            ("cubic nan", |mut b| {
+                b.move_to(point(px(0.), px(0.)));
+                b.cubic_bezier_to(
+                    point(px(10.), px(0.)),
+                    point(px(3.), px(5.)),
+                    point(px(8.), px(5.)),
+                );
+                b.translate(point(px(f32::NAN), px(0.)));
+                b
+            }),
+        ];
+
+        for (label, build_path) in nan_cases {
+            let Err(fill_err) = build_path(PathBuilder::fill()).build() else {
+                panic!("{label}: fill should fail");
+            };
+            let Err(stroke_err) = build_path(PathBuilder::stroke(px(2.))).build() else {
+                panic!("{label}: stroke should fail");
+            };
+            assert_eq!(stroke_err.to_string(), fill_err.to_string(), "{label}");
+        }
+
+        let (empty, _) = PathBuilder::stroke(px(2.)).outline().unwrap();
+        assert!(empty.is_empty());
+        let mut single_move = PathBuilder::stroke(px(2.));
+        single_move.move_to(point(px(1.), px(2.)));
+        assert!(single_move.outline().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn empty_dash_result_produces_empty_stroke() {
+        let stroked_line = |length: f32, line_cap: LineCap, dash: &[Pixels]| {
+            let mut builder = PathBuilder::default()
+                .with_style(PathStyle::Stroke(StrokeOptions {
+                    line_width: 4.,
+                    line_cap,
+                    ..Default::default()
+                }))
+                .dash_array(dash);
+            builder.move_to(point(px(0.), px(0.)));
+            builder.line_to(point(px(length), px(0.)));
+            builder.outline().unwrap().0
+        };
+
+        assert!(stroked_line(25., LineCap::Butt, &[px(0.), px(10.)]).is_empty());
+        assert!(!stroked_line(25., LineCap::Round, &[px(0.), px(10.)]).is_empty());
+        assert!(!stroked_line(25., LineCap::Square, &[px(0.), px(10.)]).is_empty());
+
+        assert!(stroked_line(100., LineCap::Butt, &[px(0.), px(1e-5)]).is_empty());
+        assert!(stroked_line(2_000_002., LineCap::Butt, &[px(1.), px(1.)]).is_empty());
+    }
+
+    #[test]
+    fn invalid_dash_array_strokes_undashed() {
+        let stroked_line = |dash: Option<&[Pixels]>| {
+            let mut builder = PathBuilder::stroke(px(4.));
+            if let Some(dash) = dash {
+                builder = builder.dash_array(dash);
+            }
+            builder.move_to(point(px(0.), px(0.)));
+            builder.line_to(point(px(40.), px(0.)));
+            builder.outline().unwrap().0
+        };
+
+        let solid = stroked_line(None);
+        assert!(!solid.is_empty());
+
+        for invalid in [
+            &[][..],
+            &[px(0.)][..],
+            &[px(0.), px(0.)][..],
+            &[px(-2.), px(5.)][..],
+            &[px(f32::NAN), px(5.)][..],
+        ] {
+            assert_eq!(stroked_line(Some(invalid)), solid, "dash {invalid:?}");
+        }
     }
 }
