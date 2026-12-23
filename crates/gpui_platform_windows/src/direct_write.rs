@@ -1006,7 +1006,10 @@ impl DirectWriteState {
             if text.contains(starts_or_requests_emoji)
                 && let Some(emoji_font) = self.emoji_font(components)
             {
-                let monochrome_emoji = monochrome_emoji(text, &runs, emoji_font);
+                let monochrome_emoji =
+                    monochrome_emoji(text, &runs, emoji_font, |position, font_id| {
+                        self.is_app_fallback(position, font_id, &requested_fonts)
+                    });
                 if !monochrome_emoji.is_empty() {
                     for range in monochrome_emoji {
                         text_layout.SetFontCollection(&emoji_font.font_collection, range)?;
@@ -1148,6 +1151,38 @@ impl DirectWriteState {
         }
         let width = px(renderer_context.width);
         Ok((width, renderer_context.finish_runs()))
+    }
+
+    /// Returns whether the text at the UTF-16 offset `position` is drawn with a fallback font
+    /// that the app both added and listed for that text.
+    fn is_app_fallback(
+        &self,
+        position: u32,
+        font_id: FontId,
+        requested_fonts: &[(u32, FontId)],
+    ) -> bool {
+        let source = requested_fonts.partition_point(|(end, _)| *end <= position);
+        let Some(&(_, requested)) = requested_fonts.get(source) else {
+            return false;
+        };
+        let font = &self.fonts[font_id.0];
+        requested != font_id
+            && self.fonts[requested.0]
+                .fallback_families
+                .as_ref()
+                .is_some_and(|families| {
+                    let drawn = font.font_family_h.to_string();
+                    families
+                        .fallback_list()
+                        .iter()
+                        .any(|family| family.eq_ignore_ascii_case(&drawn))
+                })
+            // SAFETY: The collection and the face are live COM objects.
+            && unsafe {
+                self.custom_font_collection
+                    .GetFontFromFontFace(&font.font_face)
+                    .is_ok()
+            }
     }
 
     fn emoji_font(&self, components: &DirectWriteComponents) -> Option<&FontInfo> {
@@ -2176,11 +2211,20 @@ const EMOJI_FONT_FAMILY: &str = "Segoe UI Emoji";
 ///
 /// DirectWrite picks the first font that maps a character, whether or not it should look like
 /// an emoji. Segoe UI maps the `1` of `1️⃣`, and the system fallback has `⭐` in Segoe UI Symbol.
+///
+/// Leaves out emoji drawn with a font for which `is_app_fallback` returns true at their UTF-16
+/// offset. The app chose that font for them.
 fn monochrome_emoji(
     text: &str,
     runs: &[ShapedRun],
     emoji_font: &FontInfo,
+    is_app_fallback: impl Fn(u32, FontId) -> bool,
 ) -> Vec<DWRITE_TEXT_RANGE> {
+    let font_at = |index: usize| {
+        runs.iter()
+            .find(|run| run.glyphs.iter().any(|glyph| glyph.index == index))
+            .map(|run| run.font_id)
+    };
     let color_glyph_indices: FxHashSet<usize> = runs
         .iter()
         .flat_map(|run| run.glyphs.iter())
@@ -2204,7 +2248,9 @@ fn monochrome_emoji(
             utf16_offset += range.length;
             (has_emoji_presentation(grapheme)
                 && !color_glyph_indices.contains(&index)
-                && grapheme.chars().next().is_some_and(has_color_glyph))
+                && grapheme.chars().next().is_some_and(has_color_glyph)
+                && !font_at(index)
+                    .is_some_and(|font_id| is_app_fallback(range.startPosition, font_id)))
             .then_some(range)
         })
         .collect()

@@ -519,6 +519,13 @@ impl D3D11Renderer {
         Ok((cleared, self.read_render_target(raw)?))
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_software(&self) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|devices| devices.is_software)
+    }
+
     pub(crate) fn supports_sparse_damage(&self) -> bool {
         self.devices
             .as_ref()

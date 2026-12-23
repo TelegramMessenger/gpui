@@ -73,8 +73,9 @@ struct PreparedBackground {
     nointerpolation uint tag: TEXCOORD2;
     nointerpolation uint color_space: TEXCOORD5;
     // Where a position is between a linear gradient's two stops, from 0 to 1, is
-    // dot(gradient_axis.xy, position) + gradient_axis.z.
+    // dot(gradient_axis.xy, position - gradient_center) + gradient_axis.z.
     nointerpolation float3 gradient_axis: TEXCOORD6;
+    nointerpolation float2 gradient_center: TEXCOORD7;
 };
 
 struct AtlasTextureId {
@@ -363,6 +364,7 @@ PreparedBackground prepare_background(Background background, Bounds bounds) {
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
     output.color_space = background.color_space;
     output.gradient_axis = float3(0.0, 0.0, 0.0);
+    output.gradient_center = float2(0.0, 0.0);
 
     if (background.tag == 1) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
@@ -378,9 +380,10 @@ PreparedBackground prepare_background(Background background, Bounds bounds) {
             * (M_PI_F / 180.0);
         float2 direction = float2(cos(radians), sin(radians));
         float extent = dot(abs(direction), bounds.size);
-        float center = dot(direction, bounds.origin + bounds.size * 0.5);
-        float start = center + (background.colors[0].percentage - 0.5) * extent;
-        float end = center + (background.colors[1].percentage - 0.5) * extent;
+        // Relative to the center, a steep gradient keeps its precision anywhere in the window.
+        output.gradient_center = bounds.origin + bounds.size * 0.5;
+        float start = (background.colors[0].percentage - 0.5) * extent;
+        float end = (background.colors[1].percentage - 0.5) * extent;
         // A hard edge if the second stop isn't after the first one.
         end = max(start, end);
         start = min(start, end - 0.01);
@@ -405,7 +408,8 @@ float dither_offset(float2 position) {
 }
 
 float4 linear_gradient_color(PreparedBackground prepared, float2 position) {
-    float t = saturate(dot(prepared.gradient_axis.xy, position) + prepared.gradient_axis.z);
+    float t = saturate(
+        dot(prepared.gradient_axis.xy, position - prepared.gradient_center) + prepared.gradient_axis.z);
     float4 color = lerp(prepared.color0, prepared.color1, t);
     [branch] if (prepared.color_space == 1) {
         color = oklab_to_srgb(color);
