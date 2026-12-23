@@ -377,8 +377,14 @@ mod property {
 }
 
 impl PartialEq for Hsla {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
+        // Match total_cmp for signed zero and NaN payloads without ordering the channels.
+        let Self { h, s, l, a } = self;
+        h.to_bits() == other.h.to_bits()
+            && s.to_bits() == other.s.to_bits()
+            && l.to_bits() == other.l.to_bits()
+            && a.to_bits() == other.a.to_bits()
     }
 }
 
@@ -1066,6 +1072,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn hsla_equality_matches_total_order_for_each_channel() {
+        let values = [0., -0., 0.5, 1., f32::NAN, f32::from_bits(0x7fc0_0001)];
+        for channel in 0..4 {
+            let color = |value| {
+                let mut channels = [0.5; 4];
+                channels[channel] = value;
+                let [h, s, l, a] = channels;
+                Hsla { h, s, l, a }
+            };
+            for left in values.map(color) {
+                for right in values.map(color) {
+                    assert_eq!(
+                        left == right,
+                        left.cmp(&right).is_eq(),
+                        "{left:?}, {right:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_black_to_hsla_preserves_alpha_and_signed_zero() {
