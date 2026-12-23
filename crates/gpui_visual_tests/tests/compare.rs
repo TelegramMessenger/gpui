@@ -224,26 +224,28 @@ fn platforms_that_grow_apart_fail_and_ones_that_grow_together_inform() -> Result
 fn cross_platform_differences_within_the_margin_pass() -> Result<()> {
     let directory = directory("cross_platform_margin");
     write_set(&directory.join("baseline"), "linux", &[("a.png", image(0))]);
-    write_set(
-        &directory.join("baseline"),
-        "macos",
-        &[("a.png", image(100))],
-    );
     write_set(&directory.join("current"), "linux", &[("a.png", image(0))]);
-    write_set(
-        &directory.join("current"),
-        "macos",
-        &[("a.png", image(105))],
-    );
-    let report = compare(&directory)?;
-    assert!(
-        !report
-            .findings
-            .iter()
-            .any(|finding| matches!(finding, Finding::PlatformsDiverged { .. })),
-        "{:?}",
-        report.findings
-    );
+    for (baseline, current) in [(100, 105), (90, 100), (100, 90)] {
+        write_set(
+            &directory.join("baseline"),
+            "macos",
+            &[("a.png", image(baseline))],
+        );
+        write_set(
+            &directory.join("current"),
+            "macos",
+            &[("a.png", image(current))],
+        );
+        let report = compare(&directory)?;
+        assert!(
+            !report.findings.iter().any(|finding| matches!(
+                finding,
+                Finding::PlatformsDiverged { .. } | Finding::PlatformsConverged { .. }
+            )),
+            "{:?}",
+            report.findings
+        );
+    }
     Ok(())
 }
 

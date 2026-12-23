@@ -740,21 +740,23 @@ fn compare_platforms(
     findings: &mut Vec<Finding>,
 ) -> Result<()> {
     let tolerance = thresholds.cross_platform;
-    let share = |left: &RgbaImage, right: &RgbaImage| {
+    let counts = |left: &RgbaImage, right: &RgbaImage| {
         if left.dimensions() != right.dimensions() {
-            return 1.;
+            return (1, 1);
         }
         let total = u64::from(left.width()) * u64::from(left.height());
-        pixel_share(compare_pixels(left, right, tolerance, None).0, total)
+        (compare_pixels(left, right, tolerance, None).0, total)
     };
-    let baseline_share = share(&a.baseline, &b.baseline);
+    let (baseline_pixels, baseline_total) = counts(&a.baseline, &b.baseline);
     let first_image = a.current();
     let second_image = b.current();
-    let current_share = if a.current.is_none() && b.current.is_none() {
-        baseline_share
+    let (current_pixels, current_total) = if a.current.is_none() && b.current.is_none() {
+        (baseline_pixels, baseline_total)
     } else {
-        share(first_image, second_image)
+        counts(first_image, second_image)
     };
+    let baseline_share = pixel_share(baseline_pixels, baseline_total);
+    let current_share = pixel_share(current_pixels, current_total);
     pair.images.insert(
         file.to_string(),
         Shares {
@@ -762,7 +764,10 @@ fn compare_platforms(
             current: current_share,
         },
     );
-    if current_share > baseline_share + thresholds.cross_platform_margin {
+    let change = (i128::from(current_pixels) * i128::from(baseline_total)
+        - i128::from(baseline_pixels) * i128::from(current_total)) as f64
+        / (i128::from(baseline_total) * i128::from(current_total)) as f64;
+    if change > thresholds.cross_platform_margin {
         let (first, second) = &pair.platforms;
         let directory = PathBuf::from(format!("{first}-{second}"));
         let current = compare_images(first_image, second_image, tolerance);
@@ -785,7 +790,7 @@ fn compare_platforms(
             current_share,
             images,
         });
-    } else if current_share < baseline_share - thresholds.cross_platform_margin {
+    } else if change < -thresholds.cross_platform_margin {
         findings.push(Finding::PlatformsConverged {
             platforms: pair.platforms.clone(),
             file: file.to_string(),

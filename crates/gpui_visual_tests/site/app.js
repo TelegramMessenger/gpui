@@ -502,7 +502,6 @@ function mean(values) {
 // How much each pair of platforms differs on average, and how many images moved by more than the
 // margin that fails the comparison.
 function pairSummary(data, pairs, pairSections) {
-  const margin = data.thresholds.cross_platform_margin;
   return h(
     "div",
     {},
@@ -529,8 +528,11 @@ function pairSummary(data, pairs, pairSections) {
           {},
           pairs.map((pair, i) => {
             const shares = Object.values(pair.images);
-            const apart = shares.filter((share) => share.current > share.baseline + margin).length;
-            const together = shares.filter((share) => share.current < share.baseline - margin).length;
+            const findings = data.findings.filter(
+              (finding) => finding.platforms?.[0] === pair.platforms[0] && finding.platforms[1] === pair.platforms[1],
+            );
+            const apart = findings.filter((finding) => finding.kind === "platforms_diverged").length;
+            const together = findings.filter((finding) => finding.kind === "platforms_converged").length;
             return h(
               "tr",
               {},
