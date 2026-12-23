@@ -204,7 +204,7 @@ impl ScrollPhysics {
                     return Duration::ZERO;
                 }
                 let milliseconds = (MOMENTUM_STOP_VELOCITY / speed).ln() / decay_per_ms.ln();
-                Duration::from_secs_f32(milliseconds / 1000.)
+                Duration::try_from_secs_f32(milliseconds / 1000.).unwrap_or(Duration::ZERO)
             }
             Self::FrictionSpline {
                 friction,
@@ -215,7 +215,7 @@ impl ScrollPhysics {
                 }
                 let deceleration = friction_spline::deceleration(speed, friction, pixels_per_inch);
                 let seconds = (deceleration / (friction_spline::deceleration_rate() - 1.)).exp();
-                Duration::from_secs_f64(seconds)
+                Duration::try_from_secs_f64(seconds).unwrap_or(Duration::ZERO)
             }
         }
     }
@@ -1908,7 +1908,13 @@ mod tests {
     /// A recognizer that a fast flick up released at `released`, its momentum
     /// running from there.
     fn recognizer_flung_up(released: Instant) -> TouchGestureRecognizer {
-        let mut recognizer = TouchGestureRecognizer::new(GestureTuning::default());
+        let recognizer = flick_up(released, GestureTuning::default());
+        assert!(recognizer.has_momentum());
+        recognizer
+    }
+
+    fn flick_up(released: Instant, tuning: GestureTuning) -> TouchGestureRecognizer {
+        let mut recognizer = TouchGestureRecognizer::new(tuning);
         let now = released - Duration::from_millis(6 * 16);
         let touch = TouchId(1);
         recognizer.handle_event_at(&touch_event(touch, TouchPhase::Started, 100., 300.), now);
@@ -1919,7 +1925,6 @@ mod tests {
             );
         }
         recognizer.handle_event_at(&touch_event(touch, TouchPhase::Ended, 100., 200.), released);
-        assert!(recognizer.has_momentum());
         recognizer
     }
 
@@ -2348,6 +2353,39 @@ mod tests {
                 physics.fling_distance(4000., fast) > physics.fling_distance(500., slow),
                 "faster flings must travel further: {physics:?}"
             );
+        }
+    }
+
+    #[test]
+    fn unrepresentable_fling_durations_skip_momentum() {
+        let check = |scroll_physics: ScrollPhysics| {
+            assert_eq!(scroll_physics.fling_duration(1000.), Duration::ZERO);
+            let tuning = GestureTuning {
+                scroll_physics,
+                ..GestureTuning::default()
+            };
+            assert!(!flick_up(Instant::now(), tuning).has_momentum());
+        };
+
+        for decay_per_ms in [1., 1.5, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            check(ScrollPhysics::Exponential { decay_per_ms });
+        }
+        for friction in [0., -0.015, f32::NAN, f32::MIN_POSITIVE] {
+            check(ScrollPhysics::FrictionSpline {
+                friction,
+                pixels_per_inch: 160.,
+            });
+        }
+        for pixels_per_inch in [0., -160., f32::NAN] {
+            check(ScrollPhysics::FrictionSpline {
+                friction: 0.015,
+                pixels_per_inch,
+            });
+        }
+        for physics in [ScrollPhysics::ios(), ScrollPhysics::android()] {
+            for speed in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+                assert_eq!(physics.fling_duration(speed), Duration::ZERO);
+            }
         }
     }
 
