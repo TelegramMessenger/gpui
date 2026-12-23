@@ -8,6 +8,7 @@ use gpui_util::{
     ResultExt,
     collections::{FxHashMap, FxHashSet},
 };
+use smallvec::SmallVec;
 use std::{
     borrow::Cow,
     collections::hash_map::Entry,
@@ -77,6 +78,7 @@ struct ImageOwner {
     id: ImageId,
     image: Weak<RenderImage>,
     tiles: usize,
+    svg_sizes: SmallVec<[Size<DevicePixels>; 1]>,
 }
 
 #[derive(Default)]
@@ -100,17 +102,23 @@ impl ImageOwners {
         }
     }
 
-    fn add_tile(&mut self, data: &Arc<RenderImage>) {
+    fn add_tile(&mut self, data: &Arc<RenderImage>, key: ImageTileKey) {
         let index = self.indices.entry(data.id).or_insert_with(|| {
             let index = self.entries.len();
             self.entries.push(ImageOwner {
                 id: data.id,
                 image: Arc::downgrade(data),
                 tiles: 0,
+                svg_sizes: SmallVec::new(),
             });
             index
         });
-        self.entries[*index].tiles += 1;
+        let owner = &mut self.entries[*index];
+        owner.tiles += 1;
+        match key {
+            ImageTileKey::Frame(_) => {}
+            ImageTileKey::Svg(key) => owner.svg_sizes.push(key.size),
+        }
     }
 
     fn remove_tile(&mut self, key: ImageTileKey) {
@@ -118,6 +126,10 @@ impl ImageOwners {
         let index = self.indices[&id];
         let owner = &mut self.entries[index];
         owner.tiles -= 1;
+        match key {
+            ImageTileKey::Frame(_) => {}
+            ImageTileKey::Svg(key) => owner.svg_sizes.retain(|size| *size != key.size),
+        }
         if owner.tiles == 0 {
             self.indices.remove(&id);
             self.entries.swap_remove(index);
@@ -206,7 +218,7 @@ impl WindowImageAtlasCache {
         let drop_requested = match &entry {
             Entry::Occupied(entry) => entry.get().drop_requested,
             Entry::Vacant(_) => {
-                self.owners.add_tile(data);
+                self.owners.add_tile(data, key);
                 false
             }
         };
@@ -261,17 +273,21 @@ impl WindowImageAtlasCache {
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
-        if data.svg.is_some() {
-            self.retain_tiles(sprite_atlas, |key, tile, _| {
-                if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
-                    return true;
-                }
-                if rendered_painted.contains(key) || records.contains_painted_image(*key) {
-                    tile.drop_requested = true;
-                    return true;
-                }
-                false
+        let Some(&owner) = self.owners.indices.get(&data.id) else {
+            return;
+        };
+        for size in self.owners.entries[owner].svg_sizes.clone() {
+            let key = ImageTileKey::Svg(SvgRasterKey {
+                image_id: data.id,
+                size,
             });
+            if rendered_painted.contains(&key) || records.contains_painted_image(key) {
+                if let Some(tile) = self.resident_tiles.get_mut(&key) {
+                    tile.drop_requested = true;
+                }
+            } else if let Some(tile) = self.remove_tile(key) {
+                sprite_atlas.remove(&AtlasKey::from(tile.params));
+            }
         }
     }
 
@@ -721,6 +737,7 @@ mod tests {
         RenderGlyphParams, RenderImage, RenderSvgParams, ScaledPixels, SharedString, Styled,
         TestAppContext, Window, canvas, div, point, prelude::FluentBuilder as _, px, size,
     };
+    use rand::{prelude::*, rngs::StdRng};
     use std::{
         borrow::Cow,
         cell::{Cell, RefCell},
@@ -2068,6 +2085,67 @@ mod tests {
         cache.request_drop(&image, &atlas, &[], &records);
         assert!(cache.resident_tiles.is_empty());
         assert_eq!(Arc::weak_count(&image), 0);
+    }
+
+    #[gpui::test]
+    fn dropped_svg_images_release_only_their_own_sizes(cx: &mut TestAppContext, mut rng: StdRng) {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(1024 * 1024);
+        let mut images = (0..24).map(|_| test_svg_image(cx)).collect::<Vec<_>>();
+        let mut tiles = Vec::new();
+        for image in &images {
+            for side in 1..=rng.random_range(1..=4) {
+                let key = super::ImageTileKey::Svg(super::SvgRasterKey {
+                    image_id: image.id,
+                    size: size(DevicePixels(side), DevicePixels(side)),
+                });
+                let params = crate::RenderImageParams {
+                    image_id: crate::ImageId::next(),
+                    frame_index: 0,
+                };
+                let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+                for _ in 0..rng.random_range(1..=2) {
+                    cache.record_tile(image, key, params, &atlas, tile);
+                }
+                tiles.push((key, params));
+            }
+        }
+        images.shuffle(&mut rng);
+
+        while let Some(image) = images.pop() {
+            let mut painted = Vec::new();
+            let mut records = super::FrameRecords::default();
+            for (key, _) in &tiles {
+                match rng.random_range(0..4) {
+                    0 => painted.push(*key),
+                    1 => records.push_painted_image(*key),
+                    _ => {}
+                }
+            }
+            cache.request_drop(&image, &atlas, &painted, &records);
+            tiles.retain(|(key, _)| {
+                key.image_id() != image.id
+                    || painted.contains(key)
+                    || records.contains_painted_image(*key)
+            });
+            for (key, tile) in &cache.resident_tiles {
+                assert_eq!(tile.drop_requested, key.image_id() == image.id);
+            }
+            assert_eq!(cache.resident_tiles.len(), tiles.len());
+            assert_eq!(atlas.keys.borrow().len(), tiles.len());
+            for (key, params) in &tiles {
+                assert!(cache.resident_tiles.contains_key(key));
+                assert!(atlas.contains(&AtlasKey::from(*params)));
+            }
+
+            cache.finish_frame(&atlas, &[]);
+            tiles.retain(|(key, _)| key.image_id() != image.id);
+            assert_eq!(cache.resident_tiles.len(), tiles.len());
+            assert_eq!(atlas.keys.borrow().len(), tiles.len());
+            assert_eq!(Arc::weak_count(&image), 0);
+        }
+        assert!(cache.resident_tiles.is_empty());
+        assert!(cache.owners.entries.is_empty());
     }
 
     #[test]

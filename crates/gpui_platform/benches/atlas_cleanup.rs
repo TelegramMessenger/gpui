@@ -2,7 +2,7 @@ use std::{hint::black_box, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     BenchAppContext, BenchWindowContext, Bounds, Context, Corners, ImageFrame, IntoElement, Render,
-    RenderImage, Styled, Window, canvas, point, px, size,
+    RenderImage, Styled, Task, Window, canvas, point, px, size,
 };
 
 struct ImagePage(Rc<[Arc<RenderImage>]>);
@@ -93,6 +93,36 @@ fn scroll_one_page(count: &usize, cx: &mut BenchAppContext) {
     });
 }
 
+#[gpui::bench(inputs = [1_000usize, 3_000], input_name = "images", group = "atlas_cleanup_drop_svg_images")]
+fn drop_svg_images(count: &usize, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    window.simulate_resize(size(px(640.), px(640.)));
+    let renderer = cx.read(|cx| cx.svg_renderer());
+    cx.bench_batched_task(
+        |cx| {
+            let images = (0..*count)
+                .map(|_| {
+                    let icon = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="30"/></svg>"#;
+                    renderer.render_single_frame(icon, 1.0).unwrap()
+                })
+                .collect::<Vec<_>>();
+            for page in images.chunks(100) {
+                show_page(page, &mut window, cx);
+            }
+            show_page(&[], &mut window, cx);
+            images
+        },
+        |images, cx| {
+            cx.update(|cx| {
+                for image in images.iter() {
+                    cx.drop_image(image.clone(), None);
+                }
+            });
+            Task::ready(())
+        },
+    );
+}
+
 gpui::bench_group! {
     name = benches;
     config = criterion::Criterion::default()
@@ -100,6 +130,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_millis(400))
         .measurement_time(Duration::from_secs(1))
         .without_plots();
-    targets = updates_after_scroll, redraw_after_scroll, scroll_one_page
+    targets = updates_after_scroll, redraw_after_scroll, scroll_one_page, drop_svg_images
 }
 gpui::bench_main!(benches);
