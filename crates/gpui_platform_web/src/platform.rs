@@ -464,7 +464,9 @@ impl Platform for WebPlatform {
     }
 
     fn register_url_scheme(&self, _url: &str) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+        Task::ready(Err(anyhow::anyhow!(
+            "register_url_scheme is not supported on the web"
+        )))
     }
 
     fn prompt_for_paths(
