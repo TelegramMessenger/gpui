@@ -456,6 +456,10 @@ impl KeyBindingContextPredicate {
             return true;
         }
 
+        if let (Self::Not(excluded), Self::Not(other_excluded)) = (self, other) {
+            return other_excluded.is_superset(excluded);
+        }
+
         if let KeyBindingContextPredicate::Or(left, right) = other {
             return self.is_superset(left) && self.is_superset(right);
         }
@@ -872,6 +876,8 @@ mod tests {
         assert_is_superset("editor", "editor > menu", false);
         assert_is_superset("!editor", "workspace > !editor", false);
         assert_is_superset("!editor", "workspace && !editor", true);
+        assert_is_superset("!Menu", "!(Menu || Dialog)", true);
+        assert_is_superset("!(Menu || Dialog)", "!Menu", false);
 
         assert_is_superset("foo || bar || baz", "bar", true);
         assert_is_superset("foo || bar || baz", "quux", false);

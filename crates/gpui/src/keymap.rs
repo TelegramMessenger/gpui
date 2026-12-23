@@ -1397,6 +1397,7 @@ mod tests {
             ("mode == full", "mode"),
             ("mode == full", "mode != partial"),
             ("Pane > Editor && mode == full", "Pane > Editor"),
+            ("Editor && !(Menu || Dialog)", "Editor && !Menu"),
         ] {
             let mut keymap = Keymap::default();
             keymap.add_bindings([
