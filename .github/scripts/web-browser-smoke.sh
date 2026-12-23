@@ -30,6 +30,9 @@ index="$(mktemp "$PWD/.smoke-index.XXXXXXXX")"
 trunk_pid=''
 cleanup() {
     local status=$?
+    if (( status != 0 )); then
+        set +e
+    fi
     if [[ -n "$trunk_pid" ]]; then
         kill "$trunk_pid" 2>/dev/null || true
         wait "$trunk_pid" 2>/dev/null || true
