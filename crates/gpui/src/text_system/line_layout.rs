@@ -2380,19 +2380,26 @@ impl<'a> VisualRow<'a> {
         boundaries: &'a [WrapBoundary],
         wrapped_rtl: bool,
     ) -> impl ExactSizeIterator<Item = Self> {
-        (0..boundaries.len() + 1).map(move |row| {
-            let i = if wrapped_rtl {
-                boundaries.len() - row
-            } else {
-                row
-            };
-            Self {
-                layout,
-                start: i.checked_sub(1).map(|previous| boundaries[previous]),
-                end: boundaries.get(i).copied(),
-                wrapped_rtl,
-            }
-        })
+        (0..boundaries.len() + 1).map(move |row| Self::at(layout, boundaries, wrapped_rtl, row))
+    }
+
+    fn at(
+        layout: &'a LineLayout,
+        boundaries: &'a [WrapBoundary],
+        wrapped_rtl: bool,
+        row: usize,
+    ) -> Self {
+        let i = if wrapped_rtl {
+            boundaries.len() - row
+        } else {
+            row
+        };
+        Self {
+            layout,
+            start: i.checked_sub(1).map(|previous| boundaries[previous]),
+            end: boundaries.get(i).copied(),
+            wrapped_rtl,
+        }
     }
 
     fn rtl_left_index(self) -> usize {
@@ -3242,29 +3249,28 @@ impl<'a> PlacedLine<'a> {
 
     #[inline]
     fn placed_row(self, ix: usize) -> Option<PlacedRow<'a>> {
-        self.rows().nth(ix)
+        (ix <= self.boundaries.len()).then(|| self.place_row(ix))
     }
 
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
-        VisualRow::rows(self.layout, self.boundaries, self.wrapped_rtl)
-            .enumerate()
-            .map(move |(ix, row)| {
-                let x = match self.align {
-                    TextAlign::Left => self.origin.x,
-                    TextAlign::Center => {
-                        let words = row.word_extent();
-                        self.origin.x + (self.available_width - (words.start + words.end)) / 2.
-                    }
-                    TextAlign::Right => {
-                        self.origin.x + (self.available_width - row.word_extent().end)
-                    }
-                };
-                PlacedRow {
-                    row,
-                    origin: point(x, self.row_y(ix)),
-                    start_x: row.start_x(),
-                }
-            })
+        (0..self.boundaries.len() + 1).map(move |ix| self.place_row(ix))
+    }
+
+    fn place_row(self, ix: usize) -> PlacedRow<'a> {
+        let row = VisualRow::at(self.layout, self.boundaries, self.wrapped_rtl, ix);
+        let x = match self.align {
+            TextAlign::Left => self.origin.x,
+            TextAlign::Center => {
+                let words = row.word_extent();
+                self.origin.x + (self.available_width - (words.start + words.end)) / 2.
+            }
+            TextAlign::Right => self.origin.x + (self.available_width - row.word_extent().end),
+        };
+        PlacedRow {
+            row,
+            origin: point(x, self.row_y(ix)),
+            start_x: row.start_x(),
+        }
     }
 
     /// Returns the byte index under the point, or the row edge outside the text.
@@ -9940,6 +9946,55 @@ mod tests {
                             "count={glyph_count}, cont={with_continuations}, width={width:?}, max_lines={max_lines:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_row_can_be_placed_without_the_rows_before_it() {
+        for (text, painted) in [
+            ("ab cd ef gh ", (0..12).collect_vec()),
+            ("אבגדהוזחטיכל", (0..12).rev().map(|i| i * 2).collect()),
+            ("ab אב גד c", vec![0, 1, 2, 10, 8, 7, 5, 3, 12, 13]),
+        ] {
+            for width in [15., 35., 70., 200.] {
+                let glyphs = painted.iter().enumerate().map(|(i, &index)| ShapedGlyph {
+                    id: GlyphId(if text[index..].starts_with(' ') { 1 } else { 2 }),
+                    ..glyph_at(i as f32 * 10., index)
+                });
+                let mut line = make_layout(glyphs.collect());
+                line.len = text.len();
+                line.width = px(painted.len() as f32 * 10.);
+                line.find_lone_direction(text);
+                let layout = wrapped(line, text, px(width), None);
+                let breaks = layout.wrap_boundaries.iter().copied().map(Some);
+                let mut edges = std::iter::once(None)
+                    .chain(breaks.clone())
+                    .zip(breaks.chain([None]))
+                    .collect_vec();
+                if layout.unwrapped_layout.is_rtl() {
+                    edges.reverse();
+                }
+                for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                    let placed = layout
+                        .placed(px(16.), align, px(300.))
+                        .at(point(px(3.), px(5.)));
+                    let mut y = px(5.);
+                    for (ix, &(start, end)) in edges.iter().enumerate() {
+                        let row = placed.placed_row(ix).unwrap();
+                        let words = row.row.word_extent();
+                        let x = match align {
+                            TextAlign::Left => px(3.),
+                            TextAlign::Center => px(153.) - (words.start + words.end) / 2.,
+                            TextAlign::Right => px(303.) - words.end,
+                        };
+                        assert_eq!((row.row.start, row.row.end), (start, end), "{text}");
+                        assert_eq!(row.origin, point(x, y), "{text}");
+                        y += px(16.);
+                    }
+                    assert!(placed.placed_row(edges.len()).is_none());
+                    assert_eq!(placed.rows().len(), edges.len());
                 }
             }
         }

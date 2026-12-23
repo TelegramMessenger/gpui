@@ -566,12 +566,13 @@ fn truncated_lines(count: &usize, cx: &mut BenchAppContext) {
     cx.bench_renderer(view, |_, _, cx| cx.notify());
 }
 
-#[gpui::bench(inputs = ["label", "paragraph", "wrapped", "rtl", "mixed"], input_name = "selection", group = "LineLayout")]
+#[gpui::bench(inputs = ["label", "paragraph", "wrapped", "document", "rtl", "mixed"], input_name = "selection", group = "LineLayout")]
 fn selection(case: &&str, cx: &mut BenchAppContext) {
     let (text, width) = match *case {
         "label" => ("abcd".repeat(4), None),
         "paragraph" => ("abcdefgh".repeat(512), None),
         "wrapped" => ("abcdefgh".repeat(512), Some(px(480.))),
+        "document" => ("the quick brown fox ".repeat(1600), Some(px(480.))),
         "rtl" => ("אבגדהוזח".repeat(512), None),
         "mixed" => ("abc אבג 456 xyz مرحبا 123 end".repeat(128), None),
         _ => unreachable!(),
