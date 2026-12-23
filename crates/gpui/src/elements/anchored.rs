@@ -178,6 +178,9 @@ impl Element for Anchored {
             self.offset,
         );
 
+        let snap = |value| window.pixel_snap(value);
+        desired = desired.map_origin(snap);
+
         // The client inset doesn't count as room, since on Linux it's the window's
         // transparent shadow.
         let limits = Bounds {
@@ -223,6 +226,7 @@ impl Element for Anchored {
                     bounds,
                     Some(flipped_offset),
                 );
+                let flipped = flipped.map_origin(snap);
                 if overflow_along(flipped, axis) < overflow {
                     corner = flipped_corner;
                     anchor = flipped_anchor;
@@ -241,7 +245,8 @@ impl Element for Anchored {
                     switched_anchor,
                     origin + switched_offset,
                     children_bounds.size,
-                );
+                )
+                .map_origin(snap);
                 if switched_anchor != anchor
                     && !(switched.left() < limits.left() || switched.right() > limits.right())
                 {
@@ -257,7 +262,8 @@ impl Element for Anchored {
                     switched_anchor,
                     origin + point(offset.x, -offset.y),
                     children_bounds.size,
-                );
+                )
+                .map_origin(snap);
                 if switched_anchor != anchor
                     && !(switched.top() < limits.top() || switched.bottom() > limits.bottom())
                 {
@@ -286,7 +292,7 @@ impl Element for Anchored {
         // Snap the horizontal edges of the anchored element to the horizontal edges of the window if
         // its horizontal bounds overflow, aligning to the left if it is wider than the limits.
         if desired.right() > limits.right() {
-            desired.origin.x -= desired.right() - limits.right() + edges.right;
+            desired.origin.x = limits.right() - desired.size.width - edges.right;
         }
         if desired.left() < limits.left() {
             desired.origin.x = limits.origin.x + edges.left;
@@ -295,7 +301,7 @@ impl Element for Anchored {
         // Snap the vertical edges of the anchored element to the vertical edges of the window if
         // its vertical bounds overflow, aligning to the top if it is taller than the limits.
         if desired.bottom() > limits.bottom() {
-            desired.origin.y -= desired.bottom() - limits.bottom() + edges.bottom;
+            desired.origin.y = limits.bottom() - desired.size.height - edges.bottom;
         }
         if desired.top() < limits.top() {
             desired.origin.y = limits.origin.y + edges.top;
@@ -825,6 +831,18 @@ mod tests {
                 "{corner:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn anchored_keeps_the_requested_side_when_it_fits_after_snapping(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |window, _| {
+            window.set_scale_factor(1.25);
+            OffsetTestView {
+                position: point(px(580.25), px(296.25)),
+                anchor: Anchor::TopLeft,
+            }
+        });
+        assert_eq!(menu_bounds(window, cx).origin, point(px(600.), px(300.)));
     }
 
     #[gpui::test]
