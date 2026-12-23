@@ -565,16 +565,14 @@ impl LineLayout {
         order == GlyphIndexOrder::Descending
     }
 
-    /// Returns true if the line has at least one glyph, all glyph byte indices are
-    /// non-decreasing, and all glyph x positions are finite, non-decreasing, and
-    /// bounded by `self.width`.
-    fn is_monotonic_ltr(&self) -> bool {
+    /// Returns the final byte index for a non-empty line with non-decreasing glyph
+    /// indices and finite, non-decreasing x positions bounded by the line width.
+    fn monotonic_ltr_last_index(&self) -> Option<usize> {
         if !self.width.0.is_finite() {
-            return false;
+            return None;
         }
-        let mut prev_index = 0usize;
+        let mut prev_index = 0;
         let mut prev_x = f32::NEG_INFINITY;
-        let mut has_glyph = false;
         for run in &self.runs {
             let Some(first) = run.glyphs.first() else {
                 continue;
@@ -584,18 +582,16 @@ impl LineLayout {
                     run.glyphs.order,
                     GlyphIndexOrder::Descending | GlyphIndexOrder::Unordered
                 )
+                || first.index < prev_index
+                || first.position.x.0 < prev_x
             {
-                return false;
-            }
-            if has_glyph && (first.index < prev_index || first.position.x.0 < prev_x) {
-                return false;
+                return None;
             }
             let last = run.glyphs.last().unwrap();
             prev_index = last.index;
             prev_x = last.position.x.0;
-            has_glyph = true;
         }
-        has_glyph && prev_x <= self.width.0
+        (prev_x.is_finite() && prev_x <= self.width.0).then_some(prev_index)
     }
 
     /// Returns true if the line has strictly descending glyph byte indices (at least
@@ -631,13 +627,8 @@ impl LineLayout {
     }
 
     fn is_monotonic_ltr_caret(&self) -> bool {
-        self.is_monotonic_ltr()
-            && self
-                .runs
-                .iter()
-                .rev()
-                .find_map(|run| run.glyphs.last())
-                .is_some_and(|last| last.index < self.len)
+        self.monotonic_ltr_last_index()
+            .is_some_and(|last| last < self.len)
     }
 
     fn can_step_descending_caret(&self) -> bool {
@@ -3473,7 +3464,7 @@ impl<'a> PlacedLine<'a> {
         }
         let range_end = range.end.min(self.layout.len);
         if self.origin.x.0.is_finite() && self.available_width.0.is_finite() {
-            if self.layout.is_monotonic_ltr() {
+            if self.layout.monotonic_ltr_last_index().is_some() {
                 return self.selection_bounds_ltr(range.start, range_end);
             }
             if self.layout.is_monotonic_rtl() {
