@@ -342,27 +342,19 @@ impl WebWindow {
                 return;
             }
 
+            // The browser stretches a surface that is smaller than the canvas. Lower the
+            // scale factor by as much in both directions, so that the app still fills the
+            // canvas and pointer positions stay right.
             let max_texture_dimension = inner.state.borrow().max_texture_dimension;
-            let clamped_width = physical_width.min(max_texture_dimension);
-            let clamped_height = physical_height.min(max_texture_dimension);
-
-            // Recompute the logical size from the clamped physical size so
-            // that scale_factor still maps GPUI's logical bounds exactly onto
-            // the surface; otherwise clamping would silently distort the
-            // effective scale.
-            let (logical_width, logical_height) =
-                if (clamped_width, clamped_height) != (physical_width, physical_height) {
-                    (
-                        (clamped_width as f64 / dpr) as f32,
-                        (clamped_height as f64 / dpr) as f32,
-                    )
-                } else {
-                    (logical_width, logical_height)
-                };
+            let largest_dimension = physical_width.max(physical_height);
+            let reduction = (max_texture_dimension as f64 / largest_dimension as f64).min(1.);
+            let scale_factor = (dpr * reduction) as f32;
+            let [surface_width, surface_height] = [physical_width, physical_height]
+                .map(|length| (length as f64 * reduction).round().max(1.) as u32);
 
             inner
                 .pending_physical_size
-                .set(Some((clamped_width, clamped_height)));
+                .set(Some((surface_width, surface_height)));
 
             {
                 let mut s = inner.state.borrow_mut();
@@ -370,7 +362,7 @@ impl WebWindow {
                     width: px(logical_width),
                     height: px(logical_height),
                 };
-                s.scale_factor = dpr_f32;
+                s.scale_factor = scale_factor;
             }
 
             let new_size = Size {
@@ -380,7 +372,7 @@ impl WebWindow {
 
             inner.with_callback(
                 |callbacks| &mut callbacks.resize,
-                |callback| callback(new_size, dpr_f32),
+                |callback| callback(new_size, scale_factor),
             );
 
             // ResizeObserver runs after layout but before the browser paints.

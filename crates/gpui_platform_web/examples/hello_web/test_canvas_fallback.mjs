@@ -153,6 +153,14 @@ try {
     await waitForCanvas(2, 1400);
     await emulate(300, 2000, 1.003);
     await waitForCanvas(301, 2006);
+    // A canvas that is larger than the largest texture keeps its shape at a lower scale.
+    const largestTexture = await evaluate(
+        'document.createElement("canvas").getContext("webgl2").getParameter(WebGL2RenderingContext.MAX_TEXTURE_SIZE)',
+    );
+    await emulate(largestTexture / 2, 100, 3);
+    await waitForCanvas(largestTexture, 200);
+    await changeRatio(largestTexture / 2, 100, 1);
+    await waitForCanvas(largestTexture / 2, 100);
     await emulate(1280, 900, 1);
     await waitForCanvas(1280, 900);
     // Read GPUI's buffer through its Copy action without changing the system clipboard.
