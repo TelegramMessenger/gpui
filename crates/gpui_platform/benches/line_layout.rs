@@ -429,6 +429,7 @@ fn redraw_labels(count: &usize, cx: &mut BenchAppContext) {
 
 struct TextFrame {
     line: Rc<WrappedLine>,
+    line_count: usize,
     scroll: f32,
     renders: usize,
 }
@@ -437,11 +438,12 @@ impl Render for TextFrame {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
         let line = self.line.clone();
+        let line_count = self.line_count;
         let scroll = self.scroll;
         canvas(
             |_, _, _| {},
             move |_, _, window, cx| {
-                for i in 0..if line.len() == 16 { 400 } else { 1 } {
+                for i in 0..line_count {
                     let origin = point(
                         px((i % 10) as f32 * 128.),
                         px((i / 10) as f32 * 18. - scroll),
@@ -458,25 +460,40 @@ impl Render for TextFrame {
 }
 
 fn frames() -> Vec<&'static str> {
-    vec!["labels", "wrapped", "decorated", "clipped", "scrolled"]
+    vec![
+        "labels",
+        "wrapped",
+        "decorated",
+        "clipped",
+        "scrolled",
+        "scrolled_decorated",
+        "scrolled_log",
+    ]
 }
 
 #[gpui::bench(inputs = frames(), input_name = "frame", group = "LineLayout", fps = 120)]
 fn paint(case: &&str, cx: &mut BenchAppContext) {
     let mut window = cx.add_empty_window();
     window.simulate_resize(size(px(1280.), px(800.)));
-    let (len, wrap_width) = match *case {
-        "labels" => (16, None),
-        "clipped" => (32_000, None),
-        "scrolled" => (32_000, Some(px(600.))),
-        "wrapped" | "decorated" => (3200, Some(px(600.))),
+    let (len, wrap_width, line_count) = match *case {
+        "labels" => (16, None, 400),
+        "scrolled_log" => (16, None, 20_000),
+        "clipped" => (32_000, None, 1),
+        "scrolled" | "scrolled_decorated" => (32_000, Some(px(600.)), 1),
+        "wrapped" | "decorated" => (3200, Some(px(600.)), 1),
         case => unreachable!("{case}"),
     };
-    let scroll = if *case == "scrolled" { 3000. } else { 0. };
+    let decorated = case.ends_with("decorated");
+    let scroll = if case.starts_with("scrolled") {
+        3000.
+    } else {
+        0.
+    };
     let view = window.update(|window, cx| {
-        let line = Rc::new(shape(window, len, *case == "decorated", wrap_width));
+        let line = Rc::new(shape(window, len, decorated, wrap_width));
         window.replace_root(cx, |_, _| TextFrame {
             line,
+            line_count,
             scroll,
             renders: 0,
         })
@@ -495,10 +512,12 @@ fn paint(case: &&str, cx: &mut BenchAppContext) {
         let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
         if *case == "clipped" {
             assert!((100..300).contains(&glyphs), "{glyphs}");
-        } else if *case == "scrolled" {
+        } else if *case == "scrolled_log" {
+            assert!((7000..8000).contains(&glyphs), "{glyphs}");
+        } else if case.starts_with("scrolled") {
             assert!((3000..5000).contains(&glyphs), "{glyphs}");
         } else {
-            assert_eq!(glyphs, if len == 16 { 6400 } else { len });
+            assert_eq!(glyphs, len * line_count);
         }
         if *case == "decorated" {
             assert!(scene.quads.len() >= 200 && scene.underlines.len() >= 200);

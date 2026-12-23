@@ -53,6 +53,9 @@ pub struct ShapedGlyphs {
     glyphs: Vec<ShapedGlyph>,
     order: GlyphIndexOrder,
     position_order: GlyphPositionOrder,
+    /// No glyph is more than this many pixels above or below the baseline, unless this is
+    /// `u16::MAX`.
+    y_limit: u16,
     /// The ID of the glyph drawn for a space, once [`Self::find_space`] has seen the text.
     space: Option<NonZeroU32>,
 }
@@ -131,6 +134,29 @@ impl ShapedGlyphs {
 
     fn refresh_position_order(&mut self) {
         self.position_order = Self::classify_positions(&self.glyphs);
+        self.y_limit = Self::find_y_limit(&self.glyphs);
+    }
+
+    fn find_y_limit(glyphs: &[ShapedGlyph]) -> u16 {
+        glyphs.iter().map(Self::glyph_y_limit).max().unwrap_or(0)
+    }
+
+    fn glyph_y_limit(glyph: &ShapedGlyph) -> u16 {
+        let y = glyph.position.y.0;
+        if y == 0. {
+            return 0;
+        }
+        // Taking the minimum turns NaN into infinity.
+        (y.abs().min(f32::INFINITY) as u16).saturating_add(1)
+    }
+
+    /// Returns a distance from the baseline that no glyph exceeds.
+    pub(super) fn max_y_offset(&self) -> Pixels {
+        if self.y_limit == u16::MAX {
+            Pixels::MAX
+        } else {
+            px(self.y_limit.into())
+        }
     }
 
     /// Whether clusters follow each other from left to right. A mark can reach past the edge of
@@ -167,10 +193,12 @@ impl ShapedGlyphs {
             }
         }
         let position_order = Self::classify_positions(&glyphs);
+        let y_limit = Self::find_y_limit(&glyphs);
         Self {
             glyphs,
             order,
             position_order,
+            y_limit,
             space: None,
         }
     }
@@ -181,6 +209,7 @@ impl ShapedGlyphs {
             glyphs: Vec::with_capacity(capacity),
             order: GlyphIndexOrder::Constant,
             position_order: GlyphPositionOrder::NonDecreasing,
+            y_limit: 0,
             space: None,
         }
     }
@@ -205,6 +234,7 @@ impl ShapedGlyphs {
 
     pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
         self.position_order = GlyphPositionOrder::Unordered;
+        self.y_limit = u16::MAX;
         self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
     }
 
@@ -219,6 +249,9 @@ impl ShapedGlyphs {
             }
         } else if !glyph.position.x.0.is_finite() {
             self.position_order = GlyphPositionOrder::Unordered;
+        }
+        if glyph.position.y.0 != 0. {
+            self.y_limit = self.y_limit.max(Self::glyph_y_limit(&glyph));
         }
         self.glyphs.push(glyph);
     }
@@ -237,6 +270,7 @@ impl ShapedGlyphs {
         self.position_order = self
             .position_order
             .combine(std::mem::take(&mut other.position_order));
+        self.y_limit = self.y_limit.max(std::mem::take(&mut other.y_limit));
         self.space = self.space.or(other.space.take());
         self.glyphs.append(&mut other.glyphs);
     }
@@ -329,12 +363,14 @@ impl ShapedGlyphs {
                 glyphs: left.to_vec(),
                 order: order(left),
                 position_order: left_position_order,
+                y_limit: self.y_limit,
                 space: self.space,
             },
             Self {
                 glyphs: right_glyphs,
                 order: order(right),
                 position_order: right_position_order,
+                y_limit: self.y_limit,
                 space: self.space,
             },
         )
@@ -1090,6 +1126,7 @@ impl LineLayout {
             };
             let mut glyphs = ShapedGlyphs::with_capacity(end + extra);
             glyphs.glyphs.extend_from_slice(&run.glyphs[..end]);
+            glyphs.y_limit = run.glyphs.y_limit;
             glyphs.order = GlyphIndexOrder::between(run.glyphs[0].index, run.glyphs[end - 1].index);
             if run.glyphs.position_order == GlyphPositionOrder::Unordered {
                 glyphs.refresh_position_order();
@@ -2379,8 +2416,9 @@ impl<'a> VisualRow<'a> {
         layout: &'a LineLayout,
         boundaries: &'a [WrapBoundary],
         wrapped_rtl: bool,
+        rows: Range<usize>,
     ) -> impl ExactSizeIterator<Item = Self> {
-        (0..boundaries.len() + 1).map(move |row| {
+        rows.map(move |row| {
             let i = if wrapped_rtl {
                 boundaries.len() - row
             } else {
@@ -2889,6 +2927,7 @@ impl WrappedLineLayout {
             &self.unwrapped_layout,
             &self.wrap_boundaries,
             !self.wrap_boundaries.is_empty() && self.unwrapped_layout.is_rtl(),
+            0..self.row_count(),
         )
     }
 
@@ -3236,7 +3275,11 @@ impl<'a> PlacedLine<'a> {
         self
     }
 
-    fn row_y(self, ix: usize) -> Pixels {
+    pub(super) fn row_count(self) -> usize {
+        self.boundaries.len() + 1
+    }
+
+    pub(super) fn row_y(self, ix: usize) -> Pixels {
         self.origin.y + self.line_height * ix
     }
 
@@ -3246,9 +3289,17 @@ impl<'a> PlacedLine<'a> {
     }
 
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
-        VisualRow::rows(self.layout, self.boundaries, self.wrapped_rtl)
-            .enumerate()
-            .map(move |(ix, row)| {
+        self.rows_in(0..self.row_count())
+    }
+
+    /// Places only the given rows.
+    pub(super) fn rows_in(
+        self,
+        rows: Range<usize>,
+    ) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
+        VisualRow::rows(self.layout, self.boundaries, self.wrapped_rtl, rows.clone())
+            .zip(rows)
+            .map(move |(row, ix)| {
                 let x = match self.align {
                     TextAlign::Left => self.origin.x,
                     TextAlign::Center => {
@@ -5433,6 +5484,10 @@ mod tests {
                     );
                     assert!(is_near(glyph.position.x, expected.position.x));
                     assert_eq!(glyph.position.y, expected.position.y);
+                }
+                for run in &line.runs {
+                    let limit = run.glyphs.max_y_offset();
+                    assert!((run.glyphs.iter()).all(|glyph| glyph.position.y.abs() <= limit));
                 }
                 cache.finish_frame();
             }
@@ -8891,6 +8946,50 @@ mod tests {
 
         let nan_glyph = ShapedGlyphs::from_vec(vec![glyph_at(f32::NAN, 0)]);
         assert_eq!(nan_glyph.position_order, GlyphPositionOrder::Unordered);
+    }
+
+    #[test]
+    fn shaped_glyphs_know_how_far_they_are_from_the_baseline() {
+        let glyph = |index: usize, y: f32| ShapedGlyph {
+            position: point(px(index as f32), px(y)),
+            ..glyph_at(0., index)
+        };
+        assert_eq!(ShapedGlyphs::default().max_y_offset(), px(0.));
+        for y in [
+            0.,
+            0.5,
+            7.,
+            -7.25,
+            65_533.5,
+            65_534.,
+            -1e9,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            let flat = || ShapedGlyphs::from_vec(vec![glyph(0, 0.)]);
+            let whole = ShapedGlyphs::from_vec(vec![glyph(0, 0.), glyph(1, y), glyph(2, 0.)]);
+            let mut pushed = flat();
+            pushed.push(glyph(1, y));
+            let mut appended = flat();
+            appended.append(&mut ShapedGlyphs::from_vec(vec![glyph(1, y)]));
+            let mut moved = ShapedGlyphs::from_vec(vec![glyph(0, 0.), glyph(1, 0.)]);
+            moved.positions_mut().last().unwrap().y = px(y);
+            let unknown = moved.max_y_offset();
+            assert_eq!(unknown, Pixels::MAX);
+            moved.refresh_position_order();
+            let (_, right) = whole.split_at_index(1, px(1.));
+            let (left, _) = whole.split_at_index(2, px(2.));
+
+            let distance = y.abs();
+            for glyphs in [whole, pushed, appended, moved, left, right] {
+                let limit = glyphs.max_y_offset();
+                if distance < 65_534. {
+                    assert!((distance..=distance + 1.).contains(&limit.0), "{y} {limit}");
+                } else {
+                    assert_eq!(limit, Pixels::MAX, "{y}");
+                }
+            }
+        }
     }
 
     #[test]

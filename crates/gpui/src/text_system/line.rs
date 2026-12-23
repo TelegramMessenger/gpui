@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
     RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrappedLineLayout, black, fill, point, px, size, text_system::PlacedRow, underline_y_offset,
+    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
     util::round_to_device_pixel,
 };
 use derive_more::{Deref, DerefMut};
@@ -109,14 +109,14 @@ impl ShapedLine {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<()> {
-        self.paint_with_underline_handler(
+        self.layout.paint(
             origin,
             line_height,
             align,
             align_width,
+            &self.decoration_runs,
             window,
             cx,
-            |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
     }
 
@@ -398,11 +398,10 @@ impl LineLayout {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        paint_line(
+        paint_visible_rows(
             self.placement(origin, line_height, align, align_width),
             decoration_runs,
             window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
     }
 
@@ -473,11 +472,10 @@ impl WrappedLine {
         window: &mut Window,
         _cx: &mut App,
     ) -> Result<()> {
-        paint_line(
+        paint_visible_rows(
             self.placement(origin, line_height, align, bounds),
             &self.decoration_runs,
             window,
-            &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
         )
     }
 
@@ -530,6 +528,7 @@ impl DecorationCursor {
     }
 }
 
+/// Paints a line for a handler that is told about all of its underlines, even hidden ones.
 fn paint_line(
     line: PlacedLine<'_>,
     decoration_runs: &[DecorationRun],
@@ -542,7 +541,45 @@ fn paint_line(
         &mut Window,
     ),
 ) -> Result<()> {
+    let rows = if decoration_runs.iter().any(|run| run.underline.is_some()) {
+        0..line.row_count()
+    } else {
+        visible_rows(line, decoration_runs, window)
+    };
+    paint_rows(line, rows, decoration_runs, window, paint_underline)
+}
+
+fn paint_visible_rows(
+    line: PlacedLine<'_>,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+) -> Result<()> {
+    paint_rows(
+        line,
+        visible_rows(line, decoration_runs, window),
+        decoration_runs,
+        window,
+        &mut |_, origin, width, style, window| window.paint_underline(origin, width, style),
+    )
+}
+
+fn paint_rows(
+    line: PlacedLine<'_>,
+    rows: Range<usize>,
+    decoration_runs: &[DecorationRun],
+    window: &mut Window,
+    paint_underline: &mut dyn FnMut(
+        Range<usize>,
+        Point<Pixels>,
+        Pixels,
+        &UnderlineStyle,
+        &mut Window,
+    ),
+) -> Result<()> {
     window.invalidator.debug_assert_paint();
+    if rows.is_empty() {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let layout = line.layout;
         let line_height = line.line_height;
@@ -550,7 +587,6 @@ fn paint_line(
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
-        let mask = window.content_mask().bounds;
         let has_decorations = decoration_runs
             .iter()
             .any(|run| run.underline.is_some() || run.strikethrough.is_some());
@@ -558,20 +594,8 @@ fn paint_line(
             SmallVec::<[(Point<Pixels>, Pixels, StrikethroughStyle); 1]>::new();
         // Each glyph is placed from an anchor, not by adding up the steps from the start of
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
-        for placed in line.rows() {
+        for placed in line.rows_in(rows) {
             let row_y = placed.origin.y;
-            if (row_y + line_height < mask.top() || row_y > mask.bottom())
-                && !has_decorations
-                && is_row_hidden(
-                    placed,
-                    row_y + baseline_offset,
-                    layout.font_size,
-                    mask,
-                    window,
-                )
-            {
-                continue;
-            }
             let row_x_offset = placed.origin.x - placed.row.start_x();
             let mut active = 0..0;
             let mut color = black();
@@ -768,23 +792,61 @@ fn paint_line(
     })
 }
 
-/// Whether the glyphs of a row are all too far above or below `mask` to reach into it.
-fn is_row_hidden(
-    placed: PlacedRow<'_>,
-    baseline: Pixels,
-    font_size: Pixels,
-    mask: Bounds<Pixels>,
+/// Returns the rows whose glyphs or decorations can reach into the content mask.
+fn visible_rows(
+    line: PlacedLine<'_>,
+    decoration_runs: &[DecorationRun],
     window: &Window,
-) -> bool {
-    placed.row.runs().all(|(font_id, glyphs)| {
-        let bounds = window.text_system().bounding_box(font_id, font_size);
-        // Variable fonts and rasterization can extend glyphs beyond the bounds of the font.
-        let reach = bounds.top().abs().max(bounds.bottom().abs()) + font_size * 2. + px(4.);
-        glyphs.iter().all(|glyph| {
-            let y = baseline + glyph.position.y;
-            y + reach < mask.top() || y - reach > mask.bottom()
-        })
-    })
+) -> Range<usize> {
+    let mask = window.content_mask().bounds;
+    let last_row = line.row_count() - 1;
+    if line.origin.y + line.line_height >= mask.top() && line.row_y(last_row) <= mask.bottom() {
+        return 0..last_row + 1;
+    }
+
+    let layout = line.layout;
+    let thickness = decoration_runs.iter().fold(Pixels::ZERO, |thickness, run| {
+        let underline = run.underline.map_or(Pixels::ZERO, |style| style.thickness);
+        let strikethrough = run
+            .strikethrough
+            .map_or(Pixels::ZERO, |style| style.thickness);
+        thickness.max(underline).max(strikethrough)
+    });
+    // A wavy underline is three times as tall as it is thick.
+    let decorations = layout.ascent.abs().max(layout.descent.abs()) + thickness * 3.;
+    let reach = layout.runs.iter().fold(decorations, |reach, run| {
+        let bounds = window
+            .text_system()
+            .bounding_box(run.font_id, layout.font_size);
+        // Variable fonts can extend glyphs beyond the bounds of the font.
+        let glyphs = bounds.top().abs().max(bounds.bottom().abs()) + layout.font_size * 2.;
+        reach.max(glyphs + run.glyphs.max_y_offset())
+    });
+    let baseline = layout.baseline_offset(line.line_height);
+    rows_near_mask(line, baseline - reach, baseline + reach, window)
+}
+
+/// Returns the rows that can reach into the content mask if each of them is painted from `top`
+/// to `bottom`, relative to its origin. Doesn't look at the rows one by one.
+fn rows_near_mask(
+    line: PlacedLine<'_>,
+    top: Pixels,
+    bottom: Pixels,
+    window: &Window,
+) -> Range<usize> {
+    let row_count = line.row_count();
+    if line.line_height <= Pixels::ZERO {
+        return 0..row_count;
+    }
+    // Rasterization and snapping to device pixels can extend what is painted, and a row far below
+    // the start of its line is moved by the rounding of its position.
+    let margin = px(4.) + line.origin.y.abs() * (8. * f32::EPSILON);
+    let mask = window.content_mask().bounds.dilate(margin);
+    let first = (mask.top() - bottom - line.origin.y) / line.line_height;
+    let last = (mask.bottom() - top - line.origin.y) / line.line_height;
+    // Taking the minimum turns NaN into infinity, so that no row is lost.
+    let end = (last.floor() + 1.).min(f32::INFINITY) as usize;
+    first.ceil() as usize..end.min(row_count)
 }
 
 /// Painting backgrounds visits glyph runs and opens a layer, so callers skip it when there's
@@ -824,10 +886,14 @@ fn paint_line_background(
     decoration_runs: &[DecorationRun],
     window: &mut Window,
 ) -> Result<()> {
+    let rows = rows_near_mask(line, Pixels::ZERO, line.line_height, window);
+    if rows.is_empty() {
+        return Ok(());
+    }
     window.paint_layer(|window| {
         let mut decorations = DecorationCursor::default();
         let line_height = line.line_height;
-        for placed in line.rows() {
+        for placed in line.rows_in(rows) {
             let row_y = placed.origin.y;
             let mut active = 0..0;
             let mut background = None;
@@ -2224,6 +2290,9 @@ mod tests {
                     _ => px(0.),
                 };
             }
+            for run in &mut runs {
+                run.glyphs = ShapedGlyphs::from_vec(std::mem::take(&mut run.glyphs).into_vec());
+            }
             line.layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout: Arc::new(LineLayout {
                     font_size: unwrapped.font_size,
@@ -2626,6 +2695,233 @@ mod tests {
                     visible |= !expected.is_empty();
                 }
                 assert!(visible);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn decorated_rows_outside_the_mask_paint_the_same(cx: &mut TestAppContext) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let words = 12;
+            let runs: Vec<_> = (0..words)
+                .map(|word| TextRun {
+                    len: 10,
+                    color: hsla(word as f32 / words as f32, 1., 0.5, 1.),
+                    background_color: (word % 2 == 0).then(black),
+                    underline: (word % 3 != 0).then(|| UnderlineStyle {
+                        thickness: px(word as f32 * 4. + 1.),
+                        color: None,
+                        wavy: word % 2 == 0,
+                    }),
+                    strikethrough: (word % 3 == 0).then(|| StrikethroughStyle {
+                        thickness: px(word as f32 * 4. + 1.),
+                        color: None,
+                    }),
+                    ..TextRun::default()
+                })
+                .collect();
+            let [line, mut deep] = [(); 2].map(|()| {
+                let text = "decorated ".repeat(words).into();
+                window
+                    .text_system()
+                    .shape_text(text, px(15.), &runs, Some(px(100.)), None)
+                    .unwrap()
+                    .remove(0)
+            });
+            assert_eq!(line.row_count(), words);
+            // Underlines follow the descent, however far it is from the glyphs.
+            let layout = &line.layout.unwrapped_layout;
+            deep.layout = Arc::new(WrappedLineLayout {
+                unwrapped_layout: Arc::new(LineLayout {
+                    descent: px(150.),
+                    runs: layout.runs.clone(),
+                    ..**layout
+                }),
+                wrap_boundaries: line.layout.wrap_boundaries.clone(),
+                wrap_width: line.layout.wrap_width,
+            });
+
+            let paint = |line: &WrappedLine,
+                         mask,
+                         origin,
+                         height,
+                         align,
+                         window: &mut Window,
+                         cx: &mut App| {
+                window.clear_painted_scene();
+                window.with_content_mask(Some(crate::ContentMask { bounds: mask }), |window| {
+                    line.paint_background(origin, height, align, None, window, cx)
+                        .unwrap();
+                    line.paint(origin, height, align, None, window, cx).unwrap();
+                });
+                let scene = window.flatten_painted_scene();
+                let glyphs: Vec<_> = scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|glyph| (glyph.bounds, glyph.tile, glyph.color))
+                    .collect();
+                let mut decorations = decoration_columns(scene);
+                decorations.sort_by_key(|&(x, y, height, color, wavy)| {
+                    (x, y, wavy, height.0.to_bits(), color.h.to_bits())
+                });
+                (decorations, glyphs)
+            };
+            let viewport = Bounds::new(Point::default(), window.viewport_size());
+            let mask = Bounds::new(point(px(0.), px(500.9)), size(px(200.), px(44.2)));
+            // The mask covers every device pixel that it touches.
+            let scaled_mask = mask.scale(window.scale_factor());
+            let scaled_mask = Bounds::from_corners(
+                scaled_mask.origin.map(|edge| ScaledPixels(edge.0.floor())),
+                scaled_mask
+                    .bottom_right()
+                    .map(|edge| ScaledPixels(edge.0.ceil())),
+            );
+            let (mut shown, mut hidden) = (0, 0);
+            for (line, height) in [(&line, px(5.)), (&line, px(20.)), (&deep, px(33.))] {
+                let text_height = height * words;
+                for (step, align) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                    .into_iter()
+                    .cycle()
+                    .take(80)
+                    .enumerate()
+                {
+                    let travel = text_height + mask.size.height + px(400.);
+                    let y = mask.top() - text_height - px(200.) + travel * (step as f32 / 79.);
+                    let origin = point(px(20.), y);
+                    let (mut decorations, mut glyphs) =
+                        paint(line, viewport, origin, height, align, window, cx);
+                    let count = decorations.len() + glyphs.len();
+                    decorations.retain(|&(_, top, height, _, _)| {
+                        let top = ScaledPixels(top as f32);
+                        top < scaled_mask.bottom() && top + height > scaled_mask.top()
+                    });
+                    glyphs.retain(|(bounds, _, _)| !bounds.intersect(&scaled_mask).is_empty());
+                    shown += decorations.len() + glyphs.len();
+                    hidden += count - decorations.len() - glyphs.len();
+                    let actual = paint(line, mask, origin, height, align, window, cx);
+                    assert_eq!(actual, (decorations, glyphs), "{y} {height} {align:?}");
+                }
+            }
+            assert!(shown > 1000 && hidden > 1000, "{shown} {hidden}");
+        });
+    }
+
+    #[gpui::test]
+    fn only_rows_near_the_mask_are_visited(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, _| {
+            let row_count = 1000;
+            let layout = LineLayout {
+                font_size: px(16.),
+                ascent: px(12.),
+                descent: px(4.),
+                width: px(8.) * row_count,
+                len: row_count,
+                runs: vec![ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: (0..row_count)
+                        .map(|index| ShapedGlyph {
+                            id: GlyphId(1),
+                            index,
+                            is_emoji: false,
+                            position: point(px(8.) * index, px(0.)),
+                        })
+                        .collect(),
+                }],
+            };
+            let wraps: Vec<_> = (1..row_count)
+                .map(|glyph_ix| WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix,
+                })
+                .collect();
+            let line = PlacedLine::new(&layout, &wraps, px(20.), TextAlign::Left, layout.width);
+            let decorated = DecorationRun {
+                len: row_count as u32,
+                color: black(),
+                background_color: Some(black()),
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: None,
+                    wavy: true,
+                }),
+                strikethrough: None,
+            };
+            let bounds = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(40.)));
+            window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+                for decorations in [&[][..], &[decorated]] {
+                    let rows = |y, window: &Window| {
+                        let line = line.at(point(px(0.), y));
+                        [
+                            visible_rows(line, decorations, window),
+                            rows_near_mask(line, px(0.), px(20.), window),
+                        ]
+                    };
+                    // Row 500 starts at the top of the mask.
+                    for rows in rows(px(-9900.), window) {
+                        assert!(rows.start <= 500 && rows.end >= 502, "{rows:?}");
+                        assert!(rows.len() < 20, "{rows:?}");
+                    }
+                    for y in [px(-30_000.), px(1_000.)] {
+                        assert!(rows(y, window).iter().all(|rows| rows.is_empty()));
+                        window.clear_painted_scene();
+                        paint_visible_rows(line.at(point(px(0.), y)), decorations, window).unwrap();
+                        paint_line_background(line.at(point(px(0.), y)), decorations, window)
+                            .unwrap();
+                        assert_eq!(window.flatten_painted_scene().culled_layers(), 0);
+                        let mut underlines = 0;
+                        paint_line(
+                            line.at(point(px(0.), y)),
+                            decorations,
+                            window,
+                            &mut |_, _, _, _, _| underlines += 1,
+                        )
+                        .unwrap();
+                        assert_eq!(underlines, decorations.len() * row_count);
+                    }
+                }
+                let upward =
+                    PlacedLine::new(&layout, &wraps, px(-20.), TextAlign::Left, layout.width);
+                for rows in [
+                    rows_near_mask(upward, px(0.), px(20.), window),
+                    rows_near_mask(line, px(f32::NAN), px(f32::NAN), window),
+                ] {
+                    assert_eq!(rows, 0..row_count);
+                }
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn rows_near_the_mask_are_found_at_large_offsets(cx: &mut TestAppContext) {
+        test_glyph_scenes(cx, |window, _| {
+            let layout = LineLayout::default();
+            let wrap = WrapBoundary {
+                run_ix: 0,
+                glyph_ix: 0,
+            };
+            let wraps = vec![wrap; 32_792];
+            let bounds = Bounds::new(Point::default(), size(px(200.), px(1.)));
+            window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+                for height in [px(1.), px(19.7), px(333.3), px(4095.)] {
+                    let line = PlacedLine::new(&layout, &wraps, height, TextAlign::Left, px(0.));
+                    let last_row = line.row_count() - 1;
+                    for row in (0..last_row).step_by(41).chain([last_row]) {
+                        for scrolled in [px(-0.5), px(0.), height / 2., height] {
+                            let line = line.at(point(px(0.), -(height * row) - scrolled));
+                            let rows = rows_near_mask(line, px(0.), height, window);
+                            for ix in row.saturating_sub(3)..=(row + 3).min(last_row) {
+                                let y = line.row_y(ix);
+                                let is_visible = y + height >= bounds.top() && y <= bounds.bottom();
+                                assert!(
+                                    !is_visible || rows.contains(&ix),
+                                    "{height} {ix} {rows:?}"
+                                );
+                            }
+                            let expected = (px(9.) / height) as usize + 1;
+                            assert!(rows.len() <= expected + 2, "{height} {row} {rows:?}");
+                        }
+                    }
+                }
             });
         });
     }
