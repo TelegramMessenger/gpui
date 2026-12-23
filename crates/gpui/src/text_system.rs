@@ -817,7 +817,7 @@ const MAX_DENSE_FONT_METRICS: usize = 256;
 
 struct WindowFontCache {
     font_generation: usize,
-    last_font: Option<(Font, FontId)>,
+    last_fonts: [Option<(Font, FontId)>; 2],
     font_ids_by_font: FxHashMap<Font, FontId>,
     font_metrics: Vec<Option<FontMetrics>>,
 }
@@ -844,7 +844,7 @@ impl WindowTextSystem {
             font_runs_buffer: Cell::default(),
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
-                last_font: None,
+                last_fonts: [None, None],
                 font_ids_by_font: FxHashMap::default(),
                 font_metrics: Vec::new(),
             }),
@@ -855,20 +855,23 @@ impl WindowTextSystem {
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
         let generation = self.font_generation();
+        // Keep emphasis from evicting the regular face between runs.
+        let slot =
+            usize::from(font.weight != FontWeight::NORMAL || font.style != FontStyle::Normal);
         {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
-                cache.last_font = None;
+                cache.last_fonts = [None, None];
                 cache.font_ids_by_font.clear();
                 cache.font_generation = generation;
             }
-            if let Some((last_font, font_id)) = &cache.last_font
+            if let Some((last_font, font_id)) = &cache.last_fonts[slot]
                 && last_font == font
             {
                 return *font_id;
             }
             if let Some(&font_id) = cache.font_ids_by_font.get(font) {
-                cache.last_font = Some((font.clone(), font_id));
+                cache.last_fonts[slot] = Some((font.clone(), font_id));
                 return font_id;
             }
         }
@@ -876,7 +879,7 @@ impl WindowTextSystem {
         let font_id = self.text_system.resolve_font(font);
         let mut cache = self.font_cache.borrow_mut();
         if cache.font_generation == self.font_generation() {
-            cache.last_font = Some((font.clone(), font_id));
+            cache.last_fonts[slot] = Some((font.clone(), font_id));
             cache.font_ids_by_font.insert(font.clone(), font_id);
         }
         font_id
