@@ -746,6 +746,8 @@ struct WgpuRendererCore {
     instance_data_reallocations: u64,
     #[cfg(test)]
     pipeline_compilations: u64,
+    #[cfg(test)]
+    depth_clears: u64,
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
@@ -2161,6 +2163,8 @@ impl WgpuRendererCore {
             instance_data_reallocations: 0,
             #[cfg(test)]
             pipeline_compilations: 0,
+            #[cfg(test)]
+            depth_clears: 0,
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
@@ -2448,7 +2452,7 @@ impl WgpuRendererCore {
             effects_on,
             reads_frame.then_some(frame_texture),
         );
-        for scissor in scissors {
+        for (index, scissor) in scissors.into_iter().enumerate() {
             self.encode_scene(
                 &mut encoder,
                 scene,
@@ -2461,6 +2465,7 @@ impl WgpuRendererCore {
                 clear_color,
                 effects_on,
                 scissor,
+                index == 0,
                 &mut queries,
             )?;
         }
@@ -2492,6 +2497,7 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         effects_on: bool,
         scissor: Option<Scissor>,
+        starts_frame: bool,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
@@ -2547,7 +2553,10 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let mut pass = begin_scene_pass(encoder, frame_view, depth_view, color_load, queries);
+            let depth_ops = self.depth_operations(starts_frame);
+            let mut pass = begin_scene_pass(
+                encoder, frame_view, depth_view, color_load, depth_ops, queries,
+            );
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
             }
@@ -2882,11 +2891,13 @@ impl WgpuRendererCore {
                                     &group,
                                 )?;
                             }
+                            let depth_ops = self.depth_operations(false);
                             pass = begin_scene_pass(
                                 encoder,
                                 frame_view,
                                 depth_view,
                                 wgpu::LoadOp::Load,
+                                depth_ops,
                                 queries,
                             );
                             if let Some((x, y, w, h)) = scissor {
@@ -3013,6 +3024,34 @@ impl WgpuRendererCore {
         }
     }
 
+    /// Whether the depth buffer outlives a pass. Without a GPU, the processor writes every pixel of
+    /// the window to clear it, so only the first pass of a frame does. The other passes draw above
+    /// what is in the buffer by then, or in another region.
+    fn keeps_depth(&self) -> bool {
+        self.adapter_info.device_type == wgpu::DeviceType::Cpu
+    }
+
+    fn depth_operations(&mut self, starts_frame: bool) -> wgpu::Operations<f32> {
+        let keeps_depth = self.keeps_depth();
+        let clears = starts_frame || !keeps_depth;
+        #[cfg(test)]
+        {
+            self.depth_clears += u64::from(clears);
+        }
+        wgpu::Operations {
+            load: if clears {
+                wgpu::LoadOp::Clear(0.0)
+            } else {
+                wgpu::LoadOp::Load
+            },
+            store: if keeps_depth {
+                wgpu::StoreOp::Store
+            } else {
+                wgpu::StoreOp::Discard
+            },
+        }
+    }
+
     fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, format: wgpu::TextureFormat) {
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
@@ -3024,7 +3063,7 @@ impl WgpuRendererCore {
             return;
         }
         self.depth_texture = None;
-        let usage = if self.transient_attachments {
+        let usage = if self.transient_attachments && !self.keeps_depth() {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -4518,12 +4557,13 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     }
 }
 
-/// Starts a render pass of the scene, with a cleared depth buffer.
+/// Starts a render pass of the scene.
 fn begin_scene_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     frame_view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
+    depth_ops: wgpu::Operations<f32>,
     queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
 ) -> wgpu::RenderPass<'a> {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4542,10 +4582,7 @@ fn begin_scene_pass<'a>(
         })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
-            depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0.0),
-                store: wgpu::StoreOp::Discard,
-            }),
+            depth_ops: Some(depth_ops),
             stencil_ops: None,
         }),
         ..Default::default()
@@ -7658,6 +7695,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                 .context("depth texture missing")?
                 .view
                 .clone();
+            let depth_ops = self.core.depth_operations(true);
 
             {
                 let mut encoder = self.core.resources().device.create_command_encoder(
@@ -7671,6 +7709,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &frame_view,
                     &depth_view,
                     wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    depth_ops,
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
@@ -7701,6 +7740,7 @@ fn fs_main() -> @location(0) vec4<f32> {
                     &frame_view,
                     &depth_view,
                     wgpu::LoadOp::Clear(clear_color),
+                    depth_ops,
                     &mut queries,
                 );
                 pass.set_bind_group(0, &self.core.resources().globals_bind_group, &[]);
