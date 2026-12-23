@@ -208,11 +208,14 @@ impl AtlasBackend for MetalAtlasTextures {
         }
         texture.decrement_ref_count();
         if texture.is_unreferenced() {
-            let generation = texture.generation;
+            // The last key still owns one allocation. Only other allocations can be pending.
+            if texture.allocated_tiles > 1 {
+                self.pending_deallocations.retain(|entry| {
+                    entry.texture_id != id || entry.texture_generation != texture.generation
+                });
+            }
             *texture_slot = None;
             textures.free_list.push(id.index as usize);
-            self.pending_deallocations
-                .retain(|entry| entry.texture_id != id || entry.texture_generation != generation);
             return;
         }
 
@@ -545,6 +548,15 @@ mod tests {
 
         let frame = atlas.begin_frame();
         atlas.remove(&first);
+        assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 1);
+        let wide = make_image_key(5, 0);
+        let dedicated = insert_tile(
+            &atlas,
+            wide.clone(),
+            size(DevicePixels(640), DevicePixels(32)),
+        );
+        atlas.remove(&wide);
+        assert!(atlas.metal_texture(dedicated.texture_id).is_none());
         assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 1);
         atlas.remove(&last);
         assert_eq!(atlas.state.borrow().backend.pending_deallocations.len(), 0);
