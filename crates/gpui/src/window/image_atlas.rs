@@ -246,13 +246,27 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
         records: &FrameRecords,
     ) {
+        let mut painted_frames = smallvec::SmallVec::<[bool; 64]>::new();
+        if data.frame_count() > SMALL_DROP_LIMIT && !rendered_painted.is_empty() {
+            painted_frames.resize(data.frame_count(), false);
+            for key in rendered_painted.iter().chain(records.painted_image_keys()) {
+                if let ImageTileKey::Frame(params) = key
+                    && params.image_id == data.id
+                    && let Some(painted) = painted_frames.get_mut(params.frame_index)
+                {
+                    *painted = true;
+                }
+            }
+        }
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
                 frame_index,
             };
             let key = ImageTileKey::Frame(params);
-            if rendered_painted.contains(&key) || records.contains_painted_image(key) {
+            if painted_frames.get(frame_index).copied().unwrap_or_else(|| {
+                rendered_painted.contains(&key) || records.contains_painted_image(key)
+            }) {
                 if let Some(tile) = self.resident_tiles.get_mut(&key) {
                     tile.drop_requested = true;
                 }
@@ -2088,6 +2102,42 @@ mod tests {
         assert!(!cache.resident_tiles.contains_key(&b));
         assert_eq!(atlas.keys.borrow().len(), 1);
         drop(hidden);
+    }
+
+    #[test]
+    fn dropping_an_animation_keeps_only_its_rendered_and_recorded_frames() {
+        let atlas = FixedTextureBytesAtlas::new(1024);
+        let mut cache = super::WindowImageAtlasCache::new(64 * 1024);
+        let image = make_test_render_image(65, 8, 8);
+        let other = make_test_render_image(1, 8, 8);
+        let foreign = atlas.record(&mut cache, &other, 0);
+        let first = atlas.record(&mut cache, &image, 0);
+        let [previous, last] = [63, 64].map(|frame_index| {
+            let params = crate::RenderImageParams {
+                image_id: image.id,
+                frame_index,
+            };
+            let tile = atlas.insert_image_on_texture(params, 0).unwrap();
+            let key = super::ImageTileKey::Frame(params);
+            cache.record_tile(&image, key, params, &atlas, tile);
+            key
+        });
+
+        let mut records = super::FrameRecords::default();
+        records.push_painted_image(last);
+        cache.request_drop(&image, &atlas, &[foreign, previous, previous], &records);
+        assert!(!cache.resident_tiles.contains_key(&first));
+        assert_eq!(atlas.keys.borrow().len(), 3);
+        assert!(cache.resident_tiles[&previous].drop_requested);
+        assert!(cache.resident_tiles[&last].drop_requested);
+        assert!(!cache.resident_tiles[&foreign].drop_requested);
+        cache.request_drop(&image, &atlas, &[foreign, last], &records);
+        assert!(!cache.resident_tiles.contains_key(&previous));
+        assert_eq!(atlas.keys.borrow().len(), 2);
+        cache.finish_frame(&atlas, &[foreign]);
+        assert_eq!(atlas.keys.borrow().len(), 1);
+        assert_eq!(Arc::weak_count(&image), 0);
+        assert!(cache.resident_tiles.contains_key(&foreign));
     }
 
     #[test]
