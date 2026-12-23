@@ -1,4 +1,9 @@
-use gpui::{Empty, WindowHandle, WindowId};
+use std::ops::Range;
+
+use gpui::{
+    App, Empty, InputHandler, KeyDownEvent, Keystroke, TestAppContext, UTF16Selection, Window,
+    WindowHandle, WindowId,
+};
 
 use super::*;
 use crate::linux::wayland::client::test_client::TestClient;
@@ -489,4 +494,166 @@ fn throttled_resize_configure_defers_state_mutations_until_frame() {
         last_geometry(&client, xdg_surface),
         Some(vec![0, 0, 1000, 800])
     );
+}
+
+fn key_down(key: &str) -> PlatformInput {
+    PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: Keystroke {
+            key: key.into(),
+            key_char: Some(key.into()),
+            ..Default::default()
+        },
+        is_held: false,
+        prefer_character_input: false,
+    })
+}
+
+/// Runs `on_call` once, at the first call of any method.
+struct ReplacedInputHandler {
+    on_call: Option<Box<dyn FnOnce()>>,
+}
+
+impl ReplacedInputHandler {
+    fn called(&mut self) {
+        if let Some(on_call) = self.on_call.take() {
+            on_call();
+        }
+    }
+}
+
+impl InputHandler for ReplacedInputHandler {
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        self.called();
+        true
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.called();
+        None
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        self.called();
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        None
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        self.called();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+#[gpui::test]
+fn input_handler_calls_keep_a_replacement(cx: &mut TestAppContext) {
+    let test_window = cx.add_window(|_, _| Empty);
+    let mut handler = |on_call: Option<Box<dyn FnOnce()>>| {
+        test_window
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(
+                    window.to_async(cx),
+                    Box::new(ReplacedInputHandler { on_call }),
+                )
+            })
+            .unwrap()
+    };
+    let client = TestClient::connect();
+    let cases: [(&str, fn(&WaylandWindowStatePtr)); 7] = [
+        ("key", |window| window.handle_input(key_down("a"))),
+        ("input method", |window| {
+            window.handle_ime(ImeInput::InsertText("a".into()))
+        }),
+        ("accepts_ime", |window| {
+            window.accepts_ime();
+        }),
+        ("surrounding_text", |window| {
+            window.surrounding_text();
+        }),
+        ("is_marked", |window| {
+            window.is_marked();
+        }),
+        ("get_ime_area", |window| {
+            window.get_ime_area();
+        }),
+        ("update_ime_enabled", |window| {
+            window.set_focused(true);
+            window.update_ime_enabled();
+        }),
+    ];
+
+    let mut overwritten = Vec::new();
+    for (name, call) in cases {
+        let mut window = client.open_window();
+        let state = Rc::downgrade(&window.0.state);
+        let replaced = Rc::new(Cell::new(false));
+        let replacement_called = Rc::new(Cell::new(false));
+        let replacement = handler(Some(Box::new({
+            let replacement_called = replacement_called.clone();
+            move || replacement_called.set(true)
+        })));
+        window.set_input_handler(handler(Some(Box::new({
+            let replaced = replaced.clone();
+            move || {
+                state.upgrade().unwrap().borrow_mut().input_handler = Some(replacement);
+                replaced.set(true);
+            }
+        }))));
+
+        call(&window.0);
+        assert!(replaced.get(), "{name} did not call the handler");
+        window.0.handle_input(key_down("b"));
+        if !replacement_called.get() {
+            overwritten.push(name);
+        }
+    }
+    assert!(overwritten.is_empty(), "{overwritten:?}");
 }

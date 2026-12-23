@@ -1,7 +1,7 @@
 use anyhow::{Context as _, anyhow};
 use x11rb::connection::RequestConnection;
 
-use crate::linux::{ImeInput, X11ClientStatePtr};
+use crate::linux::{ImeInput, X11ClientStatePtr, with_input_handler};
 use gpui::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
     Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
@@ -306,17 +306,6 @@ impl Callbacks {
                 .get_or_insert(fun);
         }
     }
-}
-
-fn with_input_handler<S, R>(
-    state: &RefCell<S>,
-    input_handler: impl Fn(&mut S) -> &mut Option<PlatformInputHandler>,
-    f: impl FnOnce(&mut PlatformInputHandler) -> R,
-) -> Option<R> {
-    let mut handler = input_handler(&mut state.borrow_mut()).take()?;
-    let result = f(&mut handler);
-    input_handler(&mut state.borrow_mut()).get_or_insert(handler);
-    Some(result)
 }
 
 #[derive(Default)]

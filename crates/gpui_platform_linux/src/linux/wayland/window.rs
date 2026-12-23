@@ -35,6 +35,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
 use crate::linux::wayland::{display::WaylandDisplay, serial::SerialKind};
 use crate::linux::{
     Globals, ImeInput, Output, PendingActivation, WaylandClientStatePtr, get_window,
+    with_input_handler,
 };
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
@@ -1230,22 +1231,20 @@ impl WaylandWindowStatePtr {
     }
 
     fn update_ime_enabled(&self) {
-        let mut state = self.state.borrow_mut();
+        let state = self.state.borrow();
         if !state.active {
             return;
         }
         let client = state.client.clone();
-        let mut focus = None;
-        let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            let accepts_text_input = input_handler.query_accepts_text_input();
-            focus = input_handler.focus_id();
-            self.state.borrow_mut().input_handler = Some(input_handler);
-            accepts_text_input
-        } else {
-            drop(state);
-            false
-        };
+        drop(state);
+        let (ime_enabled, focus) = self
+            .with_input_handler(|input_handler| {
+                (
+                    input_handler.query_accepts_text_input(),
+                    input_handler.focus_id(),
+                )
+            })
+            .unwrap_or_default();
         let refocused = {
             let mut state = self.state.borrow_mut();
             mem::replace(&mut state.ime_focus, focus) != focus
@@ -1636,49 +1635,35 @@ impl WaylandWindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            ime.dispatch(&mut input_handler);
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
+        self.with_input_handler(|input_handler| ime.dispatch(input_handler));
+    }
+
+    fn with_input_handler<R>(&self, f: impl FnOnce(&mut PlatformInputHandler) -> R) -> Option<R> {
+        with_input_handler(&self.state, |state| &mut state.input_handler, f)
     }
 
     /// Whether the focused field accepts composition. Password fields do not.
     pub(crate) fn accepts_ime(&self) -> bool {
-        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
-            return false;
-        };
-        let accepts = input_handler.query_accepts_text_input();
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        accepts
+        self.with_input_handler(PlatformInputHandler::query_accepts_text_input)
+            .unwrap_or(false)
     }
 
     pub(crate) fn surrounding_text(&self) -> Option<(String, usize, usize)> {
-        let mut input_handler = self.state.borrow_mut().input_handler.take()?;
-        let surrounding = input_handler.surrounding_text(SURROUNDING_TEXT_LIMIT);
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        surrounding
+        self.with_input_handler(|input_handler| {
+            input_handler.surrounding_text(SURROUNDING_TEXT_LIMIT)
+        })
+        .flatten()
     }
 
     fn is_marked(&self) -> bool {
-        let Some(mut input_handler) = self.state.borrow_mut().input_handler.take() else {
-            return false;
-        };
-        let marked = input_handler.marked_text_range().is_some();
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        marked
+        self.with_input_handler(PlatformInputHandler::marked_text_range)
+            .flatten()
+            .is_some()
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<Pixels>> {
-        let mut state = self.state.borrow_mut();
-        let mut bounds: Option<Bounds<Pixels>> = None;
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            bounds = input_handler.ime_candidate_bounds();
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
-        bounds
+        self.with_input_handler(PlatformInputHandler::ime_candidate_bounds)
+            .flatten()
     }
 
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
@@ -1777,12 +1762,9 @@ impl WaylandWindowStatePtr {
             && event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
             && let Some(key_char) = &event.keystroke.key_char
         {
-            let mut state = self.state.borrow_mut();
-            if let Some(mut input_handler) = state.input_handler.take() {
-                drop(state);
-                input_handler.replace_text_in_range(None, key_char);
-                self.state.borrow_mut().input_handler = Some(input_handler);
-            }
+            self.with_input_handler(|input_handler| {
+                input_handler.replace_text_in_range(None, key_char)
+            });
         }
     }
 

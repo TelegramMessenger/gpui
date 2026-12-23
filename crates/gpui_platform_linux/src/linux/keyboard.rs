@@ -1,5 +1,9 @@
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use std::cell::RefCell;
 use std::rc::Rc;
 
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use gpui::PlatformInputHandler;
 use gpui::{
     KeybindingKeystroke, Keystroke, PlatformKeyboardLayout, PlatformKeyboardMapper, SharedString,
 };
@@ -26,7 +30,7 @@ pub(crate) enum ImeInput {
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 impl ImeInput {
-    pub(crate) fn dispatch(self, handler: &mut gpui::PlatformInputHandler) {
+    pub(crate) fn dispatch(self, handler: &mut PlatformInputHandler) {
         match self {
             Self::InsertText(text) => handler.replace_text_in_range(None, &text),
             Self::CommitOnPointerPress(text) => handler.commit_text_on_pointer_press(&text),
@@ -50,6 +54,19 @@ impl ImeInput {
             } => handler.replace_surrounding_text(before, after, &text),
         }
     }
+}
+
+/// Calls `f` without a borrow of `state`. A handler that is set during the call stays.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn with_input_handler<S, R>(
+    state: &RefCell<S>,
+    input_handler: impl Fn(&mut S) -> &mut Option<PlatformInputHandler>,
+    f: impl FnOnce(&mut PlatformInputHandler) -> R,
+) -> Option<R> {
+    let mut handler = input_handler(&mut state.borrow_mut()).take()?;
+    let result = f(&mut handler);
+    input_handler(&mut state.borrow_mut()).get_or_insert(handler);
+    Some(result)
 }
 
 #[derive(Clone, PartialEq)]
