@@ -2569,6 +2569,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                 prefer_character_input: false,
                             });
                             let this = this.clone();
+                            let pressed_modifiers = state.modifiers;
                             state
                                 .loop_handle
                                 .insert_source(
@@ -2587,8 +2588,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         else {
                                             return TimeoutAction::Drop;
                                         };
+                                        // Like the X server, repeat the key with the modifiers
+                                        // that are held now.
+                                        let repeated = match &state.keymap_state {
+                                            Some(keymap_state)
+                                                if state.modifiers != pressed_modifiers =>
+                                            {
+                                                PlatformInput::KeyDown(KeyDownEvent {
+                                                    keystroke: keystroke_from_xkb(
+                                                        keymap_state,
+                                                        state.modifiers,
+                                                        keycode,
+                                                    ),
+                                                    is_held: true,
+                                                    prefer_character_input: false,
+                                                })
+                                            }
+                                            _ => input.clone(),
+                                        };
                                         drop(state);
-                                        focused_window.handle_input(input.clone());
+                                        focused_window.handle_input(repeated);
 
                                         // If the new scheduled time is in the past the event will repeat as soon as possible
                                         TimeoutAction::ToInstant(event_timestamp + repeat_interval)
@@ -4053,6 +4072,99 @@ mod tests {
         // An input method took the press and passes on the repeats, for example of Backspace
         // after it deleted the text being composed.
         assert_eq!(send_key(56, Repeated), [("b".to_owned(), true)]);
+    }
+
+    #[test]
+    fn held_keys_repeat_with_the_current_modifiers() {
+        const SHIFT: u32 = 1 << 0;
+        const CONTROL: u32 = 1 << 2;
+
+        let mut client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    let keystroke = event.keystroke;
+                    keys.borrow_mut().push((
+                        keystroke.modifiers,
+                        keystroke.key,
+                        keystroke.key_char,
+                        event.is_held,
+                    ));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        // `keymap_file` names files after their length, and other tests use the shorter one.
+        let keymap = format!("{TWO_LAYOUT_KEYMAP}\n");
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap.as_bytes()),
+                size: keymap.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        // The first repeat is due at once, and the next one a second later.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 1, delay: 0 },
+        );
+        let send_modifiers = |client: &TestClient, mods_depressed| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Modifiers {
+                    serial: 2,
+                    mods_depressed,
+                    mods_latched: 0,
+                    mods_locked: 0,
+                    group: 0,
+                },
+            );
+        };
+        let send_key = |client: &TestClient, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 3,
+                    time: 0,
+                    key: 38 - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+
+        use wl_keyboard::KeyState::{Pressed, Released};
+        for (at_press, while_held, modifiers, key_char) in [
+            (CONTROL, 0, Modifiers::none(), "a"),
+            (SHIFT, 0, Modifiers::none(), "a"),
+            (0, SHIFT, Modifiers::shift(), "A"),
+            (SHIFT, SHIFT, Modifiers::shift(), "A"),
+        ] {
+            send_modifiers(&client, at_press);
+            send_key(&client, Pressed);
+            send_modifiers(&client, while_held);
+            keys.borrow_mut().clear();
+            client.dispatch();
+            assert_eq!(
+                keys.take().first(),
+                Some(&(modifiers, "a".to_owned(), Some(key_char.to_owned()), true)),
+                "pressed with {at_press}, repeated with {while_held}"
+            );
+            send_key(&client, Released);
+        }
     }
 
     #[test]
