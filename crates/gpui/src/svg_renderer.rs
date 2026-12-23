@@ -445,10 +445,6 @@ fn scaled_layout_size(
     if !longest_side.is_finite() || longest_side <= 0. {
         return Err(usvg::Error::InvalidSize);
     }
-    if longest_side <= MAX_SIZE.0 as f32 {
-        return Ok(ImageLayoutSize::RasterScale(SMOOTH_SVG_SCALE_FACTOR));
-    }
-    // После ограничения короткая сторона растра округляется независимо.
     let width = dimensions.width() * scale_factor;
     let height = dimensions.height() * scale_factor;
     if width <= 0. || height <= 0. {
@@ -942,14 +938,14 @@ mod tests {
     }
 
     #[test]
-    fn uncapped_svg_image_uses_the_supersampled_raster_size_for_layout() -> Result<()> {
+    fn uncapped_svg_image_preserves_its_scaled_layout_size() -> Result<()> {
         let image = test_renderer().render_single_frame(
             br#"<svg xmlns="http://www.w3.org/2000/svg" width="5" height="3"/>"#,
             1.25,
         )?;
 
         assert_eq!(image.size(0), size(DevicePixels(12), DevicePixels(7)));
-        assert_eq!(image.render_size(0), size(crate::px(6.), crate::px(3.5)));
+        assert_eq!(image.render_size(0), size(crate::px(6.25), crate::px(3.75)));
         Ok(())
     }
 

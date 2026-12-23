@@ -1432,6 +1432,44 @@ mod tests {
             .unwrap()
     }
 
+    #[gpui::test]
+    fn natural_svg_raster_follows_the_window_scale(cx: &mut TestAppContext) {
+        let image = cx
+            .read(crate::App::svg_renderer)
+            .render_single_frame(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="5.375" height="5.375">
+                    <rect width="5.375" height="5.375" fill="#ffffff"/>
+                    <rect x="4.375" width="1" height="5.375" fill="#ff0000"/>
+                </svg>"##,
+                1.0,
+            )
+            .unwrap();
+        let window = cx.add_empty_window();
+        let atlas = Rc::new(ImageUploadAtlas::default());
+        window.update(|window, _| window.sprite_atlas = atlas.clone());
+        for (scale, pixels) in [(1., 5), (2., 11), (1., 5)] {
+            window.simulate_scale_factor_change(scale);
+            window.draw(point(px(0.), px(0.)), size(px(32.), px(32.)), |_, _| {
+                div().flex().items_start().child(crate::img(image.clone()))
+            });
+            window.update(|window, _| {
+                let sprite = window.rendered_frame.scene.polychrome_sprites[0];
+                let expected = size(DevicePixels(pixels), DevicePixels(pixels));
+                assert_eq!(
+                    sprite.bounds.size.map(DevicePixels::from),
+                    expected,
+                    "natural SVG bounds at {scale}x"
+                );
+                assert_eq!(sprite.tile.bounds.size, expected, "SVG raster at {scale}x");
+                if scale == 2. {
+                    let pixels = atlas.last_pixels.borrow();
+                    let end = 6 * 11 * 4;
+                    assert_eq!(pixels[end - 8..end], [0, 0, 255, 255, 0, 0, 255, 255]);
+                }
+            });
+        }
+    }
+
     struct CroppedSvg {
         image: Arc<RenderImage>,
         clip: Bounds<Pixels>,
