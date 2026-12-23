@@ -2631,16 +2631,6 @@ impl Interactivity {
                                                 }
                                             }
 
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(
-                                                    group,
-                                                    hitbox.id,
-                                                    self.prepaint_group_contains_mouse,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-
                                             if let Some(area) = self.window_control {
                                                 window
                                                     .insert_window_control_hitbox(area, hitbox.id);
@@ -2652,6 +2642,17 @@ impl Interactivity {
                                                 window,
                                                 cx,
                                             );
+
+                                            if let Some(group) = self.group.clone() {
+                                                GroupHitboxes::push(
+                                                    group,
+                                                    hitbox.id,
+                                                    self.prepaint_group_contains_mouse,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+
                                             self.paint_scroll_listener(hitbox, style, window, cx);
                                         }
 
@@ -2865,7 +2866,9 @@ impl Interactivity {
         self.paint_hover_listener(hitbox, element_state.as_deref(), window);
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
-            if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
+            if let Some(group_hitbox_id) =
+                self.styling_group(&group_hover.group, Some(hitbox), window, cx)
+            {
                 let hover_state = hover_state.clone();
                 painted_hover.group = group_hitbox_id.is_hovered(window);
                 let current_view = window.current_view();
@@ -3366,10 +3369,9 @@ impl Interactivity {
         }
 
         {
-            let active_group_hitbox = self
-                .group_active_style
-                .as_ref()
-                .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
+            let active_group_hitbox = self.group_active_style.as_ref().and_then(|group_active| {
+                self.styling_group(&group_active.group, hitbox, window, cx)
+            });
             let hitbox = hitbox.cloned();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
                 if phase == DispatchPhase::Bubble && !window.default_prevented() {
@@ -3425,6 +3427,21 @@ impl Interactivity {
         for (action_type, listener) in keyboard.action_listeners.drain(..) {
             window.on_action(action_type, listener)
         }
+    }
+
+    /// The group whose state styles this element: the innermost one around it or, if there is
+    /// none, the one it declares itself. Call this before the element's own group is pushed.
+    fn styling_group(
+        &self,
+        name: &SharedString,
+        hitbox: Option<&Hitbox>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<GroupHitbox> {
+        GroupHitboxes::get(name, window, cx).or_else(|| {
+            let hitbox = hitbox.filter(|_| self.group.as_ref() == Some(name))?;
+            Some(GroupHitbox::Static(hitbox.id))
+        })
     }
 
     fn paint_hover_group_handler(
@@ -9786,6 +9803,51 @@ mod tests {
         // A press outside of the group changes nothing.
         cx.simulate_mouse_down(point(px(200.), px(200.)), left, Modifiers::none());
         assert_eq!(painted(), [false, true, true]);
+    }
+
+    #[gpui::test]
+    fn a_group_inside_a_group_of_the_same_name_follows_the_outer_one(cx: &mut TestAppContext) {
+        struct Nested([Rc<Cell<Pixels>>; 2]);
+
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [hovered, pressed] = self.0.clone().map(|width| {
+                    canvas(
+                        move |bounds, _, _| width.set(bounds.size.width),
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                });
+                let row = |id: &'static str| div().id(id).group("row").size(px(10.));
+                div()
+                    .group("row")
+                    .size(px(50.))
+                    .child(
+                        row("hovered")
+                            .group_hover("row", |style| style.w(px(30.)))
+                            .child(hovered),
+                    )
+                    .child(
+                        row("pressed")
+                            .group_active("row", |style| style.w(px(30.)))
+                            .child(pressed),
+                    )
+            }
+        }
+
+        let widths = [(); 2].map(|_| Rc::new(Cell::new(px(0.))));
+        let (_, cx) = cx.add_window_view(|_, _| Nested(widths.clone()));
+        let widths = || widths.each_ref().map(|width| f32::from(width.get()));
+        // Over the outer group, but not over the rows in it.
+        let position = point(px(45.), px(45.));
+
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        assert_eq!(widths(), [30., 10.]);
+
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(widths(), [30., 30.]);
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_eq!(widths(), [30., 10.]);
     }
 
     #[gpui::test]
