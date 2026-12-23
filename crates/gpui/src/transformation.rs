@@ -22,15 +22,11 @@ pub struct TransformationMatrix {
 impl PartialEq for TransformationMatrix {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        let Self {
-            rotation_scale,
-            translation,
-        } = self;
-        rotation_scale.map(|row| row.map(canonical_float_bits))
-            == other
-                .rotation_scale
-                .map(|row| row.map(canonical_float_bits))
-            && translation.map(canonical_float_bits) == other.translation.map(canonical_float_bits)
+        let same = |a, b| canonical_float_bits(a) == canonical_float_bits(b);
+        let same_pair = |a: [f32; 2], b: [f32; 2]| same(a[0], b[0]) & same(a[1], b[1]);
+        same_pair(self.rotation_scale[0], other.rotation_scale[0])
+            & same_pair(self.rotation_scale[1], other.rotation_scale[1])
+            & same_pair(self.translation, other.translation)
     }
 }
 
