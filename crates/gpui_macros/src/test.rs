@@ -3,7 +3,7 @@ use proc_macro2::{Ident, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use std::mem;
 use syn::{
-    self, Expr, ExprLit, FnArg, ItemFn, Lit, Meta, MetaList, PathSegment, ReturnType, Token, Type,
+    self, Expr, ExprLit, FnArg, ItemFn, Lit, Meta, MetaList, ReturnType, Token, Type,
     parse::{Parse, ParseStream},
     parse_quote,
     punctuated::Punctuated,
@@ -59,15 +59,7 @@ impl Parse for Args {
                             "on_failure argument must be a string",
                         ));
                     };
-                    let segments = name
-                        .value()
-                        .split("::")
-                        .map(|part| PathSegment::from(Ident::new(part, name.span())))
-                        .collect();
-                    let path = syn::Path {
-                        leading_colon: None,
-                        segments,
-                    };
+                    let path = name.parse_with(syn::Path::parse_mod_style)?;
                     on_failure_fn_name = quote!(Some(#path));
                 }
                 (Meta::NameValue(meta), "seed") => {
