@@ -1509,8 +1509,10 @@ impl Element for InteractiveText {
                             match phase {
                                 // Clear the press even if another handler stops propagation.
                                 DispatchPhase::Capture => {
-                                    captured_mouse_down = mouse_down.take();
-                                    if captured_mouse_down.is_some() {
+                                    let press = mouse_down.take();
+                                    // A drop handler can consume the drag during bubbling.
+                                    captured_mouse_down = press.filter(|_| !cx.has_active_drag());
+                                    if press.is_some() {
                                         window.refresh();
                                     }
                                 }
@@ -2558,6 +2560,58 @@ mod tests {
             window.draw(cx).clear(cx);
             up(window, cx, links.at(1), MouseButton::Left);
             assert_eq!(*links.clicks.borrow(), [0, 1, 0]);
+        });
+    }
+
+    #[crate::test]
+    fn dragging_a_row_by_its_link_does_not_open_the_link(cx: &mut TestAppContext) {
+        use crate::{AppContext as _, InteractiveElement as _, StatefulInteractiveElement as _};
+
+        struct Row(crate::Entity<LinkView>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div()
+                    .id("row")
+                    .on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+                    .child(self.0.clone())
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Row(links.clone()));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let links = links.read(cx).clone();
+            let start = links.at(1);
+            let end = links.at(3);
+            for repaint in [true, false] {
+                down(window, cx, start, MouseButton::Left);
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: end,
+                        pressed_button: Some(MouseButton::Left),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(cx.has_active_drag());
+                if repaint {
+                    window.draw(cx).clear(cx);
+                }
+                up(window, cx, end, MouseButton::Left);
+                assert!(!cx.has_active_drag());
+                assert!(links.clicks.borrow().is_empty(), "repaint: {repaint}");
+                window.draw(cx).clear(cx);
+            }
+            down(window, cx, start, MouseButton::Left);
+            up(window, cx, start, MouseButton::Left);
+            assert_eq!(*links.clicks.borrow(), [0]);
         });
     }
 
