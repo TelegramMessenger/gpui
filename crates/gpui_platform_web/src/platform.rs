@@ -576,7 +576,7 @@ impl Platform for WebPlatform {
                 .await
                 .map_err(clipboard_read_rejection_error)?;
             let mut entries = Vec::new();
-            let mut saw_unsupported_type = false;
+            let mut read_error = None;
             for item in js_sys::Array::from(&items).iter() {
                 let item: web_sys::ClipboardItem = item.unchecked_into();
                 let mut image_types = Vec::new();
@@ -594,13 +594,22 @@ impl Platform for WebPlatform {
                                 entries.push(ClipboardEntry::String(ClipboardString::new(text)));
                             }
                             Ok(_) => {}
-                            Err(error) => log_clipboard_entry_error(&type_key, &error),
+                            Err(error) => {
+                                log_clipboard_entry_error(&type_key, &error);
+                                record_clipboard_read_error(
+                                    &mut read_error,
+                                    clipboard_read_rejection_error(error),
+                                );
+                            }
                         }
                         continue;
                     }
                     let Some(image_type) = ClipboardImageType::parse(type_key, entries.len())
                     else {
-                        saw_unsupported_type = true;
+                        record_clipboard_read_error(
+                            &mut read_error,
+                            ClipboardReadError::UnsupportedContent,
+                        );
                         continue;
                     };
                     image_types.push(image_type);
@@ -611,6 +620,10 @@ impl Platform for WebPlatform {
                         Ok(bytes) => Some(bytes),
                         Err(error) => {
                             log_clipboard_entry_error(type_key, &error);
+                            record_clipboard_read_error(
+                                &mut read_error,
+                                clipboard_read_rejection_error(error),
+                            );
                             None
                         }
                     }
@@ -622,8 +635,8 @@ impl Platform for WebPlatform {
             }
             if !entries.is_empty() {
                 Ok(Some(ClipboardItem { entries }))
-            } else if saw_unsupported_type {
-                Err(ClipboardReadError::UnsupportedContent)
+            } else if let Some(error) = read_error {
+                Err(error)
             } else {
                 Ok(None)
             }
@@ -691,6 +704,18 @@ fn clipboard_read_rejection_error(error: JsValue) -> ClipboardReadError {
             ClipboardReadError::Denied(js_error_message(&error))
         }
         _ => ClipboardReadError::UnsupportedContent,
+    }
+}
+
+fn record_clipboard_read_error(
+    current: &mut Option<ClipboardReadError>,
+    candidate: ClipboardReadError,
+) {
+    if current.is_none()
+        || (matches!(current, Some(ClipboardReadError::UnsupportedContent))
+            && matches!(candidate, ClipboardReadError::Denied(_)))
+    {
+        *current = Some(candidate);
     }
 }
 
