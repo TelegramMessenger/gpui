@@ -73,6 +73,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "list"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "randomized_element_tree"
 harness = false
 required-features = ["bench-support"]

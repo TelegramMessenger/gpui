@@ -15,6 +15,7 @@ use crate::{
     point, px, size, text_system::HeldLineLayouts,
 };
 use gpui_util::collections::FxHashMap;
+use itertools::Itertools as _;
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
@@ -541,19 +542,32 @@ impl ListState {
             }
         });
         state.focused_item.get_mut().containers.clear();
-        state.items = replace_item_range(&state.items, old_range.clone(), replacements);
-        let overdraw_text = state.overdraw_text.get_mut();
-        *overdraw_text = overdraw_text
-            .drain()
-            .filter(|(ix, _)| !old_range.contains(ix))
-            .map(|(ix, text)| {
-                if ix < old_range.start {
-                    (ix, text)
-                } else {
-                    (ix - old_range.len() + spliced_count, text)
+        if old_range.len() == 1 && old_range.end <= state.items.summary().count {
+            match replacements.fuse().exactly_one() {
+                Ok(item) => replace_item(&mut state.items, old_range.start, item),
+                Err(items) => {
+                    state.items = replace_item_range(&state.items, old_range.clone(), items)
                 }
-            })
-            .collect();
+            }
+        } else {
+            state.items = replace_item_range(&state.items, old_range.clone(), replacements);
+        }
+        let overdraw_text = state.overdraw_text.get_mut();
+        if old_range.len() == 1 && spliced_count == 1 {
+            overdraw_text.remove(&old_range.start);
+        } else {
+            *overdraw_text = overdraw_text
+                .drain()
+                .filter(|(ix, _)| !old_range.contains(ix))
+                .map(|(ix, text)| {
+                    if ix < old_range.start {
+                        (ix, text)
+                    } else {
+                        (ix - old_range.len() + spliced_count, text)
+                    }
+                })
+                .collect();
+        }
         if spliced_count > 0 {
             state.measuring_behavior.reset();
         }
@@ -967,6 +981,23 @@ fn proportional_scroll(items: &SumTree<ListItem>, position: &ListOffset) -> Opti
         0.
     };
     Some(PendingScroll::Proportional(fraction))
+}
+
+fn replace_item(items: &mut SumTree<ListItem>, index: usize, replacement: ListItem) {
+    // Streaming replies repeatedly replace the last row. Other rows only need a
+    // split after the row, so neither case needs a separate tree for the new item.
+    let replace = |item: &mut ListItem| *item = replacement;
+    if index + 1 == items.summary().count {
+        items.update_last(replace, ());
+    } else {
+        *items = {
+            let mut cursor = items.cursor::<Count>(());
+            let mut prefix = cursor.slice(&Count(index + 1), Bias::Right);
+            prefix.update_last(replace, ());
+            prefix.append(cursor.suffix(), ());
+            prefix
+        };
+    }
 }
 
 fn replace_item_range(
@@ -2215,6 +2246,55 @@ mod test {
         state.scroll_to(list_offset(16, 0.));
         draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn replacing_the_last_row_reuses_its_storage_and_remeasures_it(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let cx = cx.add_empty_window();
+        let state = ListState::new(4096, crate::ListAlignment::Bottom, px(0.))
+            .with_uniform_item_height(px(20.));
+        let last = state.item_count() - 1;
+        let draw = |height, cx: &mut VisualTestContext| {
+            draw_list(
+                &state,
+                100.,
+                move |ix| {
+                    div()
+                        .h(px(if ix == last { height } else { 20. }))
+                        .into_any()
+                },
+                cx,
+            );
+        };
+
+        draw(30., cx);
+        assert_eq!(state.bounds_for_item(last).unwrap().size.height, px(30.));
+        let storage = || std::ptr::from_ref(state.0.borrow().items.last().unwrap());
+        let before = storage();
+        state.splice_focusable(last..last + 1, [Some(focus.clone())]);
+        assert_eq!(storage(), before);
+        assert_eq!(state.bounds_for_item(last), None);
+        assert_eq!(
+            state.0.borrow().items.last().unwrap().focus_handle(),
+            Some(focus)
+        );
+        assert_eq!(state.0.borrow().items.summary().height, px(4096. * 20.));
+
+        draw(50., cx);
+        let bounds = state.bounds_for_item(last).unwrap();
+        assert_eq!(bounds.size.height, px(50.));
+        assert_eq!(bounds.bottom(), px(100.));
+
+        state.splice(last - 1..last, 1);
+        assert_eq!(state.bounds_for_item(last - 1), None);
+        assert_eq!(state.bounds_for_item(last), Some(bounds));
+
+        state.splice(last..last + 1, 2);
+        assert_eq!(state.item_count(), 4097);
+        assert!(!state.0.borrow().items.summary().has_focus_handles);
+        state.splice(last + 1..last + 2, 0);
+        assert_eq!(state.item_count(), 4096);
     }
 
     #[gpui::test]
