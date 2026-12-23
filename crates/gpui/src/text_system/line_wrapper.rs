@@ -34,7 +34,7 @@ pub struct LineWrapper {
     text_system: Arc<TextSystem>,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
-    char_widths: CharWidthCache,
+    char_widths: Box<CharWidthCache>,
     text_buffer: String,
 }
 
@@ -135,7 +135,7 @@ impl LineWrapper {
         font_id: FontId,
         font_size: Pixels,
         text_system: Arc<TextSystem>,
-        char_widths: CharWidthCache,
+        char_widths: Box<CharWidthCache>,
     ) -> Self {
         Self {
             text_system,
@@ -146,12 +146,12 @@ impl LineWrapper {
         }
     }
 
-    pub(super) fn into_poolable_widths(self) -> Option<CharWidthCache> {
+    pub(super) fn into_poolable_widths(self) -> Option<Box<CharWidthCache>> {
         let CharWidthCache {
             ascii: _,
             other,
             graphemes,
-        } = &self.char_widths;
+        } = &*self.char_widths;
         (other.len() + graphemes.len() <= MAX_POOLED_NON_ASCII_WIDTHS).then_some(self.char_widths)
     }
 
@@ -206,6 +206,7 @@ impl LineWrapper {
                 .map(|(index, _)| index)
                 .peekable()
         });
+        let char_widths = char_widths.as_mut();
         let mut width_for_grapheme = move |grapheme: &str| {
             width_for_grapheme(char_widths, grapheme, text_system, *font_id, *font_size)
         };
@@ -1128,12 +1129,7 @@ mod tests {
         let dispatcher = TestDispatcher::new(0);
         let cx = TestAppContext::build(dispatcher, None);
         let id = cx.text_system().resolve_font(&font("Lilex"));
-        LineWrapper::new(
-            id,
-            px(16.),
-            cx.text_system().clone(),
-            CharWidthCache::default(),
-        )
+        LineWrapper::new(id, px(16.), cx.text_system().clone(), Box::default())
     }
 
     /// The no-op shaper advances six pixels per UTF-16 code unit at this size.
@@ -1143,7 +1139,7 @@ mod tests {
             system.resolve_font(&font("Lilex")),
             px(10.),
             system.clone(),
-            CharWidthCache::default(),
+            Box::default(),
         );
         (wrapper, WindowTextSystem::new(system))
     }
