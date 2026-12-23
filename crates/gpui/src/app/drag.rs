@@ -349,16 +349,37 @@ impl App {
     }
 
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
-        if !self
+        let Some(platform) = self
             .drag
             .platform
-            .as_ref()
-            .is_some_and(|drag| drag.source_window == source_window)
-        {
+            .take_if(|drag| drag.source_window == source_window)
+        else {
             return false;
+        };
+        let cleared = self.drag.active.take_if(|drag| {
+            matches!(
+                (&platform.state, drag.owner),
+                (
+                    PlatformDragState::Suspended(_),
+                    DragOwner::ExternalTarget(_)
+                ) | (
+                    PlatformDragState::RestoredInSourceWindow,
+                    DragOwner::PlatformSession,
+                )
+            )
+        });
+        if let Some(cleared) = cleared {
+            let target = match cleared.owner {
+                DragOwner::ExternalTarget(target) => Some(target),
+                _ => None,
+            };
+            let pointer = self.drag.pointer_window.filter(|&id| Some(id) != target);
+            for window_id in target.into_iter().chain(pointer) {
+                if let Some(Some(window)) = self.windows.get_mut(window_id) {
+                    window.refresh();
+                }
+            }
         }
-        self.drag.platform = None;
-        self.drag.active = None;
         true
     }
 }
@@ -453,5 +474,120 @@ mod tests {
         source.simulate_event(FileDropEvent::Exited);
         target.simulate_event(FileDropEvent::Submit { position });
         target.update(|_, cx| assert_eq!(view.read(cx).0.as_ref(), Some(&paths)));
+    }
+
+    #[gpui::test]
+    fn ending_a_promoted_drag_refreshes_the_target_window(cx: &mut TestAppContext) {
+        struct DropHighlight;
+
+        impl Render for DropHighlight {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(crate::red()))
+            }
+        }
+
+        let mut source_cx = cx.clone();
+        let source = source_cx.add_empty_window();
+        let (_, target) = cx.add_window_view(|_, _| DropHighlight);
+        let path = "file.txt";
+        let paths = ExternalPaths([PathBuf::from(path)].into_iter().collect());
+        let position = point(px(20.), px(20.));
+        source.update(|window, cx| {
+            let item = AnyDrag {
+                view: cx.new(|_| Empty).into(),
+                value: Arc::new(path),
+                cursor_offset: position,
+                cursor_style: None,
+                external_payload_source: Some(Box::new(move |_, _| {
+                    let files = FileDragPaths::new([(path.into(), false)]);
+                    Some(ExternalDragPayload::Files(files))
+                })),
+            };
+            cx.start_local_drag(window.window_handle().window_id(), item);
+            cx.promote_active_drag(window, |_, _| true);
+        });
+
+        let has_highlight = |window: &mut crate::VisualTestContext| {
+            window.update(|window, _| {
+                let highlight = crate::red().into();
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background == highlight)
+            })
+        };
+
+        target.simulate_event(FileDropEvent::Entered { position, paths });
+        assert!(has_highlight(target));
+
+        source.simulate_event(FileDropEvent::Ended);
+        assert!(!target.update(|_, cx| cx.has_active_drag()));
+        assert!(!has_highlight(target));
+    }
+
+    #[gpui::test]
+    fn delayed_platform_drag_end_preserves_a_new_local_drag(cx: &mut TestAppContext) {
+        let mut source_cx = cx.clone();
+        let source = source_cx.add_empty_window();
+        let other = cx.add_empty_window();
+        let path = "file.txt";
+        let paths = ExternalPaths([PathBuf::from(path)].into_iter().collect());
+        let position = point(px(20.), px(20.));
+
+        for (drop_in_source, local_value) in
+            [(true, "after-source-drop"), (false, "after-target-drop")]
+        {
+            source.update(|window, cx| {
+                let item = AnyDrag {
+                    view: cx.new(|_| Empty).into(),
+                    value: Arc::new(path),
+                    cursor_offset: position,
+                    cursor_style: None,
+                    external_payload_source: Some(Box::new(move |_, _| {
+                        let files = FileDragPaths::new([(path.into(), false)]);
+                        Some(ExternalDragPayload::Files(files))
+                    })),
+                };
+                cx.start_local_drag(window.window_handle().window_id(), item);
+                cx.promote_active_drag(window, |_, _| true);
+            });
+
+            let drop_window = if drop_in_source {
+                &mut *source
+            } else {
+                &mut *other
+            };
+            drop_window.simulate_event(FileDropEvent::Entered {
+                position,
+                paths: paths.clone(),
+            });
+            drop_window.simulate_event(FileDropEvent::Submit { position });
+
+            other.update(|window, cx| {
+                let item = AnyDrag {
+                    view: cx.new(|_| Empty).into(),
+                    value: Arc::new(local_value),
+                    cursor_offset: position,
+                    cursor_style: None,
+                    external_payload_source: None,
+                };
+                cx.start_local_drag(window.window_handle().window_id(), item);
+            });
+
+            source.simulate_event(FileDropEvent::Ended);
+            other.update(|window, cx| {
+                assert!(cx.drag.platform.is_none());
+                assert!(cx.has_active_drag());
+                assert_eq!(
+                    cx.active_drag_value().unwrap().downcast_ref(),
+                    Some(&local_value)
+                );
+                assert!(cx.stop_active_drag(window));
+            });
+        }
     }
 }
