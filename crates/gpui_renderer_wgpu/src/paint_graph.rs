@@ -108,6 +108,13 @@ pub(crate) fn render(
     painter.transforms = vec![to_pixels.post_translate(-(bounds.x() as f32), -(bounds.y() as f32))];
     painter.follow(&glyph)?;
     let image = painter.image.context("no image for a color glyph")?;
+    let mut data = image.take();
+    for pixel in data.chunks_exact_mut(4) {
+        if pixel[3] != 0 && pixel[3] != 255 {
+            let color = bytemuck::from_bytes::<tiny_skia::PremultipliedColorU8>(pixel).demultiply();
+            pixel.copy_from_slice(&[color.red(), color.green(), color.blue(), color.alpha()]);
+        }
+    }
     Ok(Some(Image {
         // The pixels have straight alpha, like those of a bitmap. Swash's color outlines don't.
         source: Source::ColorBitmap(StrikeWith::BestFit),
@@ -118,7 +125,7 @@ pub(crate) fn render(
             width: bounds.width(),
             height: bounds.height(),
         },
-        data: image.take_demultiplied(),
+        data,
     }))
 }
 
