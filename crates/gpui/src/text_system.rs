@@ -1042,16 +1042,19 @@ impl WindowTextSystem {
             && let [run] = runs
             && run.len == text.len()
         {
+            let mut font_id = None;
             for part in std::iter::once(first).chain(rest.split('\n')) {
-                let mut decoration_runs = SmallVec::new();
-                let font_run = if part.is_empty() {
-                    None
+                let (font_run, decoration_runs) = if part.is_empty() {
+                    (None, SmallVec::new())
                 } else {
-                    decoration_runs.push(run.decoration(part.len()));
-                    Some(FontRun {
-                        len: part.len(),
-                        font_id: self.resolve_font(&run.font),
-                    })
+                    let font_id = *font_id.get_or_insert_with(|| self.resolve_font(&run.font));
+                    (
+                        Some(FontRun {
+                            len: part.len(),
+                            font_id,
+                        }),
+                        SmallVec::from_buf([run.decoration(part.len())]),
+                    )
                 };
                 let (layout, text) = self.line_layout_cache.layout_wrapped_line_and_text(
                     part,
@@ -2345,6 +2348,46 @@ mod window_font_cache_tests {
         shared.add_fonts(Vec::new()).unwrap();
         assert_eq!(window.resolve_font(&primary), FontId(2));
         assert_eq!(window.resolve_font(&primary), FontId(2));
+    }
+
+    #[test]
+    fn hard_lines_resolve_the_font_only_for_visible_text_and_refresh_after_installation() {
+        use super::font_resolution_tests::CountingTextSystem;
+
+        let platform = Arc::new(CountingTextSystem::new(3));
+        let shared = Arc::new(TextSystem::new(platform.clone()));
+        let window = WindowTextSystem::new(shared.clone());
+        let text = SharedString::new("\n\nfirst\n\nsecond");
+        let run = TextRun {
+            len: text.len(),
+            font: font("Test Mono"),
+            ..Default::default()
+        };
+        let shape = |limit| {
+            window
+                .shape_text(
+                    text.clone(),
+                    px(14.),
+                    std::slice::from_ref(&run),
+                    None,
+                    limit,
+                )
+                .unwrap()
+        };
+        let empty = shape(Some(2));
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|line| line.decoration_runs.is_empty()));
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 0);
+
+        let first = shape(None);
+        assert_eq!(first.len(), 5);
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 1);
+        shared.add_fonts(Vec::new()).unwrap();
+        let next = shape(None);
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), 2);
+        for i in [2, 4] {
+            assert!(!Arc::ptr_eq(&first[i].layout, &next[i].layout));
+        }
     }
 
     #[test]
