@@ -684,6 +684,7 @@ impl WindowsWindowInner {
                 }) = this.state.restore.get()
                 {
                     this.state.restore.set(None);
+                    let frame = frame.on_a_display(display);
                     set_non_rude_hwnd(this.hwnd, true);
                     let style = (style & !WINDOWED_STYLE) | windowed;
                     // SAFETY: This task runs on the owning thread of the live window.
@@ -2092,6 +2093,22 @@ impl RestoreFrame {
 
     fn logical(self) -> Bounds<Pixels> {
         self.bounds.to_pixels(self.scale_factor())
+    }
+
+    /// Centers a frame that no display shows anymore on `display`, at its logical size.
+    fn on_a_display(self, display: WindowsDisplay) -> Self {
+        // SAFETY: MonitorFromRect reads the rect only for the duration of the call.
+        let monitor = unsafe { MonitorFromRect(&screen_rect(self.bounds), MONITOR_DEFAULTTONULL) };
+        if !monitor.is_invalid() {
+            return self;
+        }
+        let work = display.visible_bounds();
+        let bounds = Bounds::centered_at(work.center(), self.logical().size.min(&work.size));
+        Self {
+            bounds: bounds.to_device_pixels(display.scale_factor()),
+            monitor: display.handle,
+            capture_scale: display.scale_factor(),
+        }
     }
 }
 
@@ -4641,6 +4658,46 @@ pub(crate) mod tests {
             },
         )?;
         assert_eq!(restored, before);
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_fullscreen_keeps_the_window_on_a_display() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
+            UI::WindowsAndMessaging::GetWindowRect,
+        };
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let reachable = inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let Some(super::Restore::Fullscreen { style, mut frame }) =
+                    inner.state.restore.get()
+                else {
+                    panic!("the window is not fullscreen");
+                };
+                // The monitor that held the windowed frame is disconnected.
+                frame.bounds.origin.x = DevicePixels(20_000);
+                inner
+                    .state
+                    .restore
+                    .set(Some(super::Restore::Fullscreen { style, frame }));
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+
+                let mut rect = super::RECT::default();
+                // SAFETY: The test owns this live HWND, and `rect` outlives both calls.
+                unsafe {
+                    GetWindowRect(hwnd, &mut rect).unwrap();
+                    !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid()
+                }
+            },
+        )?;
+        assert!(reachable);
         Ok(())
     }
 
