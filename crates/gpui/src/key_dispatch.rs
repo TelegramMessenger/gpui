@@ -911,7 +911,9 @@ impl DispatchTree {
         let mut current_node_id = self.focusable_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
-            if let Some(focus_id) = node.focus_id {
+            if let Some(focus_id) = node.focus_id
+                && !focus_path.contains(&focus_id)
+            {
                 focus_path.push(focus_id);
             }
             current_node_id = node.parent;
@@ -1032,6 +1034,63 @@ mod tests {
             Rc::new(RefCell::new(Keymap::new(bindings))),
             Rc::new(registry),
         )
+    }
+
+    #[test]
+    fn nested_focus_path_keeps_the_innermost_occurrence() {
+        let registry = crate::focus::FocusRegistry::default();
+        let child = registry.allocate();
+        let parent = registry.allocate();
+        let mut tree = test_dispatch_tree(Vec::new());
+        let root = tree.push_node();
+        tree.set_focus_id(child.id);
+        tree.push_node();
+        tree.set_focus_id(parent.id);
+        tree.push_node();
+        tree.set_focus_id(child.id);
+        tree.publish(Some(root));
+
+        assert_eq!(tree.focus_path(child.id).as_slice(), &[parent.id, child.id]);
+    }
+
+    #[gpui::test]
+    fn nested_focus_restores_to_the_parent_on_blur(cx: &mut TestAppContext) {
+        struct View {
+            parent: FocusHandle,
+            child: FocusHandle,
+            target: Option<FocusHandle>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, ParentElement as _, div};
+                div().track_focus(&self.parent).child(
+                    div()
+                        .track_focus(&self.child)
+                        .child(div().track_focus(&self.child)),
+                )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let child = cx.focus_handle();
+            window.focus(&child, cx);
+            cx.on_focus_lost(window, |view: &mut View, window, cx| {
+                view.target = window.focus_lost_restore_target(cx);
+            })
+            .detach();
+            View {
+                parent: cx.focus_handle(),
+                child,
+                target: None,
+            }
+        });
+        cx.update(|window, cx| window.blur(cx));
+        cx.platform_window().simulate_scheduled_frame();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.target.as_ref(), Some(&view.parent));
+        });
     }
 
     struct PendingInputTestView {
