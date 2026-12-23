@@ -170,6 +170,7 @@ struct ImgState {
 pub struct ImgLayoutState {
     frame_index: usize,
     next_frame: NextFrame,
+    pending_next_frame: Option<(Instant, Task<()>)>,
     replacement: Option<AnyElement>,
 }
 
@@ -295,6 +296,7 @@ impl Element for Img {
         let mut layout_state = ImgLayoutState {
             frame_index: 0,
             next_frame: NextFrame::Done,
+            pending_next_frame: None,
             replacement: None,
         };
 
@@ -365,7 +367,6 @@ impl Element for Img {
                                     && state.frame_index == frame_count - 1
                                 {
                                     state.last_frame_time = None;
-                                    state.next_frame = None;
                                 }
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
@@ -542,6 +543,12 @@ impl Element for Img {
             );
 
             layout_state.frame_index = frame_index;
+            if let Some(state) = &mut state {
+                let pending_next_frame = state.next_frame.take();
+                if matches!(layout_state.next_frame, NextFrame::At(_)) {
+                    layout_state.pending_next_frame = pending_next_frame;
+                }
+            }
 
             (layout_id, layout_state)
         })
@@ -564,6 +571,7 @@ impl Element for Img {
             window,
             cx,
             |style, _, hitbox, window, cx| {
+                let mut pending_next_frame = request_layout.pending_next_frame.take();
                 // A hidden element's children get no layout, so they can't be drawn.
                 if style.display == crate::Display::None {
                     request_layout.replacement = None;
@@ -579,7 +587,8 @@ impl Element for Img {
                             global_id,
                             |state, window| {
                                 if let Some(state) = state {
-                                    render_at(&mut state.next_frame, due, window, cx);
+                                    render_at(&mut pending_next_frame, due, window, cx);
+                                    state.next_frame = pending_next_frame;
                                 }
                             },
                         ),
@@ -2266,6 +2275,286 @@ mod tests {
         assert_eq!(frame_after(84), 2);
         assert_eq!(frame_after(130), 0);
         assert_eq!(frame_after(70), 1, "a late redraw keeps the frame timing");
+    }
+
+    fn animated_test_image(delays: &[Duration]) -> Arc<RenderImage> {
+        Arc::new(RenderImage::from_frames(delays.iter().enumerate().map(
+            |(ix, &delay)| {
+                crate::ImageFrame::from_bgra(1, 1, vec![ix as u8, 0, 0, 255], delay).expect("frame")
+            },
+        )))
+    }
+
+    #[gpui::test]
+    fn animated_img_cancels_pending_timer_when_hidden(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        #[derive(Clone, Copy)]
+        enum VisibilityMode {
+            Visible,
+            SelfHidden,
+            ParentHidden,
+        }
+
+        struct View {
+            image: Arc<RenderImage>,
+            mode: VisibilityMode,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let image = img(ImageSource::Render(self.image.clone()))
+                    .id(TEST_IMG_ID)
+                    .size(px(16.));
+                match self.mode {
+                    VisibilityMode::Visible => div().child(image),
+                    VisibilityMode::SelfHidden => div().child(image.hidden()),
+                    VisibilityMode::ParentHidden => div().hidden().child(image),
+                }
+            }
+        }
+
+        let delay = Duration::from_millis(100);
+        let mut spurious_renders = Vec::new();
+        for (case, hidden_mode) in [
+            ("self hidden", VisibilityMode::SelfHidden),
+            ("parent hidden", VisibilityMode::ParentHidden),
+        ] {
+            let renders = Rc::new(Cell::new(0));
+            let (view, window) = cx.add_window_view(|_, _| View {
+                image: animated_test_image(&[delay, delay]),
+                mode: VisibilityMode::Visible,
+                renders: renders.clone(),
+            });
+            window.update(|window, _| window.activate_window());
+            window.run_until_parked();
+
+            renders.set(0);
+            view.update(window, |view, cx| {
+                view.mode = hidden_mode;
+                cx.notify();
+            });
+            window.run_until_parked();
+            assert!(renders.get() > 0, "{case}: hiding should redraw once");
+
+            renders.set(0);
+            window.background_executor.advance_clock(delay);
+            window.run_until_parked();
+            spurious_renders.push((case, renders.get()));
+
+            view.update(window, |view, cx| {
+                view.mode = VisibilityMode::Visible;
+                cx.notify();
+            });
+            window.run_until_parked();
+            renders.set(0);
+            window.background_executor.advance_clock(delay);
+            window.run_until_parked();
+            assert_eq!(renders.get(), 1, "{case}: unhiding should resume animation");
+        }
+        assert_eq!(spurious_renders, [("self hidden", 0), ("parent hidden", 0)]);
+    }
+
+    #[gpui::test]
+    fn animated_img_cancels_pending_timer_when_clipped(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct View {
+            image: Arc<RenderImage>,
+            offset: Pixels,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().size(px(20.)).overflow_hidden().child(
+                    img(ImageSource::Render(self.image.clone()))
+                        .id(TEST_IMG_ID)
+                        .absolute()
+                        .left(self.offset)
+                        .size(px(10.)),
+                )
+            }
+        }
+
+        let delay = Duration::from_millis(100);
+        let renders = Rc::new(Cell::new(0));
+        let (view, window) = cx.add_window_view(|_, _| View {
+            image: animated_test_image(&[delay, delay]),
+            offset: px(0.),
+            renders: renders.clone(),
+        });
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+
+        renders.set(0);
+        view.update(window, |view, cx| {
+            view.offset = px(50.);
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert!(renders.get() > 0);
+
+        renders.set(0);
+        window.background_executor.advance_clock(delay);
+        window.run_until_parked();
+        assert_eq!(renders.get(), 0);
+
+        view.update(window, |view, cx| {
+            view.offset = px(0.);
+            cx.notify();
+        });
+        window.run_until_parked();
+        renders.set(0);
+        window.background_executor.advance_clock(delay);
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
+    }
+
+    #[gpui::test]
+    fn animated_img_cancels_pending_timer_when_paused_or_source_changes(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        #[derive(Clone)]
+        enum SourceMode {
+            Animated(Arc<RenderImage>),
+            ZeroFrames(Arc<RenderImage>),
+            Error,
+            Loading,
+        }
+
+        struct View {
+            mode: SourceMode,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let mode = self.mode.clone();
+                let source = ImageSource::Custom(Arc::new(move |_, _| match &mode {
+                    SourceMode::Animated(image) | SourceMode::ZeroFrames(image) => {
+                        Some(Ok(image.clone()))
+                    }
+                    SourceMode::Error => Some(Err(crate::ImageCacheError::Io(Arc::new(
+                        std::io::Error::other("load failed"),
+                    )))),
+                    SourceMode::Loading => None,
+                }));
+                img(source).id(TEST_IMG_ID).size(px(16.))
+            }
+        }
+
+        let delay = Duration::from_millis(100);
+        let mut spurious_renders = Vec::new();
+        for case in [
+            "deactivated",
+            "reduce_motion",
+            "error",
+            "zero_frames",
+            "loading",
+        ] {
+            cx.update(|cx| cx.set_reduce_motion(false));
+            let renders = Rc::new(Cell::new(0));
+            let (view, window) = cx.add_window_view(|_, _| View {
+                mode: SourceMode::Animated(animated_test_image(&[delay, delay])),
+                renders: renders.clone(),
+            });
+            window.update(|window, _| window.activate_window());
+            window.run_until_parked();
+
+            renders.set(0);
+            match case {
+                "deactivated" => window.deactivate_window(),
+                "reduce_motion" => {
+                    window.update(|_, cx| cx.set_reduce_motion(true));
+                    window.run_until_parked();
+                }
+                "error" => {
+                    view.update(window, |view, cx| {
+                        view.mode = SourceMode::Error;
+                        cx.notify();
+                    });
+                    window.run_until_parked();
+                }
+                "zero_frames" => {
+                    view.update(window, |view, cx| {
+                        view.mode = SourceMode::ZeroFrames(test_image(0));
+                        cx.notify();
+                    });
+                    window.run_until_parked();
+                }
+                "loading" => {
+                    view.update(window, |view, cx| {
+                        view.mode = SourceMode::Loading;
+                        cx.notify();
+                    });
+                    window.run_until_parked();
+                }
+                _ => unreachable!(),
+            }
+            assert!(renders.get() > 0, "{case}: transition should redraw once");
+
+            renders.set(0);
+            window.background_executor.advance_clock(delay);
+            window.run_until_parked();
+            spurious_renders.push((case, renders.get()));
+        }
+        cx.update(|cx| cx.set_reduce_motion(false));
+        assert_eq!(
+            spurious_renders,
+            [
+                ("deactivated", 0),
+                ("reduce_motion", 0),
+                ("error", 0),
+                ("zero_frames", 0),
+                ("loading", 0),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn animated_img_cancels_pending_timer_on_zero_duration_frame(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        struct View {
+            image: Arc<RenderImage>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                img(ImageSource::Render(self.image.clone()))
+                    .id(TEST_IMG_ID)
+                    .size(px(16.))
+            }
+        }
+
+        let delay = Duration::from_millis(100);
+        let renders = Rc::new(Cell::new(0));
+        let (_, window) = cx.add_window_view(|_, _| View {
+            image: animated_test_image(&[delay, Duration::ZERO]),
+            renders: renders.clone(),
+        });
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+
+        // Advance only the clock so the 100 ms timer hasn't run yet, then draw directly
+        // to transition onto the zero-duration frame (`NextFrame::Immediate`).
+        window.dispatcher.scheduler().clock().advance(delay);
+        window.update(|window, cx| window.draw(cx).clear(cx));
+
+        renders.set(0);
+        window.run_until_parked();
+        assert_eq!(renders.get(), 0);
+
+        window.update(|window, cx| window.simulate_next_frame(cx));
+        window.run_until_parked();
+        assert_eq!(renders.get(), 1);
     }
 
     #[gpui::test]
