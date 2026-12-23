@@ -13065,6 +13065,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_the_source_window_keeps_its_file_drag_over_another_window(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("torn-off-drag");
+        let drag = start_drag(cx, path.clone(), true);
+        let (_, target) = cx.add_window_view(|_, _| Empty);
+
+        target
+            .update_window(drag.window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(-1.), px(20.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(!cx.has_active_drag());
+            })
+            .unwrap();
+        target.update(|window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(20.), px(20.)),
+                    paths: ExternalPaths([path].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        target
+            .update_window(drag.window, |_, window, _| window.remove_window())
+            .unwrap();
+
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
     fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
         let unrelated = cx.add_window(|_, _| Empty);
         let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);

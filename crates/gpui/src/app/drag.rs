@@ -146,7 +146,21 @@ impl App {
             self.drag.active = None;
             self.refresh_windows();
         }
-        self.end_platform_drag(window_id);
+        // The platform's session can outlive its source, so a drag that is over another
+        // window stays.
+        if self
+            .drag
+            .platform
+            .take_if(|drag| drag.source_window == window_id)
+            .is_some()
+            && self
+                .drag
+                .active
+                .take_if(|drag| matches!(drag.owner, DragOwner::PlatformSession))
+                .is_some()
+        {
+            self.refresh_windows();
+        }
     }
 
     pub(crate) fn move_drag_pointer(&mut self, window_id: WindowId) {
