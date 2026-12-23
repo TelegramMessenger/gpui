@@ -335,7 +335,8 @@ impl Binner {
             above,
             ..
         } = self;
-        let mut tiles: Vec<PathTile> = Vec::new();
+        // A cell contributes at most one tile. Cap the usual first allocation for small grids.
+        let mut tiles: Vec<PathTile> = Vec::with_capacity((grid.rows * grid.columns).min(4));
         // Each listing is copied at most once.
         let mut curves = Vec::with_capacity(keys.len());
         above.clear();
@@ -744,6 +745,7 @@ mod tests {
         let mut expected = path.curves.to_vec();
         expected.sort_by(|a, b| a.min_x().total_cmp(&b.min_x()));
         assert_eq!(tiles.tiles().len(), 1);
+        assert_eq!(tiles.tiles.capacity(), 1);
         assert_eq!(tiles.tiles()[0].backdrop, 0);
         assert_eq!(tiles.curves(), expected);
     }
