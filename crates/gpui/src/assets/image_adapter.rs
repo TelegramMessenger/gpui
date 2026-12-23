@@ -481,6 +481,71 @@ fn decode_animated_frames<'a>(
     Ok(RenderImage::from_frame_data(frames, repeat_count))
 }
 
+/// Returns the GIF repeat count (`None` = infinite, `Some(0)` = play once).
+///
+/// Expects bytes whose header was already parsed by `GifDecoder::new`.
+/// `image::codecs::gif::GifDecoder::loop_count` collapses `gif::Repeat::Finite(0)`
+/// (no looping extension) into `LoopCount::Infinite`, and `gif` ignores `ANIMEXTS1.0`.
+fn gif_repeat_count(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 13 {
+        return Some(0);
+    }
+    let packed = bytes[10];
+    let gct_len = if packed & 0x80 != 0 {
+        3usize << ((packed & 0x07) + 1)
+    } else {
+        0
+    };
+    let mut cursor = 13 + gct_len;
+    let mut repeat = Some(0);
+
+    while let Some(&0x21) = bytes.get(cursor) {
+        let Some(&label) = bytes.get(cursor + 1) else {
+            break;
+        };
+        cursor += 2;
+
+        let mut sub_block_index = 0usize;
+        let mut is_loop_extension = false;
+        let mut parsed_repeat = None;
+
+        loop {
+            let Some(&len) = bytes.get(cursor) else {
+                return repeat;
+            };
+            cursor += 1;
+            if len == 0 {
+                if let Some(parsed) = parsed_repeat {
+                    repeat = parsed;
+                }
+                break;
+            }
+            let Some(end) = cursor.checked_add(usize::from(len)) else {
+                return repeat;
+            };
+            let Some(sub_block) = bytes.get(cursor..end) else {
+                return repeat;
+            };
+            cursor = end;
+
+            if label == 0xFF {
+                if sub_block_index == 0 {
+                    is_loop_extension = sub_block == b"NETSCAPE2.0" || sub_block == b"ANIMEXTS1.0";
+                } else if sub_block_index == 1
+                    && is_loop_extension
+                    && let &[1, lo, hi] = sub_block
+                {
+                    let count = u16::from_le_bytes([lo, hi]);
+                    parsed_repeat = Some((count != 0).then_some(u32::from(count)));
+                }
+            }
+            sub_block_index = sub_block_index.saturating_add(1);
+        }
+    }
+
+    repeat
+}
+
 fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
     use image::ImageDecoder as _;
 
@@ -495,10 +560,7 @@ fn decode_gif_image(bytes: &[u8], max_frame_bytes: u64) -> Result<RenderImage> {
     let mut limits = image::Limits::no_limits();
     limits.max_alloc = Some(decoder_budget);
     decoder.set_limits(limits)?;
-    let repeats = match decoder.loop_count() {
-        LoopCount::Infinite => None,
-        LoopCount::Finite(count) => Some(count.get()),
-    };
+    let repeats = gif_repeat_count(bytes);
     decode_animated_frames(decoder, "GIF", max_frame_bytes, repeats)
 }
 
@@ -781,5 +843,156 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn gif_with_extensions(with_gct: bool, extensions: &[u8], frame_count: usize) -> Vec<u8> {
+        let base = crate::assets::image::image_tests::gif_with_canvas(1, 1);
+        // Header + LSD = 13 bytes, 2-entry GCT = 6 bytes, trailer = last byte.
+        let (header_and_gct, rest) = base.split_at(19);
+        let (frame, trailer) = rest.split_at(rest.len() - 1);
+        let mut bytes = Vec::new();
+        if with_gct {
+            bytes.extend_from_slice(header_and_gct);
+            bytes.extend_from_slice(extensions);
+            for _ in 0..frame_count {
+                bytes.extend_from_slice(frame);
+            }
+        } else {
+            let (header, gct) = header_and_gct.split_at(13);
+            let (descriptor, lzw) = frame.split_at(10);
+            bytes.extend_from_slice(header);
+            bytes[10] = 0x00;
+            bytes.extend_from_slice(extensions);
+            for _ in 0..frame_count {
+                bytes.extend_from_slice(&descriptor[..9]);
+                bytes.push(0x80);
+                bytes.extend_from_slice(gct);
+                bytes.extend_from_slice(lzw);
+            }
+        }
+        bytes.extend_from_slice(trailer);
+        bytes
+    }
+
+    fn loop_extension(app_id: &[u8; 11], count: u16) -> Vec<u8> {
+        let [lo, hi] = count.to_le_bytes();
+        let mut ext = vec![0x21, 0xFF, 11];
+        ext.extend_from_slice(app_id);
+        ext.extend_from_slice(&[3, 1, lo, hi, 0]);
+        ext
+    }
+
+    #[test]
+    fn gif_repeat_count_preserves_single_play_and_loop_extensions() -> Result<()> {
+        for with_gct in [true, false] {
+            let no_ext = decode_gif_image(&gif_with_extensions(with_gct, &[], 1), 64)?;
+            assert_eq!(no_ext.repeat_count, Some(0));
+
+            let infinite = decode_gif_image(
+                &gif_with_extensions(with_gct, &loop_extension(b"NETSCAPE2.0", 0), 1),
+                64,
+            )?;
+            assert_eq!(infinite.repeat_count, None);
+
+            let netscape_two = decode_gif_image(
+                &gif_with_extensions(with_gct, &loop_extension(b"NETSCAPE2.0", 2), 1),
+                64,
+            )?;
+            assert_eq!(netscape_two.repeat_count, Some(2));
+
+            let animexts_three = decode_gif_image(
+                &gif_with_extensions(with_gct, &loop_extension(b"ANIMEXTS1.0", 3), 1),
+                64,
+            )?;
+            assert_eq!(animexts_three.repeat_count, Some(3));
+        }
+
+        // Graphic Control, multi-sub-block Comment, Plain Text, and unrelated Application
+        // extensions before NETSCAPE2.0 must all be skipped without losing the repeat count.
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(&[0x21, 0xF9, 4, 0, 10, 0, 0, 0]);
+        prefix.extend_from_slice(&[
+            0x21, 0xFE, 5, b'h', b'e', b'l', b'l', b'o', 3, b'b', b'y', b'e', 0,
+        ]);
+        prefix.extend_from_slice(&[
+            0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 2, b'h', b'i', 0,
+        ]);
+        prefix.extend_from_slice(&[0x21, 0xFF, 11]);
+        prefix.extend_from_slice(b"XMP DataXMP");
+        prefix.extend_from_slice(&[2, 0xAA, 0xBB, 0]);
+        prefix.extend_from_slice(&loop_extension(b"NETSCAPE2.0", 2));
+        prefix.extend_from_slice(&loop_extension(b"NETSCAPE2.0", 5));
+        let prefixed = decode_gif_image(&gif_with_extensions(true, &prefix, 2), 64)?;
+        assert_eq!(prefixed.frame_count(), 2);
+        assert_eq!(prefixed.repeat_count, Some(5));
+
+        // A NETSCAPE2.0 block with additional trailing sub-blocks keeps its first data sub-block.
+        let mut multi_sub = vec![0x21, 0xFF, 11];
+        multi_sub.extend_from_slice(b"NETSCAPE2.0");
+        multi_sub.extend_from_slice(&[3, 1, 4, 0, 5, 2, 0, 0, 0, 0, 0]);
+        let with_extra_sub = decode_gif_image(&gif_with_extensions(true, &multi_sub, 2), 64)?;
+        assert_eq!(with_extra_sub.frame_count(), 2);
+        assert_eq!(with_extra_sub.repeat_count, Some(4));
+
+        // Non-looping or wrong-length NETSCAPE2.0 sub-blocks leave the default single-play count.
+        let mut non_looping = vec![0x21, 0xFF, 11];
+        non_looping.extend_from_slice(b"NETSCAPE2.0");
+        non_looping.extend_from_slice(&[5, 2, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            decode_gif_image(&gif_with_extensions(true, &non_looping, 1), 64)?.repeat_count,
+            Some(0)
+        );
+
+        let mut short_sub = vec![0x21, 0xFF, 11];
+        short_sub.extend_from_slice(b"NETSCAPE2.0");
+        short_sub.extend_from_slice(&[2, 1, 7, 0]);
+        assert_eq!(
+            decode_gif_image(&gif_with_extensions(true, &short_sub, 1), 64)?.repeat_count,
+            Some(0)
+        );
+
+        // A NETSCAPE2.0 block after the first image descriptor is ignored, matching `gif::Decoder`.
+        let base = crate::assets::image::image_tests::gif_with_canvas(1, 1);
+        let (header_and_gct, rest) = base.split_at(19);
+        let (frame, trailer) = rest.split_at(rest.len() - 1);
+        let mut after_first_frame = header_and_gct.to_vec();
+        after_first_frame.extend_from_slice(frame);
+        after_first_frame.extend_from_slice(&loop_extension(b"NETSCAPE2.0", 9));
+        after_first_frame.extend_from_slice(frame);
+        after_first_frame.extend_from_slice(trailer);
+        let trailing_ext = decode_gif_image(&after_first_frame, 64)?;
+        assert_eq!(trailing_ext.frame_count(), 2);
+        assert_eq!(trailing_ext.repeat_count, Some(0));
+
+        Ok(())
+    }
+
+    #[test]
+    fn gif_repeat_count_handles_truncated_extensions() {
+        let base = crate::assets::image::image_tests::gif_with_canvas(1, 1);
+        assert_eq!(gif_repeat_count(&[]), Some(0));
+        assert_eq!(gif_repeat_count(&base[..6]), Some(0));
+
+        // Truncated Global Color Table.
+        assert_eq!(gif_repeat_count(&base[..15]), Some(0));
+
+        // Truncated right after extension introducer, label, or inside sub-block.
+        let mut header = base[..13].to_vec();
+        header[10] = 0x00;
+
+        let mut after_intro = header.clone();
+        after_intro.push(0x21);
+        assert_eq!(gif_repeat_count(&after_intro), Some(0));
+
+        let mut truncated_sub = header.clone();
+        truncated_sub.extend_from_slice(&[0x21, 0xFF, 11, b'N', b'E', b'T']);
+        assert_eq!(gif_repeat_count(&truncated_sub), Some(0));
+
+        // Unterminated NETSCAPE2.0 extension (missing 0x00 block terminator) is not committed.
+        let mut unterminated = header;
+        unterminated.extend_from_slice(&[0x21, 0xFF, 11]);
+        unterminated.extend_from_slice(b"NETSCAPE2.0");
+        unterminated.extend_from_slice(&[3, 1, 2, 0]);
+        assert_eq!(gif_repeat_count(&unterminated), Some(0));
     }
 }

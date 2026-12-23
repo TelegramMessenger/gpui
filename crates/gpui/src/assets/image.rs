@@ -83,7 +83,7 @@ impl Image {
 }
 
 #[cfg(all(test, feature = "image"))]
-mod image_tests {
+pub(in crate::assets) mod image_tests {
     use super::*;
     use crate::{DefaultImageDecoder, ImageDecodeLimits, ImageDecoder};
     use crate::{NoopTextSystem, size};
@@ -148,7 +148,7 @@ mod image_tests {
     ];
 
     /// A GIF whose canvas has the given size and whose single frame is 1x1.
-    fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
+    pub(in crate::assets) fn gif_with_canvas(width: u16, height: u16) -> Vec<u8> {
         let [width_low, width_high] = width.to_le_bytes();
         let [height_low, height_high] = height.to_le_bytes();
         let mut bytes = b"GIF89a".to_vec();
