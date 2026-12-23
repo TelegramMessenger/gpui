@@ -165,7 +165,6 @@ struct DirectXResources {
     swap_chain: Option<IDXGISwapChain1>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
     depth_format: DXGI_FORMAT,
 
@@ -547,13 +546,13 @@ impl D3D11Renderer {
         scene: &Scene,
     ) -> Result<(gpui::BgraImage, gpui::BgraImage)> {
         let count = scene.quads.len();
-        let scale = quad_depth_scale(count);
+
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], count, None)?;
         self.upload_scene_buffers(scene, &[])?;
         self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], count, None)?;
         self.draw_quads(0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
@@ -567,12 +566,12 @@ impl D3D11Renderer {
         let count = scene.quads.len();
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], count, None)?;
         self.upload_scene_buffers(scene, &[])?;
         self.clear_opaque_quads(&scene.quads, scale, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], count, None)?;
         self.draw_opaque_quads(&scene.quads, true)?;
         self.draw_quads(0, count)?;
         Ok((cleared, self.read_render_target(raw)?))
@@ -585,17 +584,24 @@ impl D3D11Renderer {
     }
 
     fn pre_draw<'a>(
-        &self,
+        &mut self,
         clear_color: &[f32; 4],
-        depth_scale: f32,
+        quad_count: usize,
         damage: Option<&'a Damage>,
     ) -> Result<&'a [DamageRegion]> {
-        let resources = self.resources.as_ref().expect("resources missing");
+        let depth_scale = quad_depth_scale(quad_count);
+        if quad_count > 0 || damage.is_some() {
+            self.use_depth_format(scene_depth_format(depth_scale))?;
+        }
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if quad_count == 0 && damage.is_none() && resources.depth_format == DXGI_FORMAT_D32_FLOAT {
+            resources.depth_stencil_view.take();
+        }
         let devices = self.devices.as_ref().expect("devices missing");
         let device_context = &devices.device_context;
         // Clearing part of a target takes Direct3D 11.1.
         let partial = devices.device_context1.as_ref().zip(damage);
-        let clear_depth_rects = self.supports_sparse_damage();
+        let clear_depth_rects = devices.clear_depth_rects;
         let regions = damage
             .filter(|_| clear_depth_rects)
             .and_then(Damage::sparse_regions);
@@ -632,14 +638,14 @@ impl D3D11Renderer {
             .render_target_view
             .as_ref()
             .context("missing render target view")?;
-        let depth_view = resources
-            .depth_stencil_view
-            .as_ref()
-            .context("missing depth stencil view")?;
         // SAFETY: both views belong to this device. The clipped rectangle slices and
         // constant buffer references live through their respective D3D calls.
         unsafe {
             if let Some((context, damage)) = partial {
+                let depth_view = resources
+                    .depth_stencil_view
+                    .as_ref()
+                    .context("missing depth stencil view")?;
                 let bounds = slice::from_ref(&scissor);
                 // All pipelines test GREATER with depths in [0, 1]. A depth of 1 rejects
                 // every fragment in the gaps, so one submission covers all regions.
@@ -667,7 +673,9 @@ impl D3D11Renderer {
                 context.ClearView(render_target_view, clear_color, Some(rects));
             } else {
                 device_context.ClearRenderTargetView(render_target_view, clear_color);
-                device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+                if let Some(depth_view) = &resources.depth_stencil_view {
+                    device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+                }
             }
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
@@ -701,25 +709,24 @@ impl D3D11Renderer {
 
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
         let resources = self.resources.as_mut().context("resources missing")?;
-        if resources.depth_format == depth_format {
+        if resources.depth_stencil_view.is_some() && resources.depth_format == depth_format {
             return Ok(());
         }
         let devices = self.devices.as_ref().context("devices missing")?;
-        let (texture, view) = create_depth_stencil_texture_and_view(
-            &devices.device,
-            self.width,
-            self.height,
-            depth_format,
-        )?;
-        resources.depth_stencil_texture = texture;
-        resources.depth_stencil_view = view;
+        let view =
+            create_depth_stencil_view(&devices.device, self.width, self.height, depth_format)?;
+        resources.depth_stencil_view = Some(view);
         resources.depth_format = depth_format;
         Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn depth_format(&self) -> Option<DXGI_FORMAT> {
-        Some(self.resources.as_ref()?.depth_format)
+        let resources = self.resources.as_ref()?;
+        resources
+            .depth_stencil_view
+            .as_ref()
+            .map(|_| resources.depth_format)
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -881,8 +888,7 @@ impl D3D11Renderer {
         damage: Option<&Damage>,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.use_depth_format(scene_depth_format(depth_scale))?;
-        let regions = self.pre_draw(&clear_color, depth_scale, damage)?;
+        let regions = self.pre_draw(&clear_color, scene.quads.len(), damage)?;
         let tile_offsets = self.upload_scene_buffers(scene, regions)?;
 
         let annotation = self
@@ -1223,6 +1229,7 @@ impl D3D11Renderer {
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
+        resources.depth_stencil_view.take();
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
         // The app might have moved to a monitor that's attached to a different graphics device.
@@ -1581,22 +1588,14 @@ impl DirectXResources {
             RenderTargetKind::Offscreen => None,
         };
 
-        let depth_format = DXGI_FORMAT_D16_UNORM;
-        let (
-            render_target,
-            render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
-            viewport,
-        ) = create_resources(devices, swap_chain.as_ref(), width, height, depth_format)?;
-
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, swap_chain.as_ref(), width, height)?;
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
-            depth_format,
+            depth_stencil_view: None,
+            depth_format: DXGI_FORMAT_D16_UNORM,
             viewport,
         })
     }
@@ -1608,23 +1607,10 @@ impl DirectXResources {
         width: u32,
         height: u32,
     ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
-            viewport,
-        ) = create_resources(
-            devices,
-            self.swap_chain.as_ref(),
-            width,
-            height,
-            self.depth_format,
-        )?;
+        let (render_target, render_target_view, viewport) =
+            create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.depth_stencil_texture = depth_stencil_texture;
-        self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
         Ok(())
     }
@@ -2197,26 +2183,15 @@ fn create_resources(
     swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
-    depth_format: DXGI_FORMAT,
 ) -> Result<(
     ID3D11Texture2D,
     Option<ID3D11RenderTargetView>,
-    ID3D11Texture2D,
-    Option<ID3D11DepthStencilView>,
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
         create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
-    let (depth_stencil_texture, depth_stencil_view) =
-        create_depth_stencil_texture_and_view(&devices.device, width, height, depth_format)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        depth_stencil_texture,
-        depth_stencil_view,
-        viewport,
-    ))
+    Ok((render_target, render_target_view, viewport))
 }
 
 #[inline]
@@ -2269,12 +2244,12 @@ fn set_viewport(device_context: &ID3D11DeviceContext, width: f32, height: f32) -
 }
 
 #[inline]
-fn create_depth_stencil_texture_and_view(
+fn create_depth_stencil_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
     depth_format: DXGI_FORMAT,
-) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
+) -> Result<ID3D11DepthStencilView> {
     let texture = unsafe {
         let mut output = None;
         let desc = D3D11_TEXTURE2D_DESC {
@@ -2297,7 +2272,7 @@ fn create_depth_stencil_texture_and_view(
     };
     let mut view = None;
     unsafe { device.CreateDepthStencilView(&texture, None, Some(&mut view))? };
-    Ok((texture, view))
+    view.context("missing depth stencil view")
 }
 
 #[inline]
@@ -2768,6 +2743,48 @@ mod tests {
         let empty = PathUpload::new(&paths, &[gap])?;
         assert_eq!(empty.tile_offsets, [0; 4]);
         assert!(empty.paints.is_empty() && empty.tiles.is_empty() && empty.curves.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn depth_is_deferred_until_quads_or_damage_and_released_on_resize() -> Result<()> {
+        let mut renderer = test_renderer(128, 64)?;
+        assert_eq!(renderer.depth_format(), None);
+        let mut scene = Scene::default();
+        scene.insert_primitive(triangle_path(
+            0.0,
+            ContentMask {
+                bounds: Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(128.), gpui::px(64.)),
+                ),
+            },
+        )?);
+        scene.finish();
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.depth_format(), None);
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        let mut damage = Damage::default();
+        damage.bounds = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, Some(&damage))?;
+        assert_eq!(renderer.depth_format(), Some(DXGI_FORMAT_D16_UNORM));
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert_eq!(full.pixels(), partial.pixels());
+        renderer.try_resize(Size {
+            width: DevicePixels(129),
+            height: DevicePixels(65),
+        })?;
+        assert_eq!(renderer.depth_format(), None);
+        let mut quads = Scene::default();
+        quads.insert_primitive(solid_quad(0., 0., 129., 65., gpui::red()));
+        quads.finish();
+        renderer.render(&quads, TEST_CLEAR_COLOR)?;
+        assert_eq!(renderer.depth_format(), Some(DXGI_FORMAT_D16_UNORM));
         Ok(())
     }
 

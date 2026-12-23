@@ -814,6 +814,10 @@ mod tests {
         for image in images {
             assert!(image == expected, "a covered quad is visible");
         }
+        renderer.render(&stack(32_768), CLEAR_COLOR)?;
+        assert_eq!(renderer.depth_format(), Some(DXGI_FORMAT_D32_FLOAT));
+        renderer.render(&scene(&[]), CLEAR_COLOR)?;
+        assert_eq!(renderer.depth_format(), None);
         Ok(())
     }
 
