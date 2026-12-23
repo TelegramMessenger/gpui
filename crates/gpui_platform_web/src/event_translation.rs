@@ -42,6 +42,29 @@ pub(crate) fn key_char_from_dom_key(key: &str, key_code: u32) -> Option<String> 
         .then(|| key.to_string())
 }
 
+/// Names an Option key press on Apple platforms by the letter, digit or space of its key, as
+/// GPUI's macOS platform does. Browsers report the character that Option types, so `alt-b`
+/// arrives as `alt-∫`.
+pub(crate) fn name_option_key(
+    key: String,
+    key_code: u32,
+    modifiers: Modifiers,
+    is_mac: bool,
+) -> String {
+    // Named keys such as `left` keep their name.
+    if !is_mac || !modifiers.alt || key.chars().count() != 1 {
+        return key;
+    }
+    // `keyCode` follows the keyboard layout, which `code` does not.
+    match char::from_u32(key_code) {
+        Some(letter @ 'A'..='Z') => letter.to_ascii_lowercase().to_string(),
+        // With Shift, the key types a symbol that `keyCode` does not tell.
+        Some(digit @ '0'..='9') if !modifiers.shift => digit.to_string(),
+        Some(' ') => "space".to_string(),
+        _ => key,
+    }
+}
+
 /// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
 pub(crate) fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifiers {
     // Browsers report the shifted character as the key (Shift+1 arrives as `!`),
@@ -218,6 +241,38 @@ mod tests {
             keystroke_modifiers("!", control_shift),
             Modifiers::control()
         );
+    }
+
+    #[test]
+    fn option_keys_on_apple_platforms_are_named_by_their_key() {
+        let alt = Modifiers::alt();
+        let alt_shift = Modifiers { shift: true, ..alt };
+        let command_alt = Modifiers {
+            platform: true,
+            ..alt
+        };
+        // What browsers report for Option keys of a US layout: `key` and `keyCode`.
+        for (key, key_code, modifiers, expected) in [
+            ("∫", 66, alt, "b"),
+            ("ı", 66, alt_shift, "b"),
+            ("ƒ", 70, command_alt, "f"),
+            ("¡", 49, alt, "1"),
+            // With Shift, the key types a symbol that `keyCode` does not tell.
+            ("⁄", 49, alt_shift, "⁄"),
+            ("\u{a0}", 32, alt, "space"),
+            ("left", 37, alt, "left"),
+            ("…", 186, alt, "…"),
+            ("!", 49, Modifiers::shift(), "!"),
+        ] {
+            let name = name_option_key(key.to_string(), key_code, modifiers, true);
+            assert_eq!(name, expected, "{key}");
+        }
+        // Elsewhere the reported character is the key, as with AltGr.
+        let alt_gr = Modifiers {
+            control: true,
+            ..alt
+        };
+        assert_eq!(name_option_key("@".to_string(), 81, alt_gr, false), "@");
     }
 
     #[test]

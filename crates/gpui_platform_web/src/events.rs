@@ -682,6 +682,12 @@ impl WebWindowInner {
 
             let is_held = event.repeat();
             let key_char = compute_key_char(&event, &key, &modifiers);
+            let key = crate::event_translation::name_option_key(
+                key,
+                event.key_code(),
+                modifiers,
+                this.is_mac,
+            );
 
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
@@ -760,6 +766,12 @@ impl WebWindowInner {
             }
 
             let key_char = compute_key_char(&event, &key, &modifiers);
+            let key = crate::event_translation::name_option_key(
+                key,
+                event.key_code(),
+                modifiers,
+                this.is_mac,
+            );
 
             let keystroke = Keystroke {
                 modifiers: keystroke_modifiers(&key, modifiers),
