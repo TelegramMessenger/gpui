@@ -991,8 +991,23 @@ impl TaffyLayoutEngine {
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = Point::from(layout.location);
+        let mut layout_location = Point::from(layout.location);
         let layout_size = Size::from(layout.size);
+        let margin = layout.margin;
+        if margin.left < 0. || margin.top < 0. {
+            // Taffy gives `auto` margins the free space across a flex container even when it is
+            // negative, which moves an item that doesn't fit out of reach. In CSS, such an item
+            // starts at the edge: <https://github.com/DioxusLabs/taffy/pull/1467>
+            let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+            if style.position != taffy::style::Position::Absolute {
+                if style.margin.left.is_auto() {
+                    layout_location.x -= margin.left.min(0.);
+                }
+                if style.margin.top.is_auto() {
+                    layout_location.y -= margin.top.min(0.);
+                }
+            }
+        }
         let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
                 self.absolute_layout(parent_id.into(), scale_factor)
@@ -2401,6 +2416,79 @@ mod tests {
                 assert_eq!(snapshot(&retained), cached, "retained frame {ix}");
             }
         }
+    }
+
+    #[crate::test]
+    fn automatic_margins_keep_the_start_of_a_large_item_in_view(cx: &mut TestAppContext) {
+        use crate::StatefulInteractiveElement as _;
+
+        let empty = cx.add_empty_window();
+        let cases: [(fn(crate::Div) -> crate::Div, f32, f32); 9] = [
+            (|item| item.m_auto(), 0., 0.),
+            (|item| item.mt_auto().ml_auto(), 0., 0.),
+            (|item| item.m(px(10.)).mt_auto().ml_auto(), 0., 0.),
+            (|item| item.m_auto().top(px(5.)).left(px(3.)), 3., 5.),
+            // An axis with free space keeps its share of it.
+            (|item| item.m_auto().w(px(50.)), 25., 0.),
+            (|item| item.m_auto().h(px(50.)), 0., 25.),
+            (|item| item.m_auto().size(px(50.)), 25., 25.),
+            (|item| item.m(px(-10.)), -10., -10.),
+            // CSS centers absolute elements even if they don't fit in height.
+            (|item| item.m_auto().absolute().inset_0(), 0., -50.),
+        ];
+        for (index, (style, x, y)) in cases.into_iter().enumerate() {
+            for container in [
+                div().flex(),
+                div().flex().flex_col(),
+                div().flex().flex_wrap(),
+            ] {
+                empty.draw(Point::default(), size(px(300.), px(300.)), |_, _| {
+                    let item = div().flex_none().size(px(200.));
+                    container
+                        .size(px(100.))
+                        .child(style(item).debug_selector(|| "item".into()))
+                });
+                assert_eq!(
+                    empty.debug_bounds("item").unwrap().origin,
+                    point(px(x), px(y)),
+                    "case {index}"
+                );
+            }
+        }
+
+        // Without automatic margins, CSS centers items that don't fit.
+        empty.draw(Point::default(), size(px(300.), px(300.)), |_, _| {
+            let item = div().flex_none().size(px(200.));
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(100.))
+                .child(item.debug_selector(|| "item".into()))
+        });
+        assert_eq!(
+            empty.debug_bounds("item").unwrap().origin,
+            point(px(-50.), px(-50.))
+        );
+
+        let handle = crate::ScrollHandle::new();
+        cx.open_window(size(px(300.), px(300.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame({
+                let handle = handle.clone();
+                move |_| {
+                    div()
+                        .id("container")
+                        .flex()
+                        .size(px(100.))
+                        .overflow_scroll()
+                        .track_scroll(&handle)
+                        .child(div().flex_none().size(px(200.)).m_auto())
+                        .into_any_element()
+                }
+            })]),
+        });
+        assert_eq!(handle.max_offset(), point(px(100.), px(100.)));
     }
 
     #[crate::test]
