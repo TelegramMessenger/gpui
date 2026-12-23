@@ -43,6 +43,7 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
             (1, 1, 128),
             (3, 2, 128),
             (16, 16, 128),
+            (48, 48, 128),
             (64, 64, 100),
             (256, 256, 8),
         ] {

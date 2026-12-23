@@ -586,6 +586,21 @@ impl WgpuAtlasTextures {
         if !is_image && pages.next().is_none() {
             return INITIAL_NON_IMAGE_ATLAS_SIZE;
         }
+        if is_image && (33..=48).contains(&tile_width.0) {
+            let first = pages.next();
+            if pages.next().is_some() {
+                return DEFAULT_ATLAS_SIZE;
+            }
+            let full_width = DEFAULT_ATLAS_SIZE.width.0;
+            let width = match first.map(|page| page.texture.width() as i32) {
+                Some(used) if used < full_width => full_width - used,
+                _ => full_width / 4,
+            };
+            return Size {
+                width: DevicePixels(width),
+                ..DEFAULT_ATLAS_SIZE
+            };
+        }
         let half_width = DEFAULT_ATLAS_SIZE.width.0 / 2;
         let shelf_alignment = if tile_width.0 < 128 { 16 } else { 32 };
         if is_image
@@ -1636,6 +1651,50 @@ mod tests {
         assert_eq!(atlas.memory_stats().image_bytes, 0);
         insert(512)?;
         assert_eq!(atlas.memory_stats().image_bytes, half_page);
+        Ok(())
+    }
+
+    #[test]
+    fn small_avatar_pages_keep_the_capacity_of_a_full_page() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        for (side, first_page, full_page) in [(40, 125, 525), (48, 105, 441)] {
+            let atlas = WgpuAtlas::new(
+                device.clone(),
+                queue.clone(),
+                wgpu::TextureFormat::Bgra8Unorm,
+            );
+            let size = gpui::size(DevicePixels(side), DevicePixels(side));
+            let pixels = vec![0x7f; (side * side * 4) as usize];
+            let key = |id| {
+                AtlasKey::Image(RenderImageParams {
+                    image_id: ImageId(id),
+                    frame_index: 0,
+                })
+            };
+            let insert = |id| {
+                atlas
+                    .get_or_insert_with(key(id), &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?
+                    .context("missing avatar")
+            };
+            for id in 0..first_page {
+                insert(id)?;
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 1024 * 1024);
+            for id in first_page..full_page {
+                insert(id)?;
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 4 * 1024 * 1024);
+            assert_eq!(atlas.memory_stats().live_textures, 2);
+            atlas.before_frame();
+            for id in 0..first_page {
+                atlas.remove(&key(id));
+            }
+            assert_eq!(atlas.memory_stats().image_bytes, 3 * 1024 * 1024);
+            insert(full_page)?;
+            assert_eq!(atlas.memory_stats().image_bytes, 4 * 1024 * 1024);
+            atlas.remove_where(&mut |_| true);
+            assert_eq!(atlas.memory_stats().image_bytes, 0);
+        }
         Ok(())
     }
 
