@@ -192,7 +192,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
             }
 
             fn boxed_clone(&self) -> Box<dyn ::gpui::Action> {
-                Box::new(self.clone())
+                Box::new(<Self as ::std::clone::Clone>::clone(self))
             }
 
             fn build(_value: ::gpui::private::serde_json::Value) -> ::gpui::Result<Box<dyn ::gpui::Action>> {
