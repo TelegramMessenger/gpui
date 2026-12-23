@@ -53,9 +53,9 @@ pub(crate) fn modifiers_from_xinput_info(modifier_info: xinput::ModifierInfo) ->
     }
 }
 
-pub(crate) fn pressed_button_from_mask(button_mask: u32) -> Option<MouseButton> {
+pub(crate) fn pressed_button_from_mask(button_mask: &[u32]) -> Option<MouseButton> {
     const BUTTON_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8) | (1 << 9);
-    let detail = (button_mask & BUTTON_BITS).trailing_zeros();
+    let detail = (button_mask.first()? & BUTTON_BITS).trailing_zeros();
     match button_or_scroll_from_event_detail(detail) {
         Some(ButtonOrScroll::Button(button)) => Some(button),
         Some(ButtonOrScroll::Scroll(_)) | None => None,
@@ -124,13 +124,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_or_unmapped_button_words_do_not_start_a_drag() {
+        assert_eq!(pressed_button_from_mask(&[]), None);
+        assert_eq!(pressed_button_from_mask(&[0, 1 << 1]), None);
+        assert_eq!(
+            pressed_button_from_mask(&[1 << 3, 1 << 1]),
+            Some(MouseButton::Right)
+        );
+    }
+
+    #[test]
     fn test_pressed_button_from_mask_navigation_back() {
         assert_eq!(
-            pressed_button_from_mask(1 << 8),
+            pressed_button_from_mask(&[1 << 8]),
             Some(MouseButton::Navigate(NavigationDirection::Back))
         );
         assert_eq!(
-            pressed_button_from_mask((1 << 4) | (1 << 8) | (1 << 9)),
+            pressed_button_from_mask(&[(1 << 4) | (1 << 8) | (1 << 9)]),
             Some(MouseButton::Navigate(NavigationDirection::Back))
         );
     }
@@ -138,7 +148,7 @@ mod tests {
     #[test]
     fn test_pressed_button_from_mask_navigation_forward() {
         assert_eq!(
-            pressed_button_from_mask(1 << 9),
+            pressed_button_from_mask(&[1 << 9]),
             Some(MouseButton::Navigate(NavigationDirection::Forward))
         );
     }
@@ -147,24 +157,24 @@ mod tests {
     fn test_pressed_button_from_mask_keeps_primary_button_priority() {
         let navigation_buttons = (1 << 8) | (1 << 9);
         assert_eq!(
-            pressed_button_from_mask(navigation_buttons | (1 << 1) | (1 << 2) | (1 << 3)),
+            pressed_button_from_mask(&[navigation_buttons | (1 << 1) | (1 << 2) | (1 << 3)]),
             Some(MouseButton::Left)
         );
         assert_eq!(
-            pressed_button_from_mask(navigation_buttons | (1 << 2) | (1 << 3)),
+            pressed_button_from_mask(&[navigation_buttons | (1 << 2) | (1 << 3)]),
             Some(MouseButton::Middle)
         );
         assert_eq!(
-            pressed_button_from_mask(navigation_buttons | (1 << 3)),
+            pressed_button_from_mask(&[navigation_buttons | (1 << 3)]),
             Some(MouseButton::Right)
         );
     }
 
     #[test]
     fn test_pressed_button_from_mask_ignores_scroll_and_unknown_bits() {
-        assert_eq!(pressed_button_from_mask(0), None);
-        assert_eq!(pressed_button_from_mask(0b1111 << 4), None);
-        assert_eq!(pressed_button_from_mask((1 << 0) | (1 << 31)), None);
+        assert_eq!(pressed_button_from_mask(&[0]), None);
+        assert_eq!(pressed_button_from_mask(&[0b1111 << 4]), None);
+        assert_eq!(pressed_button_from_mask(&[(1 << 0) | (1 << 31)]), None);
     }
 
     #[test]
