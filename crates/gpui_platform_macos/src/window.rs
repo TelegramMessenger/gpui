@@ -52,8 +52,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSAttributedString, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
@@ -4113,28 +4113,40 @@ fn text_to_insert(text: &str) -> Option<Cow<'_, str>> {
     (!text.is_empty()).then_some(Cow::Owned(text))
 }
 
+fn with_input_text(text: &AnyObject, edit: impl FnOnce(&str)) {
+    let plain;
+    let string = if let Some(attributed) = text.downcast_ref::<NSAttributedString>() {
+        plain = attributed.string();
+        &*plain
+    } else if let Some(string) = text.downcast_ref::<NSString>() {
+        string
+    } else {
+        return;
+    };
+    autoreleasepool(|pool| {
+        // SAFETY: This is the innermost pool. The edit cannot retain the borrowed slice.
+        edit(unsafe { string.to_str(pool) });
+    });
+}
+
 extern "C" fn insert_text(
     this: &AnyObject,
     _: Sel,
     text: *mut AnyObject,
     replacement_range: NSRange,
 ) {
-    unsafe {
-        let is_attributed_string: Bool = msg_send![text, isKindOfClass: class!(NSAttributedString)];
-        let text: *mut AnyObject = if is_attributed_string == Bool::YES {
-            msg_send![text, string]
-        } else {
-            text
-        };
-
-        let Some(text) = text_to_insert(text.to_str()) else {
+    // SAFETY: AppKit keeps the input object alive for this callback.
+    let Some(text) = (unsafe { text.as_ref() }) else {
+        return;
+    };
+    with_input_text(text, |text| {
+        let Some(text) = text_to_insert(text) else {
             return;
         };
-        let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
-            input_handler.replace_text_in_range(replacement_range, &text)
+            input_handler.replace_text_in_range(replacement_range.to_range(), &text)
         });
-    }
+    });
 }
 
 extern "C" fn set_marked_text(
@@ -4144,21 +4156,21 @@ extern "C" fn set_marked_text(
     selected_range: NSRange,
     replacement_range: NSRange,
 ) {
-    unsafe {
-        let is_attributed_string: Bool = msg_send![text, isKindOfClass: class!(NSAttributedString)];
-        let text: *mut AnyObject = if is_attributed_string == Bool::YES {
-            msg_send![text, string]
-        } else {
-            text
-        };
-        let selected_range = selected_range.to_range();
-        let replacement_range = replacement_range.to_range();
-        let text = text.to_str();
+    // SAFETY: AppKit keeps the input object alive for this callback.
+    let Some(text) = (unsafe { text.as_ref() }) else {
+        return;
+    };
+    with_input_text(text, |text| {
         with_input_handler(this, |input_handler| {
-            input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
+            input_handler.replace_and_mark_text_in_range(
+                replacement_range.to_range(),
+                text,
+                selected_range.to_range(),
+            )
         });
-    }
+    });
 }
+
 extern "C" fn unmark_text(this: &AnyObject, _: Sel) {
     with_input_handler(this, |input_handler| input_handler.unmark_text());
 }

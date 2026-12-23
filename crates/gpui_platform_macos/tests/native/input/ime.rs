@@ -207,3 +207,34 @@ async fn appkit_reports_the_range_of_each_returned_substring(cx: &mut AsyncApp) 
         assert_eq!(result.unwrap().string(), text);
     }
 }
+
+#[test]
+async fn appkit_keeps_text_after_a_nul_during_composition_and_commit(cx: &mut AsyncApp) {
+    use objc2::msg_send;
+    use objc2_foundation::{NSAttributedString, NSRange, NSString};
+
+    let (handle, mut edits) = field(cx).await;
+    let view = handle
+        .update(cx, |_, window, _| crate::macos::native_view(window))
+        .unwrap();
+    let text = NSString::from_str("a\0🦀");
+    let marked = NSAttributedString::from_nsstring(&text);
+    // SAFETY: The retained view implements NSTextInputClient and both strings
+    // are alive until the synchronous calls return.
+    unsafe {
+        let _: () = msg_send![&*view, setMarkedText: &*marked, selectedRange: NSRange::new(4, 0), replacementRange: NSRange::new(1, 0)];
+        let _: () = msg_send![&*view, insertText: &*text, replacementRange: NSRange::new(1, 4)];
+    }
+    assert_eq!(
+        edits.next().await,
+        Some(Edit::Mark {
+            replacement: Some(1..1),
+            text: "a\0🦀".into(),
+            selection: Some(4..4),
+        })
+    );
+    assert_eq!(
+        edits.next().await,
+        Some(Edit::Commit(Some(1..5), "a🦀".into()))
+    );
+}
