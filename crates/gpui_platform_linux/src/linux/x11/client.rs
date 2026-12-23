@@ -166,7 +166,6 @@ struct Xdnd {
     target: xproto::Window,
     drag_type: xproto::Atom,
     position: Point<Pixels>,
-    action: xproto::Atom,
     data: XdndData,
     drop_received: bool,
 }
@@ -1105,7 +1104,6 @@ impl X11Client {
             drop_received,
             source: _,
             drag_type: _,
-            action: _,
             data: _,
         } = *drag;
         state.close_xdnd_request(target, request, abandoned);
@@ -1136,7 +1134,6 @@ impl X11Client {
             data,
             drop_received,
             drag_type: _,
-            action: _,
         } = state.xdnd_state.take()?;
         let entered = matches!(data, XdndData::Received);
         if let XdndData::Requested(request) = data {
@@ -1185,7 +1182,7 @@ impl X11Client {
             }
             Event::ClientMessage(event) => {
                 let window = self.get_window(event.window)?;
-                let [source, _, arg2, arg3, arg4] = event.data.as_data32();
+                let [source, _, arg2, arg3, _] = event.data.as_data32();
                 let delete_window_atom = self.0.borrow().atoms.WM_DELETE_WINDOW;
 
                 if source == delete_window_atom {
@@ -1240,7 +1237,6 @@ impl X11Client {
                         target: event.window,
                         drag_type,
                         position: Point::default(),
-                        action: x11rb::NONE,
                         data: if drag_type == x11rb::NONE {
                             XdndData::Failed
                         } else {
@@ -1281,7 +1277,6 @@ impl X11Client {
                     state.start_xdnd_request(arg3);
                     let drag = state.xdnd_state.as_mut()?;
                     drag.position = position;
-                    drag.action = arg4;
                     let entered = matches!(drag.data, XdndData::Received);
                     state.answer_xdnd_position();
                     drop(state);
@@ -2276,7 +2271,7 @@ impl X11ClientState {
             &self.atoms,
             drag.target,
             drag.source,
-            accepted.then_some(drag.action),
+            accepted,
         );
     }
 
@@ -2928,19 +2923,20 @@ fn xdnd_send_status(
     atoms: &XcbAtoms,
     source: xproto::Window,
     target: xproto::Window,
-    action: Option<xproto::Atom>,
+    accepted: bool,
 ) {
+    // The window reads the files and leaves them in place, whatever action the source suggests.
+    // `XdndFinished` reports the same action.
+    let action = if accepted {
+        atoms.XdndActionCopy
+    } else {
+        x11rb::NONE
+    };
     let message = ClientMessageEvent {
         format: 32,
         window: target,
         type_: atoms.XdndStatus,
-        data: ClientMessageData::from([
-            source,
-            u32::from(action.is_some()),
-            0,
-            0,
-            action.unwrap_or(x11rb::NONE),
-        ]),
+        data: ClientMessageData::from([source, u32::from(accepted), 0, 0, action]),
         sequence: 0,
         response_type: xproto::CLIENT_MESSAGE_EVENT,
     };
