@@ -380,8 +380,9 @@ mod tests {
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
         ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction,
-        TextInputStateChange, canvas, div,
+        TextInputStateChange, VisualTestContext, canvas, div,
     };
+    use std::{cell::Cell, rc::Rc};
 
     #[gpui::test]
     fn text_input_configuration_and_focus_state_are_forwarded_on_change(cx: &mut TestAppContext) {
@@ -609,6 +610,70 @@ mod tests {
     }
 
     #[gpui::test]
+    fn input_method_text_goes_after_a_waiting_character(cx: &mut TestAppContext) {
+        use crate::{KeyBinding, PlatformInputHandler, PlatformWindow as _};
+        actions!(input_test, [Chord]);
+
+        let (view, cx) = cx.add_window_view(|_, cx| TextTestView {
+            focus_handle: cx.focus_handle(),
+            text: String::new(),
+            selection: 0..0,
+            marked: None,
+            editable: None,
+        });
+        let chords = Rc::new(Cell::new(0));
+        let focus_handle = view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.focus(&focus_handle, cx);
+            cx.on_action({
+                let chords = chords.clone();
+                move |_: &Chord, _| chords.set(chords.get() + 1)
+            });
+            cx.bind_keys(["j k", "ctrl-x k"].map(|keys| KeyBinding::new(keys, Chord, None)));
+        });
+        let input_method = |cx: &mut VisualTestContext, f: fn(&mut PlatformInputHandler)| {
+            let window = cx.update(|window, _| window.window_handle());
+            let mut window = cx.platform().expect_window(window);
+            let mut handler = window.take_input_handler().unwrap();
+            f(&mut handler);
+            window.set_input_handler(handler);
+        };
+        let take_text = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                view.selection = 0..0;
+                (std::mem::take(&mut view.text), view.marked.take())
+            })
+        };
+
+        cx.simulate_keystrokes("j");
+        input_method(cx, |handler| handler.replace_text_in_range(None, "é"));
+        cx.simulate_keystrokes("k");
+        assert_eq!(take_text(cx), ("jék".into(), None));
+
+        cx.simulate_keystrokes("j");
+        input_method(cx, |handler| {
+            handler.replace_and_mark_text_in_range(None, "´", None)
+        });
+        assert_eq!(take_text(cx), ("j´".into(), Some(1..2)));
+
+        // The input method counts the waiting character as typed.
+        cx.simulate_keystrokes("a j");
+        input_method(cx, |handler| handler.replace_surrounding_text(1, 0, "é"));
+        assert_eq!(take_text(cx), ("aé".into(), None));
+
+        // Input methods also report that they show nothing.
+        cx.simulate_keystrokes("j");
+        input_method(cx, |handler| {
+            handler.replace_and_mark_text_in_range(None, "", None)
+        });
+        cx.simulate_keystrokes("k ctrl-x");
+        input_method(cx, |handler| handler.replace_text_in_range(None, "é"));
+        cx.simulate_keystrokes("k");
+        assert_eq!(chords.get(), 2);
+        assert_eq!(take_text(cx).0, "é");
+    }
+
+    #[gpui::test]
     fn focus_leaving_a_field_ends_its_composition(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, cx| TextTestView {
             focus_handle: cx.focus_handle(),
@@ -822,12 +887,15 @@ mod tests {
 
         fn replace_and_mark_text_in_range(
             &mut self,
+            range: Option<Range<usize>>,
+            text: &str,
             _: Option<Range<usize>>,
-            _: &str,
-            _: Option<Range<usize>>,
-            _: &mut Window,
-            _: &mut Context<Self>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
         ) {
+            let start = range.as_ref().unwrap_or(&self.selection).start;
+            self.replace_text_in_range(range, text, window, cx);
+            self.marked = (!text.is_empty()).then_some(start..self.selection.end);
         }
 
         fn bounds_for_range(

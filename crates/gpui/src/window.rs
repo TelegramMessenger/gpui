@@ -2111,6 +2111,8 @@ pub struct Window {
     /// to invalidate a pending keyboard activation state when focus changes.
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
+    /// Collects typed characters while the platform holds the input handler.
+    waiting_text: Option<String>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
@@ -3359,6 +3361,7 @@ impl Window {
             focus_enabled: true,
             focus_generation: FocusGeneration::INITIAL,
             pending_input: None,
+            waiting_text: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
             prompt: None,
@@ -8096,6 +8099,10 @@ impl Window {
     }
 
     fn dispatch_key_char(&mut self, input: &str, cx: &mut App) -> bool {
+        if let Some(waiting_text) = &mut self.waiting_text {
+            waiting_text.push_str(input);
+            return true;
+        }
         let Some(mut input_handler) = self.platform_window.take_input_handler() else {
             return false;
         };
@@ -8786,6 +8793,9 @@ impl Window {
         if !prefer_character_input {
             return InputPreference::KeyBindings;
         }
+        if self.waiting_text.is_some() {
+            return InputPreference::CharacterInput;
+        }
         let Some(mut input_handler) = self.platform_window.take_input_handler() else {
             return InputPreference::KeyBindings;
         };
@@ -9087,6 +9097,18 @@ impl Window {
                 cx,
             );
         }
+    }
+
+    /// Ends a pending multi-key binding as its timeout does and returns the
+    /// characters to type.
+    pub(crate) fn take_waiting_text(&mut self, cx: &mut App) -> String {
+        let pending = self.pending_input.as_ref();
+        if pending.is_none_or(|pending| pending.timeout.is_none()) {
+            return String::new();
+        }
+        self.waiting_text = Some(String::new());
+        self.flush_pending_input(cx);
+        self.waiting_text.take().unwrap_or_default()
     }
 
     fn finish_dispatch_key_event(
