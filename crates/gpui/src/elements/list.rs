@@ -1381,7 +1381,7 @@ impl StateInner {
                     offset_in_item: -backfill,
                 };
 
-                match (self.alignment, reached_end) {
+                match (self.alignment, at_bottom) {
                     (ListAlignment::Top, _) | (ListAlignment::Bottom, false) => {
                         scroll_top.offset_in_item = scroll_top.offset_in_item.max(px(0.));
                         scroll_anchor = Some(ScrollAnchor {
@@ -5262,6 +5262,31 @@ mod test {
             painted.borrow().iter().find(|(ix, ..)| *ix == 3),
             Some(&(3, px(40.), px(100.))),
         );
+    }
+
+    #[gpui::test]
+    fn test_reveal_near_the_end_of_a_bottom_aligned_list_stays_put(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        // The overdraw reaches the last row while row 18 is revealed.
+        let state = ListState::new(20, crate::ListAlignment::Bottom, px(100.))
+            .with_uniform_item_height(px(20.));
+        state.scroll_to(list_offset(0, 0.));
+        let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        draw(cx);
+
+        state.scroll_to_reveal_item(18);
+        for _ in 0..2 {
+            assert_eq!(draw(cx).last().copied(), Some((18, px(80.), px(100.))));
+        }
+        assert_eq!(state.logical_scroll_top(), list_offset(14, 0.));
+
+        // Revealing the last row during layout still rests at the end.
+        state.remeasure_items(19..20);
+        state.scroll_to_reveal_item(19);
+        for _ in 0..2 {
+            assert_eq!(draw(cx).last().copied(), Some((19, px(80.), px(100.))));
+        }
+        assert_eq!(state.logical_scroll_top(), list_offset(20, 0.));
     }
 
     #[gpui::test]
