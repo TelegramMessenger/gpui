@@ -486,23 +486,22 @@ impl ListState {
             };
         }
 
-        // Rebuild the tree, replacing items in the range with
-        // Unmeasured copies that keep their focus handles.
-        let new_items = {
-            let mut cursor = state.items.cursor::<Count>(());
-            let mut new_items = cursor.slice(&Count(range.start), Bias::Right);
-            let invalidated = cursor.slice(&Count(range.end), Bias::Right);
-            new_items.extend(
-                invalidated.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: item.size_hint(),
-                    focus_handle: item.shared_focus_handle(),
-                }),
-                (),
-            );
-            new_items.append(cursor.suffix(), ());
-            new_items
+        let invalidate = |item: &ListItem| ListItem::Unmeasured {
+            size_hint: item.size_hint(),
+            focus_handle: item.shared_focus_handle(),
         };
-        state.items = new_items;
+        if range.len() == 1 && range.end <= state.items.summary().count {
+            update_item(&mut state.items, range.start, invalidate);
+        } else {
+            state.items = {
+                let mut cursor = state.items.cursor::<Count>(());
+                let mut new_items = cursor.slice(&Count(range.start), Bias::Right);
+                let invalidated = cursor.slice(&Count(range.end), Bias::Right);
+                new_items.extend(invalidated.iter().map(invalidate), ());
+                new_items.append(cursor.suffix(), ());
+                new_items
+            };
+        }
         state.measuring_behavior.reset();
     }
 
@@ -556,7 +555,7 @@ impl ListState {
         state.focused_item.get_mut().containers.clear();
         if old_range.len() == 1 && old_range.end <= state.items.summary().count {
             match replacements.fuse().exactly_one() {
-                Ok(item) => replace_item(&mut state.items, old_range.start, item),
+                Ok(item) => update_item(&mut state.items, old_range.start, |_| item),
                 Err(items) => {
                     state.items = replace_item_range(&state.items, old_range.clone(), items)
                 }
@@ -1008,12 +1007,16 @@ fn proportional_scroll(items: &SumTree<ListItem>, position: &ListOffset) -> Opti
     Some(PendingScroll::Proportional(fraction))
 }
 
-fn replace_item(items: &mut SumTree<ListItem>, index: usize, replacement: ListItem) {
-    // Streaming replies repeatedly replace the last row. Other rows only need a
-    // split after the row, so neither case needs a separate tree for the new item.
-    let replace = |item: &mut ListItem| *item = replacement;
+fn update_item(
+    items: &mut SumTree<ListItem>,
+    index: usize,
+    update: impl FnOnce(&ListItem) -> ListItem,
+) {
+    let replace = |item: &mut ListItem| *item = update(item);
     if index + 1 == items.summary().count {
         items.update_last(replace, ());
+    } else if index == 0 {
+        items.update_first(replace, ());
     } else {
         *items = {
             let mut cursor = items.cursor::<Count>(());
@@ -2416,6 +2419,43 @@ mod test {
         state.scroll_to(list_offset(16, 0.));
         draw_list(&state, 200., |_| div().h(px(50.)).into_any(), cx);
         assert!(state.is_following_tail());
+    }
+
+    #[gpui::test]
+    fn remeasuring_one_row_keeps_its_size_hint_and_focus(cx: &mut TestAppContext) {
+        let focus = cx.update(|cx| cx.focus_handle());
+        let cx = cx.add_empty_window();
+        for index in [0, 12, 23] {
+            let state = ListState::new(24, crate::ListAlignment::Top, px(0.));
+            state.splice_focusable(index..index + 1, [Some(focus.clone())]);
+            let draw = |height, cx: &mut VisualTestContext| {
+                draw_list(
+                    &state,
+                    600.,
+                    move |ix| {
+                        div()
+                            .h(px(if ix == index { height } else { 20. }))
+                            .into_any()
+                    },
+                    cx,
+                );
+            };
+            draw(30., cx);
+            let row = || state.0.borrow().items.iter().nth(index).unwrap().clone();
+            let measured = row().size().unwrap();
+            assert_eq!(measured.height, px(30.));
+
+            state.remeasure_items(index..index + 1);
+            let pending = row();
+            assert_eq!(pending.size(), None);
+            assert_eq!(pending.size_hint(), Some(measured));
+            assert_eq!(pending.focus_handle(), Some(focus.clone()));
+            assert_eq!(state.0.borrow().items.summary().height, px(490.));
+
+            draw(50., cx);
+            assert_eq!(row().size().unwrap().height, px(50.));
+            assert_eq!(state.0.borrow().items.summary().height, px(510.));
+        }
     }
 
     #[gpui::test]
