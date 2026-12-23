@@ -130,6 +130,7 @@ impl Render for WindowShadow {
                     })
                     .bg(gpui::rgb(0xCCCCFF))
                     .size_full()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .justify_around()
