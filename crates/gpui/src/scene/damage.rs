@@ -518,15 +518,30 @@ fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, damage: impl FnMut(Damag
         + scene.subpixel_sprites.len()
         + scene.polychrome_sprites.len();
     if let Some(touches) = atlas.tile_filter(count) {
-        visit_repainted_tiles(scene, touches, damage);
+        let mut recent = [None; 128];
+        visit_repainted_tiles(
+            scene,
+            |tile| {
+                let slot = &mut recent[tile.tile_id.0 as usize % 128];
+                if let Some((previous, touched)) = *slot
+                    && previous == tile
+                {
+                    return touched;
+                }
+                let touched = touches(tile);
+                *slot = Some((tile, touched));
+                touched
+            },
+            damage,
+        );
     } else {
         visit_repainted_tiles(scene, |tile| atlas.touches(tile), damage);
     }
 }
 
-fn visit_repainted_tiles(
-    scene: &Scene,
-    touches: impl Fn(&AtlasTile) -> bool,
+fn visit_repainted_tiles<'a>(
+    scene: &'a Scene,
+    mut touches: impl FnMut(&'a AtlasTile) -> bool,
     mut damage: impl FnMut(DamageRegion),
 ) {
     for sprite in &scene.monochrome_sprites {
