@@ -829,23 +829,11 @@ impl MetalRenderer {
             &self.instance_buffer_pool
         };
         let mut writer = InstanceBufferWriter::new(&self.device, pool, self.is_unified_memory)?;
-        let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
-            format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
-                scene.paths.len(),
-                scene.shadows.len(),
-                scene.quads.len(),
-                scene.underlines.len(),
-                scene.monochrome_sprites.len(),
-                scene.polychrome_sprites.len(),
-                scene.surfaces.len(),
-            )
-        })?;
         let mut surface_textures = Vec::new();
         self.draw_primitives_to_texture(
             command_buffer,
             scene,
-            &instance_bindings,
+            &mut writer,
             texture,
             viewport_size,
             &mut surface_textures,
@@ -1053,7 +1041,7 @@ impl MetalRenderer {
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         scene: &Scene,
-        instance_bindings: &InstanceBindings,
+        writer: &mut InstanceBufferWriter,
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
@@ -1086,6 +1074,18 @@ impl MetalRenderer {
             height: rect.size.height.0 as usize,
         });
         let damage_rect = scissor_bounds.map(DamageRect::from_device_bounds);
+        let instance_bindings = &write_instances(scene, writer, damage_rect).with_context(|| {
+            format!(
+                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                scene.paths.len(),
+                scene.shadows.len(),
+                scene.quads.len(),
+                scene.underlines.len(),
+                scene.monochrome_sprites.len(),
+                scene.polychrome_sprites.len(),
+                scene.surfaces.len(),
+            )
+        })?;
         let depth_texture = self.depth_texture_matching(texture)?;
 
         let mut command_encoder = new_command_encoder_for_texture(
@@ -1180,14 +1180,11 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range.clone()]
-                        .iter()
+                    path_tile_cursor += visible_paths(&scene.paths[range], damage_rect)
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
                     self.draw_path_tiles(
-                        &scene.paths[range],
-                        tiles_start,
-                        damage_rect,
+                        tiles_start..path_tile_cursor,
                         instance_bindings,
                         &command_encoder,
                     )
@@ -1449,58 +1446,53 @@ impl MetalRenderer {
 
     fn draw_path_tiles(
         &self,
-        paths: &[PaintedPath],
-        tiles_start: usize,
-        damage: Option<DamageRect>,
+        run: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        let mut bound = false;
-        for_each_visible_path_tile_run(paths, tiles_start, damage, |run| {
-            if !bound {
-                command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
-                // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
-                // Metal retains the buffers, and writer.finish publishes their writes.
-                unsafe {
-                    command_encoder.setVertexBuffer_offset_atIndex(
-                        Some(&instance_bindings.path_tiles.buffer),
-                        instance_bindings.path_tiles.offset,
-                        PathTileInputIndex::Tiles as usize,
-                    );
-                    command_encoder.setVertexBuffer_offset_atIndex(
-                        Some(&instance_bindings.path_paints.buffer),
-                        instance_bindings.path_paints.offset,
-                        PathTileInputIndex::Paints as usize,
-                    );
-                    command_encoder.setFragmentBuffer_offset_atIndex(
-                        Some(&instance_bindings.path_tiles.buffer),
-                        instance_bindings.path_tiles.offset,
-                        PathTileInputIndex::Tiles as usize,
-                    );
-                    command_encoder.setFragmentBuffer_offset_atIndex(
-                        Some(&instance_bindings.path_curves.buffer),
-                        instance_bindings.path_curves.offset,
-                        PathTileInputIndex::Curves as usize,
-                    );
-                    command_encoder.setFragmentBuffer_offset_atIndex(
-                        Some(&instance_bindings.path_paints.buffer),
-                        instance_bindings.path_paints.offset,
-                        PathTileInputIndex::Paints as usize,
-                    );
-                }
-                bound = true;
-            }
-            // SAFETY: `run` lies within the uploaded path tiles buffer.
-            unsafe {
-                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    run.len(),
-                    run.start,
-                );
-            }
-        });
+        if run.is_empty() {
+            return;
+        }
+        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
+        // Metal retains the buffers, and writer.finish publishes their writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.path_tiles.buffer),
+                instance_bindings.path_tiles.offset,
+                PathTileInputIndex::Tiles as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.path_paints.buffer),
+                instance_bindings.path_paints.offset,
+                PathTileInputIndex::Paints as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.path_tiles.buffer),
+                instance_bindings.path_tiles.offset,
+                PathTileInputIndex::Tiles as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.path_curves.buffer),
+                instance_bindings.path_curves.offset,
+                PathTileInputIndex::Curves as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.path_paints.buffer),
+                instance_bindings.path_paints.offset,
+                PathTileInputIndex::Paints as usize,
+            );
+        }
+        // SAFETY: `run` lies within the uploaded path tiles buffer.
+        unsafe {
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                run.len(),
+                run.start,
+            );
+        }
     }
 
     fn draw_shadows(
@@ -1967,39 +1959,13 @@ fn for_each_visible_run<T>(
     }
 }
 
-fn for_each_visible_path_tile_run(
+fn visible_paths(
     paths: &[PaintedPath],
-    tiles_start: usize,
     damage: Option<DamageRect>,
-    mut draw: impl FnMut(Range<usize>),
-) {
-    if paths.is_empty() {
-        return;
-    }
-    let Some(rect) = damage else {
-        let total: usize = paths.iter().map(PaintedPath::tile_count).sum();
-        if total > 0 {
-            draw(tiles_start..tiles_start + total);
-        }
-        return;
-    };
-    let mut cursor = tiles_start;
-    let mut run_start: Option<usize> = None;
-    for path in paths {
-        let count = path.tile_count();
-        if count == 0 {
-            continue;
-        }
-        if rect.intersects_clipped(path.bounds(), path.content_mask()) {
-            run_start.get_or_insert(cursor);
-        } else if let Some(start) = run_start.take() {
-            draw(start..cursor);
-        }
-        cursor += count;
-    }
-    if let Some(start) = run_start {
-        draw(start..cursor);
-    }
+) -> impl Iterator<Item = &PaintedPath> {
+    paths
+        .iter()
+        .filter(move |path| damage_intersects_clipped(damage, path.bounds(), path.content_mask()))
 }
 
 fn clamp_scissor_bounds(
@@ -2243,11 +2209,15 @@ struct InstanceBindings {
     native_views: InstanceBinding,
 }
 
-fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
+fn write_instances(
+    scene: &Scene,
+    writer: &mut InstanceBufferWriter,
+    damage: Option<DamageRect>,
+) -> Result<InstanceBindings> {
     let mut path_paints = Vec::with_capacity(scene.paths.len());
     let mut path_curves = Vec::new();
     let mut path_tiles = Vec::new();
-    for path in &scene.paths {
+    for path in visible_paths(&scene.paths, damage) {
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
     Ok(InstanceBindings {
@@ -3494,6 +3464,25 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
                 background: gpui::rgb(0x568fd6).into(),
                 ..Default::default()
             });
+            for x in [12., spinner_x, 192., 124.] {
+                let mut path = gpui::PathBuilder::fill();
+                let at = |dx: f32, dy: f32| gpui::point(gpui::px(x + dx), gpui::px(112. + dy));
+                path.move_to(at(0., 0.));
+                path.line_to(at(10., 0.));
+                path.line_to(at(5., 12.));
+                path.close();
+                scene.insert_primitive(PaintedPath::new(
+                    path.build().unwrap(),
+                    1.,
+                    ContentMask {
+                        bounds: Bounds::new(
+                            gpui::point(gpui::px(0.), gpui::px(0.)),
+                            size(gpui::px(256.), gpui::px(256.)),
+                        ),
+                    },
+                    gpui::blue().into(),
+                ));
+            }
             scene.finish();
             scene
         };
