@@ -1,7 +1,7 @@
 use anyhow::Result;
 use gpui::{FontId, GlyphId, SharedString};
 use gpui_util::collections::FxBuildHasher;
-use hashbrown::HashTable;
+use hashbrown::{HashTable, hash_table::Entry};
 use std::hash::BuildHasher as _;
 
 #[derive(Clone)]
@@ -39,18 +39,25 @@ impl GlyphCache {
         text: &str,
         color: bool,
     ) -> Result<GlyphId> {
-        if let Some(glyph_id) = self.id_for(font_id, text, color) {
-            return Ok(glyph_id);
+        let key = (font_id, color, text);
+        let hash = FxBuildHasher.hash_one(key);
+        match self.ids.entry(
+            hash,
+            |id| self.glyphs[id.0 as usize].key() == key,
+            |id| FxBuildHasher.hash_one(self.glyphs[id.0 as usize].key()),
+        ) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let glyph_id = GlyphId(u32::try_from(self.glyphs.len())?);
+                self.glyphs.push(CanvasGlyph {
+                    font_id,
+                    text: SharedString::from(text),
+                    color,
+                });
+                entry.insert(glyph_id);
+                Ok(glyph_id)
+            }
         }
-        let glyph_id = GlyphId(u32::try_from(self.glyphs.len())?);
-        self.glyphs.push(CanvasGlyph {
-            font_id,
-            text: SharedString::from(text),
-            color,
-        });
-        let hash = |id: &GlyphId| FxBuildHasher.hash_one(self.glyphs[id.0 as usize].key());
-        self.ids.insert_unique(hash(&glyph_id), glyph_id, hash);
-        Ok(glyph_id)
     }
 
     pub(crate) fn glyph(&self, font_id: FontId, glyph_id: GlyphId) -> Option<&CanvasGlyph> {
