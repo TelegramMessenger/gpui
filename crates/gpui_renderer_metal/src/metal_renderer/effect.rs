@@ -471,7 +471,7 @@ impl Effects {
         for job in group {
             runs.push(Run {
                 job: *job,
-                textures: self.allocate(device, &job.effect.textures)?,
+                textures: self.allocate(device, &job.effect.textures, &job.effect.steps)?,
                 next: 0,
                 stale: Some(job.effect.bounds),
             });
@@ -522,15 +522,13 @@ impl Effects {
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
         descriptions: &[EffectTexture],
+        steps: &[EffectStep],
     ) -> Result<Vec<Texture>> {
-        descriptions
-            .iter()
-            .map(|description| {
-                self.acquire(PoolKey::Intermediate(*description), || {
-                    new_effect_texture(device, description)
-                })
+        gpui::allocate_effect_textures(descriptions, steps, |description| {
+            self.acquire(PoolKey::Intermediate(*description), || {
+                new_effect_texture(device, description)
             })
-            .collect()
+        })
     }
 
     /// Builds the pipelines and images that `steps` need.
@@ -685,7 +683,7 @@ impl Effects {
                 let texture = new_effect_texture(device, description)?;
                 // Textures that the effect being prepared already holds stay taken.
                 let taken: Vec<_> = self.pool.iter().map(|pooled| pooled.in_use).collect();
-                let textures = self.allocate(device, textures)?;
+                let textures = self.allocate(device, textures, steps)?;
                 let result = steps.iter().try_for_each(|step| {
                     self.run_image_step(device, command_buffer, step, &textures, &texture)
                 });

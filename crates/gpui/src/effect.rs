@@ -195,6 +195,63 @@ impl EffectStep {
     }
 }
 
+#[doc(hidden)]
+pub fn allocate_effect_textures<T: Clone>(
+    descriptions: &[EffectTexture],
+    steps: &[EffectStep],
+    mut create: impl FnMut(&EffectTexture) -> anyhow::Result<T>,
+) -> anyhow::Result<Vec<T>> {
+    if !(2..=64).contains(&descriptions.len()) {
+        return descriptions.iter().map(create).collect();
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct TextureUse {
+        first_clear: Option<usize>,
+        last: Option<usize>,
+    }
+
+    let mut uses = smallvec::SmallVec::<[TextureUse; 8]>::new();
+    uses.resize(descriptions.len(), TextureUse::default());
+    for (i, step) in steps.iter().enumerate() {
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = binding
+                && let Some(usage) = uses.get_mut(*index)
+            {
+                usage.last = Some(i);
+            }
+        }
+        if let EffectTarget::Texture { index, mip } = step.target()
+            && let Some(usage) = uses.get_mut(index)
+        {
+            if usage.last.is_none()
+                && mip == 0
+                && matches!(step, EffectStep::Draw { area: None, .. })
+            {
+                usage.first_clear = Some(i);
+            }
+            usage.last = Some(i);
+        }
+    }
+
+    let mut textures: Vec<T> = Vec::with_capacity(descriptions.len());
+    for (index, description) in descriptions.iter().enumerate() {
+        if description.mip_levels == 1
+            && let Some(start) = uses[index].first_clear
+            && let Some(slot) = (0..index).find(|&slot| {
+                descriptions[slot] == *description
+                    && uses[slot].last.is_some_and(|last| last < start)
+            })
+        {
+            uses[slot].last = uses[index].last.take();
+            textures.push(textures[slot].clone());
+        } else {
+            textures.push(create(description)?);
+        }
+    }
+    Ok(textures)
+}
+
 /// A [`BackdropEffect`] in a scene.
 pub struct PlacedEffect {
     /// The effect.
@@ -432,5 +489,75 @@ pub mod test_effects {
                 EffectBinding::Image(image),
             )],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn targets(textures: &[EffectTexture], steps: &[EffectStep]) -> Vec<usize> {
+        let mut next = 0;
+        allocate_effect_textures(textures, steps, |_| {
+            let slot = next;
+            next += 1;
+            Ok(slot)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn texture_reuse_stops_at_the_last_reader_including_mip_views() {
+        let texture = EffectTexture {
+            size: [32, 32],
+            mip_levels: 1,
+            format: EffectFormat::Rgba8Unorm,
+        };
+        let draw = |index, source| {
+            let mut effect = test_effects::inversion([0., 0., 32., 32.], texture.size);
+            let mut step = effect.steps.remove(0);
+            if let EffectStep::Draw {
+                target,
+                area,
+                bindings,
+                ..
+            } = &mut step
+            {
+                *target = EffectTarget::Texture { index, mip: 0 };
+                *area = None;
+                bindings[1] = source;
+            }
+            step
+        };
+        let steps = [
+            draw(0, EffectBinding::Frame),
+            draw(1, EffectBinding::Texture(0)),
+            draw(2, EffectBinding::TextureMip(1, 0)),
+            draw(3, EffectBinding::Texture(2)),
+            draw(4, EffectBinding::Texture(3)),
+        ];
+        assert_eq!(targets(&[texture; 5], &steps), [0, 1, 0, 1, 0]);
+        let mut live = steps.to_vec();
+        live.push(draw(4, EffectBinding::TextureMip(0, 0)));
+        assert_eq!(targets(&[texture; 5], &live), [0, 1, 2, 1, 2]);
+        let read_first = [
+            draw(0, EffectBinding::Frame),
+            draw(1, EffectBinding::Texture(2)),
+            draw(2, EffectBinding::Frame),
+        ];
+        assert_eq!(targets(&[texture; 3], &read_first), [0, 0, 1]);
+        let mut different = [texture; 3];
+        different[2].format = EffectFormat::Rgba16Float;
+        assert_eq!(targets(&different, &steps[..3]), [0, 1, 2]);
+        let mipped = EffectTexture {
+            mip_levels: 2,
+            ..texture
+        };
+        assert_eq!(targets(&[mipped; 5], &steps), [0, 1, 2, 3, 4]);
+        let mut partial = steps[..3].to_vec();
+        if let EffectStep::Draw { area, .. } = &mut partial[2] {
+            *area = Some(Bounds::default());
+        }
+        assert_eq!(targets(&[texture; 3], &partial), [0, 1, 2]);
     }
 }

@@ -291,7 +291,8 @@ impl Effects {
                     &effect.steps,
                 )
                 .and_then(|pipelines| {
-                    let (textures, pool_indices) = self.allocate(device, &effect.textures)?;
+                    let (textures, pool_indices) =
+                        self.allocate(device, &effect.textures, &effect.steps)?;
                     Ok(Run {
                         placed,
                         pipelines,
@@ -392,13 +393,13 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         descriptions: &[EffectTexture],
+        steps: &[EffectStep],
     ) -> Result<(Vec<wgpu::Texture>, Vec<usize>)> {
         for description in descriptions {
             check_texture(device, description)?;
         }
-        let mut textures = Vec::with_capacity(descriptions.len());
         let mut indices = Vec::with_capacity(descriptions.len());
-        for description in descriptions {
+        let textures = gpui::allocate_effect_textures(descriptions, steps, |description| {
             let free = self
                 .pool
                 .iter()
@@ -418,9 +419,9 @@ impl Effects {
             pooled.in_use = true;
             pooled.last_used = self.frame;
             pooled.last_run = self.run;
-            textures.push(pooled.texture.clone());
             indices.push(index);
-        }
+            Ok(pooled.texture.clone())
+        })?;
         Ok((textures, indices))
     }
 
@@ -564,7 +565,7 @@ impl Effects {
                 )?;
                 let usage = effect_texture_usage(description.format);
                 let texture = new_texture(device, &description, usage);
-                let (allocated, indices) = self.allocate(device, textures)?;
+                let (allocated, indices) = self.allocate(device, textures, steps)?;
                 for (step, pipeline) in steps.iter().zip(&pipelines) {
                     let sources = Sources {
                         pipeline,
@@ -1694,6 +1695,42 @@ mod tests {
         );
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn consecutive_full_draws_reuse_one_effect_target() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let area = [0., 0., 64., 64.];
+        let mut effect = test_effects::inversion(area, SIZE);
+        let invert = effect.steps.remove(0);
+        let copy = test_effects::image_over(test_effects::green_image(), area, SIZE)
+            .steps
+            .remove(0);
+        for index in 0..3 {
+            effect.textures.push(EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            });
+            let mut capture = invert.clone();
+            if let EffectStep::Draw { target, area, .. } = &mut capture {
+                *target = EffectTarget::Texture { index, mip: 0 };
+                *area = None;
+            }
+            let mut composite = copy.clone();
+            if let EffectStep::Draw { bindings, .. } = &mut composite {
+                bindings[1] = EffectBinding::Texture(index);
+            }
+            effect.steps.extend([capture, composite]);
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, effect, 64.);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == CYAN));
+        assert_eq!(renderer.core.effects.pool.len(), 1);
+        Ok(())
     }
 
     #[test]
