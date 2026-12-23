@@ -617,6 +617,21 @@ fn test_block_with_parking() {
 }
 
 #[test]
+fn block_with_timeout_polls_the_future_without_any_ticks() {
+    TestScheduler::once(async |scheduler| {
+        scheduler.set_timeout_ticks(0..=0);
+        let foreground = scheduler.foreground();
+
+        let ready = foreground.block_with_timeout(Duration::from_millis(100), future::ready(42));
+        assert_eq!(ready.ok(), Some(42));
+
+        let task = scheduler.background().spawn(async { 42 });
+        let queued = foreground.block_with_timeout(Duration::from_millis(100), task);
+        assert!(queued.is_err());
+    });
+}
+
+#[test]
 fn test_helper_methods() {
     // Test the once method
     let result = TestScheduler::once(async |scheduler: Arc<TestScheduler>| {

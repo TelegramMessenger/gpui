@@ -123,13 +123,18 @@ impl TestScheduler {
         let mut cx = Context::from_waker(&waker);
 
         let mut completed = false;
-        for _ in 0..max_ticks {
+        let mut ticks = 0..max_ticks;
+        loop {
             match future.as_mut().poll(&mut cx) {
                 Poll::Ready(()) => {
                     completed = true;
                     break;
                 }
                 Poll::Pending => {}
+            }
+            // A future that is already ready completes even without any ticks.
+            if ticks.next().is_none() {
+                break;
             }
 
             let mut stepped = None;
