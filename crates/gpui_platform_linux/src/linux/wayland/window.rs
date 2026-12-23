@@ -2750,6 +2750,9 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
 }
 
 #[cfg(test)]
+mod test_window;
+
+#[cfg(test)]
 mod toplevel_size_tests {
     use super::*;
 

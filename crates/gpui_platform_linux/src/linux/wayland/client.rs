@@ -1203,7 +1203,9 @@ fn wayland_socket_path(environment: &GraphicalEnvironment) -> anyhow::Result<Pat
 fn wl_seat_version(version: u32) -> anyhow::Result<u32> {
     // We rely on the wl_pointer.frame event
     const WL_SEAT_MIN_VERSION: u32 = 5;
-    const WL_SEAT_MAX_VERSION: u32 = 9;
+    // Mutter repeats held keys itself, and tells only clients of version 10 and later about
+    // repeats of a key whose press an input method took.
+    const WL_SEAT_MAX_VERSION: u32 = 10;
 
     if version < WL_SEAT_MIN_VERSION {
         anyhow::bail!(
@@ -2585,6 +2587,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             prefer_character_input: false,
                         }));
                     }
+                    wl_keyboard::KeyState::Repeated if !keysym.is_modifier_key() => {
+                        let input = PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
+                            is_held: true,
+                            prefer_character_input: false,
+                        });
+                        drop(state);
+                        focused_window.handle_input(input);
+                    }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
@@ -3721,6 +3732,8 @@ mod tests {
         assert!(wl_seat_version(4).is_err());
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
+        // Older clients are not told about the keys that the compositor repeats.
+        assert_eq!(wl_seat_version(10).expect("latest seat version"), 10);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
     }
 
@@ -3950,6 +3963,71 @@ mod tests {
         set_rate(0);
         assert_eq!(press(repeatable), None);
         assert_eq!(press(non_repeatable), None);
+    }
+
+    #[test]
+    fn keys_the_compositor_repeats_are_held() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let keys = keys.clone();
+            move |input| {
+                if let PlatformInput::KeyDown(event) = input {
+                    keys.borrow_mut().push((event.keystroke.key, event.is_held));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let keyboard = wl_keyboard::WlKeyboard::inert(client.connection().backend().downgrade());
+        // `keymap_file` names files after their length, and other tests use the shorter one.
+        let keymap = format!(
+            "{TEST_KEYMAP}
+
+"
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd: keymap_file(keymap.as_bytes()),
+                size: keymap.len() as u32,
+            },
+        );
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        // The compositor repeats keys itself, so the client must not.
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::RepeatInfo { rate: 0, delay: 0 },
+        );
+        let send_key = |key: u32, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial: 2,
+                    time: 0,
+                    key: key - MIN_KEYCODE,
+                    state: WEnum::Value(state),
+                },
+            );
+            keys.take()
+        };
+
+        use wl_keyboard::KeyState::{Pressed, Released, Repeated};
+        assert_eq!(send_key(38, Pressed), [("a".to_owned(), false)]);
+        assert_eq!(send_key(38, Repeated), [("a".to_owned(), true)]);
+        assert_eq!(send_key(38, Released), []);
+        // An input method took the press and passes on the repeats, for example of Backspace
+        // after it deleted the text being composed.
+        assert_eq!(send_key(56, Repeated), [("b".to_owned(), true)]);
     }
 
     #[test]
