@@ -306,6 +306,30 @@ async fn closing_a_minimized_window_releases_its_root(cx: &mut AsyncApp) {
 }
 
 #[test]
+async fn bounds_describe_a_window_outside_every_screen(cx: &mut AsyncApp) {
+    use gpui::{Bounds, point, px, size};
+
+    let handle = open_window(false, cx).await;
+    let parked = Bounds::new(point(px(-20000.), px(100.)), size(px(480.), px(320.)));
+    handle
+        .update(cx, |_, window, _| {
+            window.set_bounds(parked, None);
+            // The first request is relative to the window's screen, which can differ
+            // from the main one. The second one starts without a screen.
+            window.set_bounds(parked, None);
+        })
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    handle
+        .update(cx, |_, window, _| {
+            assert!(native_view(window).window().unwrap().screen().is_none());
+            assert_eq!(window.bounds(), parked);
+            assert_eq!(window.window_bounds(), WindowBounds::Windowed(parked));
+        })
+        .unwrap();
+}
+
+#[test]
 async fn maximized_state_matches_appkit_for_near_and_offset_frames(cx: &mut AsyncApp) {
     let handle = open_window(false, cx).await;
     handle

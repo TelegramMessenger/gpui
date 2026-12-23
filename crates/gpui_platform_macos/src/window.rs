@@ -29,7 +29,7 @@ use futures::channel::oneshot;
 use gpui_platform_apple::display_link::DisplayLinkFrames;
 use gpui_util::ResultExt;
 use objc2::{
-    AnyThread, MainThreadMarker, Message, class, msg_send,
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, ProtocolObject, Sel},
     sel,
@@ -991,8 +991,13 @@ impl MacWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        let window_frame = self.native_window().frame();
-        let Some(screen) = self.native_window().screen() else {
+        let window = self.native_window();
+        let window_frame = window.frame();
+        // A window outside every screen has none. `set_bounds` uses the main screen then.
+        let Some(screen) = window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(window.mtm()))
+        else {
             return Bounds::new(point(px(0.), px(0.)), gpui::DEFAULT_WINDOW_SIZE);
         };
         bounds_from_ns_rect(window_frame, screen.frame())
