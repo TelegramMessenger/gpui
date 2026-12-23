@@ -8222,8 +8222,13 @@ impl Window {
                         modifiers: Modifiers::default(),
                         click_count: 1,
                     });
+                    let pointer_position = self.mouse_position;
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
+                    // The pointer has not moved, so the node must not stay hovered.
+                    self.mouse_position = pointer_position;
+                    self.mouse_hit_test = self.rendered_frame.hit_test(pointer_position);
+                    self.reset_cursor_style(cx);
                 }
             }
             accesskit::Action::Focus => {
@@ -11428,6 +11433,71 @@ mod tests {
             assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
             clicked.borrow_mut().clear();
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_does_not_move_the_pointer(cx: &mut TestAppContext) {
+        struct ButtonView {
+            clicks: Rc<Cell<usize>>,
+            hovered: Rc<Cell<bool>>,
+        }
+
+        impl Render for ButtonView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let hovered = self.hovered.clone();
+                div()
+                    .id("button")
+                    .role(accesskit::Role::Button)
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .size(px(40.))
+                    .child(
+                        canvas(
+                            |bounds, window, _| {
+                                window.insert_hitbox(bounds, crate::HitboxBehavior::Normal)
+                            },
+                            move |_, hitbox, window, _| hovered.set(hitbox.is_hovered(window)),
+                        )
+                        .size_full(),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let hovered = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view({
+            let (clicks, hovered) = (clicks.clone(), hovered.clone());
+            move |_, _| ButtonView { clicks, hovered }
+        });
+        cx.simulate_accessibility_activation();
+        let pointer = point(px(200.), px(200.));
+        cx.simulate_mouse_move(pointer, None, crate::Modifiers::default());
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let (target_node, target_tree) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Button)
+                .map(|(id, _)| (*id, update.tree_id))
+                .unwrap();
+            window.handle_a11y_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree,
+                    target_node,
+                    data: None,
+                },
+                cx,
+            );
+            assert_eq!(clicks.get(), 1);
+
+            window.draw(cx).clear(cx);
+            assert!(!hovered.get(), "the button looks hovered");
+            assert_eq!(window.mouse_position(), pointer);
+        });
     }
 
     struct FileDragView {
