@@ -168,6 +168,97 @@ fn atlas_image_frame(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+fn atlas_resident_grid(criterion: &mut Criterion<BenchMeasurement>) {
+    const TILE: usize = 64;
+    const ROW: usize = 10;
+    const TOTAL: usize = ROW * ROW;
+    const EDGE: usize = TILE * ROW;
+    let mut group = criterion.benchmark_group("atlas_resident_grid");
+    for side in [64, 128, 256, 356, 520] {
+        let extent = DevicePixels(side);
+        let mut fixture = Fixture::new(AtlasTextureKind::Polychrome, size(extent, extent), TOTAL)
+            .expect("create grid");
+        let tile = ScaledPixels(TILE as f32);
+        let edge = DevicePixels(EDGE as i32);
+        let frame = size(edge, edge);
+        let mut scene = Scene::default();
+        let mut builds = 0;
+        for i in 0..TOTAL {
+            let bytes = &mut fixture.entries[i].bytes;
+            let color: [u8; 4] = bytes[..4].try_into().unwrap();
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+            let image = fixture.insert(&fixture.entries[i], &mut builds).unwrap();
+            let bounds = Bounds {
+                origin: Point {
+                    x: ScaledPixels((i % ROW * TILE) as f32),
+                    y: ScaledPixels((i / ROW * TILE) as f32),
+                },
+                size: size(tile, tile),
+            };
+            scene.insert_primitive(image_sprite(image, bounds));
+        }
+        assert_eq!(builds, TOTAL);
+        scene.finish();
+        let batches = scene.batches().count();
+        let verify = || {
+            let image = fixture
+                .renderer
+                .borrow_mut()
+                .render_scene_to_image(&scene, frame)
+                .unwrap();
+            assert_eq!(image.as_bytes().len(), EDGE * EDGE * 4);
+            for (index, pixel) in image.as_bytes().chunks_exact(4).enumerate() {
+                let i = (index / EDGE / TILE) * ROW + index % EDGE / TILE;
+                assert_eq!(pixel, &fixture.entries[i].bytes[..4], "cell {i}");
+            }
+        };
+        verify();
+        let report = MetricReport::new();
+        let mut times = Vec::new();
+        let mut vs = Vec::new();
+        let mut ps = Vec::new();
+        group.bench_function(BenchmarkId::from_parameter(side), |bencher| {
+            let mut frames = 0;
+            let mut renderer = fixture.renderer.borrow_mut();
+            report.discard_pending();
+            bencher.iter(|| {
+                renderer.render_scene(&scene, frame).unwrap();
+                frames += 1;
+            });
+            report.record_sample(frames);
+            match renderer.take_gpu_stats() {
+                Ok(stats) => {
+                    times.extend(stats.frame_times);
+                    vs.extend(stats.vertex_shader_invocations);
+                    ps.extend(stats.fragment_shader_invocations);
+                }
+                Err(error) if error.is::<gpui::GpuStatsUnsupported>() => {
+                    drop(renderer);
+                    fixture.drain_uploads();
+                }
+                Err(error) => panic!("read GPU statistics {error:#}"),
+            }
+        });
+        eprintln!("atlas_resident_grid/{side} batches={batches}");
+        report.print("  ");
+        if !times.is_empty() {
+            times.sort_unstable();
+            eprintln!(
+                "resident size={side} samples={} median_ns={} p95_ns={} vs={:?} ps={:?}",
+                times.len(),
+                times[times.len() / 2].as_nanos(),
+                times[(times.len() * 95).div_ceil(100) - 1].as_nanos(),
+                vs.last(),
+                ps.last()
+            );
+        }
+        verify();
+    }
+    group.finish();
+}
+
 impl Fixture {
     fn new(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, count: usize) -> Result<Self> {
         let renderer = gpui_platform::current_headless_renderer()?
@@ -405,6 +496,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = atlas_upload, atlas_image_frame
+    targets = atlas_upload, atlas_image_frame, atlas_resident_grid
 }
 gpui::bench_main!(benches);

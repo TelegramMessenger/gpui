@@ -10,11 +10,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage,
-    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame,
-    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
-    quad_depth, quad_depth_scale,
+    CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage, FrameTarget,
+    GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba,
+    Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -866,16 +866,28 @@ impl D3D11Renderer {
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
+        let mut bound_sprite = None;
         for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
+            let kind = std::mem::discriminant(&batch);
+            let bind = bound_sprite.take() != Some(kind);
+            let mut texture = |id, range: &Range<usize>| {
+                if range.is_empty() {
+                    return None;
+                }
+                let view = self.atlas.get_texture_view(id)?;
+                bound_sprite = Some(kind);
+                Some(view)
+            };
+
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
                 self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
+            } else if bind {
                 let depth = quad_depth(quad_cursor, depth_scale);
                 self.set_viewport_depth_range(depth, depth)?;
             }
@@ -896,13 +908,13 @@ impl D3D11Renderer {
                 }
                 PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.mono_sprites, texture(texture_id, &range), range, bind)
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.subpixel_sprites, texture(texture_id, &range), range, bind)
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    self.draw_sprites(&self.pipelines.poly_sprites, texture(texture_id, &range), range, bind)
                 }
                 // Custom passes have no D3D11 renderer yet.
                 PrimitiveBatch::Customs(_) => Ok(()),
@@ -1360,81 +1372,27 @@ impl D3D11Renderer {
         )
     }
 
-    fn draw_monochrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
+    fn draw_sprites<T>(
+        &self,
+        pipeline: &PipelineState<T>,
+        texture: Option<[Option<ID3D11ShaderResourceView>; 1]>,
+        range: Range<usize>,
+        bind: bool,
     ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
+        let Some(texture) = texture else {
             return Ok(());
         };
-        self.pipelines.mono_sprites.draw_range_with_texture(
+        let devices = self.devices.as_ref().context("devices missing")?;
+        pipeline.draw_range_with_texture(
             &devices.device_context,
-            &texture_view,
+            &texture,
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_subpixel_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
-        )
-    }
-
-    fn draw_polychrome_sprites(
-        &mut self,
-        texture_id: AtlasTextureId,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
-        if len == 0 {
-            return Ok(());
-        }
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
-            return Ok(());
-        };
-        self.pipelines.poly_sprites.draw_range_with_texture(
-            &devices.device_context,
-            &texture_view,
-            self.globals
-                .batch_params_buffer
-                .as_ref()
-                .context("batch params buffer missing")?,
-            slice::from_ref(&self.globals.sampler),
-            start as u32,
-            len as u32,
+            bind.then_some(slice::from_ref(&self.globals.sampler)),
+            range.start as u32,
+            range.len() as u32,
         )
     }
 
@@ -1899,23 +1857,27 @@ impl<T> PipelineState<T> {
         device_context: &ID3D11DeviceContext,
         texture: &[Option<ID3D11ShaderResourceView>],
         batch_params_buffer: &ID3D11Buffer,
-        sampler: &[Option<ID3D11SamplerState>],
+        sampler: Option<&[Option<ID3D11SamplerState>]>,
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
-        set_pipeline_state(
-            device_context,
-            slice::from_ref(&self.instances.view),
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
-            &self.vertex,
-            &self.fragment,
-            &self.blend_state,
-            &self.depth_stencil_state,
-        );
+        if sampler.is_some() {
+            set_pipeline_state(
+                device_context,
+                slice::from_ref(&self.instances.view),
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                &self.vertex,
+                &self.fragment,
+                &self.blend_state,
+                &self.depth_stencil_state,
+            );
+        }
         unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
+            if let Some(sampler) = sampler {
+                device_context.PSSetSamplers(0, Some(sampler));
+            }
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
@@ -2631,6 +2593,73 @@ mod tests {
             mask,
             gpui::blue().into(),
         ))
+    }
+
+    #[test]
+    fn sprites_rebind_after_skipped_pages_quads_and_frame_changes() -> Result<()> {
+        let mut renderer = test_renderer(40, 8)?;
+        let atlas = renderer.sprite_atlas();
+        let key = |n| {
+            gpui::AtlasKey::Image(gpui::RenderImageParams {
+                image_id: gpui::ImageId(n),
+                frame_index: 0,
+            })
+        };
+        let page = |n, color: [u8; 4]| {
+            atlas
+                .get_or_insert_with(key(n), &mut || {
+                    Ok(Some((
+                        gpui::size(DevicePixels(513), DevicePixels(8)),
+                        std::borrow::Cow::Owned(color.repeat(513 * 8)),
+                    )))
+                })?
+                .context("missing image")
+        };
+        let empty = [0, 0, 0, 255];
+        let first = [28, 63, 241, 255];
+        let second = [252, 157, 36, 255];
+        let gone = page(0, [255; 4])?;
+        let a = page(1, first)?;
+        let b = page(2, second)?;
+        assert_ne!(a.texture_id, b.texture_id);
+        atlas.remove(&key(0));
+        let image = |tile, x| {
+            let bounds = scaled_bounds(x, 0., 8., 8.);
+            PolychromeSprite {
+                order: 0,
+                corner_curve: CornerCurve::default(),
+                pad: 0,
+                tile,
+                grayscale: gpui::PaddedBool32::from(false),
+                opacity: 1.0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            }
+        };
+        for (left, right, l, r) in [(a, b, first, second), (b, a, second, first)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(image(gone, 0.));
+            scene.insert_primitive(image(left, 8.));
+            scene.insert_primitive(image(right, 16.));
+            scene.insert_primitive(solid_quad(20., 0., 20., 8., gpui::red()));
+            scene.insert_primitive(image(right, 24.));
+            scene.insert_primitive(image(left, 32.));
+            scene.finish();
+            renderer.render(&scene, TEST_CLEAR_COLOR)?;
+            let frame = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            for (ix, &pixel) in frame.pixels().iter().enumerate() {
+                let x = ix % 40;
+                let expected = match x {
+                    0..8 => empty,
+                    8..16 | 32..40 => l,
+                    16..20 | 24..32 => r,
+                    _ => [0, 0, 255, 255],
+                };
+                assert_eq!(pixel, expected, "pixel {ix}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
