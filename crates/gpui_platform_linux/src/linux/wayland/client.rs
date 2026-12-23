@@ -4797,32 +4797,83 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_resized_popup_gets_the_requested_size_with_its_shadow() {
+    /// Grants a popup the size of the last positioner, but no side longer than `limit`. Returns
+    /// how often the popup was repositioned until then.
+    fn configure_popup(client: &mut TestClient, popup: &WaylandWindow, limit: u32) -> usize {
         use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_surface};
 
-        // Grants the size of the last positioner.
-        fn configure(client: &mut TestClient, popup: &WaylandWindow) {
-            let wm_base = client.state().globals.wm_base.id().protocol_id();
-            let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
-            let xdg_surface = xdg_surface.protocol_id();
-            let positioner = client
-                .last_request(wm_base, xdg_wm_base::REQ_CREATE_POSITIONER_OPCODE)
-                .expect("a positioner")[0];
-            let size = client
-                .last_request(positioner, xdg_positioner::REQ_SET_SIZE_OPCODE)
-                .expect("the positioner's size");
-            let xdg_popup = client
-                .last_request(xdg_surface, xdg_surface::REQ_GET_POPUP_OPCODE)
-                .expect("an xdg_popup")[0];
-            client.emit(
-                xdg_popup,
-                xdg_popup::EVT_CONFIGURE_OPCODE,
-                &[0, 0, size[0], size[1]],
-            );
-            client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
-        }
+        let wm_base = client.state().globals.wm_base.id().protocol_id();
+        let xdg_surface = popup.0.xdg_surface().expect("an xdg_surface").id();
+        let xdg_surface = xdg_surface.protocol_id();
+        let positioner = client
+            .last_request(wm_base, xdg_wm_base::REQ_CREATE_POSITIONER_OPCODE)
+            .expect("a positioner")[0];
+        let size = client
+            .last_request(positioner, xdg_positioner::REQ_SET_SIZE_OPCODE)
+            .expect("the positioner's size");
+        let xdg_popup = client
+            .last_request(xdg_surface, xdg_surface::REQ_GET_POPUP_OPCODE)
+            .expect("an xdg_popup")[0];
+        let repositions = client.requests(xdg_popup, xdg_popup::REQ_REPOSITION_OPCODE);
+        client.emit(
+            xdg_popup,
+            xdg_popup::EVT_CONFIGURE_OPCODE,
+            &[0, 0, size[0].min(limit), size[1].min(limit)],
+        );
+        client.emit(xdg_surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[1]);
+        repositions.len()
+    }
 
+    #[test]
+    fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
+        const OLD_WM_BASE: &[RegistryEvent] = &[
+            RegistryEvent::GlobalRemove(5),
+            RegistryEvent::Global(6, "xdg_wm_base", 2),
+        ];
+        const SCREEN: u32 = 1000;
+        // The popup asks for 800 by 600 when it is created.
+        for (globals, screen, inset, resize, expected, expected_repositions) in [
+            (&[][..], SCREEN, 0., None, (800., 600.), 0),
+            (&[], SCREEN, 0., Some((300.4, 250.6)), (300., 251.), 1),
+            (&[], SCREEN, 10., None, (800., 600.), 1),
+            (&[], SCREEN, 10., Some((300., 250.)), (300., 250.), 1),
+            // The compositor has the last word.
+            (&[], 200, 0., Some((300., 250.)), (200., 200.), 1),
+            // An old compositor can't reposition a popup.
+            (OLD_WM_BASE, SCREEN, 0., Some((300., 250.)), (800., 600.), 0),
+        ] {
+            let mut client = TestClient::connect_with(globals, &[]);
+            let parent = client.open_window();
+            let options = gpui::popup::PopupOptions {
+                parent: parent.0.handle(),
+                anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+                anchor: Default::default(),
+                gravity: Default::default(),
+                constraint_adjustment: Default::default(),
+                offset: Default::default(),
+                grab: false,
+            };
+            let mut popup =
+                client.open_window_of_kind(WindowKind::AnchoredPopup(options), Some(&parent));
+            popup.set_client_inset(px(inset));
+            if let Some((width, height)) = resize {
+                popup.resize(size(px(width), px(height)));
+            }
+
+            let mut repositions = 0;
+            for _ in 0..4 {
+                repositions = configure_popup(&mut client, &popup, screen);
+            }
+
+            assert!(popup.0.is_configured());
+            let expected = size(px(expected.0), px(expected.1));
+            assert_eq!(popup.content_size(), expected, "{inset} {resize:?}");
+            assert_eq!(repositions, expected_repositions, "{inset} {resize:?}");
+        }
+    }
+
+    #[test]
+    fn a_resized_popup_gets_the_requested_size_with_its_shadow() {
         let mut client = TestClient::connect();
         let parent = client.open_window();
         let options = gpui::popup::PopupOptions {
@@ -4836,11 +4887,11 @@ mod tests {
         };
         let mut popup =
             client.open_window_of_kind(WindowKind::AnchoredPopup(options), Some(&parent));
-        configure(&mut client, &popup);
+        configure_popup(&mut client, &popup, u32::MAX);
 
         popup.set_client_inset(px(10.));
         popup.resize(size(px(200.), px(100.)));
-        configure(&mut client, &popup);
+        configure_popup(&mut client, &popup, u32::MAX);
         assert_eq!(popup.content_size(), size(px(200.), px(100.)));
     }
 
