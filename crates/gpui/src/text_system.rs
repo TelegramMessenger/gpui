@@ -27,7 +27,7 @@ use gpui_util::{
     collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
 use hashlink::LruCache;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
 use std::{
@@ -1016,7 +1016,7 @@ impl WindowTextSystem {
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
-        let mut process_line = |line_text: SharedString, line_start, line_end| {
+        let mut process_line = |line_text: Either<SharedString, &str>, line_start, line_end| {
             font_runs.clear();
 
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
@@ -1066,15 +1066,28 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            let cache = &self.line_layout_cache;
+            let (layout, text) = match line_text {
+                Either::Left(text) => (
+                    cache.layout_wrapped_line(&text, font_size, &font_runs, wrap_width, remaining),
+                    text,
+                ),
+                // Share the cached copy of a slice, so that a cache hit doesn't copy it again.
+                Either::Right(text) => cache.layout_wrapped_line_and_text(
+                    text,
+                    font_size,
+                    &font_runs,
+                    wrap_width,
+                    remaining,
+                    SharedString::clone,
+                ),
+            };
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
                 layout,
                 decoration_runs,
-                text: line_text,
+                text,
             });
 
             // Skip `\n` character.
@@ -1091,14 +1104,14 @@ impl WindowTextSystem {
             let mut line_start = 0;
             for line_text in std::iter::once(first).chain(rest.split('\n')) {
                 let line_end = line_start + line_text.len();
-                if !process_line(SharedString::new(line_text), line_start, line_end) {
+                if !process_line(Either::Right(line_text), line_start, line_end) {
                     break;
                 }
                 line_start = line_end + 1;
             }
         } else {
             let end = text.len();
-            process_line(text, 0, end);
+            process_line(Either::Left(text), 0, end);
         }
 
         self.font_runs_buffer.set(font_runs);
