@@ -554,9 +554,14 @@ impl TestWindow {
         }
         match &event {
             PlatformInput::MouseDown(event) => lock.pressed_buttons.push(event.button),
-            PlatformInput::MouseUp(event) => lock
-                .pressed_buttons
-                .retain(|button| *button != event.button),
+            PlatformInput::MouseUp(event) => {
+                if lock.pressed_buttons.contains(&event.button) {
+                    lock.pressed_buttons
+                        .retain(|button| *button != event.button);
+                } else {
+                    lock.pressed_buttons.clear();
+                }
+            }
             _ => {}
         }
         let Some(mut callback) = lock.input_callback.take() else {

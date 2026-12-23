@@ -620,6 +620,8 @@ mod tests {
         window.simulate_mouse_down(position, MouseButton::Right);
         window.simulate_mouse_up(position, MouseButton::Left);
         window.simulate_mouse_move(position);
+        window.simulate_mouse_up(position, MouseButton::Middle);
+        window.simulate_mouse_move(position);
         window.simulate_mouse_up(position, MouseButton::Right);
         window.simulate_mouse_move(position);
 
@@ -630,6 +632,7 @@ mod tests {
                     None,
                     Some(MouseButton::Left),
                     Some(MouseButton::Right),
+                    None,
                     None
                 ]
             );
