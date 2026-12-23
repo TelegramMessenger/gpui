@@ -5047,6 +5047,7 @@ impl Window {
             self.sprite_atlas.as_ref(),
             &self.rendered_frame.painted_images,
         );
+        self.rasterize_requested_svgs(cx);
         self.evict_unused_sprites();
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
