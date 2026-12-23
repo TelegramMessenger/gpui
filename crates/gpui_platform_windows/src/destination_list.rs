@@ -25,10 +25,12 @@ use gpui_util::ResultExt;
 
 use crate::platform::encode_arguments;
 
+const DOCK_ACTION_V1_BASE: usize = 1 << 30;
+
 #[derive(Default)]
 pub(crate) struct JumpList {
-    actions: Vec<Box<dyn Action>>,
-    dock_menus: Arc<Mutex<Vec<SharedString>>>,
+    actions: Vec<Option<Box<dyn Action>>>,
+    dock_menus: Arc<Mutex<Vec<(usize, SharedString)>>>,
     recent_folders: Arc<Mutex<RecentFolders>>,
     /// Held while an update builds and commits the native list.
     committing: Arc<Mutex<()>>,
@@ -72,8 +74,12 @@ fn publish(
 }
 
 impl JumpList {
-    pub(crate) fn action(&self, index: usize) -> Option<Box<dyn Action>> {
-        self.actions.get(index).map(|action| action.boxed_clone())
+    pub(crate) fn action(&self, token: usize) -> Option<Box<dyn Action>> {
+        let index = token.checked_sub(DOCK_ACTION_V1_BASE)?;
+        self.actions
+            .get(index)?
+            .as_ref()
+            .map(|action| action.boxed_clone())
     }
 
     pub(crate) fn update(
@@ -86,7 +92,7 @@ impl JumpList {
         if let Some(entries) = entries {
             self.recent_folders.lock().folders = entries;
         }
-        let (names, actions): (Vec<_>, _) = menus
+        let (names, actions): (Vec<_>, Vec<_>) = menus
             .into_iter()
             .filter_map(|item| match item {
                 // A jump list task can't be greyed out, so a disabled one is left out.
@@ -96,15 +102,20 @@ impl JumpList {
                     os_action: _,
                     checked: _,
                     disabled,
-                } => (!disabled).then_some((name, action)),
+                } => Some((name, (!disabled).then_some(action))),
                 MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {
                     log::error!("Only `MenuItem::Action` is supported for dock menu on Windows.");
                     None
                 }
             })
             .unzip();
+        *self.dock_menus.lock() = names
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| actions[*index].is_some())
+            .map(|(index, name)| (DOCK_ACTION_V1_BASE + index, name))
+            .collect();
         self.actions = actions;
-        *self.dock_menus.lock() = names;
         let dock_menus = self.dock_menus.clone();
         let recent_folders = self.recent_folders.clone();
         let committing = self.committing.clone();
@@ -123,7 +134,7 @@ impl JumpList {
 // https://github.com/microsoft/Windows-classic-samples/blob/main/Samples/Win7Samples/winui/shell/appshellintegration/RecipePropertyHandler/RecipePropertyHandler.cpp
 fn update_jump_list(
     recent_workspaces: &[SmallVec<[PathBuf; 2]>],
-    dock_menus: &[SharedString],
+    dock_menus: &[(usize, SharedString)],
 ) -> anyhow::Result<Vec<SmallVec<[PathBuf; 2]>>> {
     let (list, removed) = create_destination_list()?;
     add_recent_folders(&list, recent_workspaces, removed.as_ref())?;
@@ -176,7 +187,10 @@ fn create_destination_list() -> anyhow::Result<(ICustomDestinationList, Vec<Smal
     Ok((list, removed))
 }
 
-fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> anyhow::Result<()> {
+fn add_dock_menu(
+    list: &ICustomDestinationList,
+    dock_menus: &[(usize, SharedString)],
+) -> anyhow::Result<()> {
     // `AddUserTasks` rejects an empty collection.
     if dock_menus.is_empty() {
         return Ok(());
@@ -184,8 +198,8 @@ fn add_dock_menu(list: &ICustomDestinationList, dock_menus: &[SharedString]) -> 
     unsafe {
         let tasks: IObjectCollection =
             CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
-        for (idx, name) in dock_menus.iter().enumerate() {
-            let argument = HSTRING::from(format!("--dock-action {idx}"));
+        for (token, name) in dock_menus {
+            let argument = HSTRING::from(format!("--dock-action {token}"));
             let display = name.as_str();
             let description = HSTRING::from(match display {
                 "New Window" => "Opens a new window",
@@ -361,7 +375,7 @@ mod tests {
             let _com = ComApartment::new(COINIT_APARTMENTTHREADED)?;
             update_jump_list(
                 &[smallvec![PathBuf::from(r"C:\App Data")]],
-                &[SharedString::from("New Window")],
+                &[(super::DOCK_ACTION_V1_BASE, SharedString::from("New Window"))],
             )?;
             println!("{COMPLETED}");
             return Ok(());
@@ -459,24 +473,62 @@ mod tests {
     }
 
     #[test]
-    fn dock_menu_leaves_out_disabled_items() {
+    fn disabling_a_dock_menu_item_keeps_later_commands_bound() {
+        let executor = ForegroundExecutor::new(Arc::new(LastFirst::default()));
+        let mut jump_list = JumpList::default();
+        let menu = |disabled| {
+            vec![
+                MenuItem::action("First", NoAction {}).disabled(disabled),
+                MenuItem::action("Second", Unbind("editor::Save".into())),
+            ]
+        };
+        jump_list
+            .update(executor.background_executor(), menu(false), None)
+            .detach();
+        let first_command = jump_list.dock_menus.lock()[0].0;
+        let second_command = jump_list.dock_menus.lock()[1].0;
+        assert!(jump_list.action(first_command).is_some());
+
+        jump_list
+            .update(executor.background_executor(), menu(true), None)
+            .detach();
+
+        assert_eq!(
+            *jump_list.dock_menus.lock(),
+            [(second_command, SharedString::from("Second"))]
+        );
+        assert!(jump_list.action(first_command).is_none());
+        assert_eq!(
+            jump_list.action(second_command).map(|action| action.name()),
+            Some("gpui::Unbind")
+        );
+    }
+
+    #[test]
+    fn legacy_dock_command_cannot_dispatch_a_different_action() {
         let executor = ForegroundExecutor::new(Arc::new(LastFirst::default()));
         let mut jump_list = JumpList::default();
         let menu = vec![
-            MenuItem::action("Unavailable", NoAction {}).disabled(true),
-            MenuItem::action("Available", Unbind("editor::Save".into())),
+            MenuItem::action("A", NoAction {}),
+            MenuItem::action("B", Unbind("editor::Save".into())),
         ];
-        // The dispatcher only queues the commit, so no jump list is written.
         jump_list
             .update(executor.background_executor(), menu, None)
             .detach();
 
-        assert_eq!(*jump_list.dock_menus.lock(), ["Available"]);
+        let old_shortcut_token = 0;
+        assert!(jump_list.action(old_shortcut_token).is_none());
+        let tasks = jump_list.dock_menus.lock();
+        let (a_token, _) = tasks[0];
+        let (b_token, _) = tasks[1];
         assert_eq!(
-            jump_list.action(0).map(|action| action.name()),
+            jump_list.action(a_token).map(|action| action.name()),
+            Some("gpui::NoAction")
+        );
+        assert_eq!(
+            jump_list.action(b_token).map(|action| action.name()),
             Some("gpui::Unbind")
         );
-        assert!(jump_list.action(1).is_none());
     }
 
     #[test]

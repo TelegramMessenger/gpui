@@ -1,0 +1,1 @@
+gpui_platform_windows: Keep Jump List command bindings when an earlier task is disabled. Existing shortcuts use an older command format and are ignored until the app successfully refreshes the Jump List.
