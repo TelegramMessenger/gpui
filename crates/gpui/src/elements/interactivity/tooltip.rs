@@ -12,9 +12,15 @@ use std::{
 pub(super) const DEFAULT_TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
 const HOVERABLE_TOOLTIP_HIDE_DELAY: Duration = Duration::from_millis(500);
 
+type BuildTooltip = Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>;
+
 pub(in crate::elements) enum ActiveTooltip {
     /// Currently delaying before showing the tooltip.
-    WaitingForShow { _task: Task<()> },
+    WaitingForShow {
+        /// The builder from the latest paint, since the element can change during the delay.
+        build_tooltip: BuildTooltip,
+        _task: Task<()>,
+    },
     /// Tooltip is visible, element was hovered or for hoverable tooltips, the tooltip was hovered.
     Visible {
         tooltip: AnyTooltip,
@@ -72,7 +78,7 @@ pub(in crate::elements) fn set_tooltip_on_window(
 pub(in crate::elements) fn register_tooltip_mouse_handlers(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
     tooltip_id: Option<TooltipId>,
-    build_tooltip: Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    build_tooltip: BuildTooltip,
     check_is_hovered: Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Rc<Cell<bool>>,
@@ -82,6 +88,14 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
     let current_view = window.current_view();
     let show_delay = show_delay.unwrap_or(DEFAULT_TOOLTIP_SHOW_DELAY);
     let active_tooltip = active_tooltip.clone();
+
+    if let Some(ActiveTooltip::WaitingForShow {
+        build_tooltip: pending,
+        ..
+    }) = active_tooltip.borrow_mut().as_mut()
+    {
+        *pending = build_tooltip.clone();
+    }
 
     window.on_any_mouse_event(
         move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
@@ -153,7 +167,7 @@ pub(in crate::elements) fn register_tooltip_mouse_handlers(
 /// previous frame, so `check_is_hovered_during_prepaint` is used instead.
 fn handle_tooltip_mouse_move(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    build_tooltip: &BuildTooltip,
     check_is_hovered: &Rc<dyn Fn(&Window) -> bool>,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     tooltip_id: Option<TooltipId>,
@@ -233,7 +247,7 @@ fn handle_tooltip_mouse_move(
 #[cold]
 fn schedule_tooltip_show(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    build_tooltip: &BuildTooltip,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     show_delay: Duration,
     window: &mut Window,
@@ -241,7 +255,6 @@ fn schedule_tooltip_show(
 ) {
     let delayed_show_task = window.spawn(cx, {
         let weak_active_tooltip = Rc::downgrade(active_tooltip);
-        let build_tooltip = build_tooltip.clone();
         let check_is_hovered_during_prepaint = check_is_hovered_during_prepaint.clone();
         async move |cx| {
             cx.background_executor().timer(show_delay).await;
@@ -255,6 +268,15 @@ fn schedule_tooltip_show(
                     active_tooltip.borrow_mut().take();
                     return;
                 }
+                let build_tooltip = match active_tooltip.borrow().as_ref() {
+                    Some(ActiveTooltip::WaitingForShow { build_tooltip, .. }) => {
+                        build_tooltip.clone()
+                    }
+                    None
+                    | Some(
+                        ActiveTooltip::Visible { .. } | ActiveTooltip::WaitingForHide { .. },
+                    ) => return,
+                };
                 show_tooltip(
                     &active_tooltip,
                     &build_tooltip,
@@ -270,13 +292,14 @@ fn schedule_tooltip_show(
     active_tooltip
         .borrow_mut()
         .replace(ActiveTooltip::WaitingForShow {
+            build_tooltip: build_tooltip.clone(),
             _task: delayed_show_task,
         });
 }
 
 fn show_tooltip(
     active_tooltip: &Rc<RefCell<Option<ActiveTooltip>>>,
-    build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+    build_tooltip: &BuildTooltip,
     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
     window: &mut Window,

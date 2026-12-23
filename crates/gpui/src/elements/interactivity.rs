@@ -7554,6 +7554,46 @@ mod tests {
         assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
     }
 
+    #[gpui::test]
+    fn pending_tooltip_describes_the_element_when_it_is_shown(cx: &mut TestAppContext) {
+        struct Tooltip(&'static str);
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let text = self.0;
+                div().size(px(10.)).debug_selector(move || text.into())
+            }
+        }
+
+        struct Player {
+            action: &'static str,
+        }
+
+        impl Render for Player {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let action = self.action;
+                div()
+                    .id("toggle")
+                    .size(px(50.))
+                    .tooltip(move |_, cx| cx.new(|_| Tooltip(action)).into())
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| Player { action: "play" });
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        view.update(cx, |view, cx| {
+            view.action = "pause";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY / 2);
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("play").is_none());
+        assert!(cx.debug_bounds("pause").is_some());
+    }
+
     #[test]
     fn pending_hoverable_tooltip_does_not_show_after_target_moves() {
         let (mut test_app, any_window, captured_active_tooltip) = create_tooltip_owner_test(None);
