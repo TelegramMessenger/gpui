@@ -36,35 +36,35 @@ pub(crate) fn derive_visual_context(input: TokenStream) -> TokenStream {
 
             fn update_window_entity<__T: 'static, __R>(
                 &mut self,
-                entity: &::gpui::Entity<__T>,
-                update: impl FnOnce(&mut __T, &mut ::gpui::Window, &mut ::gpui::Context<__T>) -> __R,
+                __entity: &::gpui::Entity<__T>,
+                __update: impl FnOnce(&mut __T, &mut ::gpui::Window, &mut ::gpui::Context<__T>) -> __R,
             ) -> __R {
-                ::gpui::AppContext::update_entity(self.#app_variable, entity, |entity, cx| update(entity, self.#window_variable, cx))
+                ::gpui::AppContext::update_entity(self.#app_variable, __entity, |__entity, __cx| __update(__entity, self.#window_variable, __cx))
             }
 
             fn new_window_entity<__T: 'static>(
                 &mut self,
-                build_entity: impl FnOnce(&mut ::gpui::Window, &mut ::gpui::Context<'_, __T>) -> __T,
+                __build_entity: impl FnOnce(&mut ::gpui::Window, &mut ::gpui::Context<'_, __T>) -> __T,
             ) -> ::gpui::Entity<__T> {
-                ::gpui::AppContext::new(self.#app_variable, |cx| build_entity(self.#window_variable, cx))
+                ::gpui::AppContext::new(self.#app_variable, |__cx| __build_entity(self.#window_variable, __cx))
             }
 
             fn replace_root_view<__V>(
                 &mut self,
-                build_view: impl FnOnce(&mut ::gpui::Window, &mut ::gpui::Context<__V>) -> __V,
+                __build_view: impl FnOnce(&mut ::gpui::Window, &mut ::gpui::Context<__V>) -> __V,
             ) -> ::gpui::Entity<__V>
             where
                 __V: 'static + ::gpui::Render,
             {
-                self.#window_variable.replace_root(self.#app_variable, build_view)
+                self.#window_variable.replace_root(self.#app_variable, __build_view)
             }
 
-            fn focus<__V>(&mut self, entity: &::gpui::Entity<__V>)
+            fn focus<__V>(&mut self, __entity: &::gpui::Entity<__V>)
             where
                 __V: ::gpui::Focusable,
             {
-                let focus_handle = ::gpui::Focusable::focus_handle(entity, self.#app_variable);
-                self.#window_variable.focus(&focus_handle, self.#app_variable);
+                let __focus_handle = ::gpui::Focusable::focus_handle(__entity, self.#app_variable);
+                self.#window_variable.focus(&__focus_handle, self.#app_variable);
             }
         }
     };
