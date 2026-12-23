@@ -1,7 +1,7 @@
 use crate::{
     App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, PlacedLine, Point,
     RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    WrappedLineLayout, black, fill, point, px, size, text_system::PlacedRow, underline_y_offset,
     util::round_to_device_pixel,
 };
 use derive_more::{Deref, DerefMut};
@@ -550,6 +550,7 @@ fn paint_line(
         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
         let mut decorations = DecorationCursor::default();
         let mut glyph_state = window.glyph_paint_state();
+        let mask = window.content_mask().bounds;
         let has_decorations = decoration_runs
             .iter()
             .any(|run| run.underline.is_some() || run.strikethrough.is_some());
@@ -559,6 +560,18 @@ fn paint_line(
         // the line: in f32 the sum drifts by whole pixels over thousands of glyphs.
         for placed in line.rows() {
             let row_y = placed.origin.y;
+            if (row_y + line_height < mask.top() || row_y > mask.bottom())
+                && !has_decorations
+                && is_row_hidden(
+                    placed,
+                    row_y + baseline_offset,
+                    layout.font_size,
+                    mask,
+                    window,
+                )
+            {
+                continue;
+            }
             let row_x_offset = placed.origin.x - placed.row.start_x();
             let mut active = 0..0;
             let mut color = black();
@@ -755,6 +768,25 @@ fn paint_line(
     })
 }
 
+/// Whether the glyphs of a row are all too far above or below `mask` to reach into it.
+fn is_row_hidden(
+    placed: PlacedRow<'_>,
+    baseline: Pixels,
+    font_size: Pixels,
+    mask: Bounds<Pixels>,
+    window: &Window,
+) -> bool {
+    placed.row.runs().all(|(font_id, glyphs)| {
+        let bounds = window.text_system().bounding_box(font_id, font_size);
+        // Variable fonts and rasterization can extend glyphs beyond the bounds of the font.
+        let reach = bounds.top().abs().max(bounds.bottom().abs()) + font_size * 2. + px(4.);
+        glyphs.iter().all(|glyph| {
+            let y = baseline + glyph.position.y;
+            y + reach < mask.top() || y - reach > mask.bottom()
+        })
+    })
+}
+
 /// Painting backgrounds visits glyph runs and opens a layer, so callers skip it when there's
 /// nothing to paint.
 fn has_background(decoration_runs: &[DecorationRun]) -> bool {
@@ -865,7 +897,7 @@ mod tests {
         WrapBoundary, canvas, font, hsla,
     };
     use proptest::prelude::{Strategy, any, prop};
-    use std::rc::Rc;
+    use std::{rc::Rc, sync::atomic::Ordering};
 
     /// Helper: build a ShapedLine from glyph descriptors without the platform text system.
     /// Each glyph is described as (byte_index, x_position).
@@ -2157,6 +2189,128 @@ mod tests {
                 }
             }
         }
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn rows_outside_the_mask_paint_the_same_glyphs(cx: &mut TestAppContext) {
+        let platform =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let mut test_cx =
+            TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, platform.clone());
+        test_underline_handler_at_scales(&mut test_cx, move |window, cx| {
+            let text = SharedString::from("ab👋cdefgh".repeat(40));
+            let run = TextRun {
+                len: text.len(),
+                color: black(),
+                ..TextRun::default()
+            };
+            let mut line = window
+                .text_system()
+                .shape_text(text, px(15.), &[run], Some(px(100.)), None)
+                .unwrap()
+                .remove(0);
+            // Marks stacked on a letter can end up many rows away from it.
+            let unwrapped = &line.layout.unwrapped_layout;
+            let mut runs = unwrapped.runs.clone();
+            for (ix, position) in runs
+                .iter_mut()
+                .flat_map(|run| run.glyphs.positions_mut())
+                .enumerate()
+            {
+                position.y = match ix % 41 {
+                    7 => px(-190.),
+                    29 => px(230.),
+                    _ => px(0.),
+                };
+            }
+            line.layout = Arc::new(WrappedLineLayout {
+                unwrapped_layout: Arc::new(LineLayout {
+                    font_size: unwrapped.font_size,
+                    width: unwrapped.width,
+                    ascent: unwrapped.ascent,
+                    descent: unwrapped.descent,
+                    runs,
+                    len: unwrapped.len,
+                }),
+                wrap_boundaries: line.layout.wrap_boundaries.clone(),
+                wrap_width: line.layout.wrap_width,
+            });
+            assert!(line.row_count() > 20);
+
+            let line_height = px(20.);
+            let color = line.decoration_runs[0].color;
+            let bounds = Bounds::new(point(px(10.), px(300.)), size(px(70.), px(45.)));
+            let mask = Some(crate::ContentMask { bounds });
+            let glyph_lookups = || platform.raster_bounds_calls.load(Ordering::SeqCst);
+            let lookups = glyph_lookups();
+            for y in [px(-1000.), px(700.)] {
+                window.with_content_mask(mask, |window| {
+                    let origin = point(px(4.3), y);
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .unwrap()
+                });
+            }
+            assert_eq!(glyph_lookups(), lookups);
+
+            let sprites = |window: &mut Window| {
+                let scene = window.flatten_painted_scene();
+                let glyphs = scene.monochrome_sprites.iter();
+                let emoji = scene.polychrome_sprites.iter();
+                (
+                    glyphs
+                        .map(|sprite| (sprite.bounds, sprite.tile, sprite.color))
+                        .collect::<Vec<_>>(),
+                    emoji
+                        .map(|sprite| (sprite.bounds, sprite.tile))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let mut painted = (0, 0);
+            for step in 0..60 {
+                let origin = point(px(4.3), px(step as f32 * -13.7) + px(390.));
+                window.clear_painted_scene();
+                window.with_content_mask(mask, |window| {
+                    line.paint(origin, line_height, TextAlign::Left, None, window, cx)
+                        .unwrap()
+                });
+                let actual = sprites(window);
+
+                window.clear_painted_scene();
+                window.with_content_mask(mask, |window| {
+                    window.paint_layer(|window| {
+                        let placed = line.placement(origin, line_height, TextAlign::Left, None);
+                        let baseline = line.layout.unwrapped_layout.baseline_offset(line_height);
+                        for row in placed.rows() {
+                            let row_x = row.origin.x - row.row.start_x();
+                            for (font_id, glyphs) in row.row.runs() {
+                                for glyph in glyphs {
+                                    let y = row.origin.y + baseline + glyph.position.y;
+                                    let origin = point(row_x + glyph.position.x, y);
+                                    if glyph.is_emoji {
+                                        window.paint_emoji(origin, font_id, glyph.id, px(15.))
+                                    } else {
+                                        window.paint_glyph(
+                                            origin,
+                                            font_id,
+                                            glyph.id,
+                                            px(15.),
+                                            color,
+                                        )
+                                    }
+                                    .unwrap();
+                                }
+                            }
+                        }
+                    })
+                });
+                let expected = sprites(window);
+                assert_eq!(actual, expected, "step {step}");
+                painted.0 += expected.0.len();
+                painted.1 += expected.1.len();
+            }
+            assert!(painted.0 > 100 && painted.1 > 10, "{painted:?}");
+        });
         test_cx.quit();
     }
 
