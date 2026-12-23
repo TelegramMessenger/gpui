@@ -4968,9 +4968,12 @@ impl ScrollHandle {
                 let mut scroll_offset = state.offset.borrow_mut();
                 let viewport = state.inner_bounds().map(PrecisePixels::from);
 
+                // A hidden overflow ignores the wheel, but code can still scroll it.
+                let scrolls = |overflow| matches!(overflow, Overflow::Scroll | Overflow::Hidden);
+
                 match active_item.strategy {
                     ScrollStrategy::FirstVisible => {
-                        if state.overflow.y == Overflow::Scroll {
+                        if scrolls(state.overflow.y) {
                             let child_height = bounds.size.height;
                             // A child that already fills the viewport stays where it is.
                             if bounds.top() + scroll_offset.y <= viewport.top()
@@ -4992,7 +4995,7 @@ impl ScrollHandle {
                     }
                 }
 
-                if state.overflow.x == Overflow::Scroll {
+                if scrolls(state.overflow.x) {
                     let child_width = bounds.size.width;
                     if bounds.left() + scroll_offset.x <= viewport.left()
                         && bounds.right() + scroll_offset.x >= viewport.right()
@@ -8054,6 +8057,24 @@ mod tests {
             ScrollView::wrap(column, cx)
         });
         assert_eq!(handle.max_offset().y, px(50.));
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_scrolls_a_hidden_overflow(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        handle.scroll_to_item(4);
+        cx.draw(Point::default(), size(px(100.), px(40.)), |_, cx| {
+            let strip = div()
+                .id("strip")
+                .size_full()
+                .flex()
+                .overflow_hidden()
+                .track_scroll(&handle)
+                .children((0..5).map(|_| div().flex_none().w(px(40.))));
+            ScrollView::wrap(strip, cx)
+        });
+        assert_eq!(handle.offset().x, px(-100.));
     }
 
     #[gpui::test]
