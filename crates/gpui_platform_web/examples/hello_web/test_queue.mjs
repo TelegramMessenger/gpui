@@ -106,6 +106,13 @@ try {
             stress.stop();
             while (!stress.stopped()) await yieldToBrowser();
             stress.free();
+            // A worker often holds the lock of a queue that closes, but not every time.
+            for (let round = 0; round < 16; round++) {
+                const closing = new fixture.QueueStress(${workers}, batch);
+                while (!closing.ready()) await yieldToBrowser();
+                closing.send_batch(batch);
+                closing.free();
+            }
             return { workers: ${workers}, items: rounds * batch, rounds };
         })()`,
     });

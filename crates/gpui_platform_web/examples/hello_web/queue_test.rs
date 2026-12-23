@@ -40,9 +40,10 @@ impl QueueStress {
                 let stopped = stopped.clone();
                 wasm_thread::spawn(move || {
                     ready.fetch_add(1, Ordering::Release);
-                    while let Some(item) = receiver.pop().expect("receive work") {
-                        reply_sender.send(priority(item), item).expect("send reply");
-                    }
+                    // Both queues can close while the worker still uses them.
+                    while let Ok(Some(item)) = receiver.pop()
+                        && reply_sender.send(priority(item), item).is_ok()
+                    {}
                     stopped.fetch_add(1, Ordering::Release);
                 })
             })

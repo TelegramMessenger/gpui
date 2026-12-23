@@ -38,20 +38,34 @@ struct PriorityQueueState<T> {
 }
 
 impl<T> PriorityQueueState<T> {
+    fn spin_lock(&self) -> MutexGuard<'_, PriorityQueues<T>> {
+        loop {
+            match self.queues.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Locks the queues to disconnect the last sender or receiver.
+    ///
+    /// Either can be dropped on the main thread of a browser, which traps instead of waiting.
+    fn lock_to_disconnect(&self) -> MutexGuard<'_, PriorityQueues<T>> {
+        if cfg!(target_family = "wasm") {
+            self.spin_lock()
+        } else {
+            self.queues.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
     fn send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
         let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         self.push(queues, priority, item)
     }
 
     fn spin_send(&self, priority: Priority, item: T) -> Result<(), SendError<T>> {
-        let queues = loop {
-            match self.queues.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
-            }
-        };
-        self.push(queues, priority, item)
+        self.push(self.spin_lock(), priority, item)
     }
 
     fn push(
@@ -173,12 +187,7 @@ impl<T> Drop for PriorityQueueSender<T> {
             // means any receiver that saw a live sender is already waiting, so the
             // notification below reaches it; without this, a receiver between its check
             // and its wait would miss the wake-up and block forever.
-            drop(
-                self.state
-                    .queues
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
+            drop(self.state.lock_to_disconnect());
             self.state.condvar.notify_all();
         }
     }
@@ -296,14 +305,8 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// Returns [`RecvError`] if the queue is empty and the sender has been dropped.
     pub fn spin_try_pop(&mut self) -> Result<Option<T>, RecvError> {
-        let queues = loop {
-            match self.state.queues.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
-            }
-        };
-        self.state.try_pop_locked(&mut self.rand, queues)
+        self.state
+            .try_pop_locked(&mut self.rand, self.state.spin_lock())
     }
 
     /// Pops an element from the priority queue blocking if necessary.
@@ -391,11 +394,7 @@ impl<T> Drop for PriorityQueueReceiver<T> {
             .receiver_count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         if previous == 1 {
-            let mut queues = self
-                .state
-                .queues
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut queues = self.state.lock_to_disconnect();
             let pending = (
                 std::mem::take(&mut queues.high_priority),
                 std::mem::take(&mut queues.medium_priority),
