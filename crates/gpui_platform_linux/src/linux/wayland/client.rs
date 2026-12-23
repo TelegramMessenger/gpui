@@ -1709,15 +1709,12 @@ impl WaylandConnection {
                 // A popup grab must reference a press event or the compositor declines it and
                 // immediately dismisses the popup, so use the most recent press serial, or no
                 // grab before any press.
-                let popup_grab = options.grab.then(|| {
-                    let serial = state
-                        .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
-                });
-                (Some(parent), popup_grab.flatten())
+                let popup_grab = state
+                    .serial_tracker
+                    .latest_press_serial()
+                    .filter(|_| options.grab)
+                    .map(|serial| (serial.as_raw(), state.wl_seat.clone()));
+                (Some(parent), popup_grab)
             }
             _ => {
                 let parent = state
@@ -5733,6 +5730,56 @@ mod tests {
             [cursor(&[SHAPE]), cursor(&[])],
             [[Some(CursorStyle::Arrow); 2]; 2]
         );
+    }
+
+    #[test]
+    fn popup_grab_follows_press_order_across_serial_rollover() {
+        let client = TestClient::connect();
+        let keyboard = client.enable_keyboard();
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        let grab = || {
+            client
+                .state()
+                .serial_tracker
+                .latest_press_serial()
+                .map(Serial::as_raw)
+        };
+        let key = |serial, state| {
+            client.send(
+                &keyboard,
+                wl_keyboard::Event::Key {
+                    serial,
+                    time: 0,
+                    key: 30,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+        let button = |serial, state| {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Button {
+                    serial,
+                    time: 0,
+                    button: 0x110,
+                    state: WEnum::Value(state),
+                },
+            );
+        };
+
+        assert_eq!(grab(), None);
+        button(0, wl_pointer::ButtonState::Pressed);
+        assert_eq!(grab(), Some(0));
+        button(1, wl_pointer::ButtonState::Released);
+        key(u32::MAX, wl_keyboard::KeyState::Pressed);
+        assert_eq!(grab(), Some(u32::MAX));
+        button(2, wl_pointer::ButtonState::Pressed);
+        assert_eq!(grab(), Some(2));
+        key(3, wl_keyboard::KeyState::Released);
+        button(4, wl_pointer::ButtonState::Released);
+        assert_eq!(grab(), Some(2));
+        key(5, wl_keyboard::KeyState::Pressed);
+        assert_eq!(grab(), Some(5));
     }
 
     #[test]
