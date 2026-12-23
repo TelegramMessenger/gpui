@@ -21,8 +21,8 @@ use core_text::{
     font::{CTFont, CTFontNameSpecifier},
     font_collection::CTFontCollectionRef,
     font_descriptor::{
-        CTFontDescriptor, kCTFontOrientationDefault, kCTFontSlantTrait, kCTFontSymbolicTrait,
-        kCTFontWeightTrait, kCTFontWidthTrait,
+        CTFontDescriptor, CTFontTraits, kCTFontOrientationDefault, kCTFontSlantTrait,
+        kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::{kCTFontAttributeName, kCTParagraphStyleAttributeName},
@@ -587,28 +587,8 @@ impl AppleTextSystemState {
                 }
             }
 
-            // We've seen a number of panics in production caused by calling font.properties()
-            // which unwraps a downcast to CFNumber. This is an attempt to avoid the panic,
-            // and to try and identify the incalcitrant font.
-            let traits = native_font.all_traits();
-            if unsafe {
-                !(traits
-                    .get(kCTFontSymbolicTrait)
-                    .downcast::<CFNumber>()
-                    .is_some()
-                    && traits
-                        .get(kCTFontWidthTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontWeightTrait)
-                        .downcast::<CFNumber>()
-                        .is_some()
-                    && traits
-                        .get(kCTFontSlantTrait)
-                        .downcast::<CFNumber>()
-                        .is_some())
-            } {
+            // font.properties() expects all four traits to be present and numeric.
+            if !has_required_font_traits(&native_font.all_traits()) {
                 log::error!(
                     "Failed to read traits for font {full_name:?} (PostScript name {postscript_name:?})"
                 );
@@ -1446,6 +1426,23 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
     bitmaps: ColorBitmapSupport::Drawn,
 };
 
+fn has_required_font_traits(traits: &CTFontTraits) -> bool {
+    // SAFETY: Core Text exports these keys as immutable string constants.
+    let keys = unsafe {
+        [
+            kCTFontSymbolicTrait,
+            kCTFontWidthTrait,
+            kCTFontWeightTrait,
+            kCTFontSlantTrait,
+        ]
+    };
+    keys.into_iter().all(|key| {
+        traits
+            .find(key)
+            .is_some_and(|value| value.downcast::<CFNumber>().is_some())
+    })
+}
+
 /// Core Text tells only whether a font has color glyphs, not which ones, so the tables are read
 /// directly.
 fn font_face_info(font: &FontKitFont) -> FontFaceInfo {
@@ -1557,7 +1554,11 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS};
+    use super::{
+        CFNumber, CFString, CTFontTraits, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
+        has_required_font_traits, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
+        kCTFontWidthTrait,
+    };
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
@@ -1566,6 +1567,26 @@ mod tests {
         RenderGlyphParams, font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
+
+    #[test]
+    fn required_font_traits_must_be_present_and_numeric() {
+        // SAFETY: Core Text owns these constant strings for the lifetime of the process.
+        let mut pairs = unsafe {
+            [
+                CFString::wrap_under_get_rule(kCTFontSymbolicTrait),
+                CFString::wrap_under_get_rule(kCTFontWidthTrait),
+                CFString::wrap_under_get_rule(kCTFontWeightTrait),
+                CFString::wrap_under_get_rule(kCTFontSlantTrait),
+            ]
+        }
+        .map(|key| (key, CFNumber::from(0).as_CFType()));
+
+        let valid = |pairs: &[_]| has_required_font_traits(&CTFontTraits::from_CFType_pairs(pairs));
+        assert!(!valid(&pairs[..3]));
+        assert!(valid(&pairs));
+        pairs[3].1 = CFString::new("invalid").as_CFType();
+        assert!(!valid(&pairs));
+    }
 
     #[test]
     fn test_font_data_reopens_the_selected_face() {
