@@ -180,6 +180,27 @@ struct LayoutScope {
     nodes: SmallVec<[NodeId; 4]>,
 }
 
+impl LayoutScope {
+    fn recycle_unrequested(&mut self, frame: u64, free_nodes: &mut Vec<NodeId>) -> bool {
+        let requested = if self.frame == frame {
+            self.requested
+        } else {
+            0
+        };
+        if requested < self.nodes.len() {
+            free_nodes.extend(self.nodes.drain(requested..));
+            let capacity = self.nodes.capacity();
+            if requested > 0
+                && requested <= capacity / LAYOUT_BUFFER_SHRINK_DIVISOR
+                && capacity > MAX_IDLE_LAYOUT_BUFFER_BYTES / size_of::<NodeId>()
+            {
+                self.nodes.shrink_to_fit();
+            }
+        }
+        requested > 0
+    }
+}
+
 struct CachedNode {
     /// The last frame the node was requested in.
     frame: u64,
@@ -433,6 +454,13 @@ impl TaffyLayoutEngine {
         self.absolute_layouts.capacity() * size_of::<(LayoutId, AbsoluteLayout)>()
             + self.layout_bounds_scratch_space.capacity() * size_of::<LayoutId>()
             + self.cache.scopes.capacity() * size_of::<(PathHash, LayoutScope)>()
+            + self
+                .cache
+                .scopes
+                .values()
+                .filter(|scope| scope.nodes.spilled())
+                .map(|scope| scope.nodes.capacity() * size_of::<NodeId>())
+                .sum::<usize>()
             + self.cache.requested_scopes.capacity() * size_of::<PathHash>()
             + self.cache.free_nodes.capacity() * size_of::<NodeId>()
     }
@@ -1068,27 +1096,14 @@ impl LayoutCache {
                     let Some(scope) = self.scopes.get_mut(scope_hash) else {
                         continue;
                     };
-                    let requested = if scope.frame == frame {
-                        scope.requested
-                    } else {
-                        0
-                    };
-                    free_nodes.extend(scope.nodes.drain(requested..));
-                    if requested == 0 {
+                    if !scope.recycle_unrequested(frame, free_nodes) {
                         self.scopes.remove(scope_hash);
                     }
                 }
             }
             None => {
-                self.scopes.retain(|_, scope| {
-                    let requested = if scope.frame == frame {
-                        scope.requested
-                    } else {
-                        0
-                    };
-                    free_nodes.extend(scope.nodes.drain(requested..));
-                    requested > 0
-                });
+                self.scopes
+                    .retain(|_, scope| scope.recycle_unrequested(frame, free_nodes));
             }
         }
         let requested_scopes_used = self.requested_scopes.len();
@@ -3016,6 +3031,55 @@ mod tests {
         assert!(
             final_capacity <= MIN_TAFFY_NODE_CAPACITY,
             "expected final capacity <= {MIN_TAFFY_NODE_CAPACITY}, got {final_capacity}"
+        );
+    }
+
+    #[crate::test]
+    fn taffy_releases_layout_scope_storage_when_panels_collapse(cx: &mut TestAppContext) {
+        let frames = (0..8)
+            .flat_map(|expanded| [Some(expanded), None])
+            .map(|expanded| {
+                frame(move |_| {
+                    let controls = |groups| {
+                        (0..groups)
+                            .map(|_| div().flex().children((0..48).map(|_| div().size(px(4.)))))
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(div().id("workspace").children(controls(48)))
+                        .children((0..8).map(|panel| {
+                            div()
+                                .id(panel)
+                                .child(
+                                    div()
+                                        .h(px(8.))
+                                        .debug_selector(move || format!("header-{panel}")),
+                                )
+                                .children(controls(if expanded == Some(panel) { 64 } else { 0 }))
+                        }))
+                        .into_any_element()
+                })
+            })
+            .collect();
+
+        let observations = assert_frames_match_uncached_with(
+            cx,
+            frames,
+            |_| {},
+            |window| {
+                (
+                    window.layout_node_capacity(),
+                    window.layout_aux_allocated_bytes(),
+                )
+            },
+        );
+        let (first_capacity, first_bytes) = observations[1][0];
+        let (last_capacity, last_bytes) = observations.last().unwrap()[0];
+        assert_eq!(first_capacity, last_capacity);
+        assert!(
+            last_bytes <= first_bytes + MAX_IDLE_LAYOUT_BUFFER_BYTES,
+            "collapsed scopes increased retained bytes from {first_bytes} to {last_bytes}"
         );
     }
 
