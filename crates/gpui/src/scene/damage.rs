@@ -428,6 +428,15 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         return;
     }
 
+    if let Some(indices) = sparse_replacements(before, after) {
+        for items in [before, after] {
+            for &index in &indices {
+                add(items[index].region);
+            }
+        }
+        return;
+    }
+
     let mut pairs = matches(before, after);
     let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
         pairs.as_slice()
@@ -436,6 +445,34 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
     };
     emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
     emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
+}
+
+/// Если ни один заменённый ключ не встречается в другом кадре, все пары уже
+/// стоят на своих местах. Ограничиваем число проходов числом областей перерисовки.
+fn sparse_replacements(
+    before: &[Painted],
+    after: &[Painted],
+) -> Option<SmallVec<[usize; MAX_DAMAGE_REGIONS]>> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let mut indices = SmallVec::<[usize; MAX_DAMAGE_REGIONS]>::new();
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        if old.key != new.key {
+            if indices.len() == MAX_DAMAGE_REGIONS {
+                return None;
+            }
+            indices.push(index);
+        }
+    }
+    for &index in &indices {
+        if after.iter().any(|entry| entry.key == before[index].key)
+            || before.iter().any(|entry| entry.key == after[index].key)
+        {
+            return None;
+        }
+    }
+    Some(indices)
 }
 
 fn emit_gaps(
@@ -875,6 +912,38 @@ mod tests {
                 .bounds,
             region(19, 9, 53, 21)
         );
+    }
+
+    #[test]
+    fn sparse_replacements_keep_unchanged_duplicates_and_emit_old_regions_first() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = [1, 2, 2, 3, 2, 4].map(painted);
+        let after = [5, 2, 2, 6, 2, 7].map(painted);
+        assert_eq!(
+            sparse_replacements(&before, &after).as_deref(),
+            Some(&[0, 3, 5][..])
+        );
+        let mut changed = Vec::new();
+        changed_primitives(&before, &after, |area| changed.push(area.left));
+        assert_eq!(changed, [1, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn sparse_replacements_defer_moves_ambiguous_matches_and_dense_changes() {
+        let painted = |key| Painted {
+            key,
+            region: DamageRegion::default(),
+        };
+        let before = [1, 2, 3].map(painted);
+        for keys in [[3, 2, 1], [2, 2, 4], [4, 1, 5]] {
+            assert!(sparse_replacements(&before, &keys.map(painted)).is_none());
+        }
+        assert!(sparse_replacements(&before, &before[..2]).is_none());
+        let dense = [painted(1); MAX_DAMAGE_REGIONS + 1];
+        assert!(sparse_replacements(&dense, &[painted(2); MAX_DAMAGE_REGIONS + 1]).is_none());
     }
 
     #[test]
