@@ -52,13 +52,14 @@ where
     }
 }
 
+type RenderItems =
+    dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>;
+
 /// A list element for efficiently laying out and displaying a list of uniform-height elements.
 pub struct UniformList {
     item_count: usize,
     item_to_measure_index: usize,
-    render_items: Box<
-        dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>,
-    >,
+    render_items: Box<RenderItems>,
     decorations: Vec<Box<dyn UniformListDecoration>>,
     interactivity: ElementBox<Interactivity>,
     scroll_handle: Option<UniformListScrollHandle>,
@@ -69,8 +70,16 @@ pub struct UniformList {
 
 /// Frame state used by the [UniformList].
 pub struct UniformListFrameState {
+    measured_item: Option<ElementBox<MeasuredItem>>,
     items: SmallVec<[AnyElement; 32]>,
     decorations: SmallVec<[AnyElement; 2]>,
+}
+
+struct MeasuredItem {
+    size: Size<Pixels>,
+    text_style: crate::TextStyle,
+    rem_size: Pixels,
+    focus: Option<crate::FocusId>,
 }
 
 struct UntrackedListScrollState {
@@ -295,15 +304,37 @@ impl Element for UniformList {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let max_items = self.item_count;
-        let item_size = (self.sizing_behavior == ListSizingBehavior::Infer)
-            .then(|| self.measure_item(global_id, window, cx));
+        let mut measured_item = None;
         let layout_id = self.interactivity.request_layout_keeping_style(
             global_id,
             inspector_id,
             window,
             cx,
-            |style, window, cx| match item_size {
-                Some(item_size) => window.with_text_style(style.text_style().cloned(), |window| {
+            |style, window, cx| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    if self.sizing_behavior != ListSizingBehavior::Infer {
+                        return window.request_layout_with_style(style, None, cx);
+                    }
+
+                    let text_style = window.text_style();
+                    let rem_size = window.rem_size();
+                    let focus = window.focused(cx).map(|handle| handle.id);
+                    let dragging = cx.has_active_drag();
+                    let item_size = Self::measure_item(
+                        &*self.render_items,
+                        max_items,
+                        self.item_to_measure_index,
+                        window,
+                        cx,
+                    );
+                    if !dragging {
+                        measured_item = Some(ElementBox::new_with(|| MeasuredItem {
+                            size: item_size,
+                            text_style,
+                            rem_size,
+                            focus,
+                        }));
+                    }
                     window.request_keyed_measure(
                         style,
                         (item_size, max_items),
@@ -332,16 +363,14 @@ impl Element for UniformList {
                             }
                         },
                     )
-                }),
-                None => window.with_text_style(style.text_style().cloned(), |window| {
-                    window.request_layout_with_style(style, None, cx)
-                }),
+                })
             },
         );
 
         (
             layout_id,
             UniformListFrameState {
+                measured_item,
                 items: SmallVec::new(),
                 decorations: SmallVec::new(),
             },
@@ -371,7 +400,7 @@ impl Element for UniformList {
             ListHorizontalSizingBehavior::Unconstrained
         );
 
-        let longest_item_size = self.measure_item(global_id, window, cx);
+        let longest_item_size = self.prepaint_item_size(global_id, frame_state, window, cx);
         let content_width = if can_scroll_horizontally {
             padded_bounds.size.width.max(longest_item_size.width)
         } else {
@@ -701,9 +730,10 @@ impl UniformList {
         self
     }
 
-    fn measure_item(
+    fn prepaint_item_size(
         &self,
         global_id: Option<&GlobalElementId>,
+        frame_state: &UniformListFrameState,
         window: &mut Window,
         cx: &mut App,
     ) -> Size<Pixels> {
@@ -729,17 +759,44 @@ impl UniformList {
                 .cloned()
         };
         window.with_text_style(text_style, |window| {
-            let item_ix = cmp::min(self.item_to_measure_index, self.item_count - 1);
-            let mut items = (self.render_items)(item_ix..item_ix + 1, window, cx);
-            let Some(mut item_to_measure) = items.pop() else {
-                return Size::default();
-            };
-            item_to_measure.layout_as_root(
-                size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+            if let Some(item) = &frame_state.measured_item
+                && !cx.has_active_drag()
+                && item.rem_size == window.rem_size()
+                && item.focus == window.focused(cx).map(|handle| handle.id)
+                && item.text_style == window.text_style()
+            {
+                return item.size;
+            }
+            Self::measure_item(
+                &*self.render_items,
+                self.item_count,
+                self.item_to_measure_index,
                 window,
                 cx,
             )
         })
+    }
+
+    fn measure_item(
+        render_items: &RenderItems,
+        item_count: usize,
+        item_to_measure_index: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Size<Pixels> {
+        if item_count == 0 {
+            return Size::default();
+        }
+        let item_ix = cmp::min(item_to_measure_index, item_count - 1);
+        let mut items = render_items(item_ix..item_ix + 1, window, cx);
+        let Some(mut item_to_measure) = items.pop() else {
+            return Size::default();
+        };
+        item_to_measure.layout_as_root(
+            size(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+            window,
+            cx,
+        )
     }
 
     /// Track and render scroll state of this list with reference to the given scroll handle.
@@ -980,6 +1037,60 @@ mod test {
                 },
             );
         }
+    }
+
+    #[gpui::test]
+    fn infer_list_measures_once_per_draw(cx: &mut TestAppContext) {
+        struct InferList {
+            requests: Rc<RefCell<Vec<usize>>>,
+            hidden: bool,
+            focus: Option<FocusHandle>,
+        }
+
+        impl Render for InferList {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let requests = self.requests.clone();
+                let list = uniform_list("entries", 100, move |range, _, _| {
+                    requests.borrow_mut().push(range.len());
+                    range.map(|_| div().h(px(20.))).collect()
+                })
+                .with_sizing_behavior(ListSizingBehavior::Infer)
+                .size_full();
+                if let Some(focus) = &self.focus {
+                    list.track_focus(focus).focus(|style| style.hidden())
+                } else if self.hidden {
+                    list.hidden()
+                } else {
+                    list
+                }
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        let focus = cx.update(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            focus
+        });
+        let counts = [(false, None), (true, None), (true, Some(focus))].map(|(hidden, focus)| {
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, cx| {
+                cx.new(|_| InferList {
+                    requests: requests.clone(),
+                    hidden,
+                    focus,
+                })
+                .into_any_element()
+            });
+            let requests = requests.borrow();
+            if hidden {
+                requests.len()
+            } else {
+                assert!(requests.iter().any(|&len| len >= 5));
+                requests.iter().filter(|&&len| len == 1).count()
+            }
+        });
+        assert_eq!(counts, [1, 1, 1]);
     }
 
     #[gpui::test]
@@ -1244,6 +1355,7 @@ mod test {
     }
 
     struct FlipTestList {
+        hidden: bool,
         handle: Option<UniformListScrollHandle>,
         flip: bool,
         count: usize,
@@ -1271,6 +1383,7 @@ mod test {
             .y_flipped(self.flip)
             .w(px(100.))
             .h(self.height);
+            let list = if self.hidden { list.hidden() } else { list };
             match &self.handle {
                 Some(handle) => list.track_scroll(handle),
                 None => list,
@@ -1313,6 +1426,7 @@ mod test {
         let handle = UniformListScrollHandle::new();
         let rows = Rc::new(RefCell::new(Vec::new()));
         cx.add_window_view(|_, _| FlipTestList {
+            hidden: false,
             handle: Some(handle.clone()),
             flip: true,
             count: 100,
@@ -1329,6 +1443,7 @@ mod test {
 
         let rows = Rc::new(RefCell::new(Vec::new()));
         let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+            hidden: false,
             handle: None,
             flip: true,
             count: 100,
@@ -1358,6 +1473,44 @@ mod test {
             cx.run_until_parked();
             assert_eq!(*rows.borrow(), expected);
         }
+
+        for hidden in [true, false] {
+            view.update(cx, |view, cx| {
+                view.hidden = hidden;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            if hidden {
+                assert!(rows.borrow().is_empty());
+            } else {
+                assert_eq!(*rows.borrow(), scrolled);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn hidden_empty_list_clears_tracked_children(cx: &mut TestAppContext) {
+        let handle = UniformListScrollHandle::new();
+        let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+            hidden: false,
+            handle: Some(handle.clone()),
+            flip: false,
+            count: 100,
+            height: px(30.),
+            rows: Rc::default(),
+        });
+        assert_eq!(handle.0.borrow().base_handle.children_count(), 100);
+        assert!(handle.0.borrow().base_handle.bounds_for_item(0).is_some());
+
+        view.update(cx, |view, cx| {
+            view.hidden = true;
+            view.count = 0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let state = handle.0.borrow();
+        assert_eq!(state.base_handle.children_count(), 0);
+        assert!(state.base_handle.bounds_for_item(0).is_none());
     }
 
     #[gpui::test]
@@ -1366,6 +1519,7 @@ mod test {
             let tracked = handle.is_some();
             let rows = Rc::new(RefCell::new(Vec::new()));
             let (view, cx) = cx.add_window_view(|_, _| FlipTestList {
+                hidden: false,
                 handle,
                 flip: true,
                 count: 0,
