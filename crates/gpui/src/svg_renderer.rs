@@ -440,17 +440,20 @@ fn downsample_premultiplied(rgba: &[u8], width: usize) -> Vec<u8> {
     {
         let (top, bottom) = rows.split_at(row);
         for ((top, bottom), pixel) in top
-            .chunks_exact(8)
-            .zip(bottom.chunks_exact(8))
-            .zip(out_row.chunks_exact_mut(4))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(bottom.as_chunks::<8>().0)
+            .zip(out_row.as_chunks_mut::<4>().0)
         {
-            for channel in 0..4 {
-                let sum = u16::from(top[channel])
-                    + u16::from(top[channel + 4])
-                    + u16::from(bottom[channel])
-                    + u16::from(bottom[channel + 4]);
-                pixel[channel] = ((sum + 2) / 4) as u8;
-            }
+            const MASK: u64 = 0x00ff_00ff_00ff_00ff;
+            let top = u64::from_le_bytes(*top);
+            let bottom = u64::from_le_bytes(*bottom);
+            let rb = (top & MASK) + (bottom & MASK);
+            let ga = ((top >> 8) & MASK) + ((bottom >> 8) & MASK);
+            let average =
+                |pair: u64| ((pair + (pair >> 32) + 0x0002_0002) >> 2) as u32 & 0x00ff_00ff;
+            *pixel = (average(rb) | (average(ga) << 8)).to_le_bytes();
         }
     }
     out
@@ -618,6 +621,22 @@ mod tests {
         RenderGlyphParams, TextRenderingMode,
     };
     use std::borrow::Cow;
+
+    #[test]
+    fn downsample_rounds_each_channel_independently() {
+        let mut input = vec![0; 1021 * 16];
+        let mut expected = Vec::new();
+        for sum in 0..=1020_usize {
+            for (channel, total) in [sum, 1020 - sum, sum / 2, 1020].into_iter().enumerate() {
+                for sample in 0..4 {
+                    let offset = (sample / 2 * 1021 + sum) * 8 + sample % 2 * 4;
+                    input[offset + channel] = total.saturating_sub(sample * 255).min(255) as u8;
+                }
+                expected.push(((total + 2) / 4) as u8);
+            }
+        }
+        assert_eq!(downsample_premultiplied(&input, 2042), expected);
+    }
 
     const IBM_PLEX_REGULAR: &[u8] =
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
