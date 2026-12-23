@@ -11,6 +11,9 @@ use wayland_cursor::{CursorImageBuffer, CursorTheme};
 
 pub(crate) struct Cursor {
     loaded_theme: Option<LoadedTheme>,
+    /// The other themes and sizes loaded so far. Dropping a `CursorTheme` doesn't destroy its
+    /// pool and buffers, so each one is kept to be used again.
+    unused_themes: Vec<LoadedTheme>,
     size: u32,
     scaled_size: u32,
     surface: WlSurface,
@@ -40,6 +43,7 @@ impl Cursor {
             .unwrap_or(size);
         let mut this = Self {
             loaded_theme: None,
+            unused_themes: Vec::new(),
             size,
             scaled_size: size,
             surface: globals.compositor.create_surface(&globals.qh, ()),
@@ -51,10 +55,17 @@ impl Cursor {
     }
 
     fn set_theme_internal(&mut self, theme_name: Option<String>) {
-        if let Some(loaded_theme) = self.loaded_theme.as_ref()
-            && loaded_theme.name == theme_name
-            && loaded_theme.scaled_size == self.scaled_size
-        {
+        let scaled_size = self.scaled_size;
+        let is_wanted = |loaded_theme: &LoadedTheme| {
+            loaded_theme.name == theme_name && loaded_theme.scaled_size == scaled_size
+        };
+        if self.loaded_theme.as_ref().is_some_and(is_wanted) {
+            return;
+        }
+        if let Some(index) = self.unused_themes.iter().position(is_wanted) {
+            let loaded_theme = self.unused_themes.swap_remove(index);
+            self.unused_themes
+                .extend(self.loaded_theme.replace(loaded_theme));
             return;
         }
         // `CursorTheme::load` would replace the scaled size with `XCURSOR_SIZE`.
@@ -71,11 +82,13 @@ impl Cursor {
             .context("Wayland: Failed to load cursor theme")
             .log_err()
         {
-            self.loaded_theme = Some(LoadedTheme {
+            let loaded_theme = LoadedTheme {
                 theme,
                 name: theme_name,
-                scaled_size: self.scaled_size,
-            });
+                scaled_size,
+            };
+            self.unused_themes
+                .extend(self.loaded_theme.replace(loaded_theme));
         }
     }
 
@@ -173,7 +186,7 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use wayland_client::{
         Proxy as _, delegate_noop,
-        protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_surface},
+        protocol::{wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_surface},
     };
 
     struct State;
@@ -246,6 +259,7 @@ mod tests {
                     name: None,
                     scaled_size,
                 }),
+                unused_themes: Vec::new(),
                 size: 24,
                 scaled_size,
                 surface: compositor.create_surface(&handle, ()),
@@ -275,5 +289,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn theme_is_loaded_once_for_each_scale() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let compositor: wl_compositor::WlCompositor = registry.bind(1, 6, &handle, ());
+        let shm: WlShm = registry.bind(2, 1, &handle, ());
+        let shm_id = shm.id().protocol_id();
+        let seat: wl_seat::WlSeat = registry.bind(3, 1, &handle, ());
+        let pointer = seat.get_pointer(&handle, ());
+        let mut cursor = Cursor {
+            loaded_theme: None,
+            unused_themes: Vec::new(),
+            size: 24,
+            scaled_size: 24,
+            surface: compositor.create_surface(&handle, ()),
+            shm,
+            connection: connection.clone(),
+        };
+
+        // The pointer moves back and forth between two monitors.
+        for scale in [1, 2, 1, 2, 1] {
+            cursor.set_icon(&pointer, 1, &["default"], scale);
+        }
+        connection.flush().unwrap();
+
+        let pools = sent_requests(&mut server)
+            .iter()
+            .filter(|(object, opcode, _)| {
+                (*object, *opcode) == (shm_id, wl_shm::REQ_CREATE_POOL_OPCODE)
+            })
+            .count();
+        assert_eq!(pools, 2);
     }
 }
