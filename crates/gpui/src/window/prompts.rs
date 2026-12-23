@@ -48,6 +48,7 @@ impl PromptHandle {
         let prompt_view = Rc::new(AnyView::from(view.clone()));
         // Builder может сохранить созданный handle вне окна.
         let response_view = Rc::downgrade(&prompt_view);
+        let prompt_focus = view.focus_handle(cx);
         let response_subscription = cx.subscribe(&view, move |_, response: &PromptResponse, cx| {
             let Some(response_view) = response_view.upgrade() else {
                 return;
@@ -63,12 +64,14 @@ impl PromptHandle {
                         window.refresh();
                         if let Some(previous_focus) = prompt.previous_focus {
                             window.focus(&previous_focus, cx);
+                        } else if prompt_focus.id.contains_focused(window, cx) {
+                            window.blur(cx);
                         }
                     }
                 })
                 .ok();
         });
-        window.focus(&view.focus_handle(cx), cx);
+        window.focus(&prompt_focus, cx);
 
         RenderablePromptHandle {
             _response_subscription: response_subscription,
@@ -450,10 +453,12 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("prompt").is_some());
+        let focus = cx.update(|window, cx| window.focused(cx).unwrap());
 
         cx.simulate_keystrokes("enter");
         assert_eq!(answer.try_recv(), Ok(Some(0)));
         assert!(cx.debug_bounds("prompt").is_none());
+        cx.update(|window, _| assert!(!focus.is_focused(window)));
     }
 
     #[gpui::test]
