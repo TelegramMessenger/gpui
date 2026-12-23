@@ -4594,11 +4594,11 @@ impl ScrollAnchor {
                 (state.inner_bounds().origin - *this.last_origin.borrow()).map(PrecisePixels::from);
             let mut offset = state.offset.borrow_mut();
             let previous = *offset;
-            // The user has no way to scroll an axis with visible overflow back.
-            if state.overflow.x != Overflow::Visible {
+            // Skip axes whose overflow forbids programmatic scrolling.
+            if allows_programmatic_scroll(state.overflow.x) {
                 offset.x = target.x;
             }
-            if state.overflow.y != Overflow::Visible {
+            if allows_programmatic_scroll(state.overflow.y) {
                 offset.y = target.y;
             }
             // Drawing clamps the offset. A target past the end must not redraw
@@ -4964,7 +4964,7 @@ impl ScrollHandle {
                         }
                     }
                     ScrollStrategy::Top => {
-                        if state.overflow.y != Overflow::Visible {
+                        if allows_programmatic_scroll(state.overflow.y) {
                             scroll_offset.y = viewport.top() - bounds.top();
                         }
                     }
@@ -12015,14 +12015,14 @@ mod tests {
         struct Page {
             handle: ScrollHandle,
             anchor: ScrollAnchor,
+            overflow: Point<Overflow>,
         }
 
         impl Render for Page {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
+                let mut page = div()
                     .id("page")
                     .size(px(100.))
-                    .overflow_y_scroll()
                     .track_scroll(&self.handle)
                     .child(div().w(px(300.)).h(px(80.)))
                     .child(
@@ -12033,40 +12033,111 @@ mod tests {
                                 .h(px(10.)),
                         ),
                     )
-                    .child(div().h(px(200.)))
+                    .child(div().h(px(200.)));
+                page.style().overflow.x = Some(self.overflow.x);
+                page.style().overflow.y = Some(self.overflow.y);
+                page
             }
         }
 
-        let handle = ScrollHandle::new();
-        let anchor = ScrollAnchor::for_handle(handle.clone());
-        let (_, cx) = cx.add_window_view(|_, _| Page {
-            handle: handle.clone(),
-            anchor: anchor.clone(),
-        });
-        let platform = cx.platform_window();
-        cx.update(|window, cx| anchor.scroll_to(window, cx));
-        platform.simulate_frame_request(Default::default());
-        cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert_eq!(handle.offset(), point(px(0.), px(-80.)));
+        for (overflow_x, overflow_y, expected) in [
+            (Overflow::Visible, Overflow::Scroll, point(px(0.), px(-80.))),
+            (Overflow::Clip, Overflow::Clip, point(px(0.), px(0.))),
+            (Overflow::Clip, Overflow::Scroll, point(px(0.), px(-80.))),
+            (Overflow::Clip, Overflow::Hidden, point(px(0.), px(-80.))),
+            (Overflow::Scroll, Overflow::Clip, point(px(-25.), px(0.))),
+            (Overflow::Hidden, Overflow::Clip, point(px(-25.), px(0.))),
+            (
+                Overflow::Scroll,
+                Overflow::Hidden,
+                point(px(-25.), px(-80.)),
+            ),
+            (
+                Overflow::Hidden,
+                Overflow::Scroll,
+                point(px(-25.), px(-80.)),
+            ),
+            (
+                Overflow::Hidden,
+                Overflow::Hidden,
+                point(px(-25.), px(-80.)),
+            ),
+            (
+                Overflow::Scroll,
+                Overflow::Scroll,
+                point(px(-25.), px(-80.)),
+            ),
+        ] {
+            let handle = ScrollHandle::new();
+            let anchor = ScrollAnchor::for_handle(handle.clone());
+            let (_, cx) = cx.add_window_view(|_, _| Page {
+                handle: handle.clone(),
+                anchor: anchor.clone(),
+                overflow: point(overflow_x, overflow_y),
+            });
+            let platform = cx.platform_window();
+            cx.update(|window, cx| anchor.scroll_to(window, cx));
+            platform.simulate_frame_request(Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                handle.offset(),
+                expected,
+                "anchor overflow=({overflow_x:?}, {overflow_y:?})"
+            );
+        }
 
         let cx = cx.add_empty_window();
-        let handle = ScrollHandle::new();
-        handle.scroll_to_top_of_item(2);
-        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
-            let item = || div().flex_none().w(px(60.));
-            let strip = div()
-                .id("strip")
-                .size_full()
-                .flex()
-                .overflow_x_scroll()
-                .track_scroll(&handle)
-                .child(item().h(px(150.)))
-                .child(item())
-                .child(item().mt(px(20.)).h(px(50.)));
-            ScrollView::wrap(strip, cx)
-        });
-        assert_eq!(handle.offset(), point(px(-80.), px(0.)));
+        for (overflow_x, overflow_y, expected) in [
+            (Overflow::Scroll, Overflow::Visible, point(px(-80.), px(0.))),
+            (Overflow::Clip, Overflow::Clip, point(px(0.), px(0.))),
+            (Overflow::Scroll, Overflow::Clip, point(px(-80.), px(0.))),
+            (Overflow::Hidden, Overflow::Clip, point(px(-80.), px(0.))),
+            (Overflow::Clip, Overflow::Scroll, point(px(0.), px(-20.))),
+            (Overflow::Clip, Overflow::Hidden, point(px(0.), px(-20.))),
+            (
+                Overflow::Scroll,
+                Overflow::Hidden,
+                point(px(-80.), px(-20.)),
+            ),
+            (
+                Overflow::Hidden,
+                Overflow::Scroll,
+                point(px(-80.), px(-20.)),
+            ),
+            (
+                Overflow::Hidden,
+                Overflow::Hidden,
+                point(px(-80.), px(-20.)),
+            ),
+            (
+                Overflow::Scroll,
+                Overflow::Scroll,
+                point(px(-80.), px(-20.)),
+            ),
+        ] {
+            let handle = ScrollHandle::new();
+            handle.scroll_to_top_of_item(2);
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let item = || div().flex_none().w(px(60.));
+                let mut strip = div()
+                    .id("strip")
+                    .size_full()
+                    .flex()
+                    .track_scroll(&handle)
+                    .child(item().h(px(150.)))
+                    .child(item())
+                    .child(item().mt(px(20.)).h(px(50.)));
+                strip.style().overflow.x = Some(overflow_x);
+                strip.style().overflow.y = Some(overflow_y);
+                ScrollView::wrap(strip, cx)
+            });
+            assert_eq!(
+                handle.offset(),
+                expected,
+                "scroll_to_top_of_item overflow=({overflow_x:?}, {overflow_y:?})"
+            );
+        }
     }
 
     #[gpui::test]
@@ -12074,16 +12145,16 @@ mod tests {
         struct Page {
             handle: ScrollHandle,
             anchor: ScrollAnchor,
+            overflow: Point<Overflow>,
             renders: Rc<Cell<usize>>,
         }
 
         impl Render for Page {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 self.renders.set(self.renders.get() + 1);
-                div()
+                let mut page = div()
                     .id("page")
                     .size(px(100.))
-                    .overflow_y_scroll()
                     .track_scroll(&self.handle)
                     .child(div().h(px(80.)))
                     .child(
@@ -12093,7 +12164,10 @@ mod tests {
                             .debug_selector(|| "target".into())
                             .h(px(10.)),
                     )
-                    .child(div().h(px(40.)))
+                    .child(div().h(px(40.)));
+                page.style().overflow.x = Some(self.overflow.x);
+                page.style().overflow.y = Some(self.overflow.y);
+                page
             }
         }
 
@@ -12103,22 +12177,37 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| Page {
             handle: handle.clone(),
             anchor: anchor.clone(),
+            overflow: point(Overflow::Visible, Overflow::Scroll),
             renders: renders.clone(),
         });
-        let scroll_to_target = |cx: &mut VisualTestContext| {
+        let scroll_to_target = |cx: &mut VisualTestContext, anchor: &ScrollAnchor| {
             cx.update(|window, cx| anchor.scroll_to(window, cx));
             cx.update(|window, cx| window.simulate_next_frame(cx));
             cx.run_until_parked();
         };
 
         // The page ends 30px below the viewport, so the target cannot reach the top.
-        scroll_to_target(cx);
+        scroll_to_target(cx, &anchor);
         assert_eq!(cx.debug_bounds("target").unwrap().top(), px(50.));
         assert_eq!(handle.offset().y, px(-30.));
 
         let renders_after_scrolling = renders.get();
-        scroll_to_target(cx);
+        scroll_to_target(cx, &anchor);
         assert_eq!(renders.get(), renders_after_scrolling);
+
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Page {
+            handle: handle.clone(),
+            anchor: anchor.clone(),
+            overflow: point(Overflow::Clip, Overflow::Clip),
+            renders: renders.clone(),
+        });
+        let renders_before = renders.get();
+        scroll_to_target(cx, &anchor);
+        assert_eq!(handle.offset(), Point::default());
+        assert_eq!(renders.get(), renders_before);
     }
 
     #[gpui::test]
