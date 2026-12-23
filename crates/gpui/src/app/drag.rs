@@ -204,7 +204,7 @@ impl App {
         })
     }
 
-    fn with_active_drag_hidden<R>(
+    pub(crate) fn with_active_drag_hidden<R>(
         &mut self,
         callback: impl FnOnce(&AnyDrag, &mut Self) -> R,
     ) -> Option<R> {
@@ -223,7 +223,7 @@ impl App {
         Some(result)
     }
 
-    /// Consumes the drag before dispatching drop predicates and listeners, even if they reject it.
+    /// Consumes the drag before dispatching drop listeners.
     /// The platform session, if any, remains until the platform ends it.
     pub(crate) fn dispatch_drag_drop(
         &mut self,

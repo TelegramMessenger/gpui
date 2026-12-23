@@ -88,19 +88,20 @@ fn dispatch_drop_listeners(
     if listeners.peek().is_none() {
         return;
     }
+    // A rejected drag stays active for the elements behind this one, until the release ends it.
+    if let Some(predicate) = can_drop_predicate
+        && cx.with_active_drag_hidden(|drag, cx| predicate(drag.value.as_ref(), window, cx))
+            != Some(true)
+    {
+        return;
+    }
     cx.dispatch_drag_drop(|value, cx| {
-        if let Some(predicate) = can_drop_predicate
-            && !predicate(value, window, cx)
-        {
-            return;
-        }
         for (_, listener) in listeners {
             listener(value, window, cx);
         }
         cx.stop_propagation();
     })
     .expect("checked for an active drag of this type above");
-    // Even a rejected drop consumes the drag and must clear its preview.
     window.refresh();
 }
 
@@ -6211,6 +6212,46 @@ mod tests {
             assert!(!cx.update(|_, cx| cx.has_active_drag()));
             assert_eq!(dropped.get(), accepts.then_some(7));
             assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_drop_that_a_child_rejects_reaches_its_parent(cx: &mut TestAppContext) {
+        struct Column {
+            card_accepts: bool,
+            dropped_on: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Column {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let card_accepts = self.card_accepts;
+                let record = |target| {
+                    let dropped_on = self.dropped_on.clone();
+                    move |_: &u32, _: &mut Window, _: &mut App| dropped_on.borrow_mut().push(target)
+                };
+                div().size_full().on_drop(record("column")).child(
+                    div()
+                        .id("card")
+                        .size(px(50.))
+                        .on_drag(7_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                        .can_drop(move |_, _, _| card_accepts)
+                        .on_drop(record("card")),
+                )
+            }
+        }
+
+        for (card_accepts, target) in [(true, "card"), (false, "column")] {
+            let dropped_on = Rc::new(RefCell::new(Vec::new()));
+            let (_, cx) = cx.add_window_view(|_, _| Column {
+                card_accepts,
+                dropped_on: dropped_on.clone(),
+            });
+            let left = MouseButton::Left;
+            cx.simulate_mouse_down(point(px(10.), px(10.)), left, Modifiers::none());
+            cx.simulate_mouse_move(point(px(30.), px(30.)), Some(left), Modifiers::none());
+            cx.simulate_mouse_up(point(px(30.), px(30.)), left, Modifiers::none());
+            assert_eq!(*dropped_on.borrow(), [target]);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
         }
     }
 
