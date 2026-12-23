@@ -537,7 +537,15 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                     state.wake = None;
                     next
                 }
-                NextFrame::At(_) => next,
+                NextFrame::At(deadline) => {
+                    if animation.steps.is_some()
+                        && let Some((due, _)) = &state.wake
+                        && *due < deadline
+                    {
+                        state.wake = None;
+                    }
+                    next
+                }
             };
 
             (element.request_layout(window, cx), element)
@@ -1510,6 +1518,23 @@ mod tests {
         // The next animation takes over on the next frame, half a second in.
         assert_eq!(simulate_next_frame(&window, cx), 1);
         assert_eq!(chained.borrow().last(), Some(&0.5));
+    }
+
+    #[gpui::test]
+    fn test_later_step_replaces_the_pending_one(cx: &mut TestAppContext) {
+        let fast = vec![one_second().repeat().with_steps(10)];
+        let (deltas, window) = open_test_window_with_animations(cx, fast);
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second().repeat().with_steps(4)];
+                cx.notify();
+            })
+            .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0, 0.0, 0.25]);
     }
 
     #[gpui::test]
