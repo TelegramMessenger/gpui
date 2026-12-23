@@ -3,6 +3,7 @@ use crate::{
     AssetSource, DevicePixels, Font, FontId, FontStyle, FontWeight, GenericFontFamily, IsZero,
     RenderImage, Result, SharedString, Size, TextSystem,
     assets::ImageLayoutSize,
+    color::swap_red_and_blue,
     file_system::{FileSystem, ReadLimit},
     size, swap_rgba_pa_to_bgra,
 };
@@ -411,11 +412,7 @@ impl ParsedSvg {
             downsample_to_premultiplied_bgra(pixmap.data(), pixmap.width() as usize)
         } else {
             let mut bytes = pixmap.take();
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                let rgba = u32::from_le_bytes(*pixel);
-                *pixel =
-                    ((rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
-            }
+            swap_red_and_blue(&mut bytes);
             bytes
         };
         Ok((requested_size, bytes))

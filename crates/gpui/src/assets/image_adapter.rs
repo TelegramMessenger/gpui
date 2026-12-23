@@ -1,6 +1,6 @@
 use crate::{
     BgraImage, DefaultImageDecoder, ImageCacheError, ImageDecodeLimits, ImageDecoder, ImageFormat,
-    ImageFrame, RenderImage, size,
+    ImageFrame, RenderImage, color::swap_red_and_blue, size,
 };
 use anyhow::{Context as _, Result};
 use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
@@ -16,8 +16,9 @@ impl BgraImage {
     /// Converts an owned RGBA image to BGRA in place.
     pub fn from_rgba(buffer: RgbaImage) -> Result<Self> {
         let (width, height) = buffer.dimensions();
-        let mut pixels = buffer.into_raw_bgra();
+        let mut pixels = buffer.into_raw();
         pixels.truncate(width as usize * height as usize * 4);
+        swap_red_and_blue(&mut pixels);
         Self::from_bgra(width, height, pixels)
     }
 }
@@ -553,6 +554,24 @@ mod tests {
                 DynamicImage::ImageRgb8(rgb).into_rgba8().into_raw_bgra()
             );
             assert_eq!(pixels.as_ptr(), output.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rgba_images_become_bgra_in_their_own_buffer() -> Result<()> {
+        for width in [1, 3, 4, 7, 8, 9, 33] {
+            let rgba = RgbaImage::from_fn(width, 3, |x, y| {
+                Rgba([x as u8, y as u8, 200, (x * y) as u8])
+            });
+            let buffer = rgba.as_ptr();
+            let expected = rgba
+                .pixels()
+                .flat_map(|&Rgba([r, g, b, a])| [b, g, r, a])
+                .collect::<Vec<_>>();
+            let image = BgraImage::from_rgba(rgba)?;
+            assert_eq!(image.as_bytes(), expected);
+            assert_eq!(image.as_bytes().as_ptr(), buffer);
         }
         Ok(())
     }

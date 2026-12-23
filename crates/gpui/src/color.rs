@@ -29,6 +29,13 @@ pub fn swap_rgba_pa_to_bgra(color: &mut [u8]) {
     unpremultiply(color);
 }
 
+pub(crate) fn swap_red_and_blue(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let rgba = u32::from_le_bytes(*pixel);
+        *pixel = ((rgba & 0xff00_ff00) | (rgba.rotate_left(16) & 0x00ff_00ff)).to_le_bytes();
+    }
+}
+
 pub(crate) fn unpremultiply(color: &mut [u8]) {
     if color[3] > 0 && color[3] < 255 {
         let a = color[3] as f32 / 255.;
