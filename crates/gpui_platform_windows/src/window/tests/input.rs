@@ -266,6 +266,56 @@ fn caption_drag_starts_while_the_left_button_is_held() -> anyhow::Result<()> {
 }
 
 #[test]
+fn title_bar_reports_the_back_and_forward_buttons() -> anyhow::Result<()> {
+    use gpui::NavigationDirection::{Back, Forward};
+
+    let events = with_custom_title_bar(|_, hwnd, _, platform| {
+        let inner = platform.window_for_test(hwnd).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        inner.state.callbacks.input.set(Some(Box::new({
+            let events = events.clone();
+            move |event| {
+                events.borrow_mut().extend(match event {
+                    PlatformInput::MouseDown(event) => Some(("down", event.button)),
+                    PlatformInput::MouseUp(event) => Some(("up", event.button)),
+                    _ => None,
+                });
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: false,
+                }
+            }
+        })));
+        for (message, button) in [
+            (WM_NCXBUTTONDOWN, XBUTTON1),
+            (WM_NCXBUTTONUP, XBUTTON1),
+            (WM_NCXBUTTONDBLCLK, XBUTTON1),
+            (WM_NCXBUTTONUP, XBUTTON1),
+            (WM_NCXBUTTONDOWN, XBUTTON2),
+            (WM_NCXBUTTONUP, XBUTTON2),
+        ] {
+            let flags = WPARAM(HTCAPTION as usize | (button as usize) << 16);
+            // SAFETY: The messages target the live test window and carry only integers.
+            unsafe { SendMessageW(hwnd, message, Some(flags), Some(LPARAM(0x0010_0010))) };
+        }
+        events.take()
+    })?;
+    let [back, forward] = [Back, Forward].map(MouseButton::Navigate);
+    assert_eq!(
+        events,
+        [
+            ("down", back),
+            ("up", back),
+            ("down", back),
+            ("up", back),
+            ("down", forward),
+            ("up", forward),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> anyhow::Result<()> {
     let (captured, released, events, scale) =
         with_custom_title_bar(|window, hwnd, _, platform| {
