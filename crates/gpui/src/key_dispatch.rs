@@ -909,11 +909,9 @@ impl DispatchTree {
         target: Option<DispatchNodeId>,
     ) -> SmallVec<[DispatchNodeId; 32]> {
         let mut dispatch_path: SmallVec<[DispatchNodeId; 32]> = SmallVec::new();
-        let mut current_node_id = target;
-        while let Some(node_id) = current_node_id {
-            dispatch_path.push(node_id);
-            current_node_id = self.nodes.get(node_id.0).and_then(|node| node.parent);
-        }
+        dispatch_path.extend(std::iter::successors(target, |id| {
+            self.nodes.get(id.0).and_then(|node| node.parent)
+        }));
         dispatch_path.reverse(); // Reverse the path so it goes from the root to the focused node.
         dispatch_path
     }
