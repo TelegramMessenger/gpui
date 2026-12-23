@@ -1435,7 +1435,7 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let compositor_gpu = detect_compositor_gpu(&conn, &globals);
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1965,18 +1965,6 @@ struct DmabufProbeState {
     device: Option<u64>,
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DmabufProbeState {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for DmabufProbeState {
     fn event(
         _: &mut Self,
@@ -2006,9 +1994,11 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
     }
 }
 
-fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
-    let connection = Connection::connect_to_env().ok()?;
-    let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;
+fn detect_compositor_gpu(
+    connection: &Connection,
+    globals: &GlobalList,
+) -> Option<CompositorGpuHint> {
+    let mut event_queue = connection.new_event_queue();
     let queue_handle = event_queue.handle();
 
     let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =
@@ -3929,6 +3919,30 @@ mod tests {
         // Older clients are not told about the keys that the compositor repeats.
         assert_eq!(wl_seat_version(10).expect("latest seat version"), 10);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn the_gpu_of_the_compositor_is_asked_for_on_the_connection_of_the_app() {
+        use wayland_client::protocol::wl_display;
+
+        const DISPLAY: u32 = 1;
+        const DMABUF: u32 = 6;
+        let client = TestClient::connect_with(
+            &[RegistryEvent::Global(DMABUF, "zwp_linux_dmabuf_v1", 4)],
+            &[],
+        );
+        let registry = client
+            .last_request(DISPLAY, wl_display::REQ_GET_REGISTRY_OPCODE)
+            .expect("a registry")[0];
+        let dmabuf = client
+            .requests(registry, wl_registry::REQ_BIND_OPCODE)
+            .into_iter()
+            .find(|arguments| arguments[0] == DMABUF)
+            .and_then(|arguments| arguments.last().copied())
+            .expect("the bound global");
+        let feedback =
+            client.last_request(dmabuf, zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK_OPCODE);
+        assert!(feedback.is_some());
     }
 
     #[test]
