@@ -590,7 +590,7 @@ struct WgpuResources {
 struct CachedTextureBindGroup {
     texture_generation: u64,
     bind_group: wgpu::BindGroup,
-    // Cleared when we retire unused bindings at the end of each preparation pass.
+    // Cleared when we retire unused bindings at the end of each frame.
     used: bool,
 }
 
@@ -749,6 +749,7 @@ struct WgpuRendererCore {
     uses_texture_instance_data: bool,
     rendering_params: RenderingParameters,
     is_bgr: bool,
+    gamma_dirty: bool,
     dual_source_blending: bool,
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
@@ -1381,10 +1382,14 @@ impl WgpuPipelines {
         }
         if !scene.quads.is_empty() {
             needed = needed.union(PipelineMask::QUADS);
-            if scene.quads.iter().any(is_opaque_solid_quad) {
+            if !self.compiled.contains(PipelineMask::OPAQUE_QUADS)
+                && scene.quads.iter().any(is_opaque_solid_quad)
+            {
                 needed = needed.union(PipelineMask::OPAQUE_QUADS);
             }
-            if scene.quads.iter().any(is_non_solid_quad) {
+            if !self.compiled.contains(PipelineMask::OPAQUE_GRADIENTS)
+                && scene.quads.iter().any(is_non_solid_quad)
+            {
                 needed = needed.union(PipelineMask::OPAQUE_GRADIENTS);
             }
         }
@@ -1825,8 +1830,7 @@ impl WgpuRenderer {
         self.shown = None;
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
-            core.is_bgr = is_bgr;
-            core.damage.reset();
+            core.set_subpixel_layout(is_bgr);
         }
     }
 
@@ -2160,6 +2164,7 @@ impl WgpuRendererCore {
             uses_texture_instance_data,
             rendering_params,
             is_bgr: false,
+            gamma_dirty: true,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
@@ -2244,6 +2249,14 @@ impl WgpuRendererCore {
         )
     }
 
+    fn set_subpixel_layout(&mut self, is_bgr: bool) {
+        if self.is_bgr != is_bgr {
+            self.is_bgr = is_bgr;
+            self.gamma_dirty = true;
+        }
+        self.damage.reset();
+    }
+
     /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
     /// `copy_to`.
     fn render_frame_damaged(
@@ -2277,11 +2290,14 @@ impl WgpuRendererCore {
             is_bgr: self.is_bgr as u32,
             _pad: 0,
         };
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.gamma_offset,
-            bytemuck::bytes_of(&gamma_params),
-        );
+        if self.gamma_dirty {
+            self.resources.queue.write_buffer(
+                &self.resources.globals_buffer,
+                self.gamma_offset,
+                bytemuck::bytes_of(&gamma_params),
+            );
+            self.gamma_dirty = false;
+        }
 
         self.record_frame_damaged(
             scene,
@@ -2327,6 +2343,14 @@ impl WgpuRendererCore {
             copy_to,
             queries,
         );
+        let partial = self.instance_scratch.active;
+        self.resources
+            .atlas_texture_bind_groups
+            .retain(|id, group| {
+                std::mem::take(&mut group.used)
+                    || (partial
+                        && self.atlas.texture_generation(*id) == Some(group.texture_generation))
+            });
         match recorded {
             Ok(submission) => {
                 self.group_targets.note_submission(submission);
@@ -2392,7 +2416,6 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
-        self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size, depth_format);
         let depth_view = self
             .depth_texture
@@ -2721,6 +2744,7 @@ impl WgpuRendererCore {
                         if range.is_empty() {
                             continue;
                         }
+                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
                         self.draw_sprites_visible(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
@@ -2756,6 +2780,7 @@ impl WgpuRendererCore {
                         if range.is_empty() {
                             continue;
                         }
+                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
                         let resources = self.resources();
                         self.draw_sprites_visible(
                             &instance_bindings.subpixel_sprites,
@@ -2795,6 +2820,7 @@ impl WgpuRendererCore {
                         if range.is_empty() {
                             continue;
                         }
+                        Self::prepare_sprite_texture(&mut self.resources, &self.atlas, texture_id);
                         self.draw_sprites_visible(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
@@ -3143,64 +3169,37 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
-        let partial = self.instance_scratch.active;
-        let slices = if partial {
-            self.instance_scratch.slices(scene)
-        } else {
-            InstanceSlices::from_scene(scene)
-        };
-        let resources = &mut self.resources;
-        let atlas = &self.atlas;
-        Self::prepare_sprite_textures(resources, atlas, slices.monochrome_sprites, |sprite| {
-            sprite.tile.texture_id
-        });
-        Self::prepare_sprite_textures(resources, atlas, slices.subpixel_sprites, |sprite| {
-            sprite.tile.texture_id
-        });
-        Self::prepare_sprite_textures(resources, atlas, slices.polychrome_sprites, |sprite| {
-            sprite.tile.texture_id
-        });
-        resources.atlas_texture_bind_groups.retain(|id, group| {
-            std::mem::take(&mut group.used)
-                || (partial && atlas.texture_generation(*id) == Some(group.texture_generation))
-        });
-    }
-
-    fn prepare_sprite_textures<T>(
+    fn prepare_sprite_texture(
         resources: &mut WgpuResources,
         atlas: &WgpuAtlas,
-        sprites: &[T],
-        texture: impl Fn(&T) -> AtlasTextureId,
+        texture_id: AtlasTextureId,
     ) {
-        for run in sprites.chunk_by(|a, b| texture(a) == texture(b)) {
-            let texture_id = texture(&run[0]);
-            let cached = resources.atlas_texture_bind_groups.get_mut(&texture_id);
-            if let Some(cached) = cached
-                && (cached.used
-                    || atlas.texture_generation(texture_id) == Some(cached.texture_generation))
-            {
-                cached.used = true;
-                continue;
-            }
-
-            let Some(texture_info) = atlas.get_texture_info(texture_id) else {
-                continue;
-            };
-            let bind_group = Self::create_texture_bind_group(
-                resources,
-                "atlas_texture_bind_group",
-                &texture_info.view,
-            );
-            resources.atlas_texture_bind_groups.insert(
-                texture_id,
-                CachedTextureBindGroup {
-                    texture_generation: texture_info.generation,
-                    bind_group,
-                    used: true,
-                },
-            );
+        let cached = resources.atlas_texture_bind_groups.get_mut(&texture_id);
+        if let Some(cached) = cached
+            && (cached.used
+                || atlas.texture_generation(texture_id) == Some(cached.texture_generation))
+        {
+            cached.used = true;
+            return;
         }
+
+        let Some(texture_info) = atlas.get_texture_info(texture_id) else {
+            resources.atlas_texture_bind_groups.remove(&texture_id);
+            return;
+        };
+        let bind_group = Self::create_texture_bind_group(
+            resources,
+            "atlas_texture_bind_group",
+            &texture_info.view,
+        );
+        resources.atlas_texture_bind_groups.insert(
+            texture_id,
+            CachedTextureBindGroup {
+                texture_generation: texture_info.generation,
+                bind_group,
+                used: true,
+            },
+        );
     }
 
     fn draw_instances_visible<T>(
@@ -5106,23 +5105,26 @@ mod tests {
         right.bounds = scaled_bounds(20., 0., 8., 8.);
         right.content_mask.bounds = right.bounds;
         scene.polychrome_sprites.extend([left, right, left]);
-        renderer.core.prepare_texture_bind_groups(&scene);
+        let viewport = device_size(32, 8);
+        let full = renderer.render_scene_to_image(&scene, viewport)?;
         let groups = &mut renderer.core.resources.atlas_texture_bind_groups;
         assert_eq!(groups.len(), 2);
         groups.clear();
 
-        let damage = |x| DamageRect::from_scissor((x, 0, 8, 8));
-        renderer.core.instance_scratch.prepare(&scene, &[damage(0)]);
-        renderer.core.prepare_texture_bind_groups(&scene);
+        let damage = |x| {
+            Bounds::new(
+                Point::new(DevicePixels(x), DevicePixels(0)),
+                device_size(8, 8),
+            )
+        };
+        renderer.render_scene_damaged(&scene, viewport, Some(damage(0)))?;
+        assert_eq!(renderer.read_image()?.pixels(), full.pixels());
         let groups = &renderer.core.resources().atlas_texture_bind_groups;
         assert_eq!(groups.len(), 1);
         assert!(groups.contains_key(&first.texture_id));
 
-        renderer
-            .core
-            .instance_scratch
-            .prepare(&scene, &[damage(20)]);
-        renderer.core.prepare_texture_bind_groups(&scene);
+        renderer.render_scene_damaged(&scene, viewport, Some(damage(20)))?;
+        assert_eq!(renderer.read_image()?.pixels(), full.pixels());
         let groups = &renderer.core.resources().atlas_texture_bind_groups;
         assert_eq!(groups.len(), 2);
         let generation = groups[&first.texture_id].texture_generation;
@@ -5130,15 +5132,14 @@ mod tests {
         atlas.remove(&key(1));
         let replacement = insert(3)?;
         assert_eq!(replacement.texture_id, first.texture_id);
-        renderer.core.prepare_texture_bind_groups(&scene);
+        renderer.render_scene_damaged(&scene, viewport, Some(damage(20)))?;
         let groups = &renderer.core.resources().atlas_texture_bind_groups;
         assert_eq!(groups.len(), 1);
         assert!(groups.contains_key(&second.texture_id));
 
-        renderer.core.instance_scratch.active = false;
         scene.polychrome_sprites.clear();
         scene.polychrome_sprites.push(sprite(replacement));
-        renderer.core.prepare_texture_bind_groups(&scene);
+        renderer.render_scene(&scene, viewport)?;
         let groups = &renderer.core.resources().atlas_texture_bind_groups;
         assert_eq!(groups.len(), 1);
         assert_ne!(
@@ -5147,7 +5148,7 @@ mod tests {
         );
 
         atlas.remove(&key(3));
-        renderer.core.prepare_texture_bind_groups(&scene);
+        renderer.render_scene(&scene, viewport)?;
         assert!(
             renderer
                 .core
@@ -7859,7 +7860,12 @@ fn fs_main() -> @location(0) vec4<f32> {
                     subpixel_rendering: true,
                     dilation: 0,
                 }),
-                &mut || Ok(Some((device_size(2, 2), vec![255u8; 16].into()))),
+                &mut || {
+                    Ok(Some((
+                        device_size(2, 2),
+                        [255u8, 128, 0, 255].repeat(4).into(),
+                    )))
+                },
             )?
             .expect("subpixel glyph tile");
         let poly_tile = renderer
@@ -8018,6 +8024,23 @@ fn fs_main() -> @location(0) vec4<f32> {
             transformation: TransformationMatrix::unit(),
         });
         subpixel_only_scene.finish();
+        let rgb = renderer.render_scene_to_image(&subpixel_only_scene, viewport)?;
+        for bgr in [false, true, true, false] {
+            let changed = renderer.core.is_bgr != bgr;
+            renderer.core.set_subpixel_layout(bgr);
+            assert_eq!(renderer.core.gamma_dirty, changed);
+            let image = renderer.render_scene_to_image(&subpixel_only_scene, viewport)?;
+            assert!(!renderer.core.gamma_dirty);
+            assert_eq!(
+                image.pixels() != rgb.pixels(),
+                bgr && renderer.core.resources.pipelines.dual_source_blending
+            );
+        }
+        assert_eq!(
+            renderer.core.pipeline_compilations,
+            compilations_before_damage + 1
+        );
+
         assert_eq!(
             fallback_pipelines.needed_for_frame(
                 &subpixel_only_scene,
