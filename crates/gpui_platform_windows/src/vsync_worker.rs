@@ -43,8 +43,8 @@ impl VsyncWorker {
         if self.is_stopped() {
             return None;
         }
-        if let Err(err) = result {
-            panic!("Device lost: {err}");
+        if let Err(error) = result {
+            log::error!("Failed to replace the lost devices, will retry: {error:?}");
         }
         Some(generation)
     }
@@ -149,6 +149,26 @@ mod tests {
         assert!(!worker.wait_while_idle(seen, Duration::ZERO).timed_out());
         let next = worker.check_device(|| Ok(())).unwrap();
         assert!(worker.wait_while_idle(next, Duration::ZERO).timed_out());
+    }
+
+    #[test]
+    fn a_failed_recovery_is_tried_again() {
+        let worker = VsyncWorker::default();
+        let checks = std::cell::Cell::new(0);
+        let mut scans = 0;
+        worker.run(
+            || gpui::FrameRequestSource::NativeCallback,
+            || {
+                checks.set(checks.get() + 1);
+                anyhow::ensure!(checks.get() == 3, "no adapter");
+                Ok(())
+            },
+            |_, _| {
+                scans += 1;
+                (checks.get() < 3).then_some(true)
+            },
+        );
+        assert_eq!((checks.get(), scans), (3, 3));
     }
 
     #[test]

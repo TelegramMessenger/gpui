@@ -79,11 +79,11 @@ pub(crate) enum GraphicsRenderer {
 
 impl GraphicsRenderer {
     #[cfg(feature = "d3d11")]
-    pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
+    pub(crate) fn recover(&mut self, session: &GraphicsSession) {
         match self {
-            Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            Self::D3D11(renderer) => session.recover_renderer(renderer),
             #[cfg(test)]
-            Self::Unrendered => None,
+            Self::Unrendered => {}
         }
     }
 

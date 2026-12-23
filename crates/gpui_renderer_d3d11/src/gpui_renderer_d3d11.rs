@@ -69,9 +69,14 @@ impl D3D11Session {
         .context("Creating DirectX renderer")
     }
 
-    /// Rebuilds one window's resources using the recovered session's devices.
-    pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
-        renderer.handle_device_lost(&self.devices)
+    /// Rebuilds one window's resources using the recovered session's devices, requesting
+    /// another recovery if that fails.
+    pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) {
+        if let Err(error) = renderer.handle_device_lost(&self.devices) {
+            log::error!("Failed to recover renderer, invalidating devices: {error:?}");
+            // These devices may be lost as well.
+            self.invalidate_devices.store(true, Ordering::Release);
+        }
     }
 
     /// True for snapshots of the same session, including after device replacement.
@@ -80,17 +85,15 @@ impl D3D11Session {
     }
 
     /// Returns a check for the frame thread. On device loss the callback receives
-    /// the replacement session snapshot to install before drawing again.
+    /// the replacement session snapshot to install before drawing again. A check that
+    /// fails to replace the devices can be repeated.
     pub fn device_monitor(
         &self,
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let mut graphics = self.clone();
         move || {
-            let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
-            if let Err(error) = device_lost {
-                log::error!("DirectX device lost detected: {error:?}");
-            } else if !graphics.invalidate_devices.swap(false, Ordering::Acquire) {
+            if !graphics.needs_new_devices() {
                 return Ok(());
             }
 
@@ -107,6 +110,16 @@ impl D3D11Session {
             on_recovered(&graphics);
             Ok(())
         }
+    }
+
+    /// Whether the devices are lost, or a window couldn't use them since they were created.
+    fn needs_new_devices(&self) -> bool {
+        // SAFETY: the device is a live COM object.
+        if let Err(error) = unsafe { self.devices.device.GetDeviceRemovedReason() } {
+            log::error!("DirectX device lost detected: {error:?}");
+            return true;
+        }
+        self.invalidate_devices.load(Ordering::Acquire)
     }
 
     fn replace_devices(&mut self, create: impl FnOnce() -> Result<DirectXDevices>) -> Result<()> {
@@ -131,6 +144,20 @@ mod tests {
             DirectXDevices::new()
         })?;
         assert!(!requested.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_for_devices_lasts_until_they_are_replaced() -> Result<()> {
+        let mut session = D3D11Session::new(true)?;
+        assert!(!session.needs_new_devices());
+        session.invalidate_devices.store(true, Ordering::Release);
+        assert!(session.needs_new_devices());
+        let failed = session.replace_devices(|| anyhow::bail!("no adapter"));
+        assert!(failed.is_err());
+        assert!(session.needs_new_devices());
+        session.replace_devices(DirectXDevices::new)?;
+        assert!(!session.needs_new_devices());
         Ok(())
     }
 }

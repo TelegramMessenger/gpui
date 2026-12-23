@@ -2574,6 +2574,29 @@ mod tests {
         Ok(renderer)
     }
 
+    #[test]
+    fn a_failed_recovery_requests_another_one() -> Result<()> {
+        let session = crate::D3D11Session::new(true)?;
+        let mut renderer = test_renderer(4, 4)?;
+        let offscreen = renderer.target;
+        // A swap chain can't be created without a window.
+        renderer.target = RenderTargetKind::Window {
+            hwnd: HWND::default(),
+            disable_direct_composition: true,
+        };
+        session.recover_renderer(&mut renderer);
+        assert!(session.invalidate_devices.swap(false, Ordering::AcqRel));
+        let scene = Scene::default();
+        assert!(renderer.render(&scene, TEST_CLEAR_COLOR).is_err());
+
+        renderer.target = offscreen;
+        session.recover_renderer(&mut renderer);
+        assert!(!session.invalidate_devices.load(Ordering::Acquire));
+        renderer.render(&scene, TEST_CLEAR_COLOR)?;
+        assert_eq!((renderer.width, renderer.height), (4, 4));
+        Ok(())
+    }
+
     fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
         Bounds {
             origin: Point {
