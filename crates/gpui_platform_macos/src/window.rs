@@ -60,6 +60,7 @@ use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
+    borrow::Cow,
     cell::Cell,
     ffi::{CStr, CString, c_void},
     mem,
@@ -4070,6 +4071,18 @@ fn get_frame(this: &AnyObject) -> NSRect {
     }
 }
 
+/// AppKit can report a key such as Backspace or Escape as inserted text, for example when
+/// focus moved inside the window while an input method was composing. Returns `None` when only
+/// such control characters were given.
+fn text_to_insert(text: &str) -> Option<Cow<'_, str>> {
+    let is_stray = |character: char| character.is_control() && !"\t\n\r".contains(character);
+    if !text.contains(is_stray) {
+        return Some(Cow::Borrowed(text));
+    }
+    let text = text.replace(is_stray, "");
+    (!text.is_empty()).then_some(Cow::Owned(text))
+}
+
 extern "C" fn insert_text(
     this: &AnyObject,
     _: Sel,
@@ -4084,10 +4097,12 @@ extern "C" fn insert_text(
             text
         };
 
-        let text = text.to_str();
+        let Some(text) = text_to_insert(text.to_str()) else {
+            return;
+        };
         let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
-            input_handler.replace_text_in_range(replacement_range, text)
+            input_handler.replace_text_in_range(replacement_range, &text)
         });
     }
 }
@@ -4682,6 +4697,20 @@ mod tests {
         };
         assert_eq!((release.button, release.click_count), (button, 1));
         assert!(swipe_release(NSEventType::OtherMouseDown, &press).is_none());
+    }
+
+    #[test]
+    fn inserted_text_drops_control_characters() {
+        for (text, expected) in [
+            ("a", Some("a")),
+            ("", Some("")),
+            ("a\tb\r\n", Some("a\tb\r\n")),
+            ("\u{8}", None),
+            ("\u{1b}", None),
+            ("\u{7f}a", Some("a")),
+        ] {
+            assert_eq!(text_to_insert(text).as_deref(), expected, "{text:?}");
+        }
     }
 
     #[test]
