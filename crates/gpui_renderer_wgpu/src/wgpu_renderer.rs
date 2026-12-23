@@ -259,6 +259,8 @@ struct WgpuResources {
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     instance_data: InstanceData,
+    // Keep only the last binding for each of the six non-path instance arrays.
+    instance_bind_groups: FxHashMap<&'static str, (u64, u64, wgpu::BindGroup)>,
 }
 
 struct CachedTextureBindGroup {
@@ -1707,6 +1709,7 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                instance_bind_groups: FxHashMap::default(),
             },
             atlas,
             gamma_offset,
@@ -2763,7 +2766,7 @@ impl WgpuRendererCore {
 
     fn write_instance_binding<T>(
         &mut self,
-        label: &str,
+        label: &'static str,
         instance_offset: &mut u64,
         instances: &[T],
     ) -> Result<InstanceBinding> {
@@ -2772,6 +2775,17 @@ impl WgpuRendererCore {
         }
         let allocation = self.write_instance_data(instance_offset, instances)?;
         let resources = self.resources();
+        // Draw ranges limit the shader's reads. A shorter array at the same offset
+        // still fits the bound range. Texture bindings always cover the whole view.
+        if let Some((offset, size, group)) = resources.instance_bind_groups.get(label)
+            && (self.uses_texture_instance_data
+                || (*offset == allocation.offset && *size >= allocation.size))
+        {
+            return Ok(InstanceBinding {
+                bind_group: Some(group.clone()),
+                first_instance: allocation.first_instance,
+            });
+        }
         let bind_group = resources
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2782,6 +2796,10 @@ impl WgpuRendererCore {
                     resource: self.instance_binding_resource(&allocation),
                 }],
             });
+        self.resources_mut().instance_bind_groups.insert(
+            label,
+            (allocation.offset, allocation.size, bind_group.clone()),
+        );
         Ok(InstanceBinding {
             bind_group: Some(bind_group),
             first_instance: allocation.first_instance,
@@ -2949,6 +2967,7 @@ impl WgpuRendererCore {
         }
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
+        resources.instance_bind_groups.clear();
         if uses_texture_instance_data {
             let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
             let (instance_data, actual_capacity) =
@@ -5127,6 +5146,40 @@ mod tests {
         let partial = renderer.read_image().unwrap();
         let full = renderer.render_scene_to_image(&scene_b, viewport).unwrap();
         assert_eq!(partial, full);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn instance_bindings_follow_the_buffer_and_range() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(composite_quad(0., 0., 8., 8.));
+        scene.finish();
+        let first = renderer.core.write_instances(&scene, &mut 0)?.quads;
+        let again = renderer.core.write_instances(&scene, &mut 0)?.quads;
+        assert!(first.bind_group.is_some());
+        assert!(first.bind_group == again.bind_group);
+
+        let mut offset = renderer.core.instance_data_alignment;
+        let moved = renderer.core.write_instances(&scene, &mut offset)?.quads;
+        let mut offset = renderer.core.instance_data_alignment;
+        scene.quads.push(composite_quad(8., 0., 8., 8.));
+        let larger = renderer.core.write_instances(&scene, &mut offset)?.quads;
+        if !renderer.core.uses_texture_instance_data {
+            assert!(first.bind_group != moved.bind_group);
+            assert!(moved.bind_group != larger.bind_group);
+        }
+        scene.quads.truncate(1);
+        let mut offset = renderer.core.instance_data_alignment;
+        let smaller = renderer.core.write_instances(&scene, &mut offset)?.quads;
+        assert!(larger.bind_group == smaller.bind_group);
+
+        let capacity = renderer.instance_data_capacity();
+        renderer.core.reallocate_instance_data(capacity);
+        let mut offset = renderer.core.instance_data_alignment;
+        let replaced = renderer.core.write_instances(&scene, &mut offset)?.quads;
+        assert!(smaller.bind_group != replaced.bind_group);
+        Ok(())
     }
 
     #[cfg(not(target_family = "wasm"))]
