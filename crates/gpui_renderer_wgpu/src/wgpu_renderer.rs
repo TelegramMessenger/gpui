@@ -2871,8 +2871,9 @@ impl WgpuRendererCore {
     /// The alignment of an allocation of `byte_len` bytes of `stride`-sized
     /// records, and the bytes it takes up from that aligned offset.
     fn instance_allocation_layout(&self, stride: u64, byte_len: u64) -> (u64, u64) {
-        // wgpu rejects zero-sized bindings, including empty arrays in a bound path group.
-        let size = byte_len.max(16);
+        // wgpu rejects bindings too small for one record, including empty arrays in a bound
+        // path group.
+        let size = byte_len.max(stride);
         if self.uses_texture_instance_data {
             // The texture transport has no binding offset: the shader indexes
             // the instance texture absolutely, so each allocation must start on
@@ -3026,7 +3027,7 @@ impl WgpuRendererCore {
         }
         Ok(InstanceAllocation {
             offset,
-            size: (data.len() as u64).max(16),
+            size: (data.len() as u64).max(stride),
             first_instance,
         })
     }
