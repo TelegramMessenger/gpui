@@ -312,7 +312,12 @@ impl WindowsWindowInner {
     fn handle_close_msg(&self) -> Option<isize> {
         if let Some(mut callback) = self.state.callbacks.should_close.take() {
             let should_close = callback();
-            self.state.callbacks.should_close.set(Some(callback));
+            // The callback may have registered its replacement.
+            let replacement = self.state.callbacks.should_close.take();
+            self.state
+                .callbacks
+                .should_close
+                .set(Some(replacement.unwrap_or(callback)));
             if !should_close {
                 return Some(0);
             }
