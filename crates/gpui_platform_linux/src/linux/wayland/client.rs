@@ -9,6 +9,7 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -725,15 +726,15 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DataSourceKind {
     Clipboard,
-    Drag,
+    /// A file drag, with the URI list that it offers.
+    Drag(Arc<[u8]>),
 }
 
 pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
-    bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
 }
 
@@ -969,17 +970,15 @@ impl WaylandClientStatePtr {
         }
 
         let serial = state.serial_tracker.get(SerialKind::MousePress);
-        let source =
-            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
+        let source = data_device_manager.create_data_source(
+            &state.globals.qh,
+            DataSourceKind::Drag(uri_list.into_bytes().into()),
+        );
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
-        state.external_drag = Some(ExternalDrag {
-            source,
-            bytes: uri_list.into_bytes(),
-            window,
-        });
+        state.external_drag = Some(ExternalDrag { source, window });
         true
     }
 
@@ -3602,21 +3601,21 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
                 data_source.destroy();
             }
-            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
-                let Some(external_drag) = state.external_drag.as_ref() else {
-                    return;
-                };
-                let bytes = external_drag.bytes.clone();
-                state.clipboard.send_bytes(fd, bytes);
+            (DataSourceKind::Drag(uri_list), wl_data_source::Event::Send { fd, .. }) => {
+                state.clipboard.send_bytes(fd, uri_list.to_vec());
             }
             (
-                DataSourceKind::Drag,
+                DataSourceKind::Drag(_),
                 wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled,
             ) => {
-                let Some(external_drag) = state.external_drag.take() else {
+                data_source.destroy();
+                // The target of an earlier drag can finish after the next drag began.
+                let Some(external_drag) = state
+                    .external_drag
+                    .take_if(|drag| drag.source == *data_source)
+                else {
                     return;
                 };
-                external_drag.source.destroy();
 
                 let input = PlatformInput::FileDrop(FileDropEvent::Ended);
                 drop(state);
@@ -3742,7 +3741,11 @@ mod test_client;
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::Cell, fs::OpenOptions, io::Write as _};
+    use std::{
+        cell::Cell,
+        fs::OpenOptions,
+        io::{Read as _, Write as _},
+    };
 
     use super::{
         test_client::{FIRST_SEAT, RegistryEvent, TestClient},
@@ -5008,6 +5011,67 @@ mod tests {
         fn commit_ime_state(&self) {
             self.commit_count.set(self.commit_count.get() + 1);
         }
+    }
+
+    #[test]
+    fn a_drag_that_ends_late_leaves_the_next_one_alone() {
+        const DATA_DEVICE_MANAGER: RegistryEvent =
+            RegistryEvent::Global(6, "wl_data_device_manager", 3);
+
+        let mut client = TestClient::connect_with(&[DATA_DEVICE_MANAGER], &[]);
+        let window = client.open_window();
+        let ended = Rc::new(Cell::new(0));
+        window.on_input(Box::new({
+            let ended = ended.clone();
+            move |input| {
+                if let PlatformInput::FileDrop(FileDropEvent::Ended) = input {
+                    ended.set(ended.get() + 1);
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+        let start_drag = |client: &TestClient, path: &str| {
+            let paths = FileDragPaths::new([(PathBuf::from(path), false)]);
+            let started = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0))
+                .start_external_drag(&window.0.surface(), &ExternalDragPayload::Files(paths));
+            assert!(started);
+            let state = client.state();
+            let source = state.external_drag.as_ref().expect("a drag").source.clone();
+            let kind = source.data::<DataSourceKind>().expect("a kind").clone();
+            (source, kind)
+        };
+
+        // The target of the first drop is still busy when the next drag begins.
+        let (first, first_kind) = start_drag(&client, "/tmp/first");
+        let (second, second_kind) = start_drag(&client, "/tmp/second");
+
+        let (writer, mut reader) = UnixStream::pair().expect("socket pair");
+        client.send_with_data(
+            &first,
+            wl_data_source::Event::Send {
+                mime_type: FILE_LIST_MIME_TYPE.to_owned(),
+                fd: writer.into(),
+            },
+            &first_kind,
+        );
+        client.dispatch();
+        let mut sent = String::new();
+        reader.read_to_string(&mut sent).expect("the URI list");
+        assert_eq!(sent, "file:///tmp/first\r\n");
+
+        client.send_with_data(&first, wl_data_source::Event::DndFinished, &first_kind);
+        assert_eq!(ended.get(), 0);
+        assert!(
+            client
+                .state()
+                .external_drag
+                .as_ref()
+                .is_some_and(|drag| drag.source == second)
+        );
+
+        client.send_with_data(&second, wl_data_source::Event::DndFinished, &second_kind);
+        assert_eq!(ended.get(), 1);
+        assert!(client.state().external_drag.is_none());
     }
 
     #[test]
