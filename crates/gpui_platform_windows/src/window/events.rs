@@ -202,7 +202,9 @@ impl WindowsWindowInner {
         self.state.sync_geometry();
         // WM_MOVE can precede WM_SIZE, so the previous client size can't locate the new window.
         self.update_display(handle)?;
-        self.state.notify_moved();
+        if !self.state.applying_dpi_change.get() {
+            self.state.notify_moved();
+        }
         Some(0)
     }
 
@@ -252,7 +254,9 @@ impl WindowsWindowInner {
 
         // A resize that keeps the top left corner sends no `WM_MOVE`.
         self.update_display(self.hwnd);
-        self.handle_size_change();
+        if !self.state.applying_dpi_change.get() {
+            self.handle_size_change();
+        }
         Some(0)
     }
 
@@ -1106,6 +1110,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let already_applying_dpi_change = self.state.applying_dpi_change.replace(true);
         self.state.window_theme.take();
         let new_dpi = wparam.loword() as f32;
 
@@ -1147,11 +1152,13 @@ impl WindowsWindowInner {
                 .log_err();
         }
 
-        // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
-        // size or origin changed, but both logical values change with the scale
-        // either way.
-        self.handle_size_change();
-        self.reconcile_display(handle);
+        self.state
+            .applying_dpi_change
+            .set(already_applying_dpi_change);
+        if !already_applying_dpi_change {
+            self.reconcile_display(handle);
+            self.handle_size_change();
+        }
 
         Some(0)
     }

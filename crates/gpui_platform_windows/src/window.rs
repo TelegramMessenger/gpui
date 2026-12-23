@@ -161,6 +161,7 @@ struct WindowsWindowState {
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
     scale_factor: Cell<f32>,
+    applying_dpi_change: Cell<bool>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
     callbacks: Callbacks,
@@ -269,6 +270,7 @@ impl WindowsWindowState {
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
             scale_factor: Cell::new(scale_factor),
+            applying_dpi_change: Cell::new(false),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
             callbacks,
@@ -4878,6 +4880,54 @@ pub(crate) mod tests {
             requested.to_device_pixels(scale)
         );
         Ok(())
+    }
+
+    #[test]
+    fn dpi_change_reports_final_bounds_once() -> anyhow::Result<()> {
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let dpi = inner.state.display.get().dpi() as usize;
+                let snapshot = |window: &gpui::Window| {
+                    (
+                        window.bounds(),
+                        window.viewport_size(),
+                        window.scale_factor(),
+                    )
+                };
+                let observations = observe_bounds(cx, snapshot);
+
+                for (new_dpi, resize) in [(dpi * 2, false), (dpi, true)] {
+                    let client_before = inner.state.client_size.get();
+                    let mut rect = inner.state.window_rect_for_frame(inner.state.frame.get());
+                    if resize {
+                        rect.left += 24;
+                        rect.right -= 48;
+                    }
+                    assert_eq!(
+                        inner.handle_msg(
+                            hwnd,
+                            super::WM_DPICHANGED,
+                            super::WPARAM(new_dpi | (new_dpi << 16)),
+                            super::LPARAM(std::ptr::from_ref(&rect) as isize),
+                        ),
+                        Some(0)
+                    );
+                    let current = cx.update(|window, _| snapshot(window)).unwrap();
+                    assert_eq!(
+                        current.2,
+                        new_dpi as f32 / super::USER_DEFAULT_SCREEN_DPI as f32
+                    );
+                    assert_eq!(inner.state.client_size.get() != client_before, resize);
+                    let events = observations.update(cx, |events, _| std::mem::take(events));
+                    assert_eq!(events, [current], "DPI change with native resize: {resize}");
+                }
+            },
+        )
     }
 
     #[test]
