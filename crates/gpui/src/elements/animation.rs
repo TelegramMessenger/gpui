@@ -304,6 +304,13 @@ pub(super) fn render_at(
     cx: &App,
 ) {
     let now = cx.background_executor().now();
+    if instant <= now {
+        // A deadline that has already arrived belongs on the next display frame,
+        // not an immediate foreground task loop.
+        *wake = None;
+        window.request_animation_frame();
+        return;
+    }
     if let Some((due, _)) = &*wake
         && now < *due
         && *due <= instant
@@ -1387,6 +1394,122 @@ mod tests {
         let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
         assert_eq!(*deltas.borrow(), [0.0]);
         assert_eq!(simulate_next_frame(&window, cx), 0);
+    }
+
+    #[gpui::test]
+    fn huge_max_fps_uses_next_animation_frame_instead_of_looping(cx: &mut TestAppContext) {
+        struct View {
+            animations: Vec<Animation>,
+            deltas: Rc<RefCell<Vec<f32>>>,
+            renders: usize,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                assert!(
+                    self.renders <= 8,
+                    "animation re-rendered {} times without advancing the clock",
+                    self.renders
+                );
+                let deltas = self.deltas.clone();
+                div().size_full().child(div().with_animations(
+                    "huge-max-fps",
+                    self.animations.clone(),
+                    move |this, _, delta| {
+                        deltas.borrow_mut().push(delta);
+                        this
+                    },
+                ))
+            }
+        }
+
+        let deltas = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let deltas = deltas.clone();
+            move |_, _| View {
+                animations: vec![one_second().with_max_fps(f32::MAX)],
+                deltas,
+                renders: 0,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0]);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*deltas.borrow(), [0.0, 0.5]);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(*deltas.borrow(), [0.0, 0.5, 1.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+    }
+
+    #[gpui::test]
+    fn elapsed_render_at_deadline_schedules_next_frame_and_clears_wake(cx: &mut TestAppContext) {
+        struct View {
+            wake: Rc<RefCell<Option<(Instant, Task<()>)>>>,
+            deadline_offset: Rc<Cell<Option<i64>>>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let wake = self.wake.clone();
+                let deadline_offset = self.deadline_offset.clone();
+                crate::canvas(
+                    move |_, window, cx| {
+                        let Some(offset_ms) = deadline_offset.take() else {
+                            return;
+                        };
+                        let now = cx.background_executor().now();
+                        let instant = if offset_ms >= 0 {
+                            now + Duration::from_millis(offset_ms as u64)
+                        } else {
+                            now - Duration::from_millis(offset_ms.unsigned_abs())
+                        };
+                        render_at(&mut wake.borrow_mut(), instant, window, cx);
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+            }
+        }
+
+        let wake = Rc::new(RefCell::new(None));
+        let deadline_offset = Rc::new(Cell::new(Some(10_000)));
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let wake = wake.clone();
+            let deadline_offset = deadline_offset.clone();
+            let renders = renders.clone();
+            move |_, _| View {
+                wake,
+                deadline_offset,
+                renders,
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 1);
+        assert!(wake.borrow().is_some());
+
+        // Advance time so subtracting 1ms is valid, then request a deadline already in the past.
+        cx.executor().advance_clock(Duration::from_millis(10));
+        deadline_offset.set(Some(-1));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+
+        assert!(wake.borrow().is_none());
+        assert_eq!(renders.get(), 2);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(renders.get(), 3);
+
+        // The earlier 10s wake was cancelled rather than left armed.
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 3);
     }
 
     #[gpui::test]
