@@ -3483,6 +3483,31 @@ impl<'a> PlacedLine<'a> {
         self.selection_bounds_general(range.start, range_end)
     }
 
+    fn selected_rows(
+        self,
+        first: usize,
+        last: usize,
+        edge: impl Fn(PlacedRow<'a>) -> Option<Bounds<Pixels>>,
+    ) -> Vec<Bounds<Pixels>> {
+        let mut results = Vec::with_capacity(last - first + 1);
+        for ix in first..=last {
+            let Some(placed) = self.placed_row(ix) else {
+                continue;
+            };
+            if ix == first || ix == last {
+                results.extend(edge(placed));
+            } else if placed.row.start != placed.row.end {
+                // On a monotonic line both wrap boundaries of an interior row
+                // are in the selection. Its first glyph is at the row origin.
+                results.push(Bounds::from_corners(
+                    placed.origin,
+                    point(placed.end_x(), placed.origin.y + self.line_height),
+                ));
+            }
+        }
+        results
+    }
+
     fn selection_bounds_ltr(self, range_start: usize, range_end: usize) -> Vec<Bounds<Pixels>> {
         if self.boundaries.is_empty() {
             let placed = if self.align == TextAlign::Left {
@@ -3504,16 +3529,9 @@ impl<'a> PlacedLine<'a> {
         let r_end = self
             .boundaries
             .partition_point(|&b| self.layout.glyph(b).index < range_end);
-        let mut results = Vec::with_capacity(r_end - r_start + 1);
-        for row_ix in r_start..=r_end {
-            if let Some(placed) = self.placed_row(row_ix)
-                && let Some(bounds) =
-                    selection_bounds_ltr_row(placed, self.line_height, range_start, range_end)
-            {
-                results.push(bounds);
-            }
-        }
-        results
+        self.selected_rows(r_start, r_end, |row| {
+            selection_bounds_ltr_row(row, self.line_height, range_start, range_end)
+        })
     }
 
     fn selection_bounds_rtl(self, range_start: usize, range_end: usize) -> Vec<Bounds<Pixels>> {
@@ -3540,16 +3558,9 @@ impl<'a> PlacedLine<'a> {
         let last = self.boundaries.len();
         let r_start = last - i_max;
         let r_end = last - i_min;
-        let mut results = Vec::with_capacity(r_end - r_start + 1);
-        for row_ix in r_start..=r_end {
-            if let Some(placed) = self.placed_row(row_ix)
-                && let Some(bounds) =
-                    selection_bounds_rtl_row(placed, self.line_height, range_start, range_end)
-            {
-                results.push(bounds);
-            }
-        }
-        results
+        self.selected_rows(r_start, r_end, |row| {
+            selection_bounds_rtl_row(row, self.line_height, range_start, range_end)
+        })
     }
 
     fn selection_bounds_general(self, range_start: usize, range_end: usize) -> Vec<Bounds<Pixels>> {
@@ -7218,6 +7229,43 @@ mod tests {
             line.position_for_index(7, WrapAffinity::Upstream),
             Some(point(px(70.), px(16.)))
         );
+    }
+
+    #[test]
+    fn wrapped_selection_preserves_empty_rows_and_zero_width_clusters() {
+        let wraps = [1, 2, 2, 3, 4, 5, 6].map(|glyph_ix| WrapBoundary {
+            run_ix: 0,
+            glyph_ix,
+        });
+        for indices in [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            [0, 1, 2, 2, 2, 4, 4, 6],
+            [6, 4, 4, 2, 2, 2, 1, 0],
+        ] {
+            let mut layout = make_layout(
+                [3.5, 13., 23., 23., 31., 42., 44., 50.]
+                    .into_iter()
+                    .zip(indices)
+                    .map(|(x, index)| glyph_at(x, index))
+                    .collect(),
+            );
+            layout.len = 8;
+            for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+                let placed = PlacedLine::new(&layout, &wraps, px(12.5), align, px(113.))
+                    .at(point(px(9.25), px(2.5)));
+                for start in 0..layout.len {
+                    for end in start + 1..=layout.len {
+                        let actual = placed.selection_bounds(start..end);
+                        assert_eq!(
+                            actual,
+                            reference_selection_bounds(placed, start..end),
+                            "{indices:?} {align:?} {start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
