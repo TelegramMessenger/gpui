@@ -1,10 +1,16 @@
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, parse_macro_input};
+use syn::{DeriveInput, parse_macro_input, parse_quote};
 
 pub(crate) fn derive_into_element(input: TokenStream) -> TokenStream {
-    let ast = parse_macro_input!(input as DeriveInput);
+    let mut ast = parse_macro_input!(input as DeriveInput);
     let type_name = &ast.ident;
+    if !ast.generics.params.is_empty() {
+        ast.generics
+            .make_where_clause()
+            .predicates
+            .push(parse_quote!(Self: ::gpui::View));
+    }
     let (impl_generics, type_generics, where_clause) = ast.generics.split_for_impl();
 
     let r#gen = quote! {
