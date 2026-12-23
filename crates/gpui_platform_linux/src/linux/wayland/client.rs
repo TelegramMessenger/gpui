@@ -586,7 +586,10 @@ impl WaylandClientState {
         let discrete = self.discrete_scroll_delta.take();
         // Steps without a source come from a wheel too. Not every wheel frame has steps, but
         // when it does, they repeat the same distance.
-        let from_wheel = matches!(axis_source, None | Some(AxisSource::Wheel));
+        let from_wheel = matches!(
+            axis_source,
+            None | Some(AxisSource::Wheel | AxisSource::WheelTilt)
+        );
         let continuous = self
             .continuous_scroll_delta
             .take()
@@ -6002,6 +6005,21 @@ mod tests {
             axis: vertical,
             value120: 120,
         };
+        let horizontal = WEnum::Value(wl_pointer::Axis::HorizontalScroll);
+        let sideways = || wl_pointer::Event::Axis {
+            time: 0,
+            axis: horizontal,
+            value: 15.0,
+        };
+        let tilt = || source(AxisSource::WheelTilt);
+        let tilt_step = || wl_pointer::Event::AxisDiscrete {
+            axis: horizontal,
+            discrete: 1,
+        };
+        let quarter_step = || wl_pointer::Event::AxisValue120 {
+            axis: horizontal,
+            value120: 30,
+        };
         let pixels = Some(ScrollDelta::Pixels(point(px(0.0), px(-45.0))));
         let lines = Some(ScrollDelta::Lines(point(0.0, -SCROLL_LINES)));
 
@@ -6012,6 +6030,18 @@ mod tests {
             (vec![distance(), step(), source(AxisSource::Wheel)], lines),
             (vec![step(), distance()], lines),
             (vec![source(AxisSource::Finger), distance()], pixels),
+            (
+                vec![tilt(), tilt_step(), sideways()],
+                Some(ScrollDelta::Lines(point(-SCROLL_LINES, 0.0))),
+            ),
+            (
+                vec![quarter_step(), tilt(), sideways()],
+                Some(ScrollDelta::Lines(point(-SCROLL_LINES / 4.0, 0.0))),
+            ),
+            (
+                vec![tilt(), sideways()],
+                Some(ScrollDelta::Pixels(point(px(-45.0), px(0.0)))),
+            ),
         ] {
             let client = TestClient::connect();
             let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
