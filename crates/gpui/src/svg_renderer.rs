@@ -148,6 +148,11 @@ impl SvgRenderer {
                 resolve_data: Box::new(|mime, bytes, options, resolvers| {
                     let image = resolve_data(mime, bytes, options, resolvers)?;
                     if !matches!(image, usvg::ImageKind::SVG(_)) {
+                        #[cfg(feature = "image")]
+                        if !raster_fits_decode_limit(&image) {
+                            log::warn!("Skipped an SVG image with an invalid or oversized header");
+                            return None;
+                        }
                         contains_raster_image.store(true, Ordering::Relaxed);
                     }
                     Some(image)
@@ -464,6 +469,28 @@ fn downsample_to_premultiplied_bgra(rgba: &[u8], width: usize) -> Vec<u8> {
     out
 }
 
+/// resvg decodes an embedded raster at the size in its header without a limit, and a failed
+/// allocation aborts the process.
+#[cfg(feature = "image")]
+fn raster_fits_decode_limit(kind: &usvg::ImageKind) -> bool {
+    let (data, format) = match kind {
+        usvg::ImageKind::JPEG(data) => (data, image::ImageFormat::Jpeg),
+        usvg::ImageKind::PNG(data) => (data, image::ImageFormat::Png),
+        usvg::ImageKind::GIF(data) => (data, image::ImageFormat::Gif),
+        usvg::ImageKind::WEBP(data) => (data, image::ImageFormat::WebP),
+        usvg::ImageKind::SVG(_) => return true,
+    };
+    let limit = crate::ImageDecodeLimits::default().max_image_bytes;
+    image::ImageReader::with_format(std::io::Cursor::new(data.as_slice()), format)
+        .into_dimensions()
+        .is_ok_and(|(width, height)| {
+            u64::from(width)
+                .saturating_mul(u64::from(height))
+                .saturating_mul(4)
+                <= limit
+        })
+}
+
 fn convert_to_bgra(rgba: &mut [u8]) {
     let (pixels, _) = rgba.as_chunks_mut::<4>();
     let (blocks, tail) = pixels.as_chunks_mut::<8>();
@@ -767,6 +794,37 @@ mod tests {
             )),
             0
         );
+    }
+
+    #[cfg(feature = "image")]
+    #[test]
+    fn svg_images_omit_rasters_over_the_decode_limit() -> Result<()> {
+        let renderer = test_renderer();
+        let document = |data: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+                    <image href="data:{data}" width="10" height="10"/>
+                </svg>"#
+            )
+        };
+        let image_count = |data: &str| {
+            let ParsedSvg { tree, .. } = renderer.parse_svg(document(data).as_bytes()).unwrap();
+            tree.root().children().len()
+        };
+        // Headers of 8-bit RGBA PNGs, without pixel data.
+        let png_11585_square =
+            "image/png;base64,iVBORw0KGgoAAAANSUhEUgAALUEAAC1BCAYAAABtlVPJAAAAAElEQVQ1rwYe";
+        let png_11586_square =
+            "image/png;base64,iVBORw0KGgoAAAANSUhEUgAALUIAAC1CCAYAAAAANppkAAAAAElEQVQ1rwYe";
+        let png_million_square =
+            "image/png;base64,iVBORw0KGgoAAAANSUhEUgAPQkAAD0JACAYAAABcbTh9AAAAAElEQVQ1rwYe";
+
+        assert_eq!(image_count(png_11585_square), 1);
+        assert_eq!(image_count(png_11586_square), 0);
+        assert_eq!(image_count("image/gif;base64,R0lGODlhQi1CLQAAADs="), 0);
+        // Decoding this one asks for 4 TB.
+        renderer.render_single_frame(document(png_million_square).as_bytes(), 1.0)?;
+        Ok(())
     }
 
     #[test]
