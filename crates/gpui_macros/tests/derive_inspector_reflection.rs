@@ -151,6 +151,84 @@ fn test_derive_inspector_reflection() {
 }
 
 #[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
+trait WidgetStyle: Sized {
+    fn style(&mut self) -> &mut gpui::StyleRefinement;
+
+    /// Use the custom field label.
+    fn custom_label(self) -> Self;
+
+    gpui_macros::visibility_style_methods!();
+
+    /// Restore the default field label.
+    fn default_label(self) -> Self;
+}
+
+#[derive(gpui::IntoElement)]
+struct LabeledWidget<T: gpui::IntoElement + 'static> {
+    label: T,
+    style: gpui::StyleRefinement,
+}
+
+impl<T: gpui::IntoElement + 'static + From<&'static str>> WidgetStyle for LabeledWidget<T> {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        &mut self.style
+    }
+
+    fn custom_label(mut self) -> Self {
+        self.label = "Account name".into();
+        self
+    }
+
+    fn default_label(mut self) -> Self {
+        self.label = "Name".into();
+        self
+    }
+}
+
+impl<T: gpui::IntoElement + 'static> gpui::RenderOnce for LabeledWidget<T> {
+    fn render(self, _: &mut gpui::Window, _: &mut gpui::App) -> impl gpui::IntoElement {
+        use gpui::{ParentElement as _, Styled as _};
+
+        let mut element = gpui::div();
+        *element.style() = self.style;
+        element.child(self.label)
+    }
+}
+
+#[test]
+fn reflected_style_methods_keep_trait_declaration_order() {
+    use gpui::ParentElement as _;
+
+    type Widget = LabeledWidget<&'static str>;
+    let widget = Widget {
+        label: "Name",
+        style: gpui::StyleRefinement::default(),
+    };
+
+    let custom_label = widget_style_reflection::find_method::<Widget>("custom_label").unwrap();
+    assert_eq!(
+        custom_label.documentation,
+        Some("Use the custom field label.")
+    );
+    let widget = custom_label.invoke(widget);
+    assert_eq!(widget.label, "Account name");
+
+    let invisible = widget_style_reflection::find_method::<Widget>("invisible").unwrap();
+    let widget = invisible.invoke(widget);
+    assert_eq!(widget.style.visibility, Some(gpui::Visibility::Hidden));
+    let _ = gpui::div().child(widget);
+
+    let names: Vec<_> = widget_style_reflection::methods::<Widget>()
+        .iter()
+        .map(|method| method.name)
+        .collect();
+    assert_eq!(
+        names,
+        ["custom_label", "visible", "invisible", "default_label"]
+    );
+}
+
+#[cfg_attr(not(rust_analyzer), gpui_macros::derive_inspector_reflection)]
 trait Tag: Sized {
     fn tagged(self) -> Self;
     #[allow(dead_code)]

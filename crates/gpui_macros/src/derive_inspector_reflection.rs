@@ -202,29 +202,16 @@ struct MacroExpander;
 
 impl VisitMut for MacroExpander {
     fn visit_item_trait_mut(&mut self, trait_item: &mut ItemTrait) {
-        let mut expanded_items = Vec::new();
-        let mut items_to_keep = Vec::new();
-
-        for item in trait_item.items.drain(..) {
-            match item {
-                TraitItem::Macro(macro_item) => {
-                    // Try to expand known macros
-                    if let Some(expanded) = try_expand_macro(&macro_item) {
-                        expanded_items.extend(expanded);
-                    } else {
-                        // Keep unknown macros as-is
-                        items_to_keep.push(TraitItem::Macro(macro_item));
-                    }
-                }
-                other => {
-                    items_to_keep.push(other);
-                }
+        let items = std::mem::take(&mut trait_item.items);
+        for item in items {
+            if let TraitItem::Macro(macro_item) = &item
+                && let Some(expanded) = try_expand_macro(macro_item)
+            {
+                trait_item.items.extend(expanded);
+            } else {
+                trait_item.items.push(item);
             }
         }
-
-        // Rebuild the items list with expanded content first, then original items
-        trait_item.items = expanded_items;
-        trait_item.items.extend(items_to_keep);
 
         // Continue visiting
         visit_mut::visit_item_trait_mut(self, trait_item);
