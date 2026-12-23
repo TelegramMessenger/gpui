@@ -409,7 +409,8 @@ fn schedule_idle_runnable(
     let result = match timeout {
         Some(timeout) => {
             let options = web_sys::IdleRequestOptions::new();
-            options.set_timeout(timeout.as_millis().min(u32::MAX as u128) as u32);
+            // A zero timeout disables the browser's timeout task.
+            options.set_timeout(timeout.as_millis().clamp(1, u32::MAX as u128) as u32);
             window.request_idle_callback_with_options(callback.unchecked_ref(), &options)
         }
         None => window.request_idle_callback(callback.unchecked_ref()),
