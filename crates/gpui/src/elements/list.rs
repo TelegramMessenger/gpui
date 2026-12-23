@@ -1572,6 +1572,7 @@ impl StateInner {
         if !provisional && backfill > -scroll_top.offset_in_item {
             let forward_layout_count = item_layouts.len();
             let forward_focused = rendered_focused_item;
+            let mut backfill_max_width = px(0.);
             while backfill > px(0.) {
                 cursor.prev();
                 if let Some(item) = cursor.item() {
@@ -1581,6 +1582,7 @@ impl StateInner {
                     let ready = self.is_item_ready(item_index, cx);
                     provisional |= !ready;
                     backfill -= element_size.height;
+                    backfill_max_width = backfill_max_width.max(element_size.width);
                     measurements_changed |= !ready || item.size() != Some(element_size);
                     measured_items.push_front(item.with_measurement(element_size, ready));
                     item_layouts.push_front(ItemLayout {
@@ -1604,6 +1606,7 @@ impl StateInner {
                 item_layouts.drain(..item_layouts.len() - forward_layout_count);
                 rendered_focused_item = forward_focused;
             } else {
+                max_item_width = max_item_width.max(backfill_max_width);
                 scroll_top = ListOffset {
                     item_ix: cursor.start().0,
                     offset_in_item: -backfill,
@@ -1667,6 +1670,7 @@ impl StateInner {
                 let element_size = element.layout_as_root(available_item_space, window, cx);
                 let ready = self.is_item_ready(item_index, cx);
                 leading_overdraw += element_size.height;
+                max_item_width = max_item_width.max(element_size.width);
                 measurements_changed |= !ready || item.size() != Some(element_size);
                 measured_items.push_front(item.with_measurement(element_size, ready));
                 item_layouts.push_front(ItemLayout {
@@ -1695,6 +1699,7 @@ impl StateInner {
                     };
 
                     leading_overdraw += size.height;
+                    max_item_width = max_item_width.max(size.width);
                     let ready = self.is_item_ready(cursor.start().0, cx);
                     measurements_changed |= !ready || item.size() != Some(size);
                     measured_items.push_front(item.with_measurement(size, ready));
@@ -7060,6 +7065,186 @@ mod test {
             draw(&state, cx);
             assert_eq!(state.logical_scroll_top(), list_offset(0, 0.));
         }
+    }
+
+    #[gpui::test]
+    fn test_inferred_width_bottom_aligned_follow_tail_and_scroll_to_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let widths = [80., 140., 100., 60.];
+
+        let bottom = ListState::new(widths.len(), crate::ListAlignment::Bottom, px(0.));
+        draw_inferred_list(
+            &bottom,
+            120.,
+            px(0.),
+            move |ix| div().w(px(widths[ix])).h(px(40.)).into_any(),
+            cx,
+        );
+        assert_eq!(bottom.viewport_bounds().size.width, px(140.));
+
+        let scrolled_to_end = ListState::new(widths.len(), crate::ListAlignment::Top, px(0.));
+        scrolled_to_end.scroll_to_end();
+        draw_inferred_list(
+            &scrolled_to_end,
+            120.,
+            px(0.),
+            move |ix| div().w(px(widths[ix])).h(px(40.)).into_any(),
+            cx,
+        );
+        assert_eq!(scrolled_to_end.viewport_bounds().size.width, px(140.));
+
+        let follow_tail = ListState::new(widths.len(), crate::ListAlignment::Top, px(0.));
+        follow_tail.set_follow_mode(FollowMode::Tail);
+        draw_inferred_list(
+            &follow_tail,
+            120.,
+            px(0.),
+            move |ix| div().w(px(widths[ix])).h(px(40.)).into_any(),
+            cx,
+        );
+        assert_eq!(follow_tail.viewport_bounds().size.width, px(140.));
+    }
+
+    #[gpui::test]
+    fn test_inferred_width_backfill_and_provisional_rollback(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let widths = [60., 60., 210., 160., 80., 80.];
+
+        let state = ListState::new(widths.len(), crate::ListAlignment::Top, px(0.));
+        let ready = Rc::new(Cell::new(false));
+        state.set_item_measurement_readiness({
+            let ready = ready.clone();
+            move |ix, _| ready.get() || ix != 2
+        });
+        state.scroll_to(list_offset(4, 0.));
+
+        for _ in 0..2 {
+            draw_inferred_list(
+                &state,
+                200.,
+                px(0.),
+                move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+                cx,
+            );
+            assert_eq!(state.logical_scroll_top(), list_offset(4, 0.));
+            assert_eq!(state.viewport_bounds().size.width, px(80.));
+        }
+
+        ready.set(true);
+        draw_inferred_list(
+            &state,
+            200.,
+            px(0.),
+            move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+            cx,
+        );
+        assert_eq!(state.logical_scroll_top(), list_offset(2, 0.));
+        assert_eq!(state.viewport_bounds().size.width, px(210.));
+
+        // Without an anchor to preserve, provisional backfilled items stay laid out and still
+        // contribute to the inferred width instead of collapsing the list to zero.
+        let bottom = ListState::new(widths.len(), crate::ListAlignment::Bottom, px(0.));
+        bottom.set_item_measurement_readiness(|ix, _| ix != 3);
+        draw_inferred_list(
+            &bottom,
+            200.,
+            px(0.),
+            move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+            cx,
+        );
+        assert_eq!(bottom.viewport_bounds().size.width, px(210.));
+    }
+
+    #[gpui::test]
+    fn test_inferred_width_includes_top_padding_rows(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let widths = [60., 220., 80., 80., 80., 80.];
+        let state = ListState::new(widths.len(), crate::ListAlignment::Top, px(0.));
+        state.scroll_to(list_offset(2, 10.));
+
+        for _ in 0..2 {
+            draw_inferred_list(
+                &state,
+                200.,
+                px(40.),
+                move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+                cx,
+            );
+        }
+
+        assert!(state.bounds_for_item(1).is_some());
+        assert_eq!(state.viewport_bounds().size.width, px(220.));
+    }
+
+    #[gpui::test]
+    fn test_inferred_width_includes_leading_overdraw_unmeasured_and_measured(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let widths = [300., 190., 70., 70., 70.];
+
+        let bottom = ListState::new(widths.len(), crate::ListAlignment::Bottom, px(100.));
+        for _ in 0..2 {
+            draw_inferred_list(
+                &bottom,
+                100.,
+                px(0.),
+                move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+                cx,
+            );
+            assert_eq!(bottom.viewport_bounds().size.width, px(190.));
+        }
+
+        let scrolled_top = ListState::new(widths.len(), crate::ListAlignment::Top, px(100.));
+        scrolled_top.scroll_to(list_offset(3, 0.));
+        for _ in 0..2 {
+            draw_inferred_list(
+                &scrolled_top,
+                100.,
+                px(0.),
+                move |ix| div().w(px(widths[ix])).h(px(50.)).into_any(),
+                cx,
+            );
+            assert_eq!(scrolled_top.viewport_bounds().size.width, px(190.));
+        }
+    }
+
+    fn draw_inferred_list(
+        state: &ListState,
+        viewport_height: f32,
+        padding_top: Pixels,
+        render_item: impl Fn(usize) -> AnyElement + 'static,
+        cx: &mut VisualTestContext,
+    ) {
+        struct InferredWidthView {
+            state: ListState,
+            padding_top: Pixels,
+            render_item: Rc<dyn Fn(usize) -> AnyElement>,
+        }
+
+        impl Render for InferredWidthView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let render_item = self.render_item.clone();
+                div().flex().size_full().child(
+                    list(self.state.clone(), move |index, _, _| render_item(index))
+                        .with_sizing_behavior(ListSizingBehavior::Infer)
+                        .pt(self.padding_top)
+                        .h_full(),
+                )
+            }
+        }
+
+        let viewport = size(px(400.), px(viewport_height));
+        cx.simulate_resize(viewport);
+        let render_item = Rc::new(render_item);
+        cx.draw(point(px(0.), px(0.)), viewport, |_, cx| {
+            cx.new(|_| InferredWidthView {
+                state: state.clone(),
+                padding_top,
+                render_item: render_item.clone(),
+            })
+            .into_any_element()
+        });
     }
 
     fn draw_list(
