@@ -1592,7 +1592,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        self.0.lock().native_window().isZoomed()
+        let this = self.0.lock();
+        let window = this.native_window();
+        // AppKit reports every window that can't be resized as zoomed.
+        window.styleMask().contains(NSWindowStyleMask::Resizable) && window.isZoomed()
     }
 
     fn content_size(&self) -> Size<Pixels> {

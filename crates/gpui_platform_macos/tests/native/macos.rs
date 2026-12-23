@@ -331,6 +331,32 @@ async fn maximized_state_matches_appkit_for_near_and_offset_frames(cx: &mut Asyn
         .unwrap();
 }
 
+#[test]
+async fn windows_that_cannot_be_resized_are_not_maximized(cx: &mut AsyncApp) {
+    let window_options = || WindowOptions {
+        show: false,
+        ..crate::desktop::window_options()
+    };
+    for options in [
+        WindowOptions {
+            is_resizable: false,
+            ..window_options()
+        },
+        WindowOptions {
+            titlebar: None,
+            ..window_options()
+        },
+    ] {
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        handle
+            .update(cx, |_, window, _| assert!(!window.is_maximized()))
+            .unwrap();
+    }
+}
+
 #[test(window_manager)]
 async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;
