@@ -268,10 +268,6 @@ fn pixel_area(bounds: Bounds<ScaledPixels>) -> u64 {
     width.saturating_mul(height)
 }
 
-fn scratch_bytes_for(bounds: Bounds<ScaledPixels>) -> u64 {
-    pixel_area(bounds).saturating_mul(4)
-}
-
 #[cfg(any(test, feature = "test-support"))]
 fn viewport_bounds(width: u32, height: u32) -> Bounds<ScaledPixels> {
     Bounds {
@@ -385,6 +381,14 @@ impl Scene {
     }
 
     pub(super) fn finish_composite(&mut self) {
+        if self.composite.groups.is_empty() {
+            self.composite.counters = CompositeCounters {
+                offscreen_pixels: 0,
+                passes: 1,
+                scratch_bytes: 0,
+            };
+            return;
+        }
         let viewport = self.composite.viewport.unwrap_or_else(|| {
             let mut bounds = Bounds::default();
             for group in &self.composite.groups {
@@ -472,41 +476,54 @@ fn count_groups(
         passes: 1,
         scratch_bytes: 0,
     };
-    let viewport_pixels = pixel_area(viewport);
-    let viewport_bytes = scratch_bytes_for(viewport);
-    let mut live_bytes = SmallVec::<[u64; 16]>::with_capacity(groups.len());
-    for group in groups {
-        let ancestor_live = group.parent.map(|index| live_bytes[index]).unwrap_or(0);
-        let own_live = match path {
-            CompositePath::Reference => viewport_bytes,
-            CompositePath::Optimized => scratch_bytes_for(group.visible_bounds),
-        };
-        let total_live = own_live.saturating_add(ancestor_live);
-        live_bytes.push(total_live);
-
-        let hidden = match path {
-            CompositePath::Reference => false,
-            CompositePath::Optimized => group.hidden,
-        };
-        if hidden {
-            continue;
+    match path {
+        CompositePath::Reference => {
+            let viewport_pixels = pixel_area(viewport);
+            if viewport_pixels == 0 || groups.is_empty() {
+                return counters;
+            }
+            let viewport_bytes = viewport_pixels.saturating_mul(4);
+            let max_depth = groups.iter().fold(0u32, |max, group| max.max(group.depth));
+            counters.passes = counters
+                .passes
+                .saturating_add(u32::try_from(groups.len()).unwrap_or(u32::MAX));
+            counters.offscreen_pixels = (groups.len() as u64).saturating_mul(viewport_pixels);
+            counters.scratch_bytes = (max_depth as u64).saturating_mul(viewport_bytes);
+            counters
         }
-        let scratch = match path {
-            CompositePath::Reference => viewport,
-            CompositePath::Optimized => group.visible_bounds,
-        };
-        let pixels = match path {
-            CompositePath::Reference => viewport_pixels,
-            CompositePath::Optimized => pixel_area(scratch),
-        };
-        if pixels == 0 {
-            continue;
+        CompositePath::Optimized => {
+            let mut live_bytes = SmallVec::<[u64; 16]>::new();
+            for (index, group) in groups.iter().enumerate() {
+                if group.hidden {
+                    continue;
+                }
+                let depth = group.depth as usize;
+                let ancestor_live = if depth == 1 { 0 } else { live_bytes[depth - 2] };
+                let pixels = pixel_area(group.visible_bounds);
+                let total_live = pixels.saturating_mul(4).saturating_add(ancestor_live);
+                let slot = depth - 1;
+                if slot < live_bytes.len() {
+                    live_bytes[slot] = total_live;
+                } else {
+                    if live_bytes.len() == live_bytes.capacity() {
+                        let max_depth = groups[index + 1..]
+                            .iter()
+                            .filter(|group| !group.hidden)
+                            .fold(depth, |max, group| max.max(group.depth as usize));
+                        live_bytes.reserve_exact(max_depth - live_bytes.len());
+                    }
+                    live_bytes.push(total_live);
+                }
+                if pixels == 0 {
+                    continue;
+                }
+                counters.passes = counters.passes.saturating_add(1);
+                counters.offscreen_pixels = counters.offscreen_pixels.saturating_add(pixels);
+                counters.scratch_bytes = counters.scratch_bytes.max(total_live);
+            }
+            counters
         }
-        counters.passes = counters.passes.saturating_add(1);
-        counters.offscreen_pixels = counters.offscreen_pixels.saturating_add(pixels);
-        counters.scratch_bytes = counters.scratch_bytes.max(total_live);
     }
-    counters
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1324,6 +1341,93 @@ mod tests {
         assert_eq!(quad_orders(&scene), quad_orders(&reference));
         assert_eq!(scene.culled_primitives(), 1);
         assert!(scene.composite_groups().iter().all(|group| group.hidden));
+    }
+
+    #[test]
+    fn composite_counters_track_branching_hidden_and_empty_scenes() {
+        let mut empty = Scene::default();
+        empty.set_composite_recording(true);
+        empty.set_viewport(viewport());
+        empty.finish();
+        let baseline = CompositeCounters {
+            passes: 1,
+            offscreen_pixels: 0,
+            scratch_bytes: 0,
+        };
+        assert_eq!(empty.composite_counters(), baseline);
+        assert_eq!(
+            empty.composite_counters_for(CompositePath::Reference, viewport()),
+            baseline
+        );
+        assert_eq!(
+            empty.composite_counters_for(CompositePath::Optimized, viewport()),
+            baseline
+        );
+
+        let full = viewport_bounds(200, 120);
+        let full_mask = mask(0., 0., 200., 120.);
+        let mut scene = Scene::default();
+        scene.set_composite_recording(true);
+        scene.set_composite_path(CompositePath::Optimized);
+        scene.set_viewport(full);
+
+        // Parent (depth 1) with hidden child before visible child, then a deep branch (> 16)
+        // followed by a second shallower sibling branch.
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(0., 0., 100., 60.));
+        scene.push_composite_group();
+        scene.set_open_layer_opacity(0.0);
+        scene.insert_primitive(quad(0., 0., 10., 10., Hsla::black(), full_mask));
+        scene.pop_composite_group();
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(10., 10., 20., 10.));
+        scene.insert_primitive(quad(10., 10., 20., 10., Hsla::black(), full_mask));
+        scene.pop_composite_group();
+        scene.pop_composite_group();
+
+        for _ in 0..20 {
+            scene.push_composite_group();
+            scene.set_open_layer_clip(mask(40., 20., 10., 10.));
+        }
+        scene.insert_primitive(quad(40., 20., 10., 10., Hsla::black(), full_mask));
+        for _ in 0..20 {
+            scene.pop_composite_group();
+        }
+
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(80., 10., 60., 50.));
+        scene.insert_primitive(quad(80., 10., 60., 50., Hsla::black(), full_mask));
+        scene.push_composite_group();
+        scene.set_open_layer_clip(mask(80., 10., 30., 25.));
+        scene.insert_primitive(quad(80., 10., 30., 25., Hsla::black(), full_mask));
+        scene.pop_composite_group();
+        scene.pop_composite_group();
+
+        scene.finish();
+
+        // Branch 1: parent(20x10=200) + visible child(20x10=200), live peak = 400*4 = 1600
+        // Branch 2: 20 nested groups each 10x10=100, offscreen = 2000, live peak = 20*400 = 8000
+        // Branch 3: parent(60x50=3000) + child(30x25=750), live peak = 3750*4 = 15000
+        assert_eq!(
+            scene.composite_counters(),
+            CompositeCounters {
+                passes: 1 + 2 + 20 + 2,
+                offscreen_pixels: 400 + 2000 + 3750,
+                scratch_bytes: 3750 * 4,
+            }
+        );
+        assert_eq!(
+            scene.composite_counters_for(CompositePath::Reference, full),
+            CompositeCounters {
+                passes: 1 + 25,
+                offscreen_pixels: 25 * 200 * 120,
+                scratch_bytes: 20 * 200 * 120 * 4,
+            }
+        );
+        assert_eq!(
+            scene.composite_counters_for(CompositePath::Reference, viewport_bounds(0, 0)),
+            baseline
+        );
     }
 
     #[test]
