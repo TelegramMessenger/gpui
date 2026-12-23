@@ -26,17 +26,6 @@ pub enum CanvasFontFallback {
     EmojiAndCjk,
 }
 
-impl CanvasFontFallback {
-    #[cfg(any(target_family = "wasm", test))]
-    pub(crate) fn allows(self, is_emoji: bool) -> bool {
-        match self {
-            Self::Disabled => false,
-            Self::Emoji => is_emoji,
-            Self::EmojiAndCjk => true,
-        }
-    }
-}
-
 /// A supported grapheme assumed to be independently renderable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CanvasFallback {
@@ -56,20 +45,25 @@ pub fn classify_canvas_fallback(grapheme: &str) -> Option<CanvasFallback> {
     if graphemes.next()? != grapheme || graphemes.next().is_some() {
         return None;
     }
-    classify_canvas_fallback_grapheme(grapheme)
+    CanvasFontFallback::EmojiAndCjk.classify_grapheme(grapheme)
 }
 
-pub(crate) fn classify_canvas_fallback_grapheme(grapheme: &str) -> Option<CanvasFallback> {
-    if is_cjk(grapheme) {
-        Some(CanvasFallback {
-            is_emoji: false,
-            emoji_presentation: false,
-        })
-    } else {
-        classify_emoji(grapheme).map(|emoji_presentation| CanvasFallback {
-            is_emoji: true,
-            emoji_presentation,
-        })
+impl CanvasFontFallback {
+    pub(crate) fn classify_grapheme(self, grapheme: &str) -> Option<CanvasFallback> {
+        if self == Self::Disabled {
+            return None;
+        }
+        if is_cjk(grapheme) {
+            (self == Self::EmojiAndCjk).then_some(CanvasFallback {
+                is_emoji: false,
+                emoji_presentation: false,
+            })
+        } else {
+            classify_emoji(grapheme).map(|emoji_presentation| CanvasFallback {
+                is_emoji: true,
+                emoji_presentation,
+            })
+        }
     }
 }
 
@@ -82,10 +76,10 @@ fn is_cjk(grapheme: &str) -> bool {
 
     // The script/category checks exclude unassigned holes; the ranges exclude
     // Han radicals, iteration marks, and other non-ideographic Han characters.
-    if base.script() == Script::Han
-        && base.general_category() == GeneralCategory::OtherLetter
-        && matches!(base, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+    if matches!(base, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
             | '\u{20000}'..='\u{323af}')
+        && base.script() == Script::Han
+        && base.general_category() == GeneralCategory::OtherLetter
     {
         return suffix.is_empty()
             || matches!(
@@ -251,13 +245,15 @@ mod tests {
             ("각", false),
         ] {
             let fallback = classify_canvas_fallback(grapheme).expect("eligible grapheme");
-            assert!(!CanvasFontFallback::Disabled.allows(fallback.is_emoji));
             assert_eq!(
-                CanvasFontFallback::Emoji.allows(fallback.is_emoji),
-                allowed,
+                CanvasFontFallback::Disabled.classify_grapheme(grapheme),
+                None
+            );
+            assert_eq!(
+                CanvasFontFallback::Emoji.classify_grapheme(grapheme),
+                allowed.then_some(fallback),
                 "{grapheme:?}",
             );
-            assert!(CanvasFontFallback::EmojiAndCjk.allows(fallback.is_emoji));
         }
     }
 
