@@ -63,6 +63,7 @@ impl std::fmt::Debug for ListState {
 
 struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
+    last_content_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
     items: SumTree<ListItem>,
     /// The text of rows that were measured in the overdraw, so that it isn't shaped again
@@ -355,6 +356,7 @@ impl ListState {
     pub fn new(item_count: usize, alignment: ListAlignment, overdraw: Pixels) -> Self {
         Self(Rc::new(RefCell::new(StateInner {
             last_layout_bounds: None,
+            last_content_bounds: None,
             last_padding: None,
             items: Self::unmeasured_items(item_count, None),
             overdraw_text: RefCell::default(),
@@ -963,7 +965,7 @@ impl ListState {
     /// itself to zero height), so returning `None` in that case would make
     /// the answer oscillate from frame to frame.
     pub fn item_is_above_viewport(&self, ix: usize) -> Option<bool> {
-        let viewport_bounds = self.0.borrow().last_layout_bounds?;
+        let viewport_bounds = self.0.borrow().last_content_bounds?;
 
         let scroll_top = self.0.borrow().viewport_scroll_top();
         let item_bounds = self.bounds_for_item(ix);
@@ -982,7 +984,7 @@ impl ListState {
     /// See [`Self::item_is_above_viewport`] for why a zero-height viewport
     /// still yields a definitive answer.
     pub fn item_is_below_viewport(&self, ix: usize) -> Option<bool> {
-        let viewport_bounds = self.0.borrow().last_layout_bounds?;
+        let viewport_bounds = self.0.borrow().last_content_bounds?;
 
         let scroll_top = self.0.borrow().viewport_scroll_top();
         if ix < scroll_top.item_ix {
@@ -2176,6 +2178,7 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        state.last_content_bounds = content_clip.map(|clip| clip.content_mask().bounds);
         let mut autoscroll = true;
         let invisible = style.visibility == Visibility::Hidden;
         let layout = window.with_invisible_contents(invisible, |window| {
@@ -6390,10 +6393,11 @@ mod test {
                     delta: ScrollDelta::Pixels(point(px(0.), px(delta))),
                     ..Default::default()
                 });
-                assert_eq!(
-                    visible.take(),
-                    if transparent { unclipped } else { clipped }
-                );
+                let range = visible.take();
+                assert_eq!(range, if transparent { unclipped } else { clipped });
+                window.update(|window, cx| window.draw(cx).clear(cx));
+                assert_eq!(state.item_is_above_viewport(0), Some(range.start > 0));
+                assert_eq!(state.item_is_below_viewport(2), Some(range.end <= 2));
             }
         }
     }
