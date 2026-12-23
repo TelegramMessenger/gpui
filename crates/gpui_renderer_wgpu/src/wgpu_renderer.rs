@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 const INITIAL_INSTANCE_DATA_CAPACITY: u64 = 64 * 1024;
+const INITIAL_WEBGL_INSTANCE_TEXTURE_CAPACITY: u64 = 16 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 const INSTANCE_DATA_SHRINK_DIVISOR: u64 = 4;
 const INSTANCE_DATA_SHRINK_FRAMES: u32 = 64;
@@ -2080,7 +2081,12 @@ impl WgpuRendererCore {
             let max_instance_data_size = (u64::from(max_texture_dimension).pow(2)
                 * INSTANCE_TEXTURE_TEXEL_SIZE)
                 .min(MAX_INSTANCE_BUFFER_SIZE);
-            let initial_capacity = INITIAL_INSTANCE_DATA_CAPACITY.min(max_instance_data_size);
+            let initial_capacity = if cfg!(target_family = "wasm") {
+                INITIAL_WEBGL_INSTANCE_TEXTURE_CAPACITY
+            } else {
+                INITIAL_INSTANCE_DATA_CAPACITY
+            };
+            let initial_capacity = initial_capacity.min(max_instance_data_size);
             let (instance_data, capacity) =
                 Self::create_instance_texture(&device, initial_capacity, max_texture_dimension);
             (
