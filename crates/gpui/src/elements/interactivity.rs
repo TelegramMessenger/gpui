@@ -7945,6 +7945,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn children_before_the_content_start_do_not_extend_the_scroll_range(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (content, margin, max) in [(60., 0., 0.), (100., 0., 40.), (130., -10., 60.)] {
+            let handle = ScrollHandle::new();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .p(px(20.))
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().mt(px(margin)).h(px(content)))
+                    .child(div().hidden().h(px(10.)));
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(handle.max_offset(), point(px(0.), px(max)));
+        }
+    }
+
+    #[gpui::test]
     fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();

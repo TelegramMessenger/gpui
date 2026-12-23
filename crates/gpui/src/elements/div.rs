@@ -216,22 +216,22 @@ impl Element for Div {
             Size::default()
         } else {
             // The content starts inside the border and padding, so that a margin before
-            // the first child is part of it.
+            // the first child is part of it. Scrolling can't reach a child that starts
+            // earlier, such as a hidden one, which is laid out in the element's corner.
             let insets = window.element_padding() + window.element_border();
-            let mut child_min = bounds.origin + point(insets.left, insets.top);
-            let mut child_max = point(Pixels::MIN, Pixels::MIN);
+            let content_start = bounds.origin + point(insets.left, insets.top);
+            let mut child_max = content_start;
             if report_bounds {
                 children_bounds.reserve_exact(request_layout.child_layout_ids.len());
             }
             for child_layout_id in &request_layout.child_layout_ids {
                 let child_bounds = window.layout_bounds(*child_layout_id);
-                child_min = child_min.min(&child_bounds.origin);
                 child_max = child_max.max(&child_bounds.bottom_right());
                 if report_bounds {
                     children_bounds.push(child_bounds);
                 }
             }
-            (child_max - child_min).into()
+            (child_max - content_start).into()
         };
         if let Some(handle) = scroll_handle {
             if self.prepaint_listener.is_some() {
