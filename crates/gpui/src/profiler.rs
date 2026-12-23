@@ -122,7 +122,7 @@ impl std::fmt::Debug for TaskTiming {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum TaskKind {
     Cooperative,
-    #[cfg(any(test, not(target_family = "wasm")))]
+    #[cfg(all(feature = "profiler", any(test, not(target_family = "wasm"))))]
     Blocking,
 }
 
@@ -549,7 +549,7 @@ impl TaskStatistics {
         self.add_runtime(timing);
         match kind {
             TaskKind::Cooperative => self.add_yield_timing(timing),
-            #[cfg(any(test, not(target_family = "wasm")))]
+            #[cfg(all(feature = "profiler", any(test, not(target_family = "wasm"))))]
             TaskKind::Blocking => (),
         }
     }
@@ -770,25 +770,29 @@ impl Drop for ThreadTimings {
 #[doc(hidden)]
 /// Records that the task spawned at `spawned` from `location` started a poll.
 /// Called by the platform dispatchers, whose clock is the system clock.
+#[cfg_attr(not(feature = "profiler"), inline)]
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
+    #[cfg(feature = "profiler")]
     update_running_task_at(spawned, location, Instant::now());
+    #[cfg(not(feature = "profiler"))]
+    let _ = (spawned, location);
 }
 
 /// [`update_running_task`] with the poll's start time read from the clock of
 /// the dispatcher polling it.
+#[cfg(feature = "profiler")]
 pub(crate) fn update_running_task_at(
     spawned: SpawnTime,
     location: &'static std::panic::Location<'_>,
     start: Instant,
 ) {
-    #[cfg(feature = "profiler")]
     journal::begin_foreground_turn();
     THREAD_TIMINGS.with(|timings| {
         timings.lock().update_running_task(spawned, location, start);
     });
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), feature = "profiler"))]
 pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
     THREAD_TIMINGS.with(|timings| {
         timings.lock().start_task(ActiveTiming {
@@ -805,26 +809,33 @@ pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop
     })
 }
 
+#[cfg(all(not(target_family = "wasm"), not(feature = "profiler")))]
+#[inline]
+pub(crate) fn profile_blocking_task(_metadata: &crate::RunnableMeta) -> impl Drop + use<> {
+    struct NoopDrop;
+    impl Drop for NoopDrop {
+        #[inline]
+        fn drop(&mut self) {}
+    }
+    NoopDrop
+}
+
 #[doc(hidden)]
 /// Records that the poll begun with [`update_running_task`] yielded. Called by
 /// the platform dispatchers, whose clock is the system clock.
+#[cfg_attr(not(feature = "profiler"), inline)]
 pub fn save_task_timing() {
+    #[cfg(feature = "profiler")]
     save_task_timing_at(Instant::now());
 }
 
 /// [`save_task_timing`] with the yield time read from the same clock as the
 /// poll's start.
+#[cfg(feature = "profiler")]
 pub(crate) fn save_task_timing_at(yielded_at: Instant) {
     let yielded_at = YieldTime(yielded_at);
-    #[cfg(feature = "profiler")]
-    {
-        let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
-        journal::record_task_poll(timing);
-    }
-    #[cfg(not(feature = "profiler"))]
-    THREAD_TIMINGS.with(|timings| {
-        timings.lock().save_task_timing(yielded_at);
-    });
+    let timing = THREAD_TIMINGS.with(|timings| timings.lock().save_task_timing(yielded_at));
+    journal::record_task_poll(timing);
 }
 
 #[doc(hidden)]
@@ -1429,23 +1440,19 @@ impl WindowProfiler {
             return;
         };
 
-        if !journal::power_interrupted_since(started_at) {
-            journal::record_input(journal::InputTiming {
-                kind,
-                start: started_at,
-                end: self.now(),
-                caused_invalidation,
-            });
-        }
-        journal::end_foreground_turn();
+        let validation = journal::finish_input(
+            self.window_id,
+            kind,
+            started_at,
+            caused_invalidation,
+            self.first_input_at,
+            || self.now(),
+        );
 
-        if !caused_invalidation || !journal::frame_sample_is_valid(self.window_id, started_at) {
+        if !caused_invalidation || !validation.started_at_valid {
             return;
         }
-        if self
-            .first_input_at
-            .is_some_and(|at| !journal::frame_sample_is_valid(self.window_id, at))
-        {
+        if !validation.first_input_valid {
             self.first_input_at = None;
             self.pending_input_count = 0;
         }
@@ -1482,10 +1489,7 @@ impl WindowProfiler {
             journal::end_foreground_turn();
             return;
         };
-        if !journal::power_interrupted_since(start) {
-            journal::record_action(ActionTiming { name, start, end });
-        }
-        journal::end_foreground_turn();
+        journal::finish_action(name, start, end);
     }
 
     /// Records that frame pacing deferred the pending frame, so its latency
@@ -1508,9 +1512,7 @@ impl WindowProfiler {
 
     /// Records the beginning of a window draw.
     pub fn begin_draw(&mut self) {
-        journal::begin_foreground_turn();
-        let started_at = self.now();
-        journal::record_frame_pending(self.window_id, started_at);
+        let started_at = journal::begin_draw(self.window_id, || self.now());
         self.active_activities
             .push(WindowActivity::Draw { started_at });
     }
@@ -1562,7 +1564,6 @@ impl WindowProfiler {
         let draw_end = self.now();
         // Taken even when the draw isn't recorded, so a later draw can't claim it.
         let signal_at = self.frame_signal_at.take();
-        let dirty_at = dirty_at.filter(|at| journal::frame_sample_is_valid(self.window_id, *at));
         let frame_timing = FrameTiming {
             window_id: self.window_id,
             dirty_at,
@@ -1574,10 +1575,9 @@ impl WindowProfiler {
             phases: std::mem::take(&mut self.draw_phases),
         };
         let draw_duration = frame_timing.draw_duration();
-        if !journal::power_interrupted_since(draw_start) {
-            self.record_draw_timing(frame_timing);
+        if let Some(frame_timing) = journal::finish_draw(frame_timing) {
+            self.record_draw_timing_local(frame_timing);
         }
-        journal::end_foreground_turn();
         draw_duration
     }
 
@@ -1660,51 +1660,42 @@ impl WindowProfiler {
         scene_animating: bool,
     ) {
         let throttled = std::mem::take(&mut self.throttled_since_present);
+        let pending_input_count = std::mem::take(&mut self.pending_input_count);
+        let last_present_at = if self.animating_at_last_present && window_active {
+            self.last_present_at
+        } else {
+            None
+        };
+        let journal::PresentValidation {
+            first_input_at,
+            frame,
+            is_animation_frame,
+            present_timing,
+        } = journal::finish_present(
+            self.window_id,
+            present_start,
+            present_end,
+            throttled,
+            scene_animating,
+            self.first_input_at.take(),
+            self.pending_frame.take(),
+            last_present_at,
+        );
+
         let mut responded_to_input = false;
-        if let Some(first_input_at) = self.first_input_at.take()
-            && !throttled
-            && journal::frame_sample_is_valid(self.window_id, first_input_at)
-        {
+        if let Some(first_input_at) = first_input_at {
             responded_to_input = true;
             let latency_nanos = present_end.duration_since(first_input_at).as_nanos() as u64;
             self.input_latency_histogram.record(latency_nanos).ok();
-            if self.pending_input_count > 0 {
+            if pending_input_count > 0 {
                 self.events_per_frame_histogram
-                    .record(self.pending_input_count)
+                    .record(pending_input_count)
                     .ok();
             }
         }
-        self.pending_input_count = 0;
-
-        let frame = self
-            .pending_frame
-            .take()
-            .filter(|frame| journal::frame_sample_is_valid(self.window_id, frame.draw_start))
-            .map(|mut frame| {
-                frame.dirty_at = frame
-                    .dirty_at
-                    .filter(|at| !throttled && journal::frame_sample_is_valid(self.window_id, *at));
-                frame
-            });
-        let is_animation_frame = frame.is_some() || scene_animating;
-        let animation_interval =
-            if is_animation_frame && self.animating_at_last_present && window_active {
-                self.last_present_at
-                    .filter(|at| journal::frame_sample_is_valid(self.window_id, *at))
-                    .map(|last_present_at| present_end.duration_since(last_present_at))
-            } else {
-                None
-            };
-        let present_timing = PresentTiming {
-            window_id: self.window_id,
-            present_start,
-            present_end,
-            animation_interval,
-        };
-        journal::record_present(present_timing, frame);
 
         if is_animation_frame {
-            if let Some(animation_interval) = animation_interval {
+            if let Some(animation_interval) = present_timing.animation_interval {
                 self.present_interval_histogram
                     .record(animation_interval.as_nanos() as u64)
                     .ok();
@@ -1729,13 +1720,18 @@ impl WindowProfiler {
         record_frame_event(FrameEvent::Present(present_timing));
     }
 
-    fn record_draw_timing(&mut self, timing: FrameTiming) {
+    fn record_draw_timing_local(&mut self, timing: FrameTiming) {
         self.record_draw_duration(timing.draw_duration());
         let frames = self.frames_for(timing.refresh_interval);
         frames.frames_drawn += 1;
         record_duration(&mut frames.draw_duration, timing.draw_duration());
         self.pending_frame = Some(timing);
         record_frame_event(FrameEvent::Draw(timing));
+    }
+
+    #[cfg(test)]
+    fn record_draw_timing(&mut self, timing: FrameTiming) {
+        self.record_draw_timing_local(timing);
         journal::record_draw(timing);
     }
 
@@ -2714,5 +2710,51 @@ mod tests {
             signal_at: None,
             phases: Default::default(),
         });
+    }
+}
+
+#[cfg(all(test, not(feature = "profiler")))]
+mod disabled_profiler_tests {
+    use super::*;
+
+    #[test]
+    fn disabled_task_poll_hooks_do_not_register_threads() {
+        let location = std::panic::Location::caller();
+        let worker_id = std::thread::spawn(move || {
+            let id = std::thread::current().id();
+            update_running_task(SpawnTime(Instant::now()), location);
+            save_task_timing();
+            assert!(
+                !GLOBAL_THREAD_TIMINGS
+                    .lock()
+                    .iter()
+                    .any(|entry| entry.thread_id == id)
+            );
+            id
+        })
+        .join()
+        .expect("worker thread");
+
+        assert!(
+            !GLOBAL_THREAD_TIMINGS
+                .lock()
+                .iter()
+                .any(|entry| entry.thread_id == worker_id)
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn disabled_blocking_task_hook_does_not_register_threads() {
+        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
+        let background = foreground.background_executor();
+        let registered = futures::executor::block_on(background.spawn_blocking(|| {
+            let id = std::thread::current().id();
+            GLOBAL_THREAD_TIMINGS
+                .lock()
+                .iter()
+                .any(|entry| entry.thread_id == id)
+        }));
+        assert!(!registered);
     }
 }
