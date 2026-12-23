@@ -68,3 +68,26 @@ fn test_action_macros() {
         }
     }
 }
+
+#[test]
+fn action_documentation_keeps_the_indentation_of_its_lines() {
+    /// Runs a task:
+    /// - by name
+    ///   - with arguments
+    ///
+    /// ```json
+    /// {
+    ///   "name": "build"
+    /// }
+    /// ```
+    #[derive(PartialEq, Clone, Action)]
+    #[action(namespace = test_only)]
+    struct RunTask;
+
+    assert_eq!(
+        RunTask::documentation(),
+        Some(
+            "Runs a task:\n- by name\n  - with arguments\n\n```json\n{\n  \"name\": \"build\"\n}\n```"
+        )
+    );
+}

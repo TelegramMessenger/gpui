@@ -95,7 +95,7 @@ pub(crate) fn derive_action(input: TokenStream) -> TokenStream {
             {
                 let doc = lit_str.value();
                 let doc_str = doc_str.get_or_insert_default();
-                doc_str.push_str(doc.trim());
+                doc_str.push_str(doc.trim_prefix(' '));
                 doc_str.push('\n');
             }
         }
