@@ -142,14 +142,19 @@ impl ImageSource {
         }
     }
 
-    /// Remove this image source from the asset system
+    /// Remove this image source from the asset system and clear any claims on its image.
     pub fn remove_asset(&self, cx: &mut App) {
         match self {
             ImageSource::Resource(resource) => {
                 cx.remove_asset::<ImgResourceLoader>(resource);
             }
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
-            ImageSource::Image(data) => cx.remove_asset::<AssetLogger<MemoryImageLoader>>(data),
+            ImageSource::Image(data) => {
+                if cx.has_global::<ImageAssetClaims>() {
+                    cx.global_mut::<ImageAssetClaims>().0.remove(&data.id);
+                }
+                cx.remove_asset::<AssetLogger<MemoryImageLoader>>(data);
+            }
         }
     }
 
@@ -193,7 +198,7 @@ impl Image {
             .and_then(|result| result.ok())
     }
 
-    /// Use the GPUI `remove_asset` API to drop this image, if possible.
+    /// Remove this image from the asset cache and clear all claims on it.
     pub fn remove_asset(self: Arc<Self>, cx: &mut App) {
         ImageSource::Image(self).remove_asset(cx);
     }
@@ -213,10 +218,7 @@ impl Image {
         let claims = &mut cx.default_global::<ImageAssetClaims>().0;
         match claims.get_mut(&self.id) {
             Some(count) if *count > 1 => *count -= 1,
-            _ => {
-                claims.remove(&self.id);
-                self.remove_asset(cx);
-            }
+            _ => self.remove_asset(cx),
         }
     }
 
@@ -231,6 +233,29 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn removing_an_image_resets_its_claims(cx: &mut crate::TestAppContext) {
+        cx.update(|cx| {
+            let image = Arc::new(Image::empty());
+            image.clone().remove_asset(cx);
+            assert!(!cx.has_global::<ImageAssetClaims>());
+
+            cx.fetch_asset::<AssetLogger<MemoryImageLoader>>(&image);
+            assert!(image.is_asset_cached(cx));
+            image.claim_asset(cx);
+            image.claim_asset(cx);
+            ImageSource::Image(image.clone()).remove_asset(cx);
+            assert!(!image.is_asset_cached(cx));
+
+            cx.fetch_asset::<AssetLogger<MemoryImageLoader>>(&image);
+            assert!(image.is_asset_cached(cx));
+            image.claim_asset(cx);
+            image.clone().release_asset(cx);
+            assert!(!image.is_asset_cached(cx));
+            assert!(cx.global::<ImageAssetClaims>().0.is_empty());
+        });
+    }
 
     #[test]
     fn image_source_reuses_shared_strings() {
