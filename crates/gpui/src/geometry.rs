@@ -2908,6 +2908,12 @@ impl<'a> std::iter::Sum<&'a Pixels> for Pixels {
     }
 }
 
+fn parse_finite_length(number: &str) -> anyhow::Result<f32> {
+    let value = number.parse::<f32>()?;
+    anyhow::ensure!(value.is_finite(), "expected a finite length");
+    Ok(value)
+}
+
 impl TryFrom<&'_ str> for Pixels {
     type Error = anyhow::Error;
 
@@ -2915,7 +2921,7 @@ impl TryFrom<&'_ str> for Pixels {
         value
             .strip_suffix("px")
             .context("expected 'px' suffix")
-            .and_then(|number| Ok(number.parse()?))
+            .and_then(parse_finite_length)
             .map(Self)
     }
 }
@@ -3459,7 +3465,7 @@ impl TryFrom<&'_ str> for Rems {
         value
             .strip_suffix("rem")
             .context("expected 'rem' suffix")
-            .and_then(|number| Ok(number.parse()?))
+            .and_then(parse_finite_length)
             .map(Self)
     }
 }
@@ -4142,6 +4148,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_lengths_reject_non_finite_values() {
+        for value in ["NaNpx", "-infpx", "1e39px", "NaNrem", "infrem", "-1e39rem"] {
+            let json = serde_json::to_string(value).unwrap();
+            assert!(serde_json::from_str::<Length>(&json).is_err(), "{value}");
+        }
+
+        assert_eq!(AbsoluteLength::try_from("-1.5px").unwrap(), px(-1.5).into());
+        assert_eq!(
+            AbsoluteLength::try_from("2e1rem").unwrap(),
+            rems(20.).into()
+        );
+    }
 
     #[test]
     fn angle_units_preserve_direction_and_revolutions() {
