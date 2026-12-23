@@ -835,9 +835,15 @@ impl A11yNodeBuilder {
         let Some(start) = groups.first().map(|(_, range)| range.start) else {
             return;
         };
-        groups.sort_unstable_by_key(|(index, _)| *index);
+        // Div visits each element index exactly once, including skipped elements.
+        for i in 0..groups.len() {
+            while groups[i].0 != i {
+                groups.swap(i, groups[i].0);
+            }
+        }
         let children = node.children();
-        let mut ordered = children[..start].to_vec();
+        let mut ordered = Vec::with_capacity(children.len());
+        ordered.extend_from_slice(&children[..start]);
         for (_, range) in groups {
             ordered.extend_from_slice(&children[range.clone()]);
         }
