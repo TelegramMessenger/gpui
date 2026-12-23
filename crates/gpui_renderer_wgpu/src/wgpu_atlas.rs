@@ -1568,10 +1568,14 @@ impl WgpuAtlasTexture {
     }
 
     fn allocate(&mut self, size: Size<DevicePixels>) -> Option<(AtlasTile, DevicePixels)> {
-        if !self.dedicated && self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE {
+        let request = device_size_to_etagere(size);
+        if !self.dedicated
+            && (self.live_atlas_keys >= MAX_PACKED_TILES_PER_TEXTURE
+                || self.allocator.free_space() < request.area())
+        {
             return None;
         }
-        let allocation = self.allocator.allocate(device_size_to_etagere(size))?;
+        let allocation = self.allocator.allocate(request)?;
         let shelf_height = DevicePixels(allocation.rectangle.height());
         let tile = AtlasTile {
             texture_id: self.id,
