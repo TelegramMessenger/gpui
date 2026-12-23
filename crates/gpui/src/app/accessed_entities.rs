@@ -119,10 +119,12 @@ impl TrackedEntities {
             }
             for entity in &state.entities {
                 if let Some(uses) = self.uses.get_mut(entity) {
-                    *uses -= 1;
-                    if *uses == 0 {
+                    let remaining = *uses - 1;
+                    if remaining == 0 {
                         self.uses.remove(entity);
                         removed.push(*entity);
+                    } else {
+                        *uses = remaining;
                     }
                 }
             }
