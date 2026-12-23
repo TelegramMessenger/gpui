@@ -271,7 +271,7 @@ fn generate_test_function(
         };
     }
     let mut outer_fn: ItemFn = parse_quote! {
-        #[test]
+        #[::core::prelude::v1::test]
         fn #outer_fn_name() {
             #inner_fn
 
