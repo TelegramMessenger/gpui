@@ -292,7 +292,11 @@ impl ClickState {
             + (f32::from(position.y) - f32::from(self.last_position.y)).powi(2))
         .sqrt();
 
-        if button == self.last_button && (time - self.last_time) < 400.0 && distance < 5.0 {
+        if self.current_count > 0
+            && button == self.last_button
+            && (0.0..400.0).contains(&(time - self.last_time))
+            && distance < 5.0
+        {
             self.current_count += 1;
         } else {
             self.current_count = 1;
@@ -506,6 +510,54 @@ mod tests {
         assert_eq!(
             css_cursor(CursorStyle::ResizeUpRightDownLeft),
             "nesw-resize"
+        );
+    }
+
+    #[test]
+    fn click_sequences_require_a_valid_prior_click_and_elapsed_time() {
+        let origin = Point::default();
+
+        let mut clicks = ClickState::default();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 100.), 1);
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 50.), 1);
+
+        let mut clicks = ClickState::default();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 100.), 1);
+        assert_eq!(
+            clicks.register_click(MouseButton::Left, origin, f64::NAN),
+            1
+        );
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 200.), 1);
+
+        let mut clicks = ClickState::default();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 100.), 1);
+        assert_eq!(
+            clicks.register_click(MouseButton::Left, point(px(f32::NAN), px(0.)), 200.),
+            1
+        );
+    }
+
+    #[test]
+    fn click_sequences_count_double_and_triple_clicks_and_reset_at_boundaries() {
+        let origin = Point::default();
+        let mut clicks = ClickState::default();
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 100.), 1);
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 200.), 2);
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 300.), 3);
+        assert_eq!(clicks.register_click(MouseButton::Left, origin, 700.), 1);
+        assert_eq!(
+            clicks.register_click(MouseButton::Left, point(px(5.), px(0.)), 800.),
+            1
+        );
+        assert_eq!(clicks.register_click(MouseButton::Right, origin, 900.), 1);
+    }
+
+    #[test]
+    fn first_click_at_origin_does_not_continue_the_default_sequence() {
+        let mut clicks = ClickState::default();
+        assert_eq!(
+            clicks.register_click(MouseButton::Left, Point::default(), 100.),
+            1
         );
     }
 
