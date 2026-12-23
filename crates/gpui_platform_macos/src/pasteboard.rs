@@ -2,14 +2,16 @@ use std::ffi::CStr;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use objc2::{class, msg_send, rc::Retained};
+use objc2::{Message, class, msg_send, rc::Retained};
 #[expect(
     deprecated,
     reason = "Preserve the existing file-copy pasteboard format"
 )]
 use objc2_app_kit::NSFilenamesPboardType;
-use objc2_app_kit::{NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeString};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardNameFind, NSPasteboardTypeFileURL, NSPasteboardTypeString,
+};
+use objc2_foundation::{NSArray, NSData, NSString, ns_string};
 use objc2_uniform_type_identifiers::UTType;
 use smallvec::SmallVec;
 
@@ -18,17 +20,19 @@ use gpui::{
     Image, ImageFormat,
 };
 
-const BUILTIN_IMAGE_TYPES: [(ImageFormat, &str); 9] = [
-    (ImageFormat::PNG, "public.png"),
-    (ImageFormat::JPEG, "public.jpeg"),
-    (ImageFormat::WEBP, "org.webmproject.webp"),
-    (ImageFormat::GIF, "com.compuserve.gif"),
-    (ImageFormat::SVG, "public.svg-image"),
-    (ImageFormat::BMP, "com.microsoft.bmp"),
-    (ImageFormat::TIFF, "public.tiff"),
-    (ImageFormat::ICO, "com.microsoft.ico"),
-    (ImageFormat::PNM, "public.pbm"),
-];
+fn builtin_image_types() -> [(ImageFormat, &'static NSString); 9] {
+    [
+        (ImageFormat::PNG, ns_string!("public.png")),
+        (ImageFormat::JPEG, ns_string!("public.jpeg")),
+        (ImageFormat::WEBP, ns_string!("org.webmproject.webp")),
+        (ImageFormat::GIF, ns_string!("com.compuserve.gif")),
+        (ImageFormat::SVG, ns_string!("public.svg-image")),
+        (ImageFormat::BMP, ns_string!("com.microsoft.bmp")),
+        (ImageFormat::TIFF, ns_string!("public.tiff")),
+        (ImageFormat::ICO, ns_string!("com.microsoft.ico")),
+        (ImageFormat::PNM, ns_string!("public.pbm")),
+    ]
+}
 
 const PRIVATE_IMAGE_TYPE_PREFIX: &str = "dev.gpui.image.";
 
@@ -65,6 +69,10 @@ impl Pasteboard {
         &self,
         image_preferences: &ClipboardImagePreferences,
     ) -> Option<ClipboardItem> {
+        let types = self.inner.types()?;
+        if types.is_empty() {
+            return None;
+        }
         // SAFETY: The property list and its elements are checked before using their typed APIs.
         unsafe {
             // Check for file paths first
@@ -72,12 +80,18 @@ impl Pasteboard {
                 deprecated,
                 reason = "Preserve the existing file-copy pasteboard format"
             )]
-            let filenames = self.inner.propertyListForType(NSFilenamesPboardType);
+            let filenames = if types.containsObject(NSFilenamesPboardType)
+                || types.containsObject(NSPasteboardTypeFileURL)
+            {
+                self.inner.propertyListForType(NSFilenamesPboardType)
+            } else {
+                None
+            };
             if let Some(filenames) = filenames
                 .as_ref()
                 .and_then(|filenames| filenames.downcast_ref::<NSArray>())
             {
-                let mut paths = SmallVec::new();
+                let mut paths = SmallVec::with_capacity(filenames.len());
                 for file in filenames {
                     if let Some(file) = file.downcast_ref::<NSString>() {
                         let path = file.UTF8String();
@@ -93,7 +107,7 @@ impl Pasteboard {
 
                     // Also include the string representation so text editors can
                     // paste the path as text.
-                    if let Some(string_item) = self.read_string_from_pasteboard() {
+                    if let Some(string_item) = self.read_string_from_pasteboard(&types) {
                         entries.push(string_item);
                     }
 
@@ -102,59 +116,71 @@ impl Pasteboard {
             }
 
             // Next, check for a plain string.
-            if let Some(string_entry) = self.read_string_from_pasteboard() {
+            if let Some(string_entry) = self.read_string_from_pasteboard(&types) {
                 return Some(ClipboardItem {
                     entries: vec![string_entry],
                 });
             }
         }
 
-        self.read_image(image_preferences).map(ClipboardItem::from)
+        self.read_image(&types, image_preferences)
+            .map(ClipboardItem::from)
     }
 
-    fn read_image(&self, preferences: &ClipboardImagePreferences) -> Option<Image> {
-        let types = self.inner.types()?;
-        let mut candidates = types
-            .iter()
-            .filter_map(|kind| Some((image_format_for_type(&kind)?, kind)))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(format, _kind)| preferences.rank(format));
-        candidates.into_iter().find_map(|(format, kind)| {
-            let bytes = self
-                .data_for_type(&kind)
-                .filter(|bytes| !bytes.is_empty())?;
+    fn read_image(
+        &self,
+        types: &NSArray<NSString>,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<Image> {
+        let read = |format, kind: &NSString| {
+            let bytes = self.data_for_type(kind).filter(|bytes| !bytes.is_empty())?;
             Some(Image::from_bytes(format, bytes))
-        })
+        };
+        let mut candidates = SmallVec::<[(usize, ImageFormat, Retained<NSString>); 4]>::new();
+        for kind in types {
+            let Some(format) = image_format_for_type(&kind) else {
+                continue;
+            };
+            let rank = preferences.rank(&format);
+            if rank == 0 {
+                if let Some(image) = read(format, &kind) {
+                    return Some(image);
+                }
+            } else {
+                candidates.push((rank, format, kind));
+            }
+        }
+        candidates.sort_by_key(|(rank, _, _)| *rank);
+        candidates
+            .into_iter()
+            .find_map(|(_, format, kind)| read(format, &kind))
     }
 
-    fn read_string_from_pasteboard(&self) -> Option<ClipboardEntry> {
-        let pasteboard_types = self.inner.types()?;
-        let string_type = NSString::from_str("public.utf8-plain-text");
+    fn read_string_from_pasteboard(&self, types: &NSArray<NSString>) -> Option<ClipboardEntry> {
+        let string_type = ns_string!("public.utf8-plain-text");
 
-        if !pasteboard_types.containsObject(&string_type) {
+        if !types.containsObject(string_type) {
             return None;
         }
 
-        let text_bytes = self.data_for_type(&string_type)?;
+        let text_bytes = self.data_for_type(string_type)?;
 
         let text = if text_bytes.is_ascii() {
             String::from_utf8(text_bytes).expect("ASCII is valid UTF-8")
         } else {
             String::from_utf8_lossy_owned(text_bytes)
         };
-        let metadata = self
-            .data_for_type(&self.text_hash_type)
-            .and_then(|hash_bytes| {
-                let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
-                let hash = u64::from_be_bytes(hash_bytes);
-                let metadata = self.data_for_type(&self.metadata_type)?;
-
-                if hash == ClipboardString::text_hash(&text) {
-                    String::from_utf8(metadata).ok()
-                } else {
-                    None
-                }
-            });
+        let metadata = (types.containsObject(&self.text_hash_type)
+            && types.containsObject(&self.metadata_type))
+        .then(|| self.data_for_type(&self.text_hash_type))
+        .flatten()
+        .and_then(|hash_bytes| {
+            let hash = u64::from_be_bytes(hash_bytes.as_slice().try_into().ok()?);
+            if hash != ClipboardString::text_hash(&text) {
+                return None;
+            }
+            String::from_utf8(self.data_for_type(&self.metadata_type)?).ok()
+        });
 
         Some(ClipboardEntry::String(ClipboardString { text, metadata }))
     }
@@ -257,14 +283,15 @@ impl Pasteboard {
 }
 
 fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
-    let identifier = kind.to_string();
-    for (format, builtin_identifier) in BUILTIN_IMAGE_TYPES {
-        if identifier == builtin_identifier {
+    for (format, builtin_identifier) in builtin_image_types() {
+        if kind.isEqualToString(builtin_identifier) {
             return Some(format);
         }
     }
 
-    if let Some(encoded) = identifier.strip_prefix(PRIVATE_IMAGE_TYPE_PREFIX) {
+    if kind.hasPrefix(ns_string!(PRIVATE_IMAGE_TYPE_PREFIX)) {
+        let identifier = kind.to_string();
+        let encoded = identifier.strip_prefix(PRIVATE_IMAGE_TYPE_PREFIX)?;
         if !encoded.len().is_multiple_of(2) {
             return None;
         }
@@ -281,9 +308,9 @@ fn image_format_for_type(kind: &NSString) -> Option<ImageFormat> {
 }
 
 fn pasteboard_type_for_image(format: &ImageFormat) -> Retained<NSString> {
-    for (builtin_format, identifier) in BUILTIN_IMAGE_TYPES {
+    for (builtin_format, identifier) in builtin_image_types() {
         if format == &builtin_format {
-            return NSString::from_str(identifier);
+            return identifier.retain();
         }
     }
 
@@ -585,6 +612,37 @@ mod tests {
             ))],
         });
         assert_eq!(pasteboard.read(), Some(original));
+    }
+
+    #[test]
+    fn file_url_from_appkit() {
+        use objc2::runtime::ProtocolObject;
+        use objc2_foundation::NSURL;
+
+        let board = TestPasteboard::unique();
+        let url = NSURL::fileURLWithPath(ns_string!("/etc/hosts"));
+        let objects = NSArray::from_slice(&[ProtocolObject::from_ref(&*url)]);
+        assert!(board.0.inner.writeObjects(&objects));
+        let item = board.read().unwrap();
+        let [ClipboardEntry::ExternalPaths(files), ..] = item.entries() else {
+            panic!("expected paths, got {item:?}");
+        };
+        assert_eq!(files.paths(), &[PathBuf::from("/etc/hosts")]);
+    }
+
+    #[test]
+    fn builtin_images_and_trailing_type() {
+        for (format, kind) in builtin_image_types() {
+            assert_eq!(image_format_for_type(kind), Some(format));
+        }
+        let board = TestPasteboard::unique();
+        let image = Image::from_bytes(ImageFormat::PNG, vec![1]);
+        board.write(image.clone().into());
+        assert!(board.0.inner.setData_forType(
+            Some(&NSData::with_bytes(b"html")),
+            ns_string!("public.html")
+        ));
+        assert_eq!(board.read(), Some(image.into()));
     }
 
     #[test]
