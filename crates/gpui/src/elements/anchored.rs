@@ -301,10 +301,11 @@ impl Element for Anchored {
             desired.origin.y = limits.origin.y + edges.top;
         }
 
-        // Snapped to device pixels, not logical ones, to stay on the anchor at fractional scales.
-        let offset = window.pixel_snap_point(desired.origin - bounds.origin);
+        // Match the snapped parent offset already included in layout_bounds.
+        let parent_offset = window.pixel_snap_point(window.element_offset());
+        let offset = window.pixel_snap_point(desired.origin) - bounds.origin;
 
-        window.with_element_offset(offset, |window| {
+        window.with_absolute_element_offset(parent_offset + offset, |window| {
             for child in &mut self.children {
                 child.prepaint(window, cx);
             }
@@ -462,6 +463,33 @@ mod tests {
             })
             .unwrap();
         assert_eq!(menu_bounds(window, cx).origin, point(px(100.), px(40.)));
+    }
+
+    #[gpui::test]
+    fn scrolling_preserves_window_position_at_fractional_scale(cx: &mut TestAppContext) {
+        let position = point(px(100.), px(100.));
+        let window = cx.open_window(size(px(800.), px(600.)), |window, _| {
+            window.set_scale_factor(1.5);
+            AnchoredTestView {
+                position,
+                mode: AnchoredPositionMode::Window,
+            }
+        });
+        assert_eq!(menu_bounds(window, cx).origin, position);
+
+        window
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: point(px(400.), px(300.)),
+                        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        assert_eq!(menu_bounds(window, cx).origin, position);
     }
 
     #[gpui::test]
