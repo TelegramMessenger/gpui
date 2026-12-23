@@ -41,8 +41,12 @@ function measure(data, [a, b], tolerance) {
 }
 
 export function query(images, data, pairs, { scene, scale, backdrop, tolerance, filter, sort }) {
+  const sceneOrder = new Map();
   const rows = [];
   for (const image of images) {
+    if (sort === "scene" && !sceneOrder.has(image.scene)) {
+      sceneOrder.set(image.scene, sceneOrder.size);
+    }
     if (scene && image.scene !== scene) continue;
     if (scale && String(image.scale) !== scale) continue;
     if (backdrop && image.backdrop !== backdrop) continue;
@@ -52,6 +56,9 @@ export function query(images, data, pairs, { scene, scale, backdrop, tolerance, 
     if (filter === "identical" && different) continue;
     const score = sort === "scene" ? 0 : Math.max(...stats.map((stat) => stat[sort] ?? -1));
     rows.push({ image, stats, score });
+  }
+  if (sort === "scene") {
+    return rows.sort((a, b) => sceneOrder.get(a.image.scene) - sceneOrder.get(b.image.scene));
   }
   return rows.sort((a, b) => b.score - a.score);
 }

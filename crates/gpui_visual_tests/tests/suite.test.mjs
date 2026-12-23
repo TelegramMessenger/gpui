@@ -47,6 +47,23 @@ test("filtering uses strict tolerance and the worst selected pair", () => {
   assert.deepEqual(files({ sort: "max" }), ["small", "large", "same"]);
 });
 
+test("scene order keeps variants together across a catalog change", () => {
+  const image = (scene, backdrop) => ({
+    file: `${scene}@1x-${backdrop}.png`, scene, scale: 1, backdrop,
+  });
+  const shadows = image("shadows", "light");
+  const darkShadows = image("shadows", "dark");
+  const textSizes = image("text_sizes", "dark");
+  const latest = [shadows, textSizes];
+  const baseline = [shadows, darkShadows, textSizes];
+  const catalog = new Map([...latest, ...baseline].map((image) => [image.file, image]));
+  const results = (options) =>
+    query([...catalog.values()], {}, [], { sort: "scene", ...options }).map((row) => row.image);
+
+  assert.deepEqual(results({}), [shadows, darkShadows, textSizes]);
+  assert.deepEqual(results({ backdrop: "dark" }), [darkShadows, textSizes]);
+});
+
 test("missing and mismatched images are never marked identical", () => {
   const mismatch = sample(10, [10]);
   delete mismatch.pairs["latest:linux|latest:windows"];
