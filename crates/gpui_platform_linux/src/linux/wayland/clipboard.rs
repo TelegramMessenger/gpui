@@ -147,8 +147,10 @@ impl<T: ReceiveData> DataOffer<T> {
             .filter_map(|mime| Some((ImageFormat::from_mime_type(mime)?, mime)))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|(format, _)| preferences.rank(format));
+        let mut attempted = gpui_util::collections::FxHashSet::default();
         candidates
             .into_iter()
+            .filter(|(_, mime)| attempted.insert(*mime))
             .take(MAX_IMAGE_READ_ATTEMPTS)
             .find_map(|(format, mime)| {
                 let bytes = self
@@ -576,7 +578,9 @@ mod tests {
         let connection = Connection::from_socket(client).unwrap();
         let mut offer = DataOffer::new(Source);
         offer.add_mime_type("image/png".into());
-        offer.add_mime_type("image/jxl".into());
+        for _ in 0..MAX_IMAGE_READ_ATTEMPTS {
+            offer.add_mime_type("image/jxl".into());
+        }
         let jxl = ImageFormat::from_mime_type("image/jxl").unwrap();
         let preferences = ClipboardImagePreferences::new(&[jxl]);
         assert_eq!(
