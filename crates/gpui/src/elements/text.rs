@@ -1104,6 +1104,13 @@ impl TextMeasure {
         } else {
             (text.clone(), Cow::Borrowed(runs), SmallVec::new())
         };
+        if truncate_from == TruncateFrom::Start
+            && let [cut] = cuts.as_slice()
+            && cut.start == 0
+            && source.len() - cut.end == text.len()
+        {
+            first_affix_len = 0;
+        }
         let mut elisions = SmallVec::new();
         let mut shown_end = 0;
         let mut source_end = 0;
@@ -2255,6 +2262,29 @@ mod tests {
     }
 
     #[crate::test]
+    fn wrapped_start_ellipsis_preserves_fitting_text_after_blank_lines(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        for (source, limit, expected) in [
+            ("\nabcde\nxy", 2, "abcde\nxy"),
+            (" \r\n\t\nabc", 1, "abc"),
+            ("\nabcdef\nxy", 2, "…cdef\nxy"),
+            ("title\nabcde\nxy", 2, "…bcde\nxy"),
+        ] {
+            let text = StyledText::new(source);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(60.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .text_ellipsis_start()
+                    .line_clamp(limit)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), expected, "{source:?}");
+        }
+    }
+
+    #[crate::test]
     fn text_layout_keeps_a_clamped_row_that_fits_with_its_ellipsis(cx: &mut TestAppContext) {
         // At 20px a character is 12px wide, less half a pixel of kerning.
         let text_system = Arc::new(TestTextSystem {
@@ -3245,6 +3275,33 @@ mod tests {
             }
             assert_eq!(*links.clicks.borrow(), [0, 1]);
         }
+    }
+
+    #[crate::test]
+    fn wrapped_start_ellipsis_maps_links_past_a_blank_prefix(cx: &mut TestAppContext) {
+        let source = "\u{2003}\r\nfirst\nsecond";
+        let first = source.find("first").expect("first link in the source");
+        let second = source.find("second").expect("second link in the source");
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source,
+            ranges: vec![first..first + 5, second..source.len()],
+            overflow: Some(TextOverflow::TruncateStart("…".into())),
+            line_clamp: Some(2),
+            wrap: true,
+            ..Default::default()
+        });
+        cx.simulate_resize(size(px(120.), px(100.)));
+        cx.run_until_parked();
+        let links = view.read_with(cx, |links, _| links.clone());
+        let shown = links.layout.text();
+        assert_eq!(shown, "first\nsecond");
+        for word in ["first", "second"] {
+            let position = links.at(shown.find(word).expect("visible link text"));
+            cx.simulate_mouse_move(position, None, Default::default());
+            assert_eq!(links.hovers.borrow().last(), Some(&source.find(word)));
+            cx.simulate_click(position, Default::default());
+        }
+        assert_eq!(*links.clicks.borrow(), [0, 1]);
     }
 
     #[crate::test]

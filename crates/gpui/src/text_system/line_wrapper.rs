@@ -926,7 +926,7 @@ impl LineWrapper {
         let affix_width = self.affix_width(truncation_affix, &mut fonts);
         let mut width = Pixels::ZERO;
         let mut min_cut = text.len();
-        let mut can_keep_all = hard_cut == 0;
+        let mut can_keep_all = true;
         for (ix, grapheme) in text[hard_cut..].grapheme_indices(true).rev() {
             if !matches!(grapheme, "\n" | "\r\n") {
                 let grapheme_width =
@@ -947,8 +947,20 @@ impl LineWrapper {
                 min_cut = hard_cut + ix;
             }
         }
-        if can_keep_all && self.wraps_within(&text, 0, "", wrap_width, max_lines, &mut fonts) {
-            return (text, Cow::Borrowed(runs), SmallVec::new());
+        if can_keep_all
+            && (hard_cut == 0 || text[..hard_cut].trim().is_empty())
+            && self.wraps_within(&text, hard_cut, "", wrap_width, max_lines, &mut fonts)
+        {
+            if hard_cut == 0 {
+                return (text, Cow::Borrowed(runs), SmallVec::new());
+            }
+            let removed = 0..hard_cut;
+            let runs = truncate_runs(runs, removed.clone(), "", TruncateFrom::Start);
+            return (
+                SharedString::new(&text[hard_cut..]),
+                Cow::Owned(runs),
+                SmallVec::from_buf([removed]),
+            );
         }
 
         let cut = text[min_cut..]
