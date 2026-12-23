@@ -138,7 +138,10 @@ impl<K: Clone + Ord, V: Clone> TreeMap<K, V> {
         cursor.item().map(|item| (&item.key, &item.value))
     }
 
-    pub fn iter_from<'a>(&'a self, from: &K) -> impl Iterator<Item = (&'a K, &'a V)> + 'a {
+    pub fn iter_from<'a>(
+        &'a self,
+        from: &K,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> + 'a + use<'a, K, V> {
         let mut cursor = self.0.cursor::<MapKeyRef<'_, K>>(());
         let from_key = MapKeyRef(Some(from));
         cursor.seek(&from_key, Bias::Left);
@@ -396,7 +399,7 @@ where
         self.0.iter().map(|(k, _)| k)
     }
 
-    pub fn iter_from<'a>(&'a self, key: &K) -> impl Iterator<Item = &'a K> + 'a {
+    pub fn iter_from<'a>(&'a self, key: &K) -> impl Iterator<Item = &'a K> + 'a + use<'a, K> {
         self.0.iter_from(key).map(move |(k, _)| k)
     }
 }
@@ -603,6 +606,33 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert!(result.iter().any(|(k, _)| k == &&"c"));
+    }
+
+    #[test]
+    fn iter_from_outlives_the_lookup_key() {
+        fn entries_from(map: &TreeMap<i32, i32>, lower: i32) -> impl Iterator<Item = (&i32, &i32)> {
+            map.iter_from(&lower)
+        }
+
+        fn keys_from(set: &TreeSet<i32>, lower: i32) -> impl Iterator<Item = &i32> {
+            set.iter_from(&lower)
+        }
+
+        let mut map = TreeMap::from_ordered_entries((0..100).map(|key| (key, key * 10)));
+        let original = map.clone();
+        assert_eq!(map.insert_or_replace(42, 1), Some(420));
+        let updated = map.clone();
+        let mut before = entries_from(&original, 42);
+        let mut after = entries_from(&updated, 42);
+
+        assert_eq!(map.remove(&42), Some(1));
+        assert_eq!(before.next(), Some((&42, &420)));
+        assert_eq!(after.next(), Some((&42, &1)));
+        assert_eq!(before.next(), Some((&43, &430)));
+        assert_eq!(after.next(), Some((&43, &430)));
+
+        let set = TreeSet::from_ordered_entries(0..100);
+        assert_eq!(keys_from(&set, 42).next(), Some(&42));
     }
 
     #[test]
