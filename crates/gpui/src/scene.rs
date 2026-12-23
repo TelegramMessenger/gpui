@@ -1707,7 +1707,9 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
+    // Most neighbors have the same key, which is cheaper to find out than their order.
+    let same_keys = primitives.chunk_by(|a, b| key(a) == key(b));
+    if same_keys.is_sorted_by_key(|run| key(&run[0])) {
         return;
     }
 
@@ -2155,10 +2157,14 @@ pub(crate) enum PaintOperation<C> {
 
 #[inline(always)]
 fn clip_edges(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> (f32, f32, f32, f32) {
-    let left = bounds.origin.x.0.max(clip.origin.x.0);
-    let top = bounds.origin.y.0.max(clip.origin.y.0);
-    let right = bounds.right().0.min(clip.right().0);
-    let bottom = bounds.bottom().0.min(clip.bottom().0);
+    // Compares without the care of `f32::max` for a clip that isn't a number, since this runs
+    // for every primitive.
+    let max = |edge: f32, clip: f32| if edge > clip { edge } else { clip };
+    let min = |edge: f32, clip: f32| if edge < clip { edge } else { clip };
+    let left = max(bounds.origin.x.0, clip.origin.x.0);
+    let top = max(bounds.origin.y.0, clip.origin.y.0);
+    let right = min(bounds.right().0, clip.right().0);
+    let bottom = min(bounds.bottom().0, clip.bottom().0);
     (left, top, right, bottom)
 }
 
@@ -3386,21 +3392,23 @@ fn cull_copy_prefix<T: Copy>(
     limit: usize,
     mut should_cull: impl FnMut(usize, &T) -> bool,
 ) -> usize {
-    let prefix = &mut items[..limit];
+    let mut read = 0usize;
     let mut write = 0usize;
-    for read in 0..prefix.len() {
-        if !should_cull(read, &prefix[read]) {
-            if write != read {
-                prefix[write] = prefix[read];
-            }
-            write += 1;
+    // Most items stay, so whole runs of them move at once.
+    while let Some(kept) = (read..)
+        .zip(&items[read..limit])
+        .position(|(index, item)| should_cull(index, item))
+    {
+        if write != read {
+            items.copy_within(read..read + kept, write);
         }
+        read += kept + 1;
+        write += kept;
     }
-    let removed = limit - write;
+    let removed = read - write;
     if removed > 0 {
-        let len = items.len();
-        items.copy_within(limit..len, write);
-        items.truncate(len - removed);
+        items.copy_within(read.., write);
+        items.truncate(items.len() - removed);
     }
     removed
 }
@@ -3432,13 +3440,18 @@ fn clipped_rect(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
 ) -> Option<(f32, f32, f32, f32)> {
-    let left = bounds.origin.x.0.max(content_mask.bounds.origin.x.0);
-    let top = bounds.origin.y.0.max(content_mask.bounds.origin.y.0);
-    let right = (bounds.origin.x.0 + bounds.size.width.0)
-        .min(content_mask.bounds.origin.x.0 + content_mask.bounds.size.width.0);
-    let bottom = (bounds.origin.y.0 + bounds.size.height.0)
-        .min(content_mask.bounds.origin.y.0 + content_mask.bounds.size.height.0);
+    let (left, top, right, bottom) = clip_edges(&bounds, &content_mask.bounds);
     (right > left && bottom > top).then_some((left, top, right, bottom))
+}
+
+/// Tells most primitives beside an occluder apart without clipping them.
+#[inline(always)]
+fn is_outside(bounds: &Bounds<ScaledPixels>, area: (f32, f32, f32, f32)) -> bool {
+    let (left, top, right, bottom) = area;
+    bounds.origin.x.0 >= right
+        || bounds.origin.y.0 >= bottom
+        || bounds.right().0 <= left
+        || bounds.bottom().0 <= top
 }
 
 #[inline(always)]
@@ -3447,6 +3460,9 @@ fn is_occluded_by_single(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
 ) -> bool {
+    if is_outside(&bounds, (occ.left, occ.top, occ.right, occ.bottom)) {
+        return false;
+    }
     let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
         return true;
     };
@@ -3460,6 +3476,9 @@ fn is_occluded_by_active(
     bounds: Bounds<ScaledPixels>,
     content_mask: &ContentMask<ScaledPixels>,
 ) -> bool {
+    if is_outside(&bounds, union) {
+        return false;
+    }
     let Some((left, top, right, bottom)) = clipped_rect(bounds, content_mask) else {
         return true;
     };
@@ -3480,6 +3499,7 @@ fn is_occluded_by_active(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{Rng, SeedableRng};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -4620,7 +4640,12 @@ mod tests {
             seq: usize,
         }
 
-        let cases: [Vec<(u32, u32)>; 5] = [
+        let sorted: Vec<_> = (0..40).map(|i| (i / 4, i % 4)).collect();
+        let mut minor_out_of_order = sorted.clone();
+        minor_out_of_order.swap(38, 39);
+        let mut major_out_of_order = sorted.clone();
+        major_out_of_order[0] = (1, 0);
+        let cases: [Vec<(u32, u32)>; 7] = [
             // Small (< 16): comparison-sort fallback.
             vec![(3, 1), (1, 0), (3, 0), (2, 2), (1, 0), (2, 0)],
             // Dense single-key (minor_span == 1): counting-sort path with ties.
@@ -4641,8 +4666,9 @@ mod tests {
                     (major, (i % 3) as u32)
                 })
                 .collect(),
-            // Already sorted.
-            (0..40).map(|i| (i / 4, i % 4)).collect(),
+            sorted,
+            minor_out_of_order,
+            major_out_of_order,
         ];
 
         let mut scratch = SortScratch::default();
@@ -4656,6 +4682,186 @@ mod tests {
             expected.sort_by_key(|item| (item.major, item.minor));
             sort_in_place(&mut actual, &mut scratch, |item| (item.major, item.minor));
             assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn culling_keeps_the_rest_of_the_items_in_order() {
+        const COUNT: usize = 9;
+        for limit in 0..=COUNT {
+            for culled in 0..1_usize << limit {
+                let is_culled = |index: usize| culled >> index & 1 == 1;
+                let mut items: Vec<_> = (0..COUNT).collect();
+                let removed = cull_copy_prefix(&mut items, limit, |index, item| {
+                    assert_eq!(*item, index);
+                    is_culled(index)
+                });
+                assert_eq!(removed, culled.count_ones() as usize);
+                let expected: Vec<_> = (0..COUNT).filter(|&index| !is_culled(index)).collect();
+                assert_eq!(items, expected, "limit {limit}, culled {culled:b}");
+            }
+        }
+    }
+
+    #[test]
+    fn culling_matches_a_search_for_an_occluder_around_each_primitive() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        // Edges meet often, also where an occluder starts a pixel inside its quad.
+        let mut edge = |steps: std::ops::Range<i32>| {
+            (rng.random_range(steps) * 8 + rng.random_range(-1..=1)) as f32
+        };
+        let mut area = |start: std::ops::Range<i32>, extent: std::ops::Range<i32>| Bounds {
+            origin: point(ScaledPixels(edge(start.clone())), ScaledPixels(edge(start))),
+            size: size(
+                ScaledPixels(edge(extent.clone())),
+                ScaledPixels(edge(extent)),
+            ),
+        };
+        let mut culled = 0;
+        for occluder_count in (1..=4).cycle().take(200) {
+            let mut scene = Scene::default();
+            let mut unculled = Scene::default();
+            unculled.insert_primitive(PaintNativeView {
+                order: 0,
+                id: NativeViewId(1),
+                hitbox_id: HitboxId::FIRST,
+                bounds: square(-100.),
+                content_mask: ContentMask {
+                    bounds: square(-100.),
+                },
+                background: Hsla::default(),
+            });
+            for index in 0..60 {
+                let content_mask = ContentMask {
+                    bounds: area(0..10, 30..60),
+                };
+                let bounds = area(0..60, 1..10);
+                let sprite = MonochromeSprite {
+                    bounds,
+                    content_mask,
+                    ..make_mono_at(0., 0., 0)
+                };
+                let primitive: Primitive = match index % 5 {
+                    _ if index % (60 / occluder_count) == 30 / occluder_count => Quad {
+                        bounds: area(0..40, 20..60),
+                        ..test_quad(0., 0., 0., 0., 1.)
+                    }
+                    .into(),
+                    0 => Quad {
+                        bounds,
+                        content_mask,
+                        ..test_quad(0., 0., 0., 0., 0.5)
+                    }
+                    .into(),
+                    1 => Shadow {
+                        order: 0,
+                        blur_radius: ScaledPixels(2.),
+                        bounds,
+                        corner_radii: Corners::default(),
+                        content_mask,
+                        color: Hsla::default(),
+                        shape_bounds: bounds,
+                        shape_corner_radii: Corners::default(),
+                        inset: false.into(),
+                        corner_curve: CornerCurve::Circular,
+                        pad: 0,
+                    }
+                    .into(),
+                    2 => MonochromeSprite {
+                        transformation: TransformationMatrix::unit()
+                            .translate(area(-9..10, 1..2).origin),
+                        ..sprite
+                    }
+                    .into(),
+                    _ => sprite.into(),
+                };
+                scene.insert_primitive(primitive.clone());
+                unculled.insert_primitive(primitive);
+            }
+            scene.finish();
+            unculled.finish();
+            culled += unculled.len() - 1 - scene.len();
+
+            let occluders = unculled.collect_occluders(|_| false);
+            let is_visible = |bounds: Bounds<ScaledPixels>,
+                              mask: &ContentMask<ScaledPixels>,
+                              is_behind: &dyn Fn(&Occluder) -> bool| {
+                let visible = bounds.intersect(&mask.bounds);
+                !occluders.iter().any(|occluder| {
+                    is_behind(occluder)
+                        && visible.left().0 >= occluder.left
+                        && visible.top().0 >= occluder.top
+                        && visible.right().0 <= occluder.right
+                        && visible.bottom().0 <= occluder.bottom
+                })
+            };
+            unculled.shadows.retain(|shadow| {
+                is_visible(shadow.bounds, &shadow.content_mask, &|occluder| {
+                    shadow.order <= occluder.order
+                })
+            });
+            let mut index = 0;
+            unculled.quads.retain(|quad| {
+                index += 1;
+                is_visible(quad.bounds, &quad.content_mask, &|occluder| {
+                    index <= occluder.quad_index
+                })
+            });
+            unculled.monochrome_sprites.retain(|sprite| {
+                let bounds = sprite.transformation.transform_bounds(sprite.bounds);
+                is_visible(bounds, &sprite.content_mask, &|occluder| {
+                    sprite.order < occluder.order
+                })
+            });
+            let kept = |scene: &Scene| {
+                (
+                    scene
+                        .shadows
+                        .iter()
+                        .map(|s| (s.order, s.bounds))
+                        .collect::<Vec<_>>(),
+                    scene
+                        .quads
+                        .iter()
+                        .map(|q| (q.order, q.bounds))
+                        .collect::<Vec<_>>(),
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .map(|s| (s.order, s.bounds))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(kept(&scene), kept(&unculled));
+        }
+        assert!(culled > 1_000, "{culled} culled");
+    }
+
+    #[test]
+    fn clipped_edges_are_those_of_the_clip_where_bounds_are_not_a_number() {
+        let edges = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -20.,
+            -0.,
+            0.,
+            5.,
+            f32::INFINITY,
+        ];
+        let clip = Bounds {
+            origin: point(ScaledPixels(-3.), ScaledPixels(0.)),
+            size: size(ScaledPixels(8.), ScaledPixels(9.)),
+        };
+        for start in edges {
+            for length in edges {
+                let bounds = Bounds {
+                    origin: point(ScaledPixels(start), ScaledPixels(start)),
+                    size: size(ScaledPixels(length), ScaledPixels(length)),
+                };
+                let end = start + length;
+                let expected = (start.max(-3.), start.max(0.), end.min(5.), end.min(9.));
+                assert_eq!(clip_edges(&bounds, &clip), expected, "{start} + {length}");
+            }
         }
     }
 
