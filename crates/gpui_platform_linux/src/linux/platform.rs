@@ -1524,6 +1524,23 @@ fn guess_ascii(keycode: Keycode, shift: bool) -> Option<char> {
     Some(c)
 }
 
+/// Returns the symbol whose control code libxkbcommon reports for Ctrl and a key that has no ASCII
+/// symbol in the active layout. The code alone is ambiguous: `[` and `{` share one.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+fn ascii_symbol_from_layouts(state: &State, keycode: Keycode) -> Option<char> {
+    let keymap = state.get_keymap();
+    (0..keymap.num_layouts_for_key(keycode))
+        .find_map(|layout| {
+            let level = state.key_get_level(keycode, layout);
+            match keymap.key_get_syms_by_level(keycode, layout, level) {
+                [keysym] => u8::try_from(keysym.raw()).ok().filter(u8::is_ascii),
+                _ => None,
+            }
+        })
+        .filter(u8::is_ascii_graphic)
+        .map(char::from)
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) fn keystroke_from_xkb(
     state: &State,
@@ -1629,7 +1646,13 @@ pub(super) fn keystroke_from_xkb(
                 } else if key_utf32 <= 0x1f
                     && !name.chars().next().is_some_and(|c| c.is_ascii_digit())
                 {
-                    ((key_utf32 as u8 + 0x40) as char)
+                    let symbol = if key_sym.raw() > 0x7f {
+                        ascii_symbol_from_layouts(state, keycode)
+                    } else {
+                        None
+                    };
+                    symbol
+                        .unwrap_or((key_utf32 as u8 + 0x40) as char)
                         .to_ascii_lowercase()
                         .to_string()
                 } else {
@@ -2133,6 +2156,56 @@ mod tests {
             assert!(!stroke.modifiers.shift);
             assert_eq!(stroke.key_char.as_deref(), Some(text));
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn ctrl_shortcuts_with_symbols_match_the_latin_layout() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let shortcuts = |layouts: &str, active| {
+            let keymap = xkb::Keymap::new_from_names(
+                &context,
+                "",
+                "pc105",
+                layouts,
+                "",
+                None,
+                xkb::COMPILE_NO_FLAGS,
+            )
+            .expect("test keymap should compile");
+            let modifier = |name| 1 << keymap.mod_get_index(name);
+            let control = modifier(xkb::MOD_NAME_CTRL);
+            let shift = modifier(xkb::MOD_NAME_SHIFT);
+            let mut state = State::new(&keymap);
+            let mut shortcuts = Vec::new();
+            for held in [control, control | shift] {
+                state.update_mask(held, 0, 0, 0, 0, active);
+                for name in ["TLDE", "AD11", "AD12", "AD01"] {
+                    let keycode = keymap.key_by_name(name).expect("key should exist");
+                    shortcuts.push(
+                        keystroke_from_xkb(&state, modifiers_from_xkb(&state), keycode)
+                            .unparse(gpui::OperatingSystem::Linux),
+                    );
+                }
+            }
+            shortcuts
+        };
+
+        let expected = [
+            "ctrl-`",
+            "ctrl-[",
+            "ctrl-]",
+            "ctrl-q",
+            "ctrl-~",
+            "ctrl-{",
+            "ctrl-}",
+            "ctrl-shift-q",
+        ];
+        for (layouts, active) in [("us", 0), ("ru", 0), ("us,ru", 1)] {
+            assert_eq!(shortcuts(layouts, active), expected, "{layouts}");
+        }
+        // The Latin layout decides where the symbols are.
+        assert_eq!(shortcuts("us(dvorak),ru", 1), shortcuts("us(dvorak)", 0));
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]
