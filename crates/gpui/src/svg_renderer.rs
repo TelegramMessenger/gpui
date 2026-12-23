@@ -371,6 +371,9 @@ impl ParsedSvg {
         requested_size: Size<DevicePixels>,
         max_dimension: DevicePixels,
     ) -> Size<DevicePixels> {
+        if requested_size.width.0 <= 0 || requested_size.height.0 <= 0 || max_dimension.0 <= 0 {
+            return Size::default();
+        }
         const MAX_PAINT_PIXELS: f64 = 4096.0 * 4096.0;
         let pixels = f64::from(requested_size.width.0) * f64::from(requested_size.height.0);
         let requested_size = if pixels > MAX_PAINT_PIXELS {
@@ -548,7 +551,10 @@ const MAX_SIZE: DevicePixels = DevicePixels(8192);
 
 fn cap_pixmap_sides(width: f32, height: f32, max_dimension: DevicePixels) -> (f32, f32) {
     let limit = MAX_SIZE.min(max_dimension).0 as f32;
-    if width.max(height) <= limit || width <= 0.0 || height <= 0.0 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 || limit <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if width.max(height) <= limit {
         return (width, height);
     }
     if width >= height {
@@ -1091,6 +1097,96 @@ mod tests {
         assert_eq!(raster_size, size);
         assert_eq!(&bytes[..4], [0, 0, 255, 255], "left half is red");
         assert_eq!(&bytes[bytes.len() - 4..], &[128, 128, 0, 128]);
+        Ok(())
+    }
+
+    #[test]
+    fn paint_raster_size_rejects_non_positive_dimensions() {
+        for (width, height, max_dimension) in [
+            (-5000, -5000, MAX_SIZE),
+            (-5000, 100, MAX_SIZE),
+            (100, -5000, MAX_SIZE),
+            (0, 100, MAX_SIZE),
+            (100, 0, MAX_SIZE),
+            (0, 0, MAX_SIZE),
+            (i32::MIN, i32::MIN, MAX_SIZE),
+            (i32::MIN, 100, MAX_SIZE),
+            (100, 50, DevicePixels(0)),
+            (5000, 5000, DevicePixels(0)),
+            (100, 50, DevicePixels(-10)),
+        ] {
+            let requested = size(DevicePixels(width), DevicePixels(height));
+            assert_eq!(
+                ParsedSvg::paint_raster_size(requested, max_dimension),
+                Size::default(),
+                "requested={requested:?}, max_dimension={max_dimension:?}"
+            );
+        }
+
+        for (width, height, max_dimension) in [
+            (100.0, 50.0, DevicePixels(0)),
+            (100.0, 50.0, DevicePixels(-10)),
+            (-5000.0, -5000.0, MAX_SIZE),
+            (f32::NAN, 10_000.0, MAX_SIZE),
+            (f32::INFINITY, f32::INFINITY, MAX_SIZE),
+        ] {
+            assert_eq!(
+                cap_pixmap_sides(width, height, max_dimension),
+                (0.0, 0.0),
+                "width={width}, height={height}, max_dimension={max_dimension:?}"
+            );
+        }
+
+        assert_eq!(
+            ParsedSvg::paint_raster_size(size(DevicePixels(5000), DevicePixels(5000)), MAX_SIZE),
+            size(DevicePixels(4096), DevicePixels(4096))
+        );
+        assert_eq!(
+            ParsedSvg::paint_raster_size(
+                size(DevicePixels(5000), DevicePixels(5000)),
+                DevicePixels(2048)
+            ),
+            size(DevicePixels(2048), DevicePixels(2048))
+        );
+        assert_eq!(
+            ParsedSvg::paint_raster_size(size(DevicePixels(100), DevicePixels(50)), MAX_SIZE),
+            size(DevicePixels(100), DevicePixels(50))
+        );
+        assert_eq!(cap_pixmap_sides(10_000.0, 1.0, MAX_SIZE), (8192.0, 1.0));
+    }
+
+    #[test]
+    fn rasterize_for_paint_rejects_non_positive_sizes() -> Result<()> {
+        let svg = test_renderer().parse_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#,
+        )?;
+
+        for (width, height) in [
+            (-5000, -5000),
+            (-5000, 100),
+            (100, -5000),
+            (0, 100),
+            (100, 0),
+            (i32::MIN, i32::MIN),
+            (i32::MIN, 100),
+        ] {
+            let requested = size(DevicePixels(width), DevicePixels(height));
+            assert!(
+                matches!(
+                    svg.rasterize_for_paint(requested),
+                    Err(usvg::Error::InvalidSize)
+                ),
+                "expected InvalidSize for {requested:?}"
+            );
+        }
+
+        for max_dimension in [DevicePixels(0), DevicePixels(-10)] {
+            assert!(
+                svg.render_alpha_mask(size(DevicePixels(16), DevicePixels(16)), max_dimension)
+                    .is_err(),
+                "expected error for max_dimension={max_dimension:?}"
+            );
+        }
         Ok(())
     }
 
