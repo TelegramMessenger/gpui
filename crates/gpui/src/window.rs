@@ -10082,8 +10082,11 @@ impl Window {
             inspector.update(cx, |inspector, _cx| {
                 if let Some((_, inspector_id)) =
                     self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
+                    && inspector.hover(inspector_id, self)
+                    && let Some((_, inspector_id)) =
+                        self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                 {
-                    inspector.hover(inspector_id, self);
+                    inspector.set_active_element_id(inspector_id, self);
                 }
             });
         } else if event.downcast_ref::<crate::MouseDownEvent>().is_some() {
@@ -19511,7 +19514,8 @@ mod tests {
 mod inspector_tests {
     use super::*;
     use crate::{
-        DivInspectorState, InspectorElementId, MouseDownEvent, StyleRefinement, TestAppContext, div,
+        DivInspectorState, InspectorElementId, MouseDownEvent, ScrollDelta, ScrollEvent,
+        StyleRefinement, TestAppContext, div,
     };
 
     #[gpui::test]
@@ -19682,6 +19686,51 @@ mod inspector_tests {
         cx.simulate_click(position, Modifiers::default());
         cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
         assert!(!highlighted(cx), "the picked element is not highlighted");
+    }
+
+    #[gpui::test]
+    fn hovering_after_scrolling_to_a_parent_activates_the_highlighted_element(
+        cx: &mut TestAppContext,
+    ) {
+        struct Boxes;
+
+        impl Render for Boxes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().size(px(40.)).child(div().size(px(40.))))
+                    .child(div().size(px(40.)).child(div().size(px(40.))))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Boxes);
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+        let ids = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                let inspector = window.inspector.as_ref().expect("open inspector").read(cx);
+                let highlighted = window
+                    .hovered_inspector_hitbox(inspector, &window.rendered_frame)
+                    .map(|(_, id)| id);
+                (inspector.active_element_id().cloned(), highlighted)
+            })
+        };
+
+        let position = point(px(20.), px(20.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        let (child, _) = ids(cx);
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(36.))),
+            ..Default::default()
+        });
+        let (parent, highlighted) = ids(cx);
+        assert_ne!(parent, child);
+        assert_eq!(parent, highlighted);
+
+        cx.simulate_mouse_move(point(px(20.), px(60.)), None, Modifiers::default());
+        let (active, highlighted) = ids(cx);
+        assert!(active.is_some());
+        assert_eq!(active, highlighted);
     }
 
     struct InspectorTestRoot {

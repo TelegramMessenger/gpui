@@ -97,13 +97,13 @@ mod conditional {
             window.refresh();
         }
 
-        pub(crate) fn hover(&mut self, id: InspectorElementId, window: &mut Window) {
-            if self.is_picking() {
-                let changed = self.set_active_element_id(id, window);
-                if changed {
-                    self.pick_depth = Some(0.0);
-                }
+        /// Returns whether another element became active, which resets the pick depth.
+        pub(crate) fn hover(&mut self, id: InspectorElementId, window: &mut Window) -> bool {
+            let changed = self.is_picking() && self.set_active_element_id(id, window);
+            if changed {
+                self.pick_depth = Some(0.0);
             }
+            changed
         }
 
         pub(crate) fn set_active_element_id(
