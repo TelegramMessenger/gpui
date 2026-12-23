@@ -479,8 +479,8 @@ fn request_layout_view(
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use super::*;
-    use crate::StatefulInteractiveElement;
     use crate::{AppContext, Context, InteractiveElement, ParentElement, TestAppContext, div};
+    use crate::{Background, StatefulInteractiveElement, Styled, px, rgb};
 
     struct ChildView;
 
@@ -518,6 +518,80 @@ mod tests {
             let json = window.debug_a11y_tree_json().unwrap();
             let view = std::any::type_name::<ChildView>();
             assert!(json.matches(&format!("\"view\": \"{view}\"")).count() >= 2);
+        });
+    }
+
+    struct SwappedView<const COLOR: u32>;
+
+    impl<const COLOR: u32> Render for SwappedView<COLOR> {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("swapped")
+                .role(accesskit::Role::Button)
+                .size(px(20.))
+                .bg(rgb(COLOR))
+        }
+    }
+
+    struct SwappingRoot(AnyView);
+
+    impl Render for SwappingRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(self.0.clone())
+        }
+    }
+
+    #[crate::test]
+    fn replacing_erased_children_does_not_keep_old_view_type_names(cx: &mut TestAppContext) {
+        const RED: u32 = 0xff0000;
+        const BLUE: u32 = 0x0000ff;
+        let (root, cx) =
+            cx.add_window_view(|_, cx| SwappingRoot(cx.new(|_| SwappedView::<RED>).into()));
+
+        for a11y_active in [false, true] {
+            if a11y_active {
+                cx.simulate_accessibility_activation();
+            }
+
+            for index in 0..32 {
+                let (color, expected_type, previous_type) = if index % 2 == 0 {
+                    (
+                        RED,
+                        type_name::<SwappedView<RED>>(),
+                        type_name::<SwappedView<BLUE>>(),
+                    )
+                } else {
+                    (
+                        BLUE,
+                        type_name::<SwappedView<BLUE>>(),
+                        type_name::<SwappedView<RED>>(),
+                    )
+                };
+                cx.update(|window, cx| {
+                    root.update(cx, |root, cx| {
+                        root.0 = if color == RED {
+                            cx.new(|_| SwappedView::<RED>).into()
+                        } else {
+                            cx.new(|_| SwappedView::<BLUE>).into()
+                        };
+                        cx.notify();
+                    });
+                    window.draw(cx).clear(cx);
+
+                    let quads = window.painted_quads();
+                    assert_eq!(quads.len(), 1);
+                    assert_eq!(quads[0].background, Background::from(rgb(color)));
+                    if a11y_active {
+                        let json = window.debug_a11y_tree_json().unwrap();
+                        assert!(json.contains(&format!("\"view\": \"{expected_type}\"")));
+                        assert!(!json.contains(&format!("\"view\": \"{previous_type}\"")));
+                    }
+                });
+            }
+        }
+
+        cx.update(|window, _| {
+            assert_eq!(window.a11y.view_type_names.len(), 0);
         });
     }
 }

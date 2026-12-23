@@ -4922,6 +4922,8 @@ impl Window {
                 self.glyph_cache.clear();
             }
             self.draw_roots(cx);
+            #[cfg(debug_assertions)]
+            self.a11y.view_type_names.clear();
         }
 
         self.sweep_freed_records(prev_root);
@@ -7842,7 +7844,9 @@ impl Window {
 
     #[cfg(debug_assertions)]
     pub(crate) fn record_a11y_view_type(&mut self, view_id: EntityId, name: &'static str) {
-        self.a11y.view_type_names.insert(view_id, name);
+        if self.a11y.is_active() {
+            self.a11y.view_type_names.insert(view_id, name);
+        }
     }
 
     #[cfg(feature = "profiler")]
