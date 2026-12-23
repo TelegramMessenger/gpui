@@ -1017,7 +1017,61 @@ impl LinearColorStop {
     }
 }
 
+/// What a [`Background`] draws, for renderers that don't pass it on to a shader.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundKind {
+    /// One color.
+    Solid(Hsla),
+    /// A gradient made by [`linear_gradient`].
+    LinearGradient {
+        /// The direction in degrees, measured clockwise from up.
+        angle: f32,
+        /// The colors and where on the gradient line they are.
+        stops: [LinearColorStop; 2],
+        /// The color space to mix the colors in.
+        color_space: ColorSpace,
+    },
+    /// Diagonal stripes made by [`pattern_slash`].
+    PatternSlash {
+        /// The color of the stripes.
+        color: Hsla,
+        /// The width of a stripe, measured along an edge of the background.
+        width: f32,
+        /// The width of the gap between two stripes, measured the same way.
+        interval: f32,
+    },
+    /// Squares made by [`checkerboard`]. The one in the top left corner is transparent.
+    Checkerboard {
+        /// The color of every other square.
+        color: Hsla,
+        /// The side of a square.
+        size: f32,
+    },
+}
+
 impl Background {
+    /// Returns what the background draws.
+    pub fn kind(&self) -> BackgroundKind {
+        let encoded = self.gradient_angle_or_pattern_height;
+        match self.tag {
+            BackgroundTag::Solid => BackgroundKind::Solid(self.solid),
+            BackgroundTag::LinearGradient => BackgroundKind::LinearGradient {
+                angle: encoded,
+                stops: self.colors,
+                color_space: self.color_space,
+            },
+            BackgroundTag::PatternSlash => BackgroundKind::PatternSlash {
+                color: self.solid,
+                width: self.colors[0].percentage,
+                interval: self.colors[1].percentage,
+            },
+            BackgroundTag::Checkerboard => BackgroundKind::Checkerboard {
+                color: self.solid,
+                size: encoded,
+            },
+        }
+    }
+
     /// Returns the solid color if this is a solid background, None otherwise.
     pub fn as_solid(&self) -> Option<Hsla> {
         if self.tag == BackgroundTag::Solid {
@@ -1256,6 +1310,43 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn background_kind_returns_what_the_background_was_made_of() {
+        let color = Hsla::from(rgba(0xff0099ff));
+        assert_eq!(Background::from(color).kind(), BackgroundKind::Solid(color));
+
+        let stops = [
+            linear_color_stop(color, 0.25),
+            linear_color_stop(blue(), 0.75),
+        ];
+        assert_eq!(
+            linear_gradient(30.0, stops[0], stops[1])
+                .color_space(ColorSpace::Oklab)
+                .kind(),
+            BackgroundKind::LinearGradient {
+                angle: 30.0,
+                stops,
+                color_space: ColorSpace::Oklab,
+            }
+        );
+
+        let BackgroundKind::PatternSlash {
+            color: stripes,
+            width,
+            interval,
+        } = pattern_slash(color, 2.0, 6.0).kind()
+        else {
+            panic!("expected stripes");
+        };
+        assert_eq!(stripes, color);
+        assert!((width - 2.0).abs() < 1e-3 && (interval - 6.0).abs() < 1e-3);
+
+        assert_eq!(
+            checkerboard(color, 5.0).kind(),
+            BackgroundKind::Checkerboard { color, size: 5.0 }
+        );
     }
 
     #[track_caller]

@@ -2,9 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, FrameDamage, GpuSpecs, MAX_DAMAGE_REGIONS, PaintedFrame,
-    PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
-    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, FrameDamage, GlyphCorrection, GpuSpecs,
+    MAX_DAMAGE_REGIONS, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch,
+    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -613,7 +613,7 @@ struct WgpuRendererCore {
     #[cfg(test)]
     pipeline_compilations: u64,
     uses_texture_instance_data: bool,
-    rendering_params: RenderingParameters,
+    glyph_correction: GlyphCorrection,
     is_bgr: bool,
     dual_source_blending: bool,
     transient_attachments: bool,
@@ -1909,7 +1909,7 @@ impl WgpuRendererCore {
     ) -> Self {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
-        let rendering_params = RenderingParameters::new();
+        let glyph_correction = GlyphCorrection::from_env();
         let dual_source_blending = context.supports_dual_source_blending();
         let bind_group_layouts =
             Self::create_bind_group_layouts(&device, uses_texture_instance_data);
@@ -2029,7 +2029,7 @@ impl WgpuRendererCore {
             #[cfg(test)]
             pipeline_compilations: 0,
             uses_texture_instance_data,
-            rendering_params,
+            glyph_correction,
             is_bgr: false,
             dual_source_blending,
             transient_attachments: context.supports_transient_attachments(),
@@ -2142,9 +2142,9 @@ impl WgpuRendererCore {
         self.atlas.before_frame();
 
         let gamma_params = GammaParams {
-            gamma_ratios: self.rendering_params.gamma_ratios,
-            grayscale_enhanced_contrast: self.rendering_params.grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast: self.rendering_params.subpixel_enhanced_contrast,
+            gamma_ratios: self.glyph_correction.gamma_ratios,
+            grayscale_enhanced_contrast: self.glyph_correction.grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast: self.glyph_correction.subpixel_enhanced_contrast,
             is_bgr: self.is_bgr as u32,
             _pad: 0,
         };
@@ -4453,43 +4453,6 @@ fn create_surface(
                 raw_window_handle,
             })
             .map_err(|e| anyhow::anyhow!("Failed to create surface: {e}"))
-    }
-}
-
-struct RenderingParameters {
-    gamma_ratios: [f32; 4],
-    grayscale_enhanced_contrast: f32,
-    subpixel_enhanced_contrast: f32,
-}
-
-impl RenderingParameters {
-    fn new() -> Self {
-        use std::env;
-
-        let gamma = env::var("GPUI_FONTS_GAMMA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.8_f32)
-            .clamp(1.0, 2.2);
-        let gamma_ratios = get_gamma_correction_ratios(gamma);
-
-        let grayscale_enhanced_contrast = env::var("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1.0_f32)
-            .max(0.0);
-
-        let subpixel_enhanced_contrast = env::var("GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0.5_f32)
-            .max(0.0);
-
-        Self {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
-        }
     }
 }
 

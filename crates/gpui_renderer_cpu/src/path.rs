@@ -1,0 +1,281 @@
+//! Filled paths.
+//!
+//! The shaders of the other renderers compute the winding number at every pixel from the curves
+//! that its tile lists. It comes from two rays, to the left and up, whose crossings with a curve
+//! count partly within half a pixel. Here every curve is crossed only once per row and once per
+//! column of the tile, and adds the difference it makes to the pixels at the crossing. Adding
+//! these up along the rows and down the columns gives the same winding numbers.
+
+use gpui::{Bounds, DamageRegion, PaintedPath, PathCurve, PathTile, Point, ScaledPixels};
+
+use crate::{
+    Canvas,
+    blend::{self, with_four},
+    paint::{BackgroundPaint, Paint},
+    renderer::covered,
+};
+
+/// Draws paths, and keeps the memory for a tile.
+#[derive(Default)]
+pub(crate) struct Paths {
+    /// Of the ray to the left.
+    left: Crossings,
+    /// Of the ray up.
+    up: Crossings,
+    /// The winding number along the ray up, for each column of the current row.
+    winding_up: Vec<f32>,
+    coverage: Vec<f32>,
+    weights: Vec<u16>,
+}
+
+/// The crossings of the rays in one direction, row by row for each pixel.
+#[derive(Default)]
+struct Crossings {
+    /// How much the winding number differs from that of the pixel before.
+    steps: Vec<f32>,
+    /// How close the closest crossing is: 1 at the center of the pixel and 0 at its edge.
+    closeness: Vec<f32>,
+    /// How much the winding number at the first pixel differs from that of the row or column
+    /// before.
+    first_steps: Vec<f32>,
+}
+
+impl Crossings {
+    fn reset(&mut self, pixels: usize, lines: usize) {
+        for (values, length) in [
+            (&mut self.steps, pixels),
+            (&mut self.closeness, pixels),
+            (&mut self.first_steps, lines),
+        ] {
+            values.clear();
+            values.resize(length, 0.0);
+        }
+    }
+
+    /// Adds `step` to the winding number of the pixels after a crossing. `pixel` is the index of
+    /// the one it is in, `next` that of the pixel after it, and `covered` how much of the pixel
+    /// is after the crossing.
+    fn add(&mut self, pixel: usize, next: Option<usize>, covered: f32, step: f32) {
+        self.steps[pixel] += step * covered;
+        if let Some(next) = next {
+            self.steps[next] += step * (1.0 - covered);
+        }
+        let closeness = 1.0 - 2.0 * (covered - 0.5).abs();
+        self.closeness[pixel] = self.closeness[pixel].max(closeness);
+    }
+}
+
+impl Paths {
+    pub(crate) fn draw(
+        &mut self,
+        path: &PaintedPath,
+        canvas: &mut Canvas<'_>,
+        region: DamageRegion,
+    ) {
+        let paint = path.paint();
+        let area_of = |tile: &PathTile| {
+            let corner = |point: Point<f32>| point.map(ScaledPixels);
+            let bounds = Bounds::from_corners(corner(tile.top_left), corner(tile.bottom_right));
+            covered(&bounds, &paint.content_mask, region)
+        };
+        let visible = path
+            .tiles()
+            .iter()
+            .map(area_of)
+            .filter(|area| !area.is_empty())
+            .reduce(|one, other| DamageRegion {
+                left: one.left.min(other.left),
+                top: one.top.min(other.top),
+                right: one.right.max(other.right),
+                bottom: one.bottom.max(other.bottom),
+            });
+        let Some(visible) = visible else {
+            return;
+        };
+        let mut fill = BackgroundPaint::new(&paint.color, &paint.bounds, visible);
+        let is_even_odd = paint.even_odd.as_bool();
+        for tile in path.tiles() {
+            let area = area_of(tile);
+            if area.is_empty() {
+                continue;
+            }
+            let curves = &path.curves()[tile.curve_start as usize..][..tile.curve_count as usize];
+            if curves.is_empty() {
+                for (y, row) in canvas.rows(area) {
+                    fill.fill(row, area.left, y);
+                }
+            } else {
+                self.cross(tile, curves, area);
+                self.fill(tile.backdrop as f32, is_even_odd, &mut fill, canvas, area);
+            }
+        }
+    }
+
+    /// Finds the crossings of all rays with `curves`.
+    fn cross(&mut self, tile: &PathTile, curves: &[PathCurve], area: DamageRegion) {
+        let width = (area.right - area.left) as usize;
+        let height = (area.bottom - area.top) as usize;
+        self.left.reset(width * height, height);
+        self.up.reset(width * height, width);
+        for curve in curves {
+            // The backdrop is the winding of the curves that the tile doesn't list, for a ray from
+            // the reference corner. Chains of such curves begin and end where a listed curve
+            // does, so the endpoints between the corner and a pixel tell the difference.
+            for (endpoint, step) in [(curve.p0, curve.sign), (curve.p1, -curve.sign)] {
+                if endpoint.y <= tile.reference.y {
+                    let column = first_center(endpoint.x).max(area.left);
+                    if column < area.right {
+                        self.up.first_steps[(column - area.left) as usize] += step;
+                    }
+                } else if endpoint.x <= tile.reference.x {
+                    let row = first_center(endpoint.y).max(area.top);
+                    if row < area.bottom {
+                        self.left.first_steps[(row - area.top) as usize] -= step;
+                    }
+                }
+            }
+
+            let rows =
+                first_center(curve.p0.y).max(area.top)..first_center(curve.p1.y).min(area.bottom);
+            for y in rows {
+                let t = root(curve.a.y, curve.b.y, curve.p0.y - (y as f32 + 0.5), 1.0);
+                let crossing = (curve.a.x * t + curve.b.x) * t + curve.p0.x;
+                let row = (y - area.top) as usize * width;
+                let column = crossing.floor() as i32;
+                if column < area.left {
+                    self.left.steps[row] += curve.sign;
+                } else if column < area.right {
+                    let pixel = row + (column - area.left) as usize;
+                    let next = (column + 1 < area.right).then_some(pixel + 1);
+                    let covered = (column + 1) as f32 - crossing;
+                    self.left.add(pixel, next, covered, curve.sign);
+                }
+            }
+
+            let direction = if curve.p1.x > curve.p0.x { 1.0 } else { -1.0 };
+            let step = -curve.sign * direction;
+            let columns = first_center(curve.p0.x.min(curve.p1.x)).max(area.left)
+                ..first_center(curve.p0.x.max(curve.p1.x)).min(area.right);
+            for x in columns {
+                let t = root(
+                    curve.a.x,
+                    curve.b.x,
+                    curve.p0.x - (x as f32 + 0.5),
+                    direction,
+                );
+                let crossing = (curve.a.y * t + curve.b.y) * t + curve.p0.y;
+                let column = (x - area.left) as usize;
+                let row = crossing.floor() as i32;
+                if row < area.top {
+                    self.up.steps[column] += step;
+                } else if row < area.bottom {
+                    let pixel = (row - area.top) as usize * width + column;
+                    let next = (row + 1 < area.bottom).then_some(pixel + width);
+                    self.up.add(pixel, next, (row + 1) as f32 - crossing, step);
+                }
+            }
+        }
+    }
+
+    fn fill(
+        &mut self,
+        backdrop: f32,
+        is_even_odd: bool,
+        paint: &mut BackgroundPaint,
+        canvas: &mut Canvas<'_>,
+        area: DamageRegion,
+    ) {
+        let width = (area.right - area.left) as usize;
+        self.winding_up.clear();
+        self.winding_up
+            .extend(self.up.first_steps.iter().scan(backdrop, |winding, step| {
+                *winding += step;
+                Some(*winding)
+            }));
+        let mut first_winding = backdrop;
+        for (index, y) in (area.top..area.bottom).enumerate() {
+            first_winding += self.left.first_steps[index];
+            let pixels = index * width..(index + 1) * width;
+            let mut winding_left = first_winding;
+            self.coverage.clear();
+            self.coverage
+                .extend(pixels.zip(&mut self.winding_up).map(|(pixel, winding_up)| {
+                    winding_left += self.left.steps[pixel];
+                    *winding_up += self.up.steps[pixel];
+                    coverage(
+                        [winding_left, *winding_up],
+                        [self.left.closeness[pixel], self.up.closeness[pixel]],
+                        is_even_odd,
+                    )
+                }));
+            let row = canvas.pixels_from(area.left, y);
+            match paint {
+                BackgroundPaint::Solid { color, .. } => {
+                    self.weights.clear();
+                    self.weights.extend(
+                        self.coverage
+                            .iter()
+                            .map(|coverage| blend::weight(coverage * color[3])),
+                    );
+                    blend::blend_mask(row, *color, &self.weights);
+                }
+                BackgroundPaint::Varied(_) => {
+                    blend_covered(row, &self.coverage, paint, area.left, y);
+                }
+            }
+        }
+    }
+}
+
+/// Blends `paint` over a row by how much of each pixel is covered.
+fn blend_covered(
+    row: &mut [u32],
+    coverage: &[f32],
+    paint: &mut BackgroundPaint,
+    left: i32,
+    y: i32,
+) {
+    let mut first = 0;
+    while first < coverage.len() {
+        let rest = &coverage[first..];
+        let full = rest.iter().take_while(|&&coverage| coverage >= 1.0).count();
+        let x = left + first as i32;
+        if full > 0 {
+            paint.fill(&mut row[first..first + full], x, y);
+            first += full;
+            continue;
+        }
+        let coverage = blend::four_or_fewer(rest);
+        if coverage != [0.0; 4] {
+            with_four(row, first, |pixels| paint.cover(pixels, x, y, &coverage));
+        }
+        first += 4;
+    }
+}
+
+/// Trusts each ray as much as its closest crossing is close to the center of the pixel.
+fn coverage(winding: [f32; 2], closeness: [f32; 2], is_even_odd: bool) -> f32 {
+    let weighted = (winding[0] * closeness[0] + winding[1] * closeness[1]).abs()
+        / (closeness[0] + closeness[1]).max(1.0 / 65536.0);
+    let coverage = weighted.max(winding[0].abs().min(winding[1].abs()));
+    if is_even_odd {
+        1.0 - (1.0 - (coverage * 0.5).fract() * 2.0).abs()
+    } else {
+        coverage.min(1.0)
+    }
+}
+
+/// The first pixel whose center isn't before `position`.
+fn first_center(position: f32) -> i32 {
+    (position - 0.5).ceil() as i32
+}
+
+/// Solves `a * t² + b * t + c = 0` for the root between 0 and 1 of a monotone curve.
+fn root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
+    let discriminant = (b * b - 4.0 * a * c).max(0.0);
+    let denominator = b + direction * discriminant.sqrt();
+    if denominator == 0.0 {
+        return 0.0;
+    }
+    (-2.0 * c / denominator).clamp(0.0, 1.0)
+}

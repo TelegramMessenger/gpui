@@ -2088,6 +2088,37 @@ pub fn get_gamma_correction_ratios(gamma: f32) -> [f32; 4] {
     ]
 }
 
+/// How the renderers for Linux and the web correct the contrast and gamma of glyphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlyphCorrection {
+    /// The result of [`get_gamma_correction_ratios`].
+    pub gamma_ratios: [f32; 4],
+    /// How much to raise the contrast of glyphs with one coverage per pixel.
+    pub grayscale_enhanced_contrast: f32,
+    /// How much to raise the contrast of glyphs with a coverage for each subpixel.
+    pub subpixel_enhanced_contrast: f32,
+}
+
+impl GlyphCorrection {
+    /// Reads the variables `GPUI_FONTS_GAMMA`, `GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST` and
+    /// `GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST`, which all have defaults.
+    pub fn from_env() -> Self {
+        let read = |name: &str, default: f32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        };
+        let gamma = read("GPUI_FONTS_GAMMA", 1.8).clamp(1.0, 2.2);
+        Self {
+            gamma_ratios: get_gamma_correction_ratios(gamma),
+            grayscale_enhanced_contrast: read("GPUI_FONTS_GRAYSCALE_ENHANCED_CONTRAST", 1.0)
+                .max(0.0),
+            subpixel_enhanced_contrast: read("GPUI_FONTS_SUBPIXEL_ENHANCED_CONTRAST", 0.5).max(0.0),
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Hash, Clone)]
 #[expect(missing_docs)]
 pub enum AtlasKey {

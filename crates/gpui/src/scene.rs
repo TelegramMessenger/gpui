@@ -2693,6 +2693,19 @@ impl PaintedPath {
         self.tiles.tiles().len()
     }
 
+    pub fn paint(&self) -> &PathPaint {
+        &self.paint
+    }
+
+    /// The tiles to fill. Each lists some of [`Self::curves`], but its paint index means nothing.
+    pub fn tiles(&self) -> &[PathTile] {
+        self.tiles.tiles()
+    }
+
+    pub fn curves(&self) -> &[PathCurve] {
+        self.tiles.curves()
+    }
+
     pub fn append_to(
         &self,
         paints: &mut Vec<PathPaint>,

@@ -153,8 +153,8 @@ pub use assets::{
 };
 pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use color::{
-    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
-    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
+    Background, BackgroundKind, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard,
+    green, hsla, linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
     solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 pub use easing::{
@@ -271,7 +271,7 @@ pub use platform::{
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
     CursorStyle, CursorStyleIter, Decorations, DisplayChanges, DisplayEvent, DisplayId,
     DrawOutcome, DummyKeyboardMapper, FontData, FrameRequestSource, GenericFontFamily,
-    GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
+    GlyphCorrection, GraphicalEnvironment, HeadlessAtlas, InputHandler, InvalidKeystrokeError,
     KEYSTROKE_PARSE_EXPECTED_MESSAGE, KeybindingKeystroke, Keystroke, KeystrokeDisplay,
     MAX_BUTTONS_PER_SIDE, Menu, MenuCommandState, MenuItem, Modifiers, NoopTextSystem,
     OperatingSystem, OsAction, OsMenu, PathPromptOptions, Platform, PlatformAtlas, PlatformDisplay,

@@ -2506,6 +2506,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_renderer_cpu"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_renderer_wgpu",
+ "log",
+ "smallvec",
+]
+
+[[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
 dependencies = [

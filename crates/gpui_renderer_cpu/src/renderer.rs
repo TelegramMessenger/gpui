@@ -1,0 +1,475 @@
+use std::rc::Rc;
+
+use gpui::{
+    Bounds, ContentMask, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS, PaintedFrame,
+    PrimitiveBatch, ScaledPixels, Scene,
+};
+use smallvec::SmallVec;
+
+use crate::{
+    Canvas, CpuAtlas, glyph::Glyphs, image, path::Paths, quad, shadow::Shadows, shape::Shapes,
+    underline,
+};
+
+/// Draws scenes on the processor.
+///
+/// It keeps no pixels: the caller owns the memory of its window and passes it to
+/// [`draw`](Self::draw), which only touches what differs from what is already there.
+#[derive(Default)]
+pub struct CpuRenderer {
+    atlas: Rc<CpuAtlas>,
+    damage: FrameDamage,
+    shown: Option<PaintedFrame>,
+    glyphs: Glyphs,
+    shapes: Shapes,
+    shadows: Shadows,
+    paths: Paths,
+    /// The pixels under the scene.
+    pub(crate) background: u32,
+    skipped_custom_passes: bool,
+}
+
+impl CpuRenderer {
+    /// The glyphs and images that scenes refer to.
+    pub fn sprite_atlas(&self) -> &Rc<CpuAtlas> {
+        &self.atlas
+    }
+
+    /// Sets the order of the display's subpixels.
+    pub fn set_subpixel_layout(&mut self, is_bgr: bool) {
+        self.glyphs.is_bgr = is_bgr;
+        self.forget();
+    }
+
+    /// Makes the next frames draw everything, because the contents of the caller's memory are
+    /// unknown.
+    pub fn forget(&mut self) {
+        self.damage.reset();
+        self.shown = None;
+    }
+
+    /// Whether the last frame looks like `scene`, so that drawing it would change nothing.
+    pub fn shows(&self, scene: &Scene) -> bool {
+        !self.atlas.changed_since_frame()
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.matches(scene))
+    }
+
+    /// Draws what `canvas` doesn't show yet and returns the regions that changed in it.
+    ///
+    /// `age` is how many frames ago `canvas` was last drawn: 1 for a single canvas, 2 for two
+    /// that take turns. It has to stay the same until [`forget`](Self::forget).
+    pub fn draw(
+        &mut self,
+        scene: &Scene,
+        mut canvas: Canvas<'_>,
+        age: usize,
+    ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+        let size = canvas.size();
+        let target = FrameTarget {
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            clear_color: [0.0; 4],
+        };
+        let damage = self
+            .damage
+            .advance(scene, &self.atlas.take_changes(), target, age);
+        let regions = damage.separate_regions();
+        for &region in &regions {
+            self.draw_region(scene, &mut canvas, region);
+        }
+        let mut shown = self.shown.take().unwrap_or_default();
+        if shown.record(scene) {
+            self.shown = Some(shown);
+        }
+        regions
+    }
+
+    fn draw_region(&mut self, scene: &Scene, canvas: &mut Canvas<'_>, region: DamageRegion) {
+        for (_, row) in canvas.rows(region) {
+            row.fill(self.background);
+        }
+        let tiles = self.atlas.tiles();
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Shadows(range) => {
+                    for shadow in &scene.shadows[range] {
+                        self.shadows.draw(shadow, &mut self.shapes, canvas, region);
+                    }
+                }
+                PrimitiveBatch::Quads(range) => {
+                    for quad in &scene.quads[range] {
+                        quad::draw(quad, &mut self.shapes, canvas, region);
+                    }
+                }
+                PrimitiveBatch::Paths(range) => {
+                    for path in &scene.paths[range] {
+                        self.paths.draw(path, canvas, region);
+                    }
+                }
+                PrimitiveBatch::Underlines(range) => {
+                    for underline in &scene.underlines[range] {
+                        underline::draw(underline, canvas, region);
+                    }
+                }
+                PrimitiveBatch::MonochromeSprites { range, .. } => {
+                    for sprite in &scene.monochrome_sprites[range] {
+                        self.glyphs.draw_monochrome(sprite, &tiles, canvas, region);
+                    }
+                }
+                PrimitiveBatch::SubpixelSprites { range, .. } => {
+                    for sprite in &scene.subpixel_sprites[range] {
+                        self.glyphs.draw_subpixel(sprite, &tiles, canvas, region);
+                    }
+                }
+                PrimitiveBatch::PolychromeSprites { range, .. } => {
+                    for sprite in &scene.polychrome_sprites[range] {
+                        image::draw(sprite, &tiles, &mut self.shapes, canvas, region);
+                    }
+                }
+                PrimitiveBatch::Customs(_) => {
+                    if !std::mem::replace(&mut self.skipped_custom_passes, true) {
+                        log::warn!("custom passes need a GPU, so they are not drawn");
+                    }
+                }
+                // Only macOS has surfaces and composes native views.
+                PrimitiveBatch::Surfaces(_) | PrimitiveBatch::NativeViews(_) => {}
+            }
+        }
+    }
+}
+
+/// The pixels of `region` whose centers are inside `bounds` and `mask`.
+///
+/// Like graphics hardware, this rounds edges to 1/256 of a pixel. So two edges that are at the
+/// same place but for a rounding error leave no gap.
+pub(crate) fn covered(
+    bounds: &Bounds<ScaledPixels>,
+    mask: &ContentMask<ScaledPixels>,
+    region: DamageRegion,
+) -> DamageRegion {
+    let edges = |bounds: &Bounds<ScaledPixels>| {
+        let Bounds { origin, size } = bounds;
+        let [left, top] = [origin.x.as_f32(), origin.y.as_f32()];
+        [
+            left,
+            top,
+            left + size.width.as_f32(),
+            top + size.height.as_f32(),
+        ]
+    };
+    let ([left, top, right, bottom], mask) = (edges(bounds), edges(&mask.bounds));
+    let [left, top, right, bottom] = [
+        left.max(mask[0]),
+        top.max(mask[1]),
+        right.min(mask[2]),
+        bottom.min(mask[3]),
+    ]
+    .map(first_center);
+    DamageRegion {
+        left: left.max(region.left),
+        top: top.max(region.top),
+        right: right.min(region.right),
+        bottom: bottom.min(region.bottom),
+    }
+}
+
+/// The first pixel whose center isn't before `position`.
+fn first_center(position: f32) -> i32 {
+    // Between 2^15 and 2^16, the last bit of an `f32` is 1/256, so an addition rounds without a
+    // call into the math library. No canvas is larger than the range that is left.
+    const OFFSET: f32 = 33792.0;
+    let position = position.clamp(-1000.0, 30000.0) + OFFSET;
+    let fixed = position.to_bits() as i32 - OFFSET.to_bits() as i32;
+    (fixed + 127) >> 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context as _, Result};
+    use gpui::{
+        AtlasKey, AtlasTile, ChangingScene, DevicePixels, FontId, GlyphId, Hsla, ImageId,
+        MonochromeSprite, PaintCustom, Pixels, PlatformAtlas as _, Point, PolychromeSprite,
+        Primitive, Quad, RenderGlyphParams, RenderImageParams, RenderSvgParams, SubpixelSprite,
+        TransformationMatrix, point, size, test_effects,
+    };
+
+    const SIDE: usize = 128;
+
+    fn square(x: f32, y: f32, side: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(x.into(), y.into()),
+            size: size(side.into(), side.into()),
+        }
+    }
+
+    fn quad(bounds: Bounds<ScaledPixels>, color: Hsla) -> Primitive {
+        Primitive::from(Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: color.into(),
+            ..Quad::default()
+        })
+    }
+
+    fn scene(primitives: impl IntoIterator<Item = Primitive>) -> Scene {
+        let mut scene = Scene::default();
+        for primitive in primitives {
+            scene.insert_primitive(primitive);
+        }
+        scene.finish();
+        scene
+    }
+
+    fn image_key(id: usize) -> AtlasKey {
+        AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(id),
+            frame_index: 0,
+        })
+    }
+
+    /// Adds a tile of 4 × 4 pixels that all have the same `texel`.
+    fn insert(renderer: &CpuRenderer, key: AtlasKey, texel: &[u8]) -> Result<AtlasTile> {
+        let extent = size(DevicePixels(4), DevicePixels(4));
+        renderer
+            .sprite_atlas()
+            .get_or_insert_with(key, &mut || Ok(Some((extent, texel.repeat(16).into()))))?
+            .context("the atlas has no tile")
+    }
+
+    fn image(tile: AtlasTile, bounds: Bounds<ScaledPixels>) -> Primitive {
+        Primitive::from(PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Default::default(),
+        })
+    }
+
+    /// Draws a scene over `background` and returns the pixel in the top left corner.
+    fn corner_over(background: u32, renderer: &mut CpuRenderer, scene: &Scene) -> u32 {
+        let mut pixels = vec![0; SIDE * SIDE];
+        renderer.background = background;
+        renderer.forget();
+        renderer.draw(scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        pixels[0]
+    }
+
+    #[test]
+    fn redrawing_changes_matches_redrawing_everything() -> Result<()> {
+        // A window has one buffer, or some that take turns.
+        for buffers in 1..=3 {
+            let mut renderer = CpuRenderer::default();
+            let tile = insert(&renderer, image_key(1), &[40, 90, 200, 255])?;
+            let mut scenes = ChangingScene::new(0x5eed, tile);
+            let mut shown = vec![vec![0x1234_5678; SIDE * SIDE]; buffers];
+            let mut expected = vec![0; SIDE * SIDE];
+            let everything = DamageRegion {
+                left: 0,
+                top: 0,
+                right: SIDE as i32,
+                bottom: SIDE as i32,
+            };
+            for frame in 0..200 {
+                let scene = scenes.next_frame();
+                let shown = &mut shown[frame % buffers];
+                renderer.draw(&scene, Canvas::new(shown, SIDE, SIDE), buffers);
+                let mut canvas = Canvas::new(&mut expected, SIDE, SIDE);
+                renderer.draw_region(&scene, &mut canvas, everything);
+                assert!(
+                    *shown == expected,
+                    "frame {frame} differs in one of {buffers} buffers"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_what_changed_is_drawn_again() {
+        let mut renderer = CpuRenderer::default();
+        let mut pixels = vec![0; SIDE * SIDE];
+        let background = quad(square(0.0, 0.0, SIDE as f32), gpui::white());
+        let dot = |x| quad(square(x, 2.0, 2.0), gpui::black());
+        let first = scene([background.clone(), dot(2.0)]);
+        assert!(!renderer.shows(&first));
+        renderer.draw(&first, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert!(renderer.shows(&first));
+
+        // Drawing this pixel again would erase the mark.
+        let mark = 0x1234_5678;
+        pixels[SIDE * SIDE - 1] = mark;
+        let second = scene([background, dot(3.0)]);
+        assert!(!renderer.shows(&second));
+        let changed = renderer.draw(&second, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(
+            pixels[2 * SIDE + 2..][..3],
+            [0xffff_ffff, 0xff00_0000, 0xff00_0000]
+        );
+        assert_eq!(pixels[SIDE * SIDE - 1], mark);
+
+        renderer.forget();
+        assert!(!renderer.shows(&second));
+        renderer.draw(&second, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(pixels[SIDE * SIDE - 1], 0xffff_ffff);
+    }
+
+    #[test]
+    fn sprites_are_redrawn_when_their_atlas_tile_is_replaced() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let mut pixels = vec![0; SIDE * SIDE];
+        let red = insert(&renderer, image_key(1), &[0, 0, 255, 255])?;
+        let sprite = scene([image(red, square(0.0, 0.0, 4.0))]);
+        renderer.draw(&sprite, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(pixels[0], 0xffff_0000);
+
+        renderer.sprite_atlas().remove(&image_key(1));
+        let blue = insert(&renderer, image_key(2), &[255, 0, 0, 255])?;
+        assert_eq!(red.bounds, blue.bounds, "the atlas should reuse the tile");
+        assert!(!renderer.shows(&sprite));
+        renderer.draw(&sprite, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(pixels[0], 0xff00_00ff);
+        Ok(())
+    }
+
+    #[test]
+    fn sprites_of_a_layer_keep_their_order() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let red = insert(&renderer, image_key(1), &[0, 0, 255, 255])?;
+        let blue = insert(&renderer, image_key(2), &[255, 0, 0, 255])?;
+        let bounds = square(0.0, 0.0, 4.0);
+        for (tiles, top) in [
+            ([red, blue, red], 0xffff_0000),
+            ([blue, red, blue], 0xff00_00ff),
+        ] {
+            let mut scene = Scene::default();
+            scene.push_layer();
+            for tile in tiles {
+                scene.insert_primitive(image(tile, bounds));
+            }
+            scene.pop_layer();
+            scene.finish();
+            assert_eq!(corner_over(0, &mut renderer, &scene), top);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn transparent_windows_get_premultiplied_pixels() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let bounds = square(0.0, 0.0, 4.0);
+        let half_red = quad(bounds, gpui::red().opacity(0.5));
+        let photo = insert(&renderer, image_key(1), &[255, 0, 0, 51])?;
+        for (primitive, over_nothing, over_half_white) in [
+            (half_red, 0x8080_0000, 0xc0c0_4040),
+            (image(photo, bounds), 0x3300_0033, 0x9966_6699),
+        ] {
+            let scene = scene([primitive]);
+            for (background, expected) in [(0, over_nothing), (0x8080_8080, over_half_white)] {
+                let pixel = corner_over(background, &mut renderer, &scene);
+                assert_eq!(pixel, expected, "{pixel:#x} instead of {expected:#x}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glyphs_follow_the_order_of_the_subpixels() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let params = RenderGlyphParams {
+            font_id: FontId(0),
+            glyph_id: GlyphId(1),
+            font_size: Pixels::from(16.0),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: true,
+            dilation: 0,
+        };
+        let bounds = square(0.0, 0.0, 4.0);
+        // Covers the blue subpixel and nothing else.
+        let glyph = scene([Primitive::from(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: insert(&renderer, AtlasKey::Glyph(params), &[255, 0, 0, 0])?,
+            bounds,
+            content_mask: ContentMask { bounds },
+            color: gpui::white(),
+            transformation: TransformationMatrix::unit(),
+        })]);
+        for (is_bgr, expected) in [(false, 0xff00_00ff), (true, 0xffff_0000)] {
+            renderer.set_subpixel_layout(is_bgr);
+            assert_eq!(corner_over(0xff00_0000, &mut renderer, &glyph), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_needs_a_gpu_is_left_out() -> Result<()> {
+        let mut renderer = CpuRenderer::default();
+        let bounds = square(0.0, 0.0, 16.0);
+        let mask = ContentMask { bounds };
+        let effect = test_effects::inversion([0.0, 0.0, 16.0, 16.0], [SIDE as u32; 2]);
+        let svg = AtlasKey::Svg(RenderSvgParams {
+            path: "icon.svg".into(),
+            size: size(DevicePixels(4), DevicePixels(4)),
+        });
+        let icon = MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: insert(&renderer, svg, &[255])?,
+            bounds: square(0.0, 0.0, 4.0),
+            content_mask: mask,
+            color: gpui::blue(),
+            transformation: TransformationMatrix::unit(),
+        };
+        let custom = PaintCustom {
+            order: 0,
+            bounds,
+            content_mask: mask,
+            reads_target: false,
+            data: Rc::new(()),
+        };
+        let scene = scene([
+            quad(bounds, gpui::red()),
+            PaintCustom::backdrop_effect(Rc::new(effect), mask).into(),
+            custom.into(),
+            icon.into(),
+        ]);
+        let mut pixels = vec![0; SIDE * SIDE];
+        renderer.draw(&scene, Canvas::new(&mut pixels, SIDE, SIDE), 1);
+        assert_eq!(pixels[0], 0xff00_00ff);
+        assert_eq!(pixels[5], 0xffff_0000);
+        Ok(())
+    }
+
+    #[test]
+    fn edges_at_the_same_place_leave_no_gap() {
+        let whole = DamageRegion {
+            left: 0,
+            top: 0,
+            right: SIDE as i32,
+            bottom: SIDE as i32,
+        };
+        for step in 0..1024 {
+            let position = step as f32 / 256.0;
+            // Computed in another way, the same edge is a little off.
+            let nearly = f32::from_bits((position + 1.0).to_bits() + 3) - 1.0;
+            let mask = ContentMask {
+                bounds: square(0.0, 0.0, SIDE as f32),
+            };
+            let before = covered(&square(position - 8.0, 0.0, 8.0), &mask, whole);
+            let after = covered(&square(nearly, 0.0, 8.0), &mask, whole);
+            assert_eq!(before.right.max(0), after.left, "at {position}");
+        }
+    }
+}
