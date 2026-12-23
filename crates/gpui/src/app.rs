@@ -5,12 +5,14 @@ use std::{
     cmp::Reverse,
     collections::VecDeque,
     ffi::OsString,
+    future,
     marker::PhantomData,
     mem::DropGuard,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -1169,6 +1171,8 @@ pub struct App {
     quit_mode: QuitMode,
     pending_windows: Rc<PendingWindows>,
     quitting: bool,
+    /// Releases entities that are dropped while no update is running.
+    idle_drops_task: Option<Task<()>>,
 
     // We need to ensure the leak detector drops last, after all tasks, callbacks and things have been dropped.
     // Otherwise it may report false positives.
@@ -1284,6 +1288,7 @@ impl App {
                 quit_mode: QuitMode::default(),
                 pending_windows: Rc::default(),
                 quitting: false,
+                idle_drops_task: None,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1438,6 +1443,28 @@ impl App {
             }
         }));
 
+        // A task can drop the last handle to an entity after its last update, which would leave
+        // the entity unreleased until something else updates the app.
+        let release_idle_drops = future::poll_fn({
+            let idle_drops = Arc::downgrade(app.borrow().entities.idle_drops());
+            let app = Rc::downgrade(&app);
+            move |task_cx| {
+                let (Some(app), Some(idle_drops)) = (app.upgrade(), idle_drops.upgrade()) else {
+                    return Poll::Ready(());
+                };
+                idle_drops.waker.register(task_cx.waker());
+                // An update that is still running releases the entities itself.
+                if let Ok(mut app) = app.try_borrow_mut()
+                    && app.entities.has_dropped()
+                {
+                    app.update(|_| {});
+                }
+                Poll::Pending
+            }
+        });
+        let task = app.borrow().foreground_executor.spawn(release_idle_drops);
+        app.borrow_mut().idle_drops_task = Some(task);
+
         app
     }
 
@@ -1534,6 +1561,7 @@ impl App {
         #[cfg(target_family = "wasm")]
         self.foreground_executor.spawn(futures).detach();
 
+        self.idle_drops_task = None;
         self.quitting = false;
     }
 
@@ -1679,6 +1707,9 @@ impl App {
     }
 
     pub(crate) fn start_update(&mut self) {
+        if self.pending_updates == 0 {
+            self.entities.start_update();
+        }
         self.pending_updates += 1;
     }
 
@@ -1686,6 +1717,7 @@ impl App {
     pub(crate) fn finish_update(&mut self) {
         if self.pending_updates == 1 {
             self.flush_effects();
+            self.entities.finish_update();
         }
         self.pending_updates -= 1;
     }
@@ -4562,6 +4594,45 @@ mod test {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         assert_eq!(observed.take(), [(active.window_id(), None)]);
+    }
+
+    #[gpui::test]
+    fn entities_dropped_between_updates_are_released(cx: &mut TestAppContext) {
+        struct Dialog;
+        impl crate::EventEmitter<()> for Dialog {}
+
+        let released = Rc::new(RefCell::new(Vec::new()));
+        let dialog = |name, cx: &mut TestAppContext| {
+            let dialog = cx.new(|_| Dialog);
+            let released = released.clone();
+            cx.update(|cx| {
+                cx.observe_release(&dialog, move |_, _| released.borrow_mut().push(name))
+            })
+            .detach();
+            dialog
+        };
+
+        // Closing itself from a task, the dialog is still in use when its owner drops it.
+        let closing = dialog("closed itself", cx);
+        let weak = closing.downgrade();
+        let owner = RefCell::new(Some(closing.clone()));
+        cx.update(|cx| cx.subscribe(&closing, move |_, _: &(), _| drop(owner.take())))
+            .detach();
+        drop(closing);
+        cx.spawn(|mut cx| async move { weak.update(&mut cx, |_, cx| cx.emit(())) })
+            .detach();
+        cx.run_until_parked();
+        assert_eq!(released.take(), ["closed itself"]);
+
+        let owned = dialog("dropped by a task", cx);
+        cx.spawn(|_| async move { drop(owned) }).detach();
+        cx.run_until_parked();
+        assert_eq!(released.take(), ["dropped by a task"]);
+
+        let owned = dialog("dropped in the background", cx);
+        cx.background_spawn(async move { drop(owned) }).detach();
+        cx.run_until_parked();
+        assert_eq!(released.take(), ["dropped in the background"]);
     }
 
     #[gpui::test]

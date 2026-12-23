@@ -1,6 +1,7 @@
 use crate::{App, AppContext, GpuiBorrow, VisualContext, Window, seal::Sealed};
 use anyhow::{Context as _, Result};
 use derive_more::{Deref, DerefMut};
+use futures::task::AtomicWaker;
 #[cfg(any(test, gpui_leak_detection))]
 use gpui_util::collections::FxHashMap;
 use gpui_util::collections::FxHashSet;
@@ -17,7 +18,10 @@ use std::{
     num::NonZeroU64,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     thread::panicking,
 };
@@ -61,6 +65,14 @@ pub(crate) struct EntityMap {
     ref_counts: Arc<RwLock<EntityRefCounts>>,
     dropped_ids_peak: usize,
     dropped_ids_retention: BufferRetention,
+    idle_drops: Arc<IdleDrops>,
+}
+
+/// Wakes a task when an entity is dropped while no update is running to release it.
+#[derive(Default)]
+pub(super) struct IdleDrops {
+    updating: AtomicBool,
+    pub(super) waker: AtomicWaker,
 }
 
 /// The entities accessed during the current draw. An access is recorded only
@@ -90,6 +102,7 @@ impl AccessedEntities {
 pub(crate) struct EntityRefCounts {
     counts: SlotMap<EntityId, AtomicUsize>,
     dropped_entity_ids: Vec<EntityId>,
+    idle_drops: Arc<IdleDrops>,
     #[cfg(any(test, gpui_leak_detection))]
     leak_detector: LeakDetector,
 }
@@ -100,6 +113,7 @@ pub(super) struct LeaseInner {
 
 impl EntityMap {
     pub(super) fn new() -> Self {
+        let idle_drops = Arc::new(IdleDrops::default());
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(AccessedEntities {
@@ -112,12 +126,35 @@ impl EntityMap {
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
+                idle_drops: idle_drops.clone(),
                 #[cfg(any(test, gpui_leak_detection))]
                 leak_detector: LeakDetector {
                     next_handle_id: 0,
                     entity_handles: FxHashMap::default(),
                 },
             })),
+            idle_drops,
+        }
+    }
+
+    pub(super) fn idle_drops(&self) -> &Arc<IdleDrops> {
+        &self.idle_drops
+    }
+
+    pub(super) fn has_dropped(&self) -> bool {
+        !self.ref_counts.read().dropped_entity_ids.is_empty()
+    }
+
+    pub(super) fn start_update(&self) {
+        self.idle_drops.updating.store(true, Relaxed);
+    }
+
+    pub(super) fn finish_update(&self) {
+        self.idle_drops.updating.store(false, Relaxed);
+        // Another thread may have dropped an entity after the update last looked for them. One
+        // that takes the lock after this sees that no update is running.
+        if self.has_dropped() {
+            self.idle_drops.waker.wake();
         }
     }
 
@@ -483,6 +520,11 @@ impl Drop for AnyEntity {
                 // We were the last reference to this entity, so we can remove it.
                 let mut entity_map = RwLockUpgradableReadGuard::upgrade(entity_map);
                 entity_map.dropped_entity_ids.push(self.entity_id);
+                if !entity_map.idle_drops.updating.load(Relaxed) {
+                    let idle_drops = entity_map.idle_drops.clone();
+                    drop(entity_map);
+                    idle_drops.waker.wake();
+                }
             }
         }
 
