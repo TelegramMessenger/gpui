@@ -39,7 +39,10 @@ fn run_example() {
             cx.emit(Change { increment: 2 });
         });
 
-        assert_eq!(subscriber.read(cx).count, 4);
+        cx.defer(move |cx| {
+            assert_eq!(counter.read(cx).count, 2);
+            assert_eq!(subscriber.read(cx).count, 4);
+        });
     });
 }
 

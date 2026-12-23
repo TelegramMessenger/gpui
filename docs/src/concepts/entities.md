@@ -14,7 +14,7 @@ The [ownership example][ownership] creates two `Counter` entities. The first
 emits a change; the second doubles the increment and adds it to its own count.
 
 ```rust
-{{#include ../../../crates/gpui/examples/ownership_post.rs:24:42}}
+{{#include ../../../crates/gpui/examples/ownership_post.rs:24:45}}
 ```
 
 ## Create an entity {#create-an-entity}
@@ -98,8 +98,10 @@ Use an event when listeners need to know what happened, not only that state
 changed. Implement `EventEmitter<Event>` on the emitting type, call
 `cx.emit(event)` in its update, and register a listener with `cx.subscribe`.
 In this example, `Counter` implements `EventEmitter<Change>` and emits a
-`Change` with an `increment` of `2`. GPUI delivers the event after the update
-closure finishes, so the subscriber's count is already `4` by the assertion.
+`Change` with an `increment` of `2`. The launch callback is one app update, so
+GPUI delivers the event after the callback finishes. `cx.defer` queues the
+assertions behind the event, and the subscriber's count is `4` by then. Their
+closure owns both handles: releasing the emitter earlier would drop its event.
 
 Emitting an event does not replace `cx.notify()`. The two calls address
 different listeners: observers of the entity and subscribers to the event type.
