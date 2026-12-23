@@ -1,3 +1,4 @@
+use crate::canvas_raster_size;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use gpui::{Bounds, DevicePixels};
 use std::cell::RefCell;
@@ -147,16 +148,17 @@ pub(crate) fn rasterize(
         .checked_mul(4)
         .context("Canvas text raster byte count overflow")?;
 
+    let (backing_width, backing_height) = canvas_raster_size::backing_size(width, height);
     with_canvas(|canvas| {
         // Shrink before growing so intermediate canvas sizes obey the pixel cap.
-        if height < canvas.canvas.height() {
-            canvas.canvas.set_height(height);
+        if backing_height < canvas.canvas.height() {
+            canvas.canvas.set_height(backing_height);
         }
-        if canvas.canvas.width() != width {
-            canvas.canvas.set_width(width);
+        if canvas.canvas.width() != backing_width {
+            canvas.canvas.set_width(backing_width);
         }
-        if canvas.canvas.height() != height {
-            canvas.canvas.set_height(height);
+        if canvas.canvas.height() != backing_height {
+            canvas.canvas.set_height(backing_height);
         }
         canvas.configure(css_font)?;
         canvas

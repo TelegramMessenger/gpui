@@ -9,6 +9,8 @@ pub use canvas_fallback::CanvasFontFallback;
 
 #[cfg(any(target_family = "wasm", test))]
 mod byte_string;
+#[cfg(any(target_family = "wasm", test))]
+mod canvas_raster_size;
 #[cfg(target_family = "wasm")]
 mod canvas_text;
 #[cfg(any(target_family = "wasm", test))]
