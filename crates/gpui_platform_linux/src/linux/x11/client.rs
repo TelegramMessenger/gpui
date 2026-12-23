@@ -1349,6 +1349,18 @@ impl X11Client {
                 for window in windows {
                     state.follow_monitor_refresh_rate(window);
                 }
+                let common = state.common.clone();
+                // GPUI reads the displays while it handles this.
+                drop(state);
+                let callback = common.borrow_mut().callbacks.displays_changed.take();
+                if let Some(mut callback) = callback {
+                    callback();
+                    common
+                        .borrow_mut()
+                        .callbacks
+                        .displays_changed
+                        .get_or_insert(callback);
+                }
             }
             Event::PropertyNotify(event) => {
                 if event.state == xproto::Property::NEW_VALUE {
