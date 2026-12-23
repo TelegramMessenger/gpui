@@ -48,9 +48,26 @@ mod ios {
         second_window.activate();
         assert_eq!(platform.active_window(), Some(second));
     }
+
+    /// An idle display link stays paused unless GPUI can wake it.
+    pub(super) fn windows_can_wake_the_display_link() {
+        let platform = IosPlatform::new();
+        let (_, window) = open_window(&platform, 1);
+        let wake = window
+            .frame_waker()
+            .expect("the window wakes the display link");
+        wake();
+        drop(window);
+        drop(platform);
+        // GPUI can hold the waker for longer than the window.
+        wake();
+    }
 }
 
 fn main() {
     #[cfg(target_os = "ios")]
-    ios::active_window_follows_the_key_window();
+    {
+        ios::active_window_follows_the_key_window();
+        ios::windows_can_wake_the_display_link();
+    }
 }

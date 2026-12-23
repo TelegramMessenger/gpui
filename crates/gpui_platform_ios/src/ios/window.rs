@@ -456,6 +456,8 @@ impl IosWindow {
     pub(crate) fn register(&self) {
         if let Some(platform) = self.platform.upgrade() {
             platform.application.register_window(&self.state);
+            // The first frame needs a tick even if the display link is idle.
+            platform.application.wake_frames();
         }
 
         let window = Rc::downgrade(&self.state);
@@ -1064,8 +1066,26 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
+    fn schedule_frame(&self) {
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.wake_frames();
+        }
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let platform = self.platform.clone();
+        Some(Rc::new(move || {
+            if let Some(platform) = platform.upgrade() {
+                platform.application.wake_frames();
+            }
+        }))
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
+        if let Some(platform) = self.platform.upgrade() {
+            platform.application.did_present();
+        }
         gpui::DrawOutcome::Presented
     }
 
