@@ -66,16 +66,11 @@ impl OngoingScroll {
         const UNLOCK_PERCENT: f32 = 1.9;
         const UNLOCK_LOWER_BOUND: Pixels = px(6.);
 
-        if matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-            self.last_event = None;
-            self.axis = None;
-            return;
-        }
-
+        let ends_gesture = matches!(touch_phase, TouchPhase::Ended | TouchPhase::Cancelled);
         let x = delta.x.abs();
         let y = delta.y.abs();
         if x.is_zero() && y.is_zero() {
-            if touch_phase == TouchPhase::Started {
+            if touch_phase == TouchPhase::Started || ends_gesture {
                 self.last_event = None;
                 self.axis = None;
             }
@@ -101,10 +96,15 @@ impl OngoingScroll {
             }
         }
 
-        self.last_event = Some(now);
-        self.axis = axis;
         if let Some(axis) = axis {
             lock_delta_to_axis(delta, axis);
+        }
+        if ends_gesture {
+            self.last_event = None;
+            self.axis = None;
+        } else {
+            self.last_event = Some(now);
+            self.axis = axis;
         }
     }
 }
@@ -1341,6 +1341,31 @@ mod tests {
         );
         assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical));
         assert_eq!(vertical_delta, point(px(0.), px(3.)));
+    }
+
+    #[test]
+    fn ongoing_scroll_filters_final_delta_before_resetting() {
+        for phase in [TouchPhase::Ended, TouchPhase::Cancelled] {
+            let now = Instant::now();
+            let mut ongoing_scroll = OngoingScroll::default();
+            let mut started = point(px(10.), px(2.));
+            ongoing_scroll.filter_at(&mut started, TouchPhase::Started, now);
+            assert_eq!(ongoing_scroll.axis, Some(Axis::Horizontal));
+
+            let mut final_delta = point(px(2.), px(4.));
+            ongoing_scroll.filter_at(&mut final_delta, phase, now + Duration::from_millis(1));
+            assert_eq!(final_delta, point(px(2.), px(0.)), "{phase:?}");
+            assert_eq!(ongoing_scroll.axis, None, "{phase:?}");
+
+            let mut next_gesture = point(px(2.), px(4.));
+            ongoing_scroll.filter_at(
+                &mut next_gesture,
+                TouchPhase::Moved,
+                now + Duration::from_millis(2),
+            );
+            assert_eq!(ongoing_scroll.axis, Some(Axis::Vertical), "{phase:?}");
+            assert_eq!(next_gesture, point(px(0.), px(4.)), "{phase:?}");
+        }
     }
 
     #[test]
