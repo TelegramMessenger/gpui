@@ -144,7 +144,7 @@ impl TestHarness {
                 let lock = format_ident!("cx_{ix}_lock");
                 self.setup
                     .extend(quote!(let mut #lock = #cx.app.borrow_mut();));
-                self.unlock.extend(quote!(drop(#lock);));
+                self.unlock.extend(quote!(::std::mem::drop(#lock);));
                 quote!(&mut #lock)
             }
             ContextKind::TestApp => quote!(&mut #cx),
@@ -154,7 +154,7 @@ impl TestHarness {
             #cx.executor().forbid_parking();
             #cx.quit();
             #cx.run_until_parked();
-            drop(#cx);
+            ::std::mem::drop(#cx);
         });
         argument
     }
@@ -187,7 +187,7 @@ impl TestHarness {
             None => call,
         };
         let binding = result.as_ref().map(|name| quote!(let #name =));
-        let drop_executor = needs_executor.then(|| quote!(drop(foreground_executor);));
+        let drop_executor = needs_executor.then(|| quote!(::std::mem::drop(foreground_executor);));
 
         // Keep every context's refcounts alive through the final drain: pending
         // tasks can hold entity handles even after all runnable work has stopped.
@@ -199,7 +199,7 @@ impl TestHarness {
             #unlock
             #teardown
             dispatcher.drain_tasks();
-            drop(dispatcher);
+            ::std::mem::drop(dispatcher);
             #result
         }
     }

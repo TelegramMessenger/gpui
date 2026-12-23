@@ -5,3 +5,6 @@ fn tasks_of_every_context_can_run_during_teardown(
 ) {
     second.spawn(async move |cx| cx.update(|_| ())).detach();
 }
+
+#[gpui::test]
+async fn drop(_cx: &mut gpui::TestAppContext) {}
