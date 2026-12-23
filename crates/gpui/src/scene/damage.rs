@@ -95,7 +95,7 @@ pub struct Damage {
     /// The smallest rectangle that covers everything to redraw.
     pub bounds: DamageRegion,
     regions: [DamageRegion; MAX_DAMAGE_REGIONS],
-    /// Zero means to use `bounds` alone, including after running out of slots.
+    /// Zero means to use `bounds` alone.
     count: usize,
 }
 
@@ -104,11 +104,7 @@ impl Damage {
         if region.is_empty() {
             return;
         }
-        let collapsed = self.count == 0 && !self.bounds.is_empty();
         self.bounds = self.bounds.union(region);
-        if collapsed {
-            return;
-        }
         for prior in &mut self.regions[..self.count] {
             let joined = prior.union(region);
             if joined.area() <= prior.area() + region.area() {
@@ -120,8 +116,31 @@ impl Damage {
             *next = region;
             self.count += 1;
         } else {
-            self.count = 0;
+            self.join_closest(region);
         }
+    }
+
+    /// Adds a region when every slot is taken, by joining the two regions, the new one
+    /// included, whose joined rectangle covers the fewest pixels outside of them.
+    fn join_closest(&mut self, region: DamageRegion) {
+        let mut least = i64::MAX;
+        let mut closest = (0, MAX_DAMAGE_REGIONS);
+        for (index, first) in self.regions.iter().enumerate() {
+            for other in index + 1..=MAX_DAMAGE_REGIONS {
+                let second = *self.regions.get(other).unwrap_or(&region);
+                let extra = first.union(second).area() - first.area() - second.area();
+                if extra < least {
+                    least = extra;
+                    closest = (index, other);
+                }
+            }
+        }
+        let (index, other) = closest;
+        let second = match self.regions.get_mut(other) {
+            Some(slot) => std::mem::replace(slot, region),
+            None => region,
+        };
+        self.regions[index] = self.regions[index].union(second);
     }
 
     fn regions(&self) -> &[DamageRegion] {
@@ -663,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_and_fragmented_changes_use_one_bounding_rectangle() {
+    fn dense_and_scattered_changes_use_few_rectangles() {
         let mut damage = FrameDamage::default();
         advance(&mut damage, &[], TARGET, 1);
         let dense = redraw(&mut damage, &[quad(1.0, 0.0), quad(15.0, 0.0)], TARGET, 1);
@@ -673,9 +692,49 @@ mod tests {
         let scattered = (0..16)
             .map(|i| quad((i % 4) as f32 * 30.0, (i / 4) as f32 * 30.0))
             .collect::<Vec<_>>();
-        let fragmented = redraw(&mut damage, &scattered, TARGET, 1);
-        assert_eq!(fragmented.bounds, region(0, 0, 100, 100));
-        assert!(fragmented.sparse_regions().is_none());
+        let scattered = redraw(&mut damage, &scattered, TARGET, 1);
+        assert_eq!(scattered.bounds, region(0, 0, 100, 100));
+        assert_eq!(
+            scattered.sparse_regions().map(<[_]>::len),
+            Some(MAX_DAMAGE_REGIONS)
+        );
+    }
+
+    #[test]
+    fn many_changes_in_one_place_leave_the_rest_of_the_frame() {
+        let target = FrameTarget {
+            width: 1000,
+            height: 1000,
+            ..TARGET
+        };
+        let status = quad(980.0, 980.0);
+        // The words of a menu, then a label in the opposite corner.
+        let words = |shift: f32| {
+            (0..40)
+                .map(|i| quad((i % 5) as f32 * 30.0 + shift, (i / 5) as f32 * 20.0))
+                .chain([status])
+                .collect::<Vec<_>>()
+        };
+        let mut damage = FrameDamage::default();
+        advance(&mut damage, &[], target, 1);
+        advance(&mut damage, &words(0.0)[..40], target, 1);
+        let changes = redraw(&mut damage, &words(7.0), target, 1);
+
+        assert_eq!(changes.bounds, region(0, 0, 991, 991));
+        let regions = changes.separate_regions();
+        for quad in words(0.0)[..40].iter().chain(&words(7.0)) {
+            let painted = DamageRegion::painted(&quad.bounds, &quad.content_mask)
+                .intersect(region(0, 0, 1000, 1000));
+            assert!(
+                regions
+                    .iter()
+                    .any(|region| region.intersect(painted) == painted),
+                "{painted:?} is in none of {regions:?}"
+            );
+        }
+        let area = regions.iter().map(|region| region.area()).sum::<i64>();
+        assert!(area <= 160 * 160 + 12 * 12, "{regions:?}");
+        assert!(changes.sparse_regions().is_some());
     }
 
     #[test]
