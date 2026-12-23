@@ -2431,6 +2431,11 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<PendingTextInputTestView>, &mut VisualTestContext) {
         let (test, cx) = setup_altgr_test(cx);
+        // Only Windows reports AltGr as Control and Alt.
+        cx.set_platform_info(PlatformInfo {
+            os: OperatingSystem::Windows,
+            target: PlatformTarget::Native,
+        });
         cx.update(|_, cx| {
             cx.bind_keys([KeyBinding::new(
                 "ctrl-alt-a x",
@@ -2775,8 +2780,14 @@ mod tests {
     fn test_replayed_shortcut_keys_type_no_text(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys(
-                ["alt-g k", "super-g k", "ctrl-. k", "ctrl-alt-a k"]
-                    .map(|keys| KeyBinding::new(keys, TestAction, Some("Terminal"))),
+                [
+                    "alt-g k",
+                    "super-g k",
+                    "ctrl-. k",
+                    "ctrl-alt-a k",
+                    "ctrl-alt-. k",
+                ]
+                .map(|keys| KeyBinding::new(keys, TestAction, Some("Terminal"))),
             );
         });
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
@@ -2790,6 +2801,7 @@ mod tests {
             (OperatingSystem::Linux, "alt-g->g", ""),
             (OperatingSystem::Linux, "super-g->g", ""),
             (OperatingSystem::Linux, "ctrl-.->.", ""),
+            (OperatingSystem::Linux, "ctrl-alt-.->.", ""),
             (OperatingSystem::Windows, "alt-g->g", ""),
             // AltGr arrives as Control and Alt.
             (OperatingSystem::Windows, "ctrl-alt-a->ą", "ą"),
