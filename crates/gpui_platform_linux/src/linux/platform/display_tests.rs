@@ -107,6 +107,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_keyboard_grab(handle, &mut received, cx).await;
         check_pointer(handle, &mut received, cx).await;
+        #[cfg(feature = "x11")]
+        check_pointer_grab(handle, &mut received, cx).await;
         check_minimize_without_unmapping(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
@@ -649,6 +651,126 @@ async fn check_pointer(
             Some(Event::Scroll(end, ScrollSource::Pointer, delta))
         );
     }
+}
+
+// A window does not hear that the pointer crosses it while another client grabs the pointer, or
+// while a button that was pressed elsewhere is held.
+#[cfg(feature = "x11")]
+async fn check_pointer_grab(
+    handle: WindowHandle<Probe>,
+    events: &mut mpsc::UnboundedReceiver<Event>,
+    cx: &mut AsyncApp,
+) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::{
+            xinput::{self, ConnectionExt as _, GrabOwner, XIEventMask},
+            xproto::{ConnectionExt as _, CreateWindowAux, GrabMode, GrabStatus, WindowClass},
+        },
+    };
+
+    let (send, mut other_events) = mpsc::unbounded();
+    let other = open_window(cx, point(px(440.), px(40.)), move |focus| Probe {
+        focus,
+        events: send,
+        copy: None,
+    })
+    .await;
+    let xdotool = async |args: &[&str]| {
+        let status = Command::new("xdotool").args(args).status().await.unwrap();
+        assert!(status.success());
+    };
+    let ids = [handle, other].map(|handle| x11_window(handle, cx));
+    let hovered = |cx: &mut AsyncApp| {
+        [handle, other].map(|handle| {
+            handle
+                .update(cx, |_, window, _| window.is_window_hovered())
+                .unwrap()
+        })
+    };
+
+    xdotool(&["mousemove", "--window", &ids[0], "99", "99"]).await;
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(events.next().await, Some(Event::Up("f8".into())));
+    assert_eq!(hovered(cx), [true, false]);
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    connection
+        .xinput_xi_query_version(2, 0)
+        .unwrap()
+        .reply()
+        .unwrap();
+    // The ID of the first master pointer, which `xdotool` moves.
+    const POINTER: u16 = 2;
+    let grab = connection
+        .xinput_xi_grab_device(
+            root,
+            x11rb::CURRENT_TIME,
+            x11rb::NONE,
+            POINTER,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            GrabOwner::NO_OWNER,
+            &[0],
+        )
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert_eq!(grab.status, GrabStatus::SUCCESS);
+    xdotool(&["mousemove", "--window", &ids[1], "99", "99"]).await;
+    connection
+        .xinput_xi_ungrab_device(x11rb::CURRENT_TIME, POINTER)
+        .unwrap()
+        .check()
+        .unwrap();
+    press_keys(other, &["F8"], cx).await;
+    assert_eq!(
+        other_events.next().await,
+        Some(Event::Down("f8".into(), false))
+    );
+    assert_eq!(hovered(cx), [false, true]);
+
+    // Press a button in a window of another client and release it over a GPUI window.
+    let source = connection.generate_id().unwrap();
+    connection
+        .create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            source,
+            root,
+            440,
+            320,
+            200,
+            200,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+    connection
+        .xinput_xi_select_events(
+            source,
+            &[xinput::EventMask {
+                deviceid: POINTER,
+                mask: vec![XIEventMask::BUTTON_PRESS],
+            }],
+        )
+        .unwrap();
+    connection.map_window(source).unwrap().check().unwrap();
+    let source = source.to_string();
+    xdotool(&["mousemove", "--window", &source, "99", "99"]).await;
+    xdotool(&["mousedown", "1"]).await;
+    xdotool(&["mousemove", "--window", &ids[0], "99", "99"]).await;
+    xdotool(&["mouseup", "1"]).await;
+    press_keys(handle, &["F8"], cx).await;
+    assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
+    assert_eq!(hovered(cx), [true, false]);
+
+    other
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 struct CountRenders(Rc<Cell<usize>>);

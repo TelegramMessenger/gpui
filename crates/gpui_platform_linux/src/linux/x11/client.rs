@@ -1647,36 +1647,32 @@ impl X11Client {
                 }
             }
             Event::XinputEnter(event) => {
-                let moved_in =
+                let is_inside =
                     pointer_entered(event.mode, &mut self.0.borrow_mut().pointer_device_states);
-                if moved_in {
-                    let window = self.get_window(event.event)?;
-                    window.set_hovered(true);
-                    let mut state = self.0.borrow_mut();
-                    state.mouse_focused_window = Some(event.event);
-                    state.restore_cursor_after_hide();
+                let window = self.get_window(event.event)?;
+                let state = self.0.borrow();
+                let previous = state.mouse_focused_window;
+                let scale_factor = state.scale_factor;
+                drop(state);
+                if !is_inside || previous == Some(event.event) {
+                    return None;
                 }
+                // The window that had the pointer doesn't hear when it leaves during a grab.
+                if let Some(previous) = previous.and_then(|window| self.get_window(window)) {
+                    let origin = previous.root_bounds().origin;
+                    let position = xinput_event_position(event.root_x, event.root_y, scale_factor)
+                        - origin.map(|value| px(value as f32 / scale_factor));
+                    self.handle_pointer_leave(previous.x_window, position, &event);
+                }
+                window.set_hovered(true);
+                let mut state = self.0.borrow_mut();
+                state.mouse_focused_window = Some(event.event);
+                state.restore_cursor_after_hide();
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let mut state = self.0.borrow_mut();
-
-                // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
-                reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
-                state.mouse_focused_window = None;
-                let pressed_button = pressed_button_from_mask(event.buttons[0]);
-                let position =
-                    xinput_event_position(event.event_x, event.event_y, state.scale_factor);
-                let modifiers = modifiers_from_xinput_info(event.mods);
-                state.modifiers = modifiers;
-                drop(state);
-
-                let window = self.get_window(event.event)?;
-                window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
-                    pressed_button,
-                    position,
-                    modifiers,
-                }));
-                window.set_hovered(false);
+                let scale_factor = self.0.borrow().scale_factor;
+                let position = xinput_event_position(event.event_x, event.event_y, scale_factor);
+                self.handle_pointer_leave(event.event, position, &event);
             }
             Event::XinputHierarchy(event) => {
                 let mut state = self.0.borrow_mut();
@@ -1755,6 +1751,31 @@ impl X11Client {
             _ => {}
         };
 
+        Some(())
+    }
+
+    fn handle_pointer_leave(
+        &self,
+        x_window: xproto::Window,
+        position: Point<Pixels>,
+        event: &xinput::EnterEvent,
+    ) -> Option<()> {
+        let mut state = self.0.borrow_mut();
+        // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
+        reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
+        state.mouse_focused_window = None;
+        let pressed_button = pressed_button_from_mask(event.buttons[0]);
+        let modifiers = modifiers_from_xinput_info(event.mods);
+        state.modifiers = modifiers;
+        drop(state);
+
+        let window = self.get_window(x_window)?;
+        window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
+            pressed_button,
+            position,
+            modifiers,
+        }));
+        window.set_hovered(false);
         Some(())
     }
 
@@ -2999,13 +3020,16 @@ fn scroll_data_to_axis_state(
 
 /// Forgets the last scroll values as the pointer enters. They count the scrolling anywhere, and a
 /// grab by another client takes the pointer away without a `NORMAL` leave event. Returns whether
-/// the pointer moved into the window, as opposed to a grab ending over it.
+/// the pointer is in the window now. `UNGRAB` says so after a grab, such as the one of a button
+/// that was pressed in another app.
 fn pointer_entered(
     mode: xinput::NotifyMode,
     pointer_device_states: &mut BTreeMap<xinput::DeviceId, PointerDeviceState>,
 ) -> bool {
     reset_all_pointer_device_scroll_positions(pointer_device_states);
     mode == xinput::NotifyMode::NORMAL
+        || mode == xinput::NotifyMode::UNGRAB
+        || mode == xinput::NotifyMode::PASSIVE_UNGRAB
 }
 
 fn reset_all_pointer_device_scroll_positions(
@@ -3528,15 +3552,17 @@ mod tests {
             get_scroll_delta_and_update_state(device, &event).map(|delta| delta.y)
         };
 
-        // A grab that ends over the window, and a pointer that moved out during a grab.
-        for (mode, moves_in) in [
-            (xinput::NotifyMode::UNGRAB, false),
+        // Another client takes the pointer, a grab ends over the window, and a pointer comes back
+        // that moved out during a grab.
+        for (mode, is_inside) in [
+            (xinput::NotifyMode::GRAB, false),
+            (xinput::NotifyMode::UNGRAB, true),
             (xinput::NotifyMode::NORMAL, true),
         ] {
             scroll_to(&mut devices, 0);
             assert_eq!(scroll_to(&mut devices, 1), Some(-SCROLL_LINES));
 
-            assert_eq!(pointer_entered(mode, &mut devices), moves_in);
+            assert_eq!(pointer_entered(mode, &mut devices), is_inside);
             assert_eq!(scroll_to(&mut devices, 100), None, "{mode:?}");
             assert_eq!(scroll_to(&mut devices, 101), Some(-SCROLL_LINES));
         }
