@@ -1071,6 +1071,15 @@ impl PlatformWindow for WebWindow {
             .set_callback(|callbacks| &mut callbacks.appearance_changed, callback);
     }
 
+    fn draw_if_changed(&self, scene: &Scene) -> gpui::DrawOutcome {
+        if self.inner.pending_physical_size.get().is_none()
+            && self.inner.state.borrow().renderer.shows(scene)
+        {
+            return gpui::DrawOutcome::Unchanged;
+        }
+        self.draw(scene)
+    }
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {

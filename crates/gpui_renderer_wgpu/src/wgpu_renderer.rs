@@ -2005,8 +2005,8 @@ impl WgpuRenderer {
         }
 
         core.resources.queue.present(frame);
-        #[cfg(not(target_family = "wasm"))]
         if core.atlas.take_dropped_textures() {
+            #[cfg(not(target_family = "wasm"))]
             core.atlas.schedule_reclaim_poll();
         }
         if shown.record(scene) {

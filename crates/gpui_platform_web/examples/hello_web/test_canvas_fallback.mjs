@@ -200,6 +200,32 @@ try {
     await key("Backspace");
     assert.equal(await readText(), text.slice(0, -"👨‍👩‍👧‍👦Z".length));
 
+    await evaluate(`{
+        window.draws = 0;
+        const { prototype } = WebGL2RenderingContext;
+        const { drawArraysInstanced } = prototype;
+        prototype.drawArraysInstanced = function (...args) {
+            draws++;
+            drawArraysInstanced.apply(this, args);
+        };
+    }`);
+    const drawsAfterClick = async () => {
+        await evaluate("draws = 0");
+        for (const type of ["mousePressed", "mouseReleased"]) {
+            await call("Input.dispatchMouseEvent", { type, x: 60, y: 45, button: "left", clickCount: 1 });
+        }
+        await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+        return evaluate("draws");
+    };
+    assert.ok(await drawsAfterClick() > 0, "The click should move the caret");
+    // A window keeps drawing for a second after fast input.
+    let draws;
+    for (let attempt = 0; attempt < 20 && draws !== 0; attempt++) {
+        await delay(100);
+        draws = await drawsAfterClick();
+    }
+    assert.equal(draws, 0, "The canvas shows the caret there already");
+
     await key("a", true);
     await evaluate("canvasCalls = []");
     await insert("ش");
