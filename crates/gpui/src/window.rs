@@ -6326,6 +6326,16 @@ impl Window {
         children: impl IntoIterator<Item = LayoutId>,
         cx: &mut App,
     ) -> LayoutId {
+        self.request_layout_with_style(&style, children, cx)
+    }
+
+    /// Like [`Self::request_layout`], for callers that go on using the style.
+    pub(crate) fn request_layout_with_style(
+        &mut self,
+        style: &Style,
+        children: impl IntoIterator<Item = LayoutId>,
+        cx: &mut App,
+    ) -> LayoutId {
         self.invalidator.debug_assert_prepaint();
 
         cx.layout_id_buffer.clear();
@@ -6341,7 +6351,7 @@ impl Window {
         let scopes_before = layout_engine.requested_scope_count();
         let id = layout_engine.request_layout(
             scope,
-            &style,
+            style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
