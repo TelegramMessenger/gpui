@@ -941,6 +941,21 @@ fn shelf_staged_padding_bytes(
     total_staged.saturating_sub(uploaded_bytes)
 }
 
+fn copy_short_rows<const N: usize>(
+    slot: &mut [u8],
+    pitch: usize,
+    offset: usize,
+    width: usize,
+    bytes: &[u8],
+) {
+    let tail = width - N;
+    for (dst, src) in slot.chunks_exact_mut(pitch).zip(bytes.chunks_exact(width)) {
+        let dst = &mut dst[offset..offset + width];
+        dst[..N].copy_from_slice(&src[..N]);
+        dst[tail..].copy_from_slice(&src[tail..]);
+    }
+}
+
 fn write_shelf_tile_rows(
     slot_bytes: &mut [u8],
     pitch: usize,
@@ -964,6 +979,12 @@ fn write_shelf_tile_rows(
             }
         }
     } else {
+        match row_bytes {
+            8..=16 => return copy_short_rows::<8>(slot_bytes, pitch, offset, row_bytes, bytes),
+            17..=32 => return copy_short_rows::<16>(slot_bytes, pitch, offset, row_bytes, bytes),
+            33..=64 => return copy_short_rows::<32>(slot_bytes, pitch, offset, row_bytes, bytes),
+            _ => {}
+        }
         for (dst_row, src_row) in slot_bytes
             .chunks_exact_mut(pitch)
             .zip(bytes.chunks_exact(row_bytes))
@@ -1933,6 +1954,31 @@ mod tests {
             .context("missing image")?;
         assert_eq!(atlas.memory_stats().pending_upload_bytes, 16);
         Ok(())
+    }
+
+    #[test]
+    fn shelf_copies_short_rows_without_touching_neighbors_or_padding() {
+        let pitch = ROW_BYTES_ALIGNMENT;
+        for width in 1..=pitch / 2 {
+            let bytes: Vec<u8> = (0..width * 5).map(|i| (i % 251) as u8).collect();
+            for offset in [0, 3, pitch - width] {
+                let mut actual = vec![0xff; pitch * 6];
+                let mut expected = actual.clone();
+                for (i, row) in bytes.chunks_exact(width).enumerate() {
+                    let start = i * pitch + offset;
+                    expected[start..start + width].copy_from_slice(row);
+                }
+                write_shelf_tile_rows(
+                    &mut actual,
+                    pitch,
+                    offset,
+                    width,
+                    &bytes,
+                    wgpu::TextureFormat::R8Unorm,
+                );
+                assert_eq!(actual, expected, "width {width}, offset {offset}");
+            }
+        }
     }
 
     #[test]
