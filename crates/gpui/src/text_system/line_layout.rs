@@ -132,6 +132,21 @@ impl ShapedGlyphs {
         self.position_order = Self::classify_positions(&self.glyphs);
     }
 
+    /// Whether clusters follow each other from left to right. A mark can reach past the edge of
+    /// its cluster without changing their order.
+    fn has_ordered_clusters(&self) -> bool {
+        match self.position_order {
+            GlyphPositionOrder::NonDecreasing => true,
+            GlyphPositionOrder::Unordered => self
+                .chunk_by(|a, b| a.index == b.index)
+                .map(|cluster| cluster[0].position.x.0)
+                .try_fold(f32::NEG_INFINITY, |last, x| {
+                    (x.is_finite() && last <= x).then_some(x)
+                })
+                .is_some(),
+        }
+    }
+
     fn positions_fit(&self, width: Pixels) -> bool {
         match self.position_order {
             GlyphPositionOrder::NonDecreasing => {
@@ -2135,14 +2150,14 @@ impl<'a> VisualRow<'a> {
         }
         let mut first_index = None;
         let mut last_index = self.layout.len;
-        let mut last_x = Pixels::ZERO;
+        let mut last_x = px(f32::NEG_INFINITY);
         for run in &self.layout.runs {
-            let Some(first) = run.glyphs.first() else {
+            let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
                 continue;
             };
             if first.index > last_index
-                || (first_index.is_some() && first.position.x < last_x)
-                || run.glyphs.position_order == GlyphPositionOrder::Unordered
+                || (first.index < last_index && first.position.x < last_x)
+                || !run.glyphs.has_ordered_clusters()
                 || !matches!(
                     run.glyphs.order,
                     GlyphIndexOrder::Descending | GlyphIndexOrder::Constant
@@ -2151,9 +2166,11 @@ impl<'a> VisualRow<'a> {
                 return None;
             }
             first_index.get_or_insert(first.index);
-            let last = run.glyphs.last()?;
-            last_index = last.index;
-            last_x = last.position.x;
+            if last.index < last_index {
+                let cluster = run.glyphs.partition_point(|glyph| glyph.index > last.index);
+                last_x = run.glyphs[cluster].position.x;
+                last_index = last.index;
+            }
         }
         (last_index < first_index? && last_x <= self.layout.width)
             .then_some((self.layout.len, last_index))
@@ -6080,6 +6097,32 @@ mod tests {
                 .origin;
             assert_eq!(caret.x, px(20.));
             assert_eq!(placed.closest_index_for_position(caret), Ok(2));
+        }
+    }
+
+    #[test]
+    fn rtl_carets_ignore_marks_that_reach_past_their_letter() {
+        let len = "אב\u{5b8}ג".len();
+        // The mark of the second letter hangs over the third one.
+        let glyphs = [
+            glyph_at(0., 6),
+            glyph_at(10., 2),
+            glyph_at(8., 2),
+            glyph_at(20., 0),
+        ];
+        for split in 1..=glyphs.len() {
+            let mut line = make_layout(glyphs[..split].to_vec());
+            line.runs.push(ShapedRun {
+                font_id: FontId(1),
+                glyphs: ShapedGlyphs::from_vec(glyphs[split..].to_vec()),
+            });
+            line.len = len;
+            line.width = px(30.);
+            for (index, x) in [(0, 30.), (2, 20.), (6, 10.), (len, 0.)] {
+                let caret = line.caret_bounds_for_index(index, px(16.)).unwrap();
+                assert_eq!(caret.origin.x, px(x), "caret {index}, split at {split}");
+                assert_eq!(line.closest_index_for_x(px(x)), index, "split at {split}");
+            }
         }
     }
 
