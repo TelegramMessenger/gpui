@@ -32,6 +32,7 @@ struct FocusState {
 struct FocusMap {
     handles: SlotMap<FocusId, FocusRef>,
     dropped_handles: SmallVec<[FocusId; 4]>,
+    tab_settings_generation: u64,
 }
 
 struct FocusRef {
@@ -83,6 +84,10 @@ impl FocusRegistry {
         }
     }
 
+    pub(crate) fn tab_settings_generation(&self) -> u64 {
+        self.inner.map.read().tab_settings_generation
+    }
+
     pub(crate) fn reclaim_dropped(&self) -> SmallVec<[FocusId; 4]> {
         if !self.inner.has_drops.load(Acquire) {
             return SmallVec::new();
@@ -115,9 +120,14 @@ impl FocusHandle {
     /// Sets the tab index of the element associated with this handle.
     pub fn tab_index(mut self, index: isize) -> Self {
         self.tab_index = index;
-        if let Some(focus) = self.handles.map.write().handles.get_mut(self.id) {
+        let mut map = self.handles.map.write();
+        if let Some(focus) = map.handles.get_mut(self.id)
+            && focus.tab_index != index
+        {
             focus.tab_index = index;
+            map.tab_settings_generation = map.tab_settings_generation.wrapping_add(1);
         }
+        drop(map);
         self
     }
 
@@ -126,9 +136,14 @@ impl FocusHandle {
     /// When `false`, the element will not be included in the tab order.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
-        if let Some(focus) = self.handles.map.write().handles.get_mut(self.id) {
+        let mut map = self.handles.map.write();
+        if let Some(focus) = map.handles.get_mut(self.id)
+            && focus.tab_stop != tab_stop
+        {
             focus.tab_stop = tab_stop;
+            map.tab_settings_generation = map.tab_settings_generation.wrapping_add(1);
         }
+        drop(map);
         self
     }
 

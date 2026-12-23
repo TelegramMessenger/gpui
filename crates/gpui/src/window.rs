@@ -1303,6 +1303,7 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     tab_stops: TabStopMap,
+    tab_settings_generation: u64,
 }
 
 #[cfg(test)]
@@ -1470,7 +1471,13 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            tab_settings_generation: 0,
         }
+    }
+
+    fn replay_tab_stops(&mut self, generation: u64) {
+        self.records.replay_tab_stops(&mut self.tab_stops);
+        self.tab_settings_generation = generation;
     }
 
     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
@@ -5412,8 +5419,7 @@ impl Window {
         drop(previous_path_tiles);
 
         self.rendered_frame
-            .records
-            .replay_tab_stops(&mut self.rendered_frame.tab_stops);
+            .replay_tab_stops(cx.tab_settings_generation());
 
         #[cfg(feature = "profiler")]
         self.window_profiler
@@ -10337,8 +10343,7 @@ impl Window {
         let (request_layout_state, prepaint_state) = element.paint(self, cx);
         self.paint_deferred_draws(0..self.rendered_frame.active_deferred_draws.len(), cx);
         self.rendered_frame
-            .records
-            .replay_tab_stops(&mut self.rendered_frame.tab_stops);
+            .replay_tab_stops(cx.tab_settings_generation());
 
         self.sweep_freed_records(prev_root);
 

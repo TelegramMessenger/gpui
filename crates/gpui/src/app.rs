@@ -3572,6 +3572,10 @@ impl App {
         self.focus_handles.get(id)
     }
 
+    pub(crate) fn tab_settings_generation(&self) -> u64 {
+        self.focus_handles.tab_settings_generation()
+    }
+
     pub(crate) fn weak_focus_handle(&self, id: FocusId) -> WeakFocusHandle {
         self.focus_handles.weak(id)
     }

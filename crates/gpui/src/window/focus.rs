@@ -269,12 +269,23 @@ impl Window {
         self.focus_enabled = false;
     }
 
+    fn refresh_tab_stops_if_changed(&mut self, cx: &App) {
+        if !self.invalidator.can_schedule_frame() {
+            return;
+        }
+        let generation = cx.tab_settings_generation();
+        if self.rendered_frame.tab_settings_generation != generation {
+            self.rendered_frame.replay_tab_stops(generation);
+        }
+    }
+
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self, cx: &mut App) {
         if !self.focus_enabled {
             return;
         }
 
+        self.refresh_tab_stops_if_changed(cx);
         if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
             self.focus(&handle, cx)
         }
@@ -286,6 +297,7 @@ impl Window {
             return;
         }
 
+        self.refresh_tab_stops_if_changed(cx);
         if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
             self.focus(&handle, cx)
         }
@@ -388,8 +400,8 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Context, Entity, FocusHandle, IntoElement, Pixels, Render, StyleRefinement, TestAppContext,
-        Window, canvas, div, prelude::*, px,
+        Context, Entity, FocusHandle, IntoElement, Keystroke, Pixels, Render, StyleRefinement,
+        TestAppContext, Window, canvas, div, prelude::*, px,
     };
     use std::{cell::Cell, rc::Rc};
 
@@ -607,6 +619,75 @@ mod tests {
         // Tests have no frame loop: the next update draws whatever is still dirty.
         cx.update(|_, _| {});
         assert_eq!(drawn_rem_size.get(), px(20.));
+    }
+
+    #[gpui::test]
+    fn changing_tab_settings_during_navigation_updates_the_order(cx: &mut TestAppContext) {
+        struct Form {
+            handles: [FocusHandle; 3],
+            middle_settings: Rc<Cell<(bool, isize)>>,
+        }
+
+        impl Render for Form {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [first, middle, last] = &self.handles;
+                let middle_handle = middle.clone();
+                let middle_settings = self.middle_settings.clone();
+                div()
+                    .track_focus(first)
+                    .on_key_down(move |event, window, cx| {
+                        if event.keystroke.key == "tab" {
+                            let (tab_stop, tab_index) = middle_settings.get();
+                            drop(
+                                middle_handle
+                                    .clone()
+                                    .tab_stop(tab_stop)
+                                    .tab_index(tab_index),
+                            );
+                            if event.keystroke.modifiers.shift {
+                                window.focus_prev(cx);
+                            } else {
+                                window.focus_next(cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(div().track_focus(middle))
+                    .child(div().track_focus(last))
+            }
+        }
+
+        let middle_settings = Rc::new(Cell::new((true, 0)));
+        let (form, cx) = cx.add_window_view(|window, cx| {
+            let handles = std::array::from_fn(|_| cx.focus_handle().tab_stop(true));
+            window.activate_window();
+            window.focus(&handles[0], cx);
+            Form {
+                handles,
+                middle_settings: middle_settings.clone(),
+            }
+        });
+        let [first, middle, last] = cx.update(|_, cx| form.read(cx).handles.clone());
+        cx.update(|window, cx| assert_eq!(window.focused(cx).as_ref(), Some(&first)));
+
+        for (settings, key, expected) in [
+            ((true, 0), "tab", &middle),
+            ((true, 0), "shift-tab", &first),
+            ((false, 0), "tab", &last),
+            ((true, 0), "shift-tab", &middle),
+            ((true, 0), "tab", &last),
+            ((true, 1), "shift-tab", &first),
+        ] {
+            middle_settings.set(settings);
+            cx.update(|window, cx| {
+                assert!(window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx));
+                assert_eq!(
+                    window.focused(cx).as_ref(),
+                    Some(expected),
+                    "{key} {settings:?}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
