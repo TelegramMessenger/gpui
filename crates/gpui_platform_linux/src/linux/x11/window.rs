@@ -87,6 +87,20 @@ x11rb::atom_manager! {
     }
 }
 
+// Window managers composite _NET_WM_ICON colors using the alpha byte.
+fn straight_icon_argb(pixel: [u8; 4]) -> u32 {
+    let [blue, green, red, alpha] = pixel;
+    match alpha {
+        0 => 0,
+        255 => u32::from_le_bytes(pixel),
+        alpha => {
+            let a = u16::from(alpha);
+            let straight = |channel: u8| ((u16::from(channel) * 255 + a / 2) / a).min(255) as u8;
+            u32::from_be_bytes([alpha, straight(red), straight(green), straight(blue)])
+        }
+    }
+}
+
 fn render_extent(
     geometry: Result<Cookie<'_, Rc<XCBConnection>, xproto::GetGeometryReply>, ConnectionError>,
 ) -> anyhow::Result<Size<DevicePixels>> {
@@ -946,7 +960,12 @@ impl X11WindowState {
                 let mut property_data: Vec<u32> = Vec::with_capacity(property_size);
                 property_data.push(image.size().width.0 as u32);
                 property_data.push(image.size().height.0 as u32);
-                property_data.extend(image.pixels().iter().copied().map(u32::from_le_bytes));
+                let pixels = image.pixels().iter().copied();
+                if image.is_premultiplied() {
+                    property_data.extend(pixels.map(straight_icon_argb));
+                } else {
+                    property_data.extend(pixels.map(u32::from_le_bytes));
+                }
 
                 check_reply(
                     || "X11 ChangeProperty32 for _NET_ICON_NAME failed.",

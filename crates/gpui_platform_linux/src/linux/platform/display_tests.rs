@@ -265,6 +265,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
         file_drop::check(cx).await;
+        #[cfg(feature = "x11")]
+        check_window_icons(cx).await;
     }
     handle
         .update(cx, |_, window, _| window.remove_window())
@@ -397,6 +399,55 @@ fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
     resize(width, height);
     show(monitor.mode, &monitor.outputs);
     assert_eq!(resized, (width - 100, height - 60));
+}
+
+#[cfg(feature = "x11")]
+async fn check_window_icons(cx: &mut AsyncApp) {
+    use gpui::BgraImage;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atom = connection
+        .intern_atom(false, b"_NET_WM_ICON")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let opaque = [9, 17, 7, 255];
+    let straight = [[64, 128, 191, 128], opaque, [17, 34, 51, 0]].concat();
+    let premultiplied = [[32, 64, 96, 128], opaque, [0; 4]].concat();
+    for (image, clear) in [
+        (BgraImage::from_bgra(3, 1, straight).unwrap(), 0x00332211),
+        (
+            BgraImage::keep_premultiplied(3, 1, premultiplied).unwrap(),
+            0,
+        ),
+    ] {
+        let options = WindowOptions {
+            icon: Some(std::sync::Arc::new(image)),
+            focus: false,
+            show: false,
+            ..Default::default()
+        };
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+            .await
+            .unwrap();
+        let id = x11_window(handle, cx).parse().unwrap();
+        let reply = connection
+            .get_property(false, id, atom, AtomEnum::CARDINAL, 0, 5)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.bytes_after, 0);
+        assert_eq!(
+            reply.value32().unwrap().collect::<Vec<_>>(),
+            [3, 1, 0x80bf8040, 0xff071109, clear]
+        );
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
 }
 
 #[cfg(feature = "x11")]
