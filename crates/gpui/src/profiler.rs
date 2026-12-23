@@ -472,8 +472,14 @@ mod statistics_display_tests {
         let task = TaskTiming::placeholder();
         let mut stats = TaskStatistics::default();
         for millis in [1, 3, 2] {
-            let end = YieldTime(task.start + Duration::from_millis(millis));
-            stats.record(TaskTiming { end, ..task }, TaskKind::Cooperative);
+            let start = task.start + Duration::from_millis(millis);
+            let timing = TaskTiming {
+                spawned: SpawnTime(start),
+                start,
+                end: YieldTime(start + Duration::from_millis(millis)),
+                ..task
+            };
+            stats.record(timing, TaskKind::Cooperative);
         }
         let report = stats.to_string();
         let durations: Vec<_> = report
@@ -584,7 +590,11 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_runtimes
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|recorded| {
+                    let is_other_task =
+                        recorded.spawned.0 != task.spawned.0 || recorded.location != task.location;
+                    (is_other_task, recorded.since_spawn())
+                })
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_runtimes[to_replace] = task;
 
@@ -1884,9 +1894,14 @@ mod statistics_tests {
     #[test]
     fn short_tasks_stay_out_of_partially_filled_rankings() {
         let task = TaskTiming::placeholder();
-        let timing = |micros| TaskTiming {
-            end: YieldTime(task.start + Duration::from_micros(micros)),
-            ..task
+        let timing = |micros| {
+            let start = task.start + Duration::from_micros(micros);
+            TaskTiming {
+                spawned: SpawnTime(start),
+                start,
+                end: YieldTime(start + Duration::from_micros(micros)),
+                ..task
+            }
         };
         let mut stats = TaskStatistics::default();
         stats.record(timing(200), TaskKind::Cooperative);
@@ -1908,6 +1923,34 @@ mod statistics_tests {
         }
         assert_eq!(stats.poll_time_to_beat, Duration::from_micros(150));
         assert_eq!(stats.runtime_to_beat, Duration::from_micros(150));
+    }
+
+    #[test]
+    fn a_task_takes_one_place_among_the_longest_runtimes() {
+        let started = Instant::now();
+        let poll = |spawned, ended| {
+            let end = started + Duration::from_millis(ended);
+            TaskTiming {
+                location: std::panic::Location::caller(),
+                spawned: SpawnTime(started + Duration::from_millis(spawned)),
+                start: end,
+                end: YieldTime(end),
+            }
+        };
+        let mut stats = TaskStatistics::default();
+        stats.record(poll(10, 60), TaskKind::Cooperative);
+        for ended in [100, 200, 300, 400, 500, 600] {
+            stats.record(poll(0, ended), TaskKind::Cooperative);
+        }
+
+        let runtimes: Vec<_> = stats
+            .longest_runtimes
+            .iter()
+            .map(|task| task.since_spawn().as_millis())
+            .filter(|millis| *millis > 0)
+            .sorted()
+            .collect();
+        assert_eq!(runtimes, [50, 600]);
     }
 
     #[test]
