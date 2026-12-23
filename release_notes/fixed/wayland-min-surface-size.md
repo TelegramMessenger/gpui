@@ -1,0 +1,1 @@
+gpui_platform_linux: Clamp non-positive and sub-pixel Wayland window sizes to at least 1 logical pixel instead of sending invalid `wp_viewport.set_destination` dimensions and disconnecting from the compositor.

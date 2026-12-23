@@ -660,12 +660,6 @@ impl WaylandWindowState {
     ) -> anyhow::Result<Self> {
         let mut bounds = options.window_bounds.get_bounds();
         bounds.size = whole_surface_size(bounds.size);
-        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
-            // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
-            bounds.size = bounds
-                .size
-                .map(|dimension| px(f32::from(dimension).max(1.0)));
-        }
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -1955,15 +1949,17 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let size = whole_surface_size(size);
         let mut state = self.borrow_mut();
 
         if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
-            layer.request_size(size);
+            // Zero asks the compositor to choose that axis on layer-shell surfaces.
+            layer.request_size(size.map(|length| px(length.as_f32().round())));
             // Wait for configure before changing the drawable size.
             state.surface.commit();
             return;
         }
+
+        let size = whole_surface_size(size);
 
         // The compositor chose the size, and xdg-shell requires a maximized window to keep it.
         if state.maximized || state.fullscreen {
@@ -2846,10 +2842,11 @@ impl InProgressConfigure {
     }
 }
 
-/// Surface sizes are whole numbers in Wayland. A fraction would be drawn into a buffer that
-/// does not match the window geometry and viewport destination, and resampled.
+/// Surface sizes are positive whole numbers in Wayland. A fraction would be drawn into a buffer
+/// that does not match the window geometry and viewport destination, and resampled, and a
+/// non-positive size makes `wp_viewport.set_destination` raise `bad_value`.
 fn whole_surface_size(size: Size<Pixels>) -> Size<Pixels> {
-    size.map(|length| px(length.as_f32().round()))
+    size.map(|length| px(length.as_f32().round().max(1.0)))
 }
 
 fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) -> Bounds<Pixels> {
@@ -3248,6 +3245,129 @@ mod surface_scale_tests {
         assert_eq!(
             SurfaceScaleSource::for_surface(preferred_buffer_version, false),
             SurfaceScaleSource::PreferredBuffer,
+        );
+    }
+}
+
+#[cfg(test)]
+mod surface_size_tests {
+    use super::*;
+    use crate::linux::wayland::client::test_client::TestClient;
+    use wayland_client::{Connection, delegate_noop, protocol::wl_registry};
+    use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+    };
+
+    struct State;
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+    delegate_noop!(State: ignore wp_viewporter::WpViewporter);
+    delegate_noop!(State: ignore wp_viewport::WpViewport);
+    delegate_noop!(State: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+    delegate_noop!(State: ignore zwlr_layer_surface_v1::ZwlrLayerSurfaceV1);
+
+    #[test]
+    fn whole_surface_size_clamps_non_positive_and_subpixel_dimensions() {
+        assert_eq!(
+            whole_surface_size(size(px(0.), px(0.))),
+            size(px(1.), px(1.))
+        );
+        assert_eq!(
+            whole_surface_size(size(px(0.4), px(100.6))),
+            size(px(1.), px(101.))
+        );
+        assert_eq!(
+            whole_surface_size(size(px(-1.), px(-10.))),
+            size(px(1.), px(1.))
+        );
+        assert_eq!(
+            whole_surface_size(size(px(f32::NAN), px(50.))),
+            size(px(1.), px(50.))
+        );
+    }
+
+    #[test]
+    fn resize_clamps_viewport_destination_and_keeps_layer_shell_zero_axis() {
+        let client = TestClient::connect();
+        let mut window = client.open_window();
+        let connection = Connection::from_backend(
+            window
+                .0
+                .surface()
+                .backend()
+                .upgrade()
+                .expect("wayland backend"),
+        );
+        let queue = connection.new_event_queue::<State>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let viewporter: wp_viewporter::WpViewporter = registry.bind(100, 1, &handle, ());
+        let viewport = {
+            let mut state = window.0.state.borrow_mut();
+            let viewport = viewporter.get_viewport(&state.surface, &handle, ());
+            let id = viewport.id().protocol_id();
+            state.viewport = Some(viewport);
+            id
+        };
+
+        for (requested, expected_size, expected_viewport) in [
+            (
+                size(px(0.4), px(100.)),
+                size(px(1.), px(100.)),
+                vec![1, 100],
+            ),
+            (size(px(0.), px(120.)), size(px(1.), px(120.)), vec![1, 120]),
+            (size(px(-1.), px(-1.)), size(px(1.), px(1.)), vec![1, 1]),
+            (
+                size(px(-10.), px(200.)),
+                size(px(1.), px(200.)),
+                vec![1, 200],
+            ),
+        ] {
+            window.resize(requested);
+            let pending = window
+                .0
+                .state
+                .borrow_mut()
+                .pending_client_resize
+                .take()
+                .expect("pending client resize");
+            window.0.resize(pending);
+            assert_eq!(window.bounds().size, expected_size);
+            assert_eq!(
+                window.window_bounds(),
+                WindowBounds::Windowed(Bounds::new(Point::default(), expected_size))
+            );
+            assert_eq!(
+                client.last_request(viewport, wp_viewport::REQ_SET_DESTINATION_OPCODE),
+                Some(expected_viewport),
+            );
+        }
+
+        let layer_shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 = registry.bind(101, 4, &handle, ());
+        let mut layer = client.open_window();
+        let layer_surface = {
+            let mut state = layer.0.state.borrow_mut();
+            let surface = layer_shell.get_layer_surface(
+                &state.surface,
+                None,
+                zwlr_layer_shell_v1::Layer::Top,
+                "panel".into(),
+                &handle,
+                (),
+            );
+            let id = surface.id().protocol_id();
+            state.surface_state = WaylandSurfaceState::LayerShell(WaylandLayerSurfaceState::new(
+                surface,
+                Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+                size(px(0.), px(38.)),
+            ));
+            id
+        };
+        layer.resize(size(px(0.), px(42.)));
+        assert_eq!(
+            client.last_request(layer_surface, zwlr_layer_surface_v1::REQ_SET_SIZE_OPCODE),
+            Some(vec![0, 42]),
         );
     }
 }
