@@ -519,18 +519,20 @@ fn font_smoothing_allowed_by_user() -> bool {
 impl AppleTextSystemState {
     fn add_fonts(&mut self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         let mut handles = Vec::new();
+        let mut added_faces = Vec::new();
         let mut families = FxHashSet::default();
         for bytes in fonts {
             for (handle, added_face) in fonts_in_data(bytes)? {
                 families.insert(added_face.family.clone());
                 handles.push(handle);
-                self.added_faces.push(added_face);
+                added_faces.push(added_face);
             }
         }
         if handles.is_empty() {
             return Ok(());
         }
         self.memory_source.add_fonts(handles.into_iter())?;
+        self.added_faces.extend(added_faces);
         self.font_selections
             .retain(|font, _| font.fallbacks.is_none() && !families.contains(font.family.as_str()));
         self.font_ids_by_font_key.retain(|key, _| {
@@ -1635,6 +1637,39 @@ mod tests {
         assert_eq!(fonts.glyph_for_char(primary, 'y'), None);
         assert_eq!(fonts.fallback_font(primary, 'y', &[]), Some(regular));
         assert_eq!(fonts.fallback_font(primary, 'y', &[regular]), Some(bold));
+    }
+
+    #[test]
+    fn add_fonts_does_not_keep_faces_when_a_batch_fails() {
+        let batch = || -> Vec<Cow<'static, [u8]>> {
+            vec![
+                Cow::Borrowed(include_bytes!(
+                    "../../gpui/test_fonts/GpuiTestFallback-Regular.ttf"
+                )),
+                Cow::Borrowed(b"not a font"),
+            ]
+        };
+        let fonts = AppleTextSystem::new();
+        fonts
+            .add_fonts(vec![Cow::Borrowed(include_bytes!(
+                "../../gpui/test_fonts/GpuiTestColor.ttf"
+            ))])
+            .unwrap();
+        let mut primary = font("GpuiTestColor");
+        primary.fallbacks = Some(FontFallbacks::from_fonts(vec!["GpuiTestFallback".into()]));
+        assert!(fonts.add_fonts(batch()).is_err());
+        let primary = fonts.font_id(&primary).unwrap();
+        let fallback_family = fonts.fallback_font(primary, 'y', &[]).map(|id| {
+            fonts.state.read().fonts[id.0]
+                .font
+                .native_font()
+                .family_name()
+        });
+        assert_ne!(fallback_family.as_deref(), Some("GpuiTestFallback"));
+
+        let fonts = AppleTextSystem::new();
+        assert!(fonts.add_fonts(batch()).is_err());
+        assert!(fonts.state.read().added_faces.is_empty());
     }
 
     #[test]
