@@ -43,6 +43,8 @@ struct ViewCacheKey {
     /// Stored as bits so that a NaN opacity still matches itself.
     opacity_bits: u32,
     font_generation: usize,
+    /// Whether the view is inside the focused element, which decides its `in_focus` styles.
+    within_focused: bool,
 }
 
 impl Window {
@@ -106,6 +108,12 @@ impl Window {
                     rem_size: window.rem_size(),
                     opacity_bits: window.element_opacity().to_bits(),
                     font_generation: window.text_system().font_generation(),
+                    within_focused: window.focus.is_some_and(|focused| {
+                        window
+                            .rendered_frame
+                            .dispatch_tree
+                            .active_path_contains_focus(focused)
+                    }),
                 };
 
                 if let Some(recording) = slot.as_ref()

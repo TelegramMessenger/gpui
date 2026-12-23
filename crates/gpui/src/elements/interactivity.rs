@@ -9246,6 +9246,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_in_focus_styles_follow_the_focus_handle_of_an_ancestor(cx: &mut TestAppContext) {
+        struct Row(FocusHandle);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.0)
+                    .size_full()
+                    .in_focus(|row| row.bg(crate::red()))
+            }
+        }
+
+        struct Panel {
+            handle: FocusHandle,
+            focusable: bool,
+            row: Entity<Row>,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .when(self.focusable, |panel| panel.track_focus(&self.handle))
+                    .size_full()
+                    .child(
+                        self.row
+                            .clone()
+                            .cached(StyleRefinement::default().size(px(20.))),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let handle = cx.focus_handle();
+            window.focus(&handle, cx);
+            Panel {
+                handle,
+                focusable: true,
+                row: cx.new(|cx| Row(cx.focus_handle())),
+            }
+        });
+        for focusable in [true, false, true] {
+            view.update_in(cx, |view, window, cx| {
+                view.focusable = focusable;
+                window.focus(&view.handle, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                let red = crate::Background::from(crate::red());
+                let is_red = window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == red);
+                assert_eq!(is_red, focusable);
+            });
+        }
+    }
+
+    #[gpui::test]
     fn tracked_focus_tab_order_uses_focus_handle_settings(cx: &mut TestAppContext) {
         struct TrackedTabOrder([FocusHandle; 3]);
 
