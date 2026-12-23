@@ -3165,10 +3165,14 @@ impl Window {
         }));
         platform_window.on_hover_status_change(Box::new({
             let mut cx = cx.to_async();
-            move |active| {
+            move |hovered| {
                 handle
                     .update(&mut cx, |_, window, _| {
-                        window.hovered.set(active);
+                        window.hovered.set(hovered);
+                        if hovered {
+                            window.mouse_position = window.platform_window.mouse_position();
+                            window.pointer_left = false;
+                        }
                         window.refresh();
                     })
                     .with_context(|| {
@@ -17907,6 +17911,66 @@ mod tests {
             cx.update(|_, _| {});
             assert_eq!(renders.get(), initial + 3);
         }
+    }
+
+    #[gpui::test]
+    fn cursor_uses_the_pointer_position_when_a_window_is_revealed(cx: &mut TestAppContext) {
+        let covered = Rc::new(Cell::new(false));
+        let (_, cx) = cx.add_window_view({
+            let covered = covered.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .relative()
+                        .flex()
+                        .size_full()
+                        .child(div().size(px(40.)).cursor_pointer())
+                        .child(div().size(px(40.)).cursor_text())
+                        .when(covered.get(), |element| {
+                            element.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(40.))
+                                    .size(px(40.))
+                                    .occlude()
+                                    .cursor_not_allowed(),
+                            )
+                        })
+                        .into_any_element()
+                }))
+            }
+        });
+        let platform = cx.platform_window();
+        let cursor = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.cursor_style(window)
+            })
+        };
+        let left = point(px(10.), px(10.));
+        let right = point(px(50.), px(10.));
+        platform.simulate_hover_status_change(true, left);
+        cx.simulate_mouse_move(left, None, Default::default());
+        assert_eq!(cursor(cx), Some(CursorStyle::PointingHand));
+
+        cx.simulate_event(crate::MouseExitEvent {
+            position: left,
+            ..Default::default()
+        });
+        platform.simulate_hover_status_change(false, left);
+        assert_eq!(cursor(cx), None);
+
+        platform.simulate_hover_status_change(true, right);
+        assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
+
+        covered.set(true);
+        cx.update(|window, _| window.refresh());
+        assert_eq!(cursor(cx), Some(CursorStyle::OperationNotAllowed));
+
+        covered.set(false);
+        cx.update(|window, _| window.refresh());
+        assert_eq!(cursor(cx), Some(CursorStyle::IBeam));
     }
 
     #[gpui::test]
