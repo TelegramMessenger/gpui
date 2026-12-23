@@ -4,8 +4,8 @@
 mod example_support;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyBinding, Window, WindowBounds, WindowOptions, actions,
-    div, prelude::*, px, rgb, size,
+    App, Bounds, Context, FocusHandle, KeyBinding, QuitMode, SharedString, Window, WindowBounds,
+    WindowOptions, actions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
@@ -13,6 +13,7 @@ actions!(example, [CloseWindow]);
 
 struct ExampleWindow {
     focus_handle: FocusHandle,
+    instructions: SharedString,
 }
 
 impl Render for ExampleWindow {
@@ -34,20 +35,26 @@ impl Render for ExampleWindow {
             .border_color(rgb(0x0000ff))
             .text_xl()
             .text_color(rgb(0xffffff))
-            .child(
-                "Closing this window with cmd-w or the traffic lights should quit the application!",
-            )
+            .child(self.instructions.clone())
     }
 }
 
 fn run_example() {
-    application().run(|cx: &mut App| {
+    let app = application().with_quit_mode(QuitMode::Explicit);
+    app.run(|cx: &mut App| {
         if !example_support::load_fonts(cx) {
             return;
         }
         let mut bounds = Bounds::centered(None, size(px(500.), px(500.0)), cx);
 
-        cx.bind_keys([KeyBinding::new("cmd-w", CloseWindow, None)]);
+        let close_binding =
+            KeyBinding::load("secondary-w", Box::new(CloseWindow), None, false, None, cx)
+                .expect("valid close-window shortcut");
+        let shortcut = close_binding.keystrokes()[0].display(cx.platform_info().os);
+        let instructions = SharedString::from(format!(
+            "Use {shortcut} or the title-bar close button. The app quits after both windows close."
+        ));
+        cx.bind_keys([close_binding]);
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -55,17 +62,21 @@ fn run_example() {
         })
         .detach();
 
+        let first_instructions = instructions.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 cx.activate(false);
                 cx.new(|cx| {
                     let focus_handle = cx.focus_handle();
                     focus_handle.focus(window, cx);
-                    ExampleWindow { focus_handle }
+                    ExampleWindow {
+                        focus_handle,
+                        instructions: first_instructions,
+                    }
                 })
             },
         )
@@ -78,11 +89,14 @@ fn run_example() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 cx.new(|cx| {
                     let focus_handle = cx.focus_handle();
                     focus_handle.focus(window, cx);
-                    ExampleWindow { focus_handle }
+                    ExampleWindow {
+                        focus_handle,
+                        instructions,
+                    }
                 })
             },
         )

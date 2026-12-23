@@ -74,7 +74,7 @@ cargo run --example uniform_list
 - `window_positioning`: change where a window opens.
 - `window_movable`: compare windows with and without a draggable title bar.
 - `window_shadow`: customize a window's shadow.
-- `on_window_close_quit`: quit the app when a window closes.
+- `on_window_close_quit`: quit the app after both example windows close.
 - `move_entity_between_windows`: display the same view in another window.
 - `set_menus`: connect application menus to actions.
 - `system_notifications`: post, replace, and dismiss OS notifications.
