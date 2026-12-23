@@ -2450,7 +2450,10 @@ mod tests {
             records
                 .current()
                 .mouse_listeners
-                .push(AnyMouseListener::Window(Box::new(|_, _, _, _| {})));
+                .push(AnyMouseListener::Window(
+                    crate::window::MouseListenerFilter::All,
+                    Box::new(|_, _, _, _| {}),
+                ));
             records.push_tab_stop(TabStopOperation::Cover);
             records.end_record();
         }

@@ -529,9 +529,62 @@ pub struct DismissEvent;
 
 type FrameCallback = Box<dyn FnOnce(&mut Window, &mut App)>;
 
+/// The event types most mouse listeners are for. The rest share a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MouseEventKind {
+    Move,
+    Down,
+    Up,
+    Other,
+}
+
+impl MouseEventKind {
+    fn of(event_type: TypeId) -> Self {
+        if event_type == TypeId::of::<MouseMoveEvent>() {
+            Self::Move
+        } else if event_type == TypeId::of::<crate::MouseDownEvent>() {
+            Self::Down
+        } else if event_type == TypeId::of::<MouseUpEvent>() {
+            Self::Up
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// What a mouse listener has to be called for. Kept beside the listeners rather than inside
+/// them, so that a pointer move passes over the press and release listeners of a window.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MouseListenerFilter {
+    All,
+    Kind(MouseEventKind),
+    /// Moves and scrolls in the capture phase, as [`Window::on_hover_input`] uses.
+    HoverInput,
+}
+
+impl MouseListenerFilter {
+    fn event<E: MouseEvent>() -> Self {
+        Self::Kind(MouseEventKind::of(TypeId::of::<E>()))
+    }
+
+    #[inline]
+    fn accepts(self, kind: MouseEventKind, phase: DispatchPhase) -> bool {
+        match self {
+            Self::All => true,
+            Self::Kind(accepted) => accepted == kind,
+            Self::HoverInput => match kind {
+                MouseEventKind::Move | MouseEventKind::Other => phase.capture(),
+                MouseEventKind::Down | MouseEventKind::Up => false,
+            },
+        }
+    }
+}
+
+type WindowMouseListener = Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>;
+
 pub(crate) enum AnyMouseListener {
-    Window(Box<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>),
-    Element(Box<ElementMouseListener>),
+    Window(MouseListenerFilter, WindowMouseListener),
+    Element(MouseListenerFilter, Box<ElementMouseListener>),
 }
 
 /// Keep the prepainted hitbox with its exact clip edges in the callback's allocation.
@@ -539,6 +592,7 @@ pub(crate) struct ElementMouseListener<
     F: ?Sized = dyn Fn(&dyn Any, DispatchPhase, &RecordedHitbox, &mut Window, &mut App),
 > {
     pub(crate) hitbox: Option<RecordedHitbox>,
+    filter: MouseListenerFilter,
     callback: F,
 }
 
@@ -548,6 +602,7 @@ impl ElementMouseListener {
     ) -> Box<Self> {
         Box::new(ElementMouseListener {
             hitbox: None,
+            filter: MouseListenerFilter::event::<E>(),
             callback: move |event: &dyn Any,
                             phase,
                             hitbox: &RecordedHitbox,
@@ -562,6 +617,13 @@ impl ElementMouseListener {
 }
 
 impl AnyMouseListener {
+    #[inline]
+    fn accepts(&self, kind: MouseEventKind, phase: DispatchPhase) -> bool {
+        match self {
+            Self::Window(filter, _) | Self::Element(filter, _) => filter.accepts(kind, phase),
+        }
+    }
+
     fn dispatch(
         &mut self,
         event: &dyn Any,
@@ -570,8 +632,8 @@ impl AnyMouseListener {
         cx: &mut App,
     ) {
         match self {
-            Self::Window(listener) => listener(event, phase, window, cx),
-            Self::Element(listener) => {
+            Self::Window(_, listener) => listener(event, phase, window, cx),
+            Self::Element(_, listener) => {
                 let hitbox = listener
                     .hitbox
                     .as_ref()
@@ -7952,7 +8014,8 @@ impl Window {
         &mut self,
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
-        self.on_any_mouse_event(
+        self.push_mouse_listener(
+            MouseListenerFilter::event::<Event>(),
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
                 if let Some(event) = event.downcast_ref() {
                     listener(event, phase, window, cx)
@@ -7965,17 +8028,26 @@ impl Window {
         &mut self,
         listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
+        self.push_mouse_listener(MouseListenerFilter::All, listener);
+    }
+
+    fn push_mouse_listener(
+        &mut self,
+        filter: MouseListenerFilter,
+        listener: impl FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
+    ) {
         self.invalidator.debug_assert_paint();
 
         self.rendered_frame
             .records
             .current()
             .mouse_listeners
-            .push(AnyMouseListener::Window(Box::new(listener)));
+            .push(AnyMouseListener::Window(filter, Box::new(listener)));
     }
 
     pub(crate) fn on_hover_input(&mut self, listener: impl Fn(&mut Window, &mut App) + 'static) {
-        self.on_any_mouse_event(move |event, phase, window, cx| {
+        let filter = MouseListenerFilter::HoverInput;
+        self.push_mouse_listener(filter, move |event, phase, window, cx| {
             if phase == DispatchPhase::Capture
                 && (event.is::<MouseMoveEvent>()
                     || event
@@ -8014,7 +8086,7 @@ impl Window {
             listener.hitbox = Some(hitbox);
             frame
                 .mouse_listeners
-                .push(AnyMouseListener::Element(listener));
+                .push(AnyMouseListener::Element(listener.filter, listener));
         }
     }
 
@@ -8633,15 +8705,16 @@ impl Window {
             .map(|mouse_down| mouse_down.button);
 
         let root = self.rendered_frame.records.root();
+        let kind = MouseEventKind::of(event.type_id());
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
-        self.dispatch_mouse_listeners_capture(root, event, cx);
+        self.dispatch_mouse_listeners_capture(root, event, kind, cx);
         let captured = !cx.is_propagating();
 
         // Bubble phase, where most normal handlers do their work.
         if cx.is_propagating() {
-            self.dispatch_mouse_listeners_bubble(root, event, cx);
+            self.dispatch_mouse_listeners_bubble(root, event, kind, cx);
         }
 
         self.dispatched_mouse_down = None;
@@ -8698,6 +8771,7 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: MouseEventKind,
         cx: &mut App,
     ) {
         let Some((mut listeners, child_count)) =
@@ -8705,6 +8779,8 @@ impl Window {
         else {
             return;
         };
+        let capture =
+            |listener: &&mut AnyMouseListener| listener.accepts(kind, DispatchPhase::Capture);
         let mut start = 0;
         'dispatch: {
             for child_ix in 0..child_count {
@@ -8713,19 +8789,19 @@ impl Window {
                     break 'dispatch;
                 };
                 let end = (child.offset as usize).min(listeners.len());
-                for listener in &mut listeners[start..end] {
+                for listener in listeners[start..end].iter_mut().filter(capture) {
                     listener.dispatch(event, DispatchPhase::Capture, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
                 }
                 start = end;
-                self.dispatch_mouse_listeners_capture(child.record, event, cx);
+                self.dispatch_mouse_listeners_capture(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }
             }
-            for listener in &mut listeners[start..] {
+            for listener in listeners[start..].iter_mut().filter(capture) {
                 listener.dispatch(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     break;
@@ -8741,6 +8817,7 @@ impl Window {
         &mut self,
         record_id: FrameRecordId,
         event: &dyn Any,
+        kind: MouseEventKind,
         cx: &mut App,
     ) {
         let Some((mut listeners, child_count)) =
@@ -8748,6 +8825,8 @@ impl Window {
         else {
             return;
         };
+        let bubble =
+            |listener: &&mut AnyMouseListener| listener.accepts(kind, DispatchPhase::Bubble);
         let mut end = listeners.len();
         'dispatch: {
             for child_ix in (0..child_count).rev() {
@@ -8756,19 +8835,19 @@ impl Window {
                     break 'dispatch;
                 };
                 let start = (child.offset as usize).min(end);
-                for listener in listeners[start..end].iter_mut().rev() {
+                for listener in listeners[start..end].iter_mut().rev().filter(bubble) {
                     listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                     if !cx.is_propagating() {
                         break 'dispatch;
                     }
                 }
                 end = start;
-                self.dispatch_mouse_listeners_bubble(child.record, event, cx);
+                self.dispatch_mouse_listeners_bubble(child.record, event, kind, cx);
                 if !cx.is_propagating() {
                     break 'dispatch;
                 }
             }
-            for listener in listeners[..end].iter_mut().rev() {
+            for listener in listeners[..end].iter_mut().rev().filter(bubble) {
                 listener.dispatch(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     break;
@@ -10922,18 +11001,19 @@ mod tests {
         time::Duration,
     };
 
+    use super::MouseListenerFilter;
     use crate::executor::TaskExt as _;
     use crate::{
         AnyWindowHandle, AppContext as _, BackGestureEvent, BackGesturePhase, Bounds, ContentMask,
         Context, Corners, CursorStyle, DispatchPhase, DragMoveEvent, Empty, Entity,
         ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle,
         InputEvent as _, InteractiveElement as _, IntoElement, KeyDownEvent, Keystroke,
-        LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-        Pixels, PlatformInput, Point, Render, RequestFrameOptions, ScaledPixels,
-        StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState, TouchDragEvent,
-        TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window, WindowAppearance,
-        WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
-        size,
+        LongPressEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+        MousePressureEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, PlatformInput, Point,
+        Render, RequestFrameOptions, ScaledPixels, ScrollEvent, StatefulInteractiveElement as _,
+        Styled, TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase,
+        Underline, UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowOptions, canvas,
+        div, hsla, point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -15498,6 +15578,73 @@ mod tests {
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 40.);
 
         assert_eq!(*scrolls.borrow(), [Modifiers::shift(); 2]);
+    }
+
+    #[gpui::test]
+    fn mouse_events_pass_over_listeners_for_other_events(cx: &mut TestAppContext) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let cx = cx.add_empty_window();
+        cx.draw(Point::default(), size(px(10.), px(10.)), {
+            let calls = calls.clone();
+            move |_, _| {
+                let paint = move |_, _, window: &mut Window, _: &mut crate::App| {
+                    macro_rules! listen {
+                        ($($event:ident),*) => {$({
+                            let calls = calls.clone();
+                            window.on_mouse_event(move |_: &$event, _, _, _| {
+                                calls.borrow_mut().push(stringify!($event))
+                            });
+                        })*};
+                    }
+                    listen!(MouseMoveEvent, MouseDownEvent, MouseUpEvent, MouseExitEvent);
+                    listen!(MousePressureEvent, ScrollEvent, PinchEvent, LongPressEvent);
+                    listen!(BackGestureEvent, FileDropEvent);
+                    // These don't look at the event, so they record every call.
+                    for (name, filter) in [
+                        ("move", MouseListenerFilter::event::<MouseMoveEvent>()),
+                        ("down", MouseListenerFilter::event::<MouseDownEvent>()),
+                        ("up", MouseListenerFilter::event::<MouseUpEvent>()),
+                        ("hover", MouseListenerFilter::HoverInput),
+                    ] {
+                        let calls = calls.clone();
+                        window.push_mouse_listener(filter, move |_, _, _, _| {
+                            calls.borrow_mut().push(name)
+                        });
+                    }
+                };
+                canvas(|_, _, _| {}, paint)
+            }
+        });
+
+        macro_rules! assert_calls {
+            ($event:ident, $value:expr, $expected:expr) => {
+                let event: $event = $value;
+                cx.update(|window, cx| {
+                    cx.propagate();
+                    window.dispatch_mouse_event(&event, cx)
+                });
+                let mut expected = $expected.to_vec();
+                expected.insert(0, stringify!($event));
+                expected.push(stringify!($event));
+                assert_eq!(calls.take(), expected);
+            };
+        }
+        assert_calls!(
+            MouseMoveEvent,
+            Default::default(),
+            ["move", "hover", "move"]
+        );
+        assert_calls!(MouseDownEvent, Default::default(), ["down", "down"]);
+        assert_calls!(MouseUpEvent, Default::default(), ["up", "up"]);
+        assert_calls!(ScrollEvent, Default::default(), ["hover"]);
+        // The rest share a kind with scrolls.
+        assert_calls!(MousePressureEvent, Default::default(), ["hover"]);
+        assert_calls!(PinchEvent, Default::default(), ["hover"]);
+        assert_calls!(LongPressEvent, Default::default(), ["hover"]);
+        assert_calls!(BackGestureEvent, Default::default(), ["hover"]);
+        assert_calls!(FileDropEvent, FileDropEvent::Exited, ["hover"]);
+        // Last, because an exit redraws the window.
+        assert_calls!(MouseExitEvent, Default::default(), ["hover"]);
     }
 
     #[gpui::test]

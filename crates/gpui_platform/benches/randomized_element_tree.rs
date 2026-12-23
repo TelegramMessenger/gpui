@@ -1013,6 +1013,37 @@ fn controls_refresh(count: &usize, rng: StdRng, cx: &mut BenchAppContext) {
     });
 }
 
+/// The pointer moves inside one control. No hover style changes, so nothing is drawn, and
+/// what is left is hit testing and offering the move to the listeners of the window.
+#[gpui::bench(inputs = CONTROL_COUNTS, input_name = "elements", iterations = 2, group = "Controls/pointer move", fps = 120)]
+fn controls_pointer_move(count: &usize, mut rng: StdRng, cx: &mut BenchAppContext) {
+    let config =
+        RandomizedElementTreeConfig::controls(rng.random(), *count).with_cached_views(true);
+    let (mut window, _root, _) = warm_tree(config, Cycle::Input, cx);
+    let mut step = 0;
+    let mut move_pointer = |window: &mut Window, cx: &mut gpui::App| {
+        step += 1;
+        let event = gpui::MouseMoveEvent {
+            position: gpui::point(gpui::px(56. + (step % 2) as f32), gpui::px(16.)),
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx);
+    };
+    window.update(&mut move_pointer);
+    cx.run_until_idle();
+    let draws = window.update(|window, _| draw_count(window));
+    cx.bench_iter(|_| window.update(&mut move_pointer));
+    cx.run_until_idle();
+    window.update(|window, _| {
+        assert_eq!(
+            draw_count(window),
+            draws,
+            "a move inside one control drew a frame"
+        );
+        window.remove_window();
+    });
+}
+
 struct SpinnerPane {
     controls: Entity<RandomizedElementTree>,
     count: usize,
@@ -1914,6 +1945,7 @@ gpui::bench_group!(
     controls_size,
     controls_shared,
     controls_refresh,
+    controls_pointer_move,
     spinner_present,
     spinner_redraw,
     workspace_updates,
