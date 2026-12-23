@@ -583,11 +583,8 @@ impl LineWrapper {
         runs: &'a [TextRun],
         truncate_from: TruncateFrom,
     ) -> TruncatedText<'a> {
-        let mut result = String::from(text);
         let mut fonts = self.run_fonts(runs);
-        let mut runs = Cow::Borrowed(runs);
-        let mut cuts = SmallVec::new();
-        // Go backwards so that the offsets of the earlier lines stay valid.
+        let mut cuts = SmallVec::<[Range<usize>; 1]>::new();
         for line in lines.iter().rev() {
             let line_start = line_end - line.text.len();
             if line.width() > truncate_width
@@ -600,19 +597,29 @@ impl LineWrapper {
                     truncate_from,
                 )
             {
-                let removed = line_start + removed.start..line_start + removed.end;
-                cuts.push(removed.clone());
-                result.replace_range(removed.clone(), truncation_affix);
-                runs = Cow::Owned(truncate_runs(
-                    &runs,
-                    removed,
-                    truncation_affix,
-                    truncate_from,
-                ));
+                cuts.push(line_start + removed.start..line_start + removed.end);
             }
             line_end = line_start.saturating_sub(1);
         }
-        (result.into(), runs, cuts)
+        if cuts.is_empty() {
+            return (SharedString::new(text), Cow::Borrowed(runs), cuts);
+        }
+
+        let mut result = String::with_capacity(text.len());
+        let mut kept_start = 0;
+        for removed in cuts.iter().rev() {
+            result.push_str(&text[kept_start..removed.start]);
+            result.push_str(truncation_affix);
+            kept_start = removed.end;
+        }
+        result.push_str(&text[kept_start..]);
+        let runs = truncate_runs_at(
+            runs,
+            cuts.iter().rev().cloned(),
+            truncation_affix,
+            truncate_from,
+        );
+        (result.into(), Cow::Owned(runs), cuts)
     }
 
     /// Truncate text to fit within a given number of wrapped lines.
@@ -1149,30 +1156,49 @@ pub(crate) fn truncate_runs(
     affix: &str,
     truncate_from: TruncateFrom,
 ) -> Vec<TextRun> {
-    // Preserve the style on the removed side of the cut, including when the
-    // cut falls exactly between differently styled runs.
-    let affix_index = match truncate_from {
-        TruncateFrom::Start => removed.end.saturating_sub(1),
-        TruncateFrom::End | TruncateFrom::Middle => removed.start,
-    };
+    truncate_runs_at(runs, iter::once(removed), affix, truncate_from)
+}
+
+/// Replaces each of the `cuts`, which are in text order, with `affix`.
+fn truncate_runs_at(
+    runs: &[TextRun],
+    cuts: impl Iterator<Item = Range<usize>>,
+    affix: &str,
+    truncate_from: TruncateFrom,
+) -> Vec<TextRun> {
+    let mut cuts = cuts.peekable();
     let mut result_runs = Vec::new();
+    let mut push = |run: &TextRun, len: usize| {
+        if len > 0 {
+            result_runs.push(TextRun { len, ..run.clone() });
+        }
+    };
     let mut run_start = 0;
     for run in runs {
         let run_end = run_start + run.len;
-        let mut prefix_len = removed.start.saturating_sub(run_start).min(run.len);
-        let mut suffix_len = run_end.saturating_sub(removed.end).min(run.len);
-        if (run_start..run_end).contains(&affix_index) {
-            if truncate_from == TruncateFrom::Start {
-                suffix_len += affix.len();
-            } else {
-                prefix_len += affix.len();
+        let mut kept_start = run_start;
+        let mut len = 0;
+        while let Some(removed) = cuts.peek()
+            && removed.start < run_end
+        {
+            // Preserve the style on the removed side of the cut, including when the
+            // cut falls exactly between differently styled runs.
+            let (before, after) = match truncate_from {
+                TruncateFrom::Start if removed.end <= run_end => (0, affix.len()),
+                TruncateFrom::End | TruncateFrom::Middle if removed.start >= run_start => {
+                    (affix.len(), 0)
+                }
+                TruncateFrom::Start | TruncateFrom::End | TruncateFrom::Middle => (0, 0),
+            };
+            push(run, len + removed.start.saturating_sub(kept_start) + before);
+            len = after;
+            kept_start = removed.end.min(run_end);
+            if removed.end > run_end {
+                break;
             }
+            cuts.next();
         }
-        for len in [prefix_len, suffix_len] {
-            if len > 0 {
-                result_runs.push(TextRun { len, ..run.clone() });
-            }
-        }
+        push(run, len + run_end - kept_start);
         run_start = run_end;
     }
 
@@ -2584,6 +2610,65 @@ mod tests {
                 ..single_run
             }],
         );
+    }
+
+    #[test]
+    fn hard_lines_are_cut_like_one_line_at_a_time() {
+        let (mut wrapper, system) = fixed_width_system();
+        let text = SharedString::new("abcdefgh\nab\n\nабвгдежз\nabcdefghijkl");
+        for run_lens in [vec![42], vec![1, 7, 5, 8, 21], vec![9, 4, 17, 12]] {
+            let runs = run_lens
+                .iter()
+                .enumerate()
+                .map(|(ix, &len)| TextRun {
+                    len,
+                    color: crate::hsla(ix as f32 / 10., 1., 0.5, 1.),
+                    ..Default::default()
+                })
+                .collect_vec();
+            assert_eq!(run_lens.iter().sum::<usize>(), text.len());
+            let lines = system
+                .shape_text(text.clone(), px(10.), &runs, None, None)
+                .unwrap();
+            for columns in 0..10 {
+                let width = px(6.) * columns;
+                for direction in [TruncateFrom::Start, TruncateFrom::End, TruncateFrom::Middle] {
+                    for affix in ["…", ""] {
+                        let (actual, actual_runs, actual_cuts) = wrapper.truncate_hard_lines(
+                            &text,
+                            &lines,
+                            text.len(),
+                            width,
+                            affix,
+                            &runs,
+                            direction,
+                        );
+
+                        let mut expected = text.to_string();
+                        let mut expected_runs = runs.clone();
+                        let mut expected_cuts = Vec::new();
+                        let mut line_end = text.len();
+                        for line in lines.iter().rev() {
+                            let line_start = line_end - line.text.len();
+                            if let Some(cut) =
+                                wrapper.truncation_range(&line.text, width, affix, direction)
+                            {
+                                let cut = line_start + cut.start..line_start + cut.end;
+                                expected.replace_range(cut.clone(), affix);
+                                expected_runs =
+                                    truncate_runs(&expected_runs, cut.clone(), affix, direction);
+                                expected_cuts.push(cut);
+                            }
+                            line_end = line_start.saturating_sub(1);
+                        }
+                        let context = format!("{run_lens:?}, {columns}, {direction:?}, {affix:?}");
+                        assert_eq!(actual, expected, "{context}");
+                        assert_eq!(&*actual_runs, &expected_runs, "{context}");
+                        assert_eq!(&*actual_cuts, &expected_cuts, "{context}");
+                    }
+                }
+            }
+        }
     }
 
     // These seem to vary wildly based on the text system.

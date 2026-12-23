@@ -1,8 +1,8 @@
 //! Text layout cache hits, paragraph reflow, mixed-script lines, warm text frames and coordinate queries.
 use gpui::{
-    BenchAppContext, Context, IntoElement, Render, SharedString, Styled, TextAlign, TextRun,
-    UnderlineStyle, VisualCaretDirection, Window, WindowTextSystem, WrapAffinity, WrappedLine,
-    canvas, font, point, px, rgb, size,
+    BenchAppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled, StyledText,
+    TextAlign, TextRun, UnderlineStyle, VisualCaretDirection, Window, WindowTextSystem,
+    WrapAffinity, WrappedLine, canvas, div, font, point, px, rgb, size,
 };
 use std::{fmt, hint::black_box, rc::Rc, sync::Arc};
 
@@ -501,6 +501,56 @@ fn paint(case: &&str, cx: &mut BenchAppContext) {
         }
         window.remove_window();
     });
+}
+
+struct TruncatedCode {
+    text: SharedString,
+    runs: Vec<TextRun>,
+    renders: usize,
+}
+
+impl Render for TruncatedCode {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
+        div()
+            .w(px(200. + (self.renders % 64) as f32))
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(StyledText::new(self.text.clone()).with_runs(self.runs.clone()))
+    }
+}
+
+#[gpui::bench(inputs = [16usize, 256], input_name = "truncated_lines", group = "LineLayout", fps = 120)]
+fn truncated_lines(count: &usize, cx: &mut BenchAppContext) {
+    let parts = [
+        "    let ",
+        "value",
+        " = ",
+        "compute_the_total",
+        "(first, second, third, fourth);",
+    ];
+    let lines = vec![parts.concat(); *count];
+    let text = SharedString::from(lines.join("\n"));
+    let runs = (0..*count * parts.len())
+        .map(|i| TextRun {
+            len: parts[i % parts.len()].len()
+                + usize::from(i % parts.len() == 4 && i + 1 < *count * parts.len()),
+            font: font("Menlo"),
+            color: gpui::hsla((i % parts.len()) as f32 / 5., 1., 0.5, 1.),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), text.len());
+    let mut window = cx.add_empty_window();
+    let view = window.update(|window, cx| {
+        window.replace_root(cx, |_, _| TruncatedCode {
+            text,
+            runs,
+            renders: 0,
+        })
+    });
+    cx.bench_renderer(view, |_, _, cx| cx.notify());
 }
 
 #[gpui::bench(inputs = ["label", "paragraph", "wrapped", "rtl", "mixed"], input_name = "selection", group = "LineLayout")]
@@ -1157,6 +1207,7 @@ gpui::bench_group!(
     mixed_scripts,
     wrapped_rows,
     paint,
+    truncated_lines,
     selection,
     query,
     visual_caret,
