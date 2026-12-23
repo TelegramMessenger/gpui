@@ -10,7 +10,6 @@ use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -233,6 +232,8 @@ struct WgpuResources {
 struct CachedTextureBindGroup {
     texture_generation: u64,
     bind_group: wgpu::BindGroup,
+    // Cleared when we retire unused bindings at the end of each preparation pass.
+    used: bool,
 }
 
 #[derive(Default)]
@@ -2291,36 +2292,35 @@ impl WgpuRendererCore {
     }
 
     fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
-        let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
-        for batch in scene.batches() {
-            let texture_id = match batch {
-                PrimitiveBatch::MonochromeSprites { texture_id, .. }
-                | PrimitiveBatch::SubpixelSprites { texture_id, .. }
-                | PrimitiveBatch::PolychromeSprites { texture_id, .. } => texture_id,
-                _ => continue,
-            };
-            if !texture_ids.contains(&texture_id) {
-                texture_ids.push(texture_id);
-            }
-        }
-
+        self.prepare_sprite_textures(&scene.monochrome_sprites, |sprite| sprite.tile.texture_id);
+        self.prepare_sprite_textures(&scene.subpixel_sprites, |sprite| sprite.tile.texture_id);
+        self.prepare_sprite_textures(&scene.polychrome_sprites, |sprite| sprite.tile.texture_id);
         self.resources_mut()
             .atlas_texture_bind_groups
-            .retain(|texture_id, _| texture_ids.contains(texture_id));
+            .retain(|_, group| std::mem::take(&mut group.used));
+    }
 
-        for texture_id in texture_ids {
+    fn prepare_sprite_textures<T>(
+        &mut self,
+        sprites: &[T],
+        texture: impl Fn(&T) -> AtlasTextureId,
+    ) {
+        for run in sprites.chunk_by(|a, b| texture(a) == texture(b)) {
+            let texture_id = texture(&run[0]);
+            let cached = self
+                .resources
+                .atlas_texture_bind_groups
+                .get_mut(&texture_id);
+            if cached.as_ref().is_some_and(|group| group.used) {
+                continue;
+            }
             let Some(texture_info) = self.atlas.get_texture_info(texture_id) else {
-                self.resources_mut()
-                    .atlas_texture_bind_groups
-                    .remove(&texture_id);
                 continue;
             };
-            let is_current = self
-                .resources()
-                .atlas_texture_bind_groups
-                .get(&texture_id)
-                .is_some_and(|cached| cached.texture_generation == texture_info.generation);
-            if is_current {
+            if let Some(cached) = cached
+                && cached.texture_generation == texture_info.generation
+            {
+                cached.used = true;
                 continue;
             }
 
@@ -2331,6 +2331,7 @@ impl WgpuRendererCore {
                 CachedTextureBindGroup {
                     texture_generation: texture_info.generation,
                     bind_group,
+                    used: true,
                 },
             );
         }
@@ -3781,6 +3782,73 @@ mod tests {
         }
 
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn texture_bind_groups_follow_live_atlas_generations() -> anyhow::Result<()> {
+        use gpui::{AtlasKey, ImageId, PlatformAtlas as _, RenderImageParams};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let atlas = renderer.core.atlas.clone();
+        let key = |image| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image),
+                frame_index: 0,
+            })
+        };
+        let insert = |image| {
+            atlas
+                .get_or_insert_with(key(image), &mut || {
+                    Ok(Some((device_size(513, 1), vec![255; 513 * 4].into())))
+                })?
+                .context("missing dedicated texture")
+        };
+        let sprite = |tile| PolychromeSprite {
+            order: 0,
+            corner_curve: Default::default(),
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.0,
+            bounds: Default::default(),
+            content_mask: Default::default(),
+            corner_radii: Default::default(),
+        };
+        let first = insert(1)?;
+        let second = insert(2)?;
+        let mut scene = Scene::default();
+        scene
+            .polychrome_sprites
+            .extend([sprite(first), sprite(second), sprite(first)]);
+        renderer.core.prepare_texture_bind_groups(&scene);
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 2);
+        let generation = groups[&first.texture_id].texture_generation;
+
+        atlas.remove(&key(1));
+        let replacement = insert(3)?;
+        assert_eq!(replacement.texture_id, first.texture_id);
+        scene.polychrome_sprites.clear();
+        scene.polychrome_sprites.push(sprite(replacement));
+        renderer.core.prepare_texture_bind_groups(&scene);
+        let groups = &renderer.core.resources().atlas_texture_bind_groups;
+        assert_eq!(groups.len(), 1);
+        assert_ne!(
+            groups[&replacement.texture_id].texture_generation,
+            generation
+        );
+
+        atlas.remove(&key(3));
+        renderer.core.prepare_texture_bind_groups(&scene);
+        assert!(
+            renderer
+                .core
+                .resources()
+                .atlas_texture_bind_groups
+                .is_empty()
+        );
         Ok(())
     }
 
