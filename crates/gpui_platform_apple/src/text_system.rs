@@ -483,7 +483,7 @@ impl PlatformTextSystem for AppleTextSystem {
         // depends on the foreground color's luminance. We replicate the logic used by CoreGraphics
         // to select between the different levels of dilation.
         if !font_smoothing_allowed_by_user() {
-            return 0;
+            return UNSMOOTHED_GLYPH;
         }
         let rgba: Rgba = color.into();
         let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
