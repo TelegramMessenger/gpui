@@ -1276,6 +1276,9 @@ fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
                     }
                 }
             }
+            if let Some(name) = crate::event_translation::renamed_key_from_dom_key(other) {
+                return name.to_string();
+            }
             crate::event_translation::latin_key(
                 other.to_lowercase(),
                 &event.code(),

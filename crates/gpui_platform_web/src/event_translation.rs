@@ -130,6 +130,16 @@ pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
     .to_string()
 }
 
+/// The GPUI name of a DOM key that the native platforms don't call by its DOM name.
+pub(crate) fn renamed_key_from_dom_key(dom_key: &str) -> Option<&'static str> {
+    match dom_key {
+        "ContextMenu" => Some("menu"),
+        "BrowserBack" => Some("back"),
+        "BrowserForward" => Some("forward"),
+        _ => None,
+    }
+}
+
 /// Whether the key name of a keyboard event is not a keystroke by itself.
 pub(crate) fn is_modifier_only_key(key: &str) -> bool {
     matches!(
@@ -432,6 +442,18 @@ mod tests {
         for key in ["a", "enter", "@"] {
             assert!(!is_modifier_only_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn menu_and_browser_keys_have_their_native_names() {
+        for (dom_key, name) in [
+            ("ContextMenu", "menu"),
+            ("BrowserBack", "back"),
+            ("BrowserForward", "forward"),
+        ] {
+            assert_eq!(renamed_key_from_dom_key(dom_key), Some(name), "{dom_key}");
+        }
+        assert_eq!(renamed_key_from_dom_key("PageUp"), None);
     }
 
     #[test]
