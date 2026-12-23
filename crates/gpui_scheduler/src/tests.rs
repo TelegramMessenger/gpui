@@ -1202,6 +1202,71 @@ fn rendezvous_preserves_delivered_task() {
     assert_eq!(task.now_or_never(), Some(42));
 }
 
+fn pending_rendezvous_with_sender_waker() -> (Task<()>, Arc<AtomicBool>) {
+    struct SenderWaker {
+        _sender: RendezvousSender<()>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl std::task::Wake for SenderWaker {
+        fn wake(self: Arc<Self>) {
+            unreachable!("waker should be dropped rather than woken");
+        }
+    }
+
+    impl Drop for SenderWaker {
+        fn drop(&mut self) {
+            self.dropped.store(true, SeqCst);
+        }
+    }
+
+    let (mut task, sender) = Task::<()>::rendezvous();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let waker = Waker::from(Arc::new(SenderWaker {
+        _sender: sender,
+        dropped: dropped.clone(),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+    drop(waker);
+    assert!(!dropped.load(SeqCst));
+    (task, dropped)
+}
+
+#[test]
+fn rendezvous_repoll_drops_previous_waker_outside_lock() {
+    struct FlagWaker(Arc<AtomicBool>);
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    let (mut task, dropped) = pending_rendezvous_with_sender_waker();
+    let woken = Arc::new(AtomicBool::new(false));
+    let next_waker = Waker::from(Arc::new(FlagWaker(woken.clone())));
+    let mut cx = Context::from_waker(&next_waker);
+    assert!(Pin::new(&mut task).poll(&mut cx).is_pending());
+    assert!(dropped.load(SeqCst));
+    assert!(woken.load(SeqCst));
+    assert_eq!(task.fallible().now_or_never(), Some(None));
+}
+
+#[test]
+fn rendezvous_detach_drops_waker_outside_lock() {
+    let (task, dropped) = pending_rendezvous_with_sender_waker();
+    task.detach();
+    assert!(dropped.load(SeqCst));
+}
+
+#[test]
+fn rendezvous_drop_drops_waker_outside_lock() {
+    let (task, dropped) = pending_rendezvous_with_sender_waker();
+    drop(task);
+    assert!(dropped.load(SeqCst));
+}
+
 #[test]
 fn test_spawn_dedicated_basic_round_trip() {
     let result = TestScheduler::once(async |scheduler| {

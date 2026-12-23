@@ -646,8 +646,10 @@ impl<T> RendezvousReceiver<T> {
                 *state = RendezvousState::Closed;
                 Poll::Ready(None)
             }
-            RendezvousState::Pending(_) => {
+            RendezvousState::Pending(old_waker) => {
                 *state = RendezvousState::Pending(Some(cx.waker().clone()));
+                drop(state);
+                drop(old_waker);
                 Poll::Pending
             }
             RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {
@@ -676,7 +678,11 @@ impl<T> RendezvousReceiver<T> {
                 task.detach();
             }
             // Only a pending producer can still deliver a task to detach.
-            RendezvousState::Pending(_) | RendezvousState::Closed => {}
+            RendezvousState::Pending(old_waker) => {
+                drop(state);
+                drop(old_waker);
+            }
+            RendezvousState::Closed => {}
             RendezvousState::Cancelled | RendezvousState::Detached | RendezvousState::Taken => {
                 unreachable!("a rendezvous task was detached after its receiver was consumed")
             }
@@ -688,11 +694,10 @@ impl<T> Drop for RendezvousReceiver<T> {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         match &*state {
-            RendezvousState::Pending(_) => *state = RendezvousState::Cancelled,
-            RendezvousState::Delivered(_) => {
-                let delivered = std::mem::replace(&mut *state, RendezvousState::Cancelled);
+            RendezvousState::Pending(_) | RendezvousState::Delivered(_) => {
+                let previous = std::mem::replace(&mut *state, RendezvousState::Cancelled);
                 drop(state);
-                drop(delivered);
+                drop(previous);
             }
             // These states record dispositions that
             // this drop must not overwrite: the receiver is also dropped as a
