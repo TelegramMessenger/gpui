@@ -1426,7 +1426,7 @@ struct PathPaint {
 
 struct PathTileVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) tile_id: u32,
+    @location(0) @interpolate(flat) paint: u32,
     // Inter-stage values can't be structs, so `PreparedBackground` is flattened.
     @location(1) @interpolate(flat) background_color0: vec4<f32>,
     @location(2) @interpolate(flat) background_color1: vec4<f32>,
@@ -1434,6 +1434,9 @@ struct PathTileVarying {
     @location(3) @interpolate(flat) styles: vec3<u32>,
     @location(4) @interpolate(flat) curve_box: vec4<f32>,
     @location(5) @interpolate(flat) gradient_axis: vec3<f32>,
+    @location(6) @interpolate(flat) curve_range: vec2<u32>,
+    @location(7) @interpolate(flat) backdrop: i32,
+    @location(8) @interpolate(flat) reference: vec2<f32>,
 }
 
 @vertex
@@ -1452,7 +1455,10 @@ fn vs_path_tile(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) 
 
     var out = PathTileVarying();
     out.position = to_device_position_impl(position);
-    out.tile_id = instance_id;
+    out.paint = tile.paint;
+    out.curve_range = vec2<u32>(tile.curve_start, tile.curve_count);
+    out.backdrop = tile.backdrop;
+    out.reference = tile.reference;
     out.curve_box = vec4<f32>(tile.curves_top_left, tile.curves_bottom_right);
     let background = prepare_background(paint.color, paint.bounds);
     out.background_color0 = background.color0;
@@ -1542,19 +1548,17 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
         return blend_color(fill, 1.0);
     }
 
-    let tile = load_path_tile(input.tile_id);
-
-    var winding = vec2<f32>(f32(tile.backdrop));
+    var winding = vec2<f32>(f32(input.backdrop));
     var weight = vec2<f32>(0.0);
-    for (var i = 0u; i < tile.curve_count; i++) {
-        let curve = load_path_curve(tile.curve_start + i);
+    for (var i = 0u; i < input.curve_range.y; i++) {
+        let curve = load_path_curve(input.curve_range.x + i);
         if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
             break;
         }
         if (curve.p0.y < center.y + 0.5) {
             add_curve_winding(curve, center, &winding, &weight);
-            correct_for_endpoint(curve.p0, curve.sign, tile.reference, center, &winding);
-            correct_for_endpoint(curve.p1, -curve.sign, tile.reference, center, &winding);
+            correct_for_endpoint(curve.p0, curve.sign, input.reference, center, &winding);
+            correct_for_endpoint(curve.p1, -curve.sign, input.reference, center, &winding);
         }
     }
 
@@ -1583,7 +1587,7 @@ fn fs_path_tile(input: PathTileVarying) -> @location(0) vec4<f32> {
             input.position.xy,
         );
     } else if (tag >= 2u) {
-        let paint = load_path_paint(tile.paint);
+        let paint = load_path_paint(input.paint);
         color = pattern_color(
             tag,
             input.background_color0,
