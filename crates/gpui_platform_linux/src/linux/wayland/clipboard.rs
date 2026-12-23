@@ -11,7 +11,7 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{
-    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
+    PIPE_READ_TIMEOUT, clipboard_files, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
 };
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::ResultExt as _;
@@ -220,11 +220,14 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    /// The mime types to offer for `item`: its image's, then text.
+    /// The mime types to offer for `item`: its image's, those of its files, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
         let mut types = Vec::new();
         if let Some(image) = clipboard_image(item) {
             types.push(image.format.mime_type().to_string());
+        }
+        for (mime_type, _) in clipboard_files(item).into_iter().flatten() {
+            types.push(mime_type.to_string());
         }
         if item.text().is_some() {
             types.extend(TEXT_MIME_TYPES.map(str::to_owned));
@@ -244,6 +247,12 @@ impl Clipboard {
             && let Some(text) = contents.text()
         {
             self.send_bytes(fd, text.into_bytes());
+        } else if let Some((_, files)) = clipboard_files(contents)
+            .into_iter()
+            .flatten()
+            .find(|&(files_type, _)| files_type == mime_type)
+        {
+            self.send_bytes(fd, files.into_bytes());
         }
     }
 
@@ -356,7 +365,11 @@ impl Clipboard {
 mod tests {
     use super::*;
     use calloop::EventLoop;
-    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+    use gpui::{ClipboardEntry, ExternalPaths};
+    use std::{
+        io::Read as _, os::unix::net::UnixStream, path::PathBuf, sync::mpsc, time::Duration,
+    };
+    use url::Url;
 
     #[test]
     fn primary_selection_sends_only_offered_text_formats() {
@@ -410,6 +423,55 @@ mod tests {
         assert_eq!(Clipboard::mime_types(&image), [png.format.mime_type()]);
         let text = ClipboardItem::new_string("hello".into());
         assert_eq!(Clipboard::mime_types(&text), TEXT_MIME_TYPES);
+    }
+
+    #[test]
+    fn copied_files_are_offered_to_file_managers() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let mut clipboard = Clipboard::new(connection, event_loop.handle());
+        let files = |paths: &[&str]| {
+            let paths = paths.iter().map(PathBuf::from).collect();
+            ClipboardItem::from(ClipboardEntry::ExternalPaths(ExternalPaths(paths)))
+        };
+
+        // Other programs have another current directory.
+        let directory = std::env::current_dir().unwrap();
+        let item = files(&["/tmp/資料 100%.txt", "Cargo.toml"]);
+        let types = Clipboard::mime_types(&item);
+        clipboard.set(item);
+        let mut receive = |mime: &str| {
+            let (mut reader, writer) = UnixStream::pair().unwrap();
+            reader.set_nonblocking(true).unwrap();
+            clipboard.send(mime.into(), writer.into());
+            event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+            let mut text = String::new();
+            reader.read_to_string(&mut text).unwrap();
+            text
+        };
+        let first = "file:///tmp/%E8%B3%87%E6%96%99%20100%25.txt";
+        let second = Url::from_file_path(directory.join("Cargo.toml")).unwrap();
+        let text = "/tmp/資料 100%.txt\nCargo.toml".to_owned();
+        assert_eq!(
+            types
+                .iter()
+                .map(|mime| (mime.as_str(), receive(mime)))
+                .collect::<Vec<_>>(),
+            [
+                ("text/uri-list", format!("{first}\r\n{second}\r\n")),
+                (
+                    "x-special/gnome-copied-files",
+                    format!("copy\n{first}\n{second}")
+                ),
+                ("text/plain;charset=utf-8", text.clone()),
+                ("UTF8_STRING", text.clone()),
+                ("text/plain", text),
+            ]
+        );
+
+        let not_all_files = files(&["/tmp/one.txt", ""]);
+        assert_eq!(Clipboard::mime_types(&not_all_files), TEXT_MIME_TYPES);
     }
 
     #[test]

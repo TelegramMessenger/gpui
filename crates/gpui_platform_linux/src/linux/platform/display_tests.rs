@@ -210,11 +210,25 @@ async fn exercise_display(cx: &mut AsyncApp) {
     let mixed = ClipboardItem {
         entries: vec![image.clone().into(), TEXT.to_owned().into()],
     };
+    let files = ["/tmp/one.txt", "/tmp/two.txt"].map(std::path::PathBuf::from);
+    let files = gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(files.into()));
     let text_target = ("UTF8_STRING", TEXT.as_bytes());
     let image_target = ("image/png", PNG);
+    let files_targets: [(&str, &[u8]); 3] = [
+        (
+            "text/uri-list",
+            b"file:///tmp/one.txt\r\nfile:///tmp/two.txt\r\n",
+        ),
+        (
+            "x-special/gnome-copied-files",
+            b"copy\nfile:///tmp/one.txt\nfile:///tmp/two.txt",
+        ),
+        ("UTF8_STRING", b"/tmp/one.txt\n/tmp/two.txt"),
+    ];
     for (item, targets) in [
         (ClipboardItem::new_string(TEXT.into()), &[text_target][..]),
         (ClipboardItem::new_image(&image), &[image_target][..]),
+        (files.into(), &files_targets[..]),
         (mixed, &[image_target, text_target][..]),
     ] {
         handle

@@ -49,7 +49,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::{clipboard_image, is_utf8_plain_text};
+use crate::linux::platform::{clipboard_files, clipboard_image, is_utf8_plain_text};
 use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
@@ -1415,22 +1415,23 @@ impl Clipboard {
         wait: WaitConfig,
     ) -> Result<()> {
         let mut data = Vec::new();
-        if let ClipboardKind::Clipboard = selection
-            && let Some(image) = clipboard_image(item)
-        {
-            let format = self
-                .inner
-                .server
-                .conn
-                .intern_atom(false, image.format.mime_type().as_bytes())
-                .map_err(into_unknown)?
-                .reply()
-                .map_err(into_unknown)?
-                .atom;
-            data.push(Arc::new(ClipboardData {
-                bytes: image.bytes.clone(),
-                format,
-            }));
+        if let ClipboardKind::Clipboard = selection {
+            let image =
+                clipboard_image(item).map(|image| (image.format.mime_type(), image.bytes.clone()));
+            let files = clipboard_files(item).into_iter().flatten();
+            let files = files.map(|(mime_type, files)| (mime_type, files.into_bytes()));
+            for (mime_type, bytes) in image.into_iter().chain(files) {
+                let format = self
+                    .inner
+                    .server
+                    .conn
+                    .intern_atom(false, mime_type.as_bytes())
+                    .map_err(into_unknown)?
+                    .reply()
+                    .map_err(into_unknown)?
+                    .atom;
+                data.push(Arc::new(ClipboardData { bytes, format }));
+            }
         }
         let text = item.text();
         if text.is_some() || data.is_empty() {
