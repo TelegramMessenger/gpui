@@ -290,13 +290,19 @@ impl App {
 
         let (owner, item) = if let Some(drag) = self.restore_platform_drag(window_id) {
             (DragOwner::PlatformSession, drag)
-        } else if let Some(drag) = &mut self.drag.active {
-            match &mut drag.owner {
-                DragOwner::ExternalTarget(target) => *target = window_id,
-                DragOwner::Source(_) | DragOwner::PlatformSession => {}
-            }
-            return;
         } else {
+            if let Some(drag) = &mut self.drag.active {
+                match &mut drag.owner {
+                    DragOwner::ExternalTarget(target) => {
+                        *target = window_id;
+                        return;
+                    }
+                    DragOwner::PlatformSession => return,
+                    // A local drag cannot coexist with an incoming OS file drag;
+                    // its release was missed outside the window.
+                    DragOwner::Source(_) => self.refresh_windows(),
+                }
+            }
             (
                 DragOwner::ExternalTarget(window_id),
                 AnyDrag {
@@ -370,6 +376,118 @@ mod tests {
         FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
     };
     use std::path::PathBuf;
+
+    #[gpui::test]
+    fn external_file_drag_replaces_stale_local_drag(cx: &mut TestAppContext) {
+        use crate::MouseButton;
+        use std::{cell::RefCell, rc::Rc};
+
+        struct LocalPreview;
+
+        impl Render for LocalPreview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(12.)).bg(crate::green())
+            }
+        }
+
+        struct DropTarget {
+            local_drops: Rc<RefCell<Vec<&'static str>>>,
+            file_drops: Rc<RefCell<Vec<ExternalPaths>>>,
+        }
+
+        impl Render for DropTarget {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let local_drops = self.local_drops.clone();
+                let file_drops = self.file_drops.clone();
+                div()
+                    .size_full()
+                    .drag_over::<&'static str>(|style, _, _, _| style.bg(crate::red()))
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(crate::blue()))
+                    .on_drop(move |item: &&'static str, _, _| local_drops.borrow_mut().push(*item))
+                    .on_drop(move |paths: &ExternalPaths, _, _| {
+                        file_drops.borrow_mut().push(paths.clone());
+                    })
+            }
+        }
+
+        let local_drops = Rc::new(RefCell::new(Vec::new()));
+        let file_drops = Rc::new(RefCell::new(Vec::new()));
+        let mut source_cx = cx.clone();
+        let (_, source) = source_cx.add_window_view(|_, _| DropTarget {
+            local_drops: local_drops.clone(),
+            file_drops: file_drops.clone(),
+        });
+        let (_, target) = cx.add_window_view(|_, _| DropTarget {
+            local_drops: local_drops.clone(),
+            file_drops: file_drops.clone(),
+        });
+        let position = point(px(20.), px(20.));
+        let paths = ExternalPaths([PathBuf::from("incoming.txt")].into_iter().collect());
+
+        let has_quad = |window: &mut crate::VisualTestContext, color: crate::Hsla| {
+            window.update(|window, _| {
+                let background = color.into();
+                window
+                    .rendered_frame
+                    .scene
+                    .quads
+                    .iter()
+                    .any(|quad| quad.background == background)
+            })
+        };
+        let start_stale_local_drag = |window: &mut crate::VisualTestContext,
+                                      label: &'static str| {
+            window.update(|window, cx| {
+                let item = AnyDrag {
+                    view: cx.new(|_| LocalPreview).into(),
+                    value: Arc::new(label),
+                    cursor_offset: Point::default(),
+                    cursor_style: None,
+                    external_payload_source: None,
+                };
+                cx.start_local_drag(window.window_handle().window_id(), item);
+                window.refresh();
+            });
+            window.simulate_mouse_move(position, MouseButton::Left, Default::default());
+        };
+
+        start_stale_local_drag(source, "stale-same-window");
+        assert!(has_quad(source, crate::red()));
+        assert!(has_quad(source, crate::green()));
+        assert!(!has_quad(source, crate::blue()));
+
+        source.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: paths.clone(),
+        });
+        source.update(|_, cx| {
+            assert_eq!(cx.active_drag_value().unwrap().downcast_ref(), Some(&paths));
+        });
+        assert!(!has_quad(source, crate::red()));
+        assert!(!has_quad(source, crate::green()));
+        assert!(has_quad(source, crate::blue()));
+
+        source.simulate_event(FileDropEvent::Exited);
+        assert!(!source.update(|_, cx| cx.has_active_drag()));
+        assert!(!has_quad(source, crate::blue()));
+
+        start_stale_local_drag(source, "stale-cross-window");
+        assert!(has_quad(source, crate::red()));
+        assert!(has_quad(source, crate::green()));
+
+        target.simulate_event(FileDropEvent::Entered {
+            position,
+            paths: paths.clone(),
+        });
+        assert!(!has_quad(source, crate::red()));
+        assert!(!has_quad(source, crate::green()));
+        assert!(has_quad(target, crate::blue()));
+
+        target.simulate_event(FileDropEvent::Submit { position });
+        assert!(!target.update(|_, cx| cx.has_active_drag()));
+        assert!(local_drops.borrow().is_empty());
+        assert_eq!(file_drops.borrow().as_slice(), std::slice::from_ref(&paths));
+    }
 
     #[gpui::test]
     fn closing_source_during_drag_over_discards_restored_drag(cx: &mut TestAppContext) {
