@@ -1594,10 +1594,28 @@ impl LineLayout {
         }
         let bitsets = plan.bitsets();
         let (preferred, continuation) = bitsets.slices();
-        let mut flat_ix = self.runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
-        if flat_ix == 0 {
-            return SmallVec::new();
-        }
+        let mut flat_ix = if let [run] = self.runs.as_slice() {
+            let glyphs = &run.glyphs;
+            if let Some(last) = glyphs.last()
+                && glyphs.position_order == GlyphPositionOrder::NonDecreasing
+                && self.width.0.is_finite()
+                && wrap_width.0.is_finite()
+                && last.position.x <= self.width
+                // Keep the linear walk for narrow rows.
+                && -glyphs[glyphs.len().saturating_sub(8)].position.x - -self.width <= wrap_width
+            {
+                return self.wrap_monotonic_rtl(
+                    glyphs,
+                    preferred,
+                    continuation,
+                    wrap_width,
+                    max_boundaries,
+                );
+            }
+            glyphs.len()
+        } else {
+            self.runs.iter().map(|run| run.glyphs.len()).sum::<usize>()
+        };
         let mut boundaries = SmallVec::new();
         let mut right = (
             cmp::Reverse(WrapBoundary {
@@ -1622,13 +1640,74 @@ impl LineLayout {
                 while let Some((cmp::Reverse(boundary), _)) =
                     wrapping.next_break(right, end, wrap_width)
                 {
-                    if boundaries.len() >= max_boundaries {
+                    boundaries.push(boundary);
+                    if boundaries.len() == max_boundaries {
                         break 'clusters;
                     }
-                    boundaries.push(boundary);
                 }
                 right = (cmp::Reverse(WrapBoundary { run_ix, glyph_ix }), end);
             }
+        }
+        boundaries.reverse();
+        boundaries
+    }
+
+    fn wrap_monotonic_rtl(
+        &self,
+        glyphs: &[ShapedGlyph],
+        preferred: &[u64],
+        continuation: Option<&[u64]>,
+        wrap_width: Pixels,
+        max_boundaries: usize,
+    ) -> SmallVec<[WrapBoundary; 1]> {
+        let mut row = glyphs.len();
+        let mut start = -self.width;
+        let mut boundaries = SmallVec::new();
+        while -glyphs[0].position.x - start > wrap_width {
+            let cluster = |ix| match continuation {
+                Some(bits) => WrapPlan::prev_non_continuation(bits, ix).unwrap(),
+                None => ix,
+            };
+            // The first cluster stays on the row even when it is oversized.
+            let first = cluster(row - 1);
+            if first == 0 {
+                break;
+            }
+            let overflows = |g: &ShapedGlyph| -g.position.x - start > wrap_width;
+            let mut hi = first;
+            let mut step = 16;
+            while !overflows(&glyphs[hi.saturating_sub(step)]) {
+                hi -= step;
+                step *= 2;
+            }
+            let lo = hi.saturating_sub(step);
+            let overflow = cluster(lo + glyphs[lo + 1..hi].partition_point(overflows));
+
+            // A preferred bit marks the cluster to the left of the break.
+            let mut word = overflow / 64;
+            let mut bits = preferred[word] & (u64::MAX << (overflow % 64));
+            while bits == 0 && word < first / 64 {
+                word += 1;
+                bits = preferred[word];
+            }
+            let preferred_ix = word * 64 + bits.trailing_zeros() as usize;
+            let next = if preferred_ix < first {
+                preferred_ix
+            } else {
+                overflow
+            } + 1;
+            row = match continuation {
+                Some(bits) => WrapPlan::next_non_continuation(bits, next, first),
+                None => next,
+            };
+            boundaries.push(WrapBoundary {
+                run_ix: 0,
+                glyph_ix: row,
+            });
+            if boundaries.len() == max_boundaries {
+                break;
+            }
+            start = -glyphs[row].position.x;
         }
         boundaries.reverse();
         boundaries
