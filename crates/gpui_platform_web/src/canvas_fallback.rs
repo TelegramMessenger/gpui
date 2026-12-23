@@ -7,8 +7,9 @@
 //! Emoji selectors are checked against the Emoji property, not the registered
 //! variation-sequence list. Eligibility does not guarantee browser coverage.
 //! Flags accept two regional indicators, not only assigned country codes. ZWJ
-//! support is limited to person/profession pairs and a small explicit allowlist;
-//! tags are limited to the three subdivision flags. Other sequences stay on Cosmic.
+//! support is limited to person/profession pairs, people with a gender sign and a
+//! small explicit allowlist; tags are limited to the three subdivision flags.
+//! Other sequences stay on Cosmic.
 
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
@@ -198,13 +199,17 @@ fn is_supported_zwj_sequence(grapheme: &str) -> bool {
     ) {
         return true;
     }
-    let Some((person, profession)) = grapheme.split_once('\u{200d}') else {
+    let Some((person, joined)) = grapheme.split_once('\u{200d}') else {
         return false;
     };
+    if matches!(joined, "♀\u{fe0f}" | "♂\u{fe0f}" | "♀" | "♂") {
+        return classify_emoji_unit(person) == Some(true)
+            && person.chars().next().is_some_and(is_gendered_person);
+    }
     matches!(person.chars().next(), Some('👨' | '👩' | '🧑'))
         && classify_emoji_unit(person) == Some(true)
         && matches!(
-            profession,
+            joined,
             "⚕️" | "⚖️"
                 | "✈️"
                 | "🌾"
@@ -220,6 +225,14 @@ fn is_supported_zwj_sequence(grapheme: &str) -> bool {
                 | "🔬"
                 | "🚀"
                 | "🚒"
+        )
+}
+
+fn is_gendered_person(base: char) -> bool {
+    matches!(base, '👯' | '🤼' | '🧞' | '🧟')
+        || matches!(
+            base.emoji_status(),
+            EmojiStatus::EmojiModifierBase | EmojiStatus::EmojiPresentationAndModifierBase
         )
 }
 
@@ -364,6 +377,32 @@ mod tests {
                 }),
                 "{text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn emoji_with_a_gender_sign_use_the_canvas() {
+        for person in ["🤷", "🤦🏽", "🏃", "👮🏿", "🕵\u{fe0f}", "⛹🏻", "👯", "🧞", "🧟"]
+        {
+            for sign in ["♀\u{fe0f}", "♂\u{fe0f}", "♀", "♂"] {
+                let text = format!("{person}\u{200d}{sign}");
+                assert_eq!(
+                    classify_canvas_fallback(&text),
+                    Some(CanvasFallback {
+                        is_emoji: true,
+                        emoji_presentation: true,
+                    }),
+                    "{text:?}"
+                );
+            }
+        }
+        for text in [
+            "😀\u{200d}♀\u{fe0f}",
+            "🤷\u{fe0e}\u{200d}♂\u{fe0f}",
+            "🤷\u{200d}♂\u{fe0e}",
+            "🤷\u{200d}♂\u{fe0f}\u{200d}♂\u{fe0f}",
+        ] {
+            assert_eq!(classify_canvas_fallback(text), None, "{text:?}");
         }
     }
 
