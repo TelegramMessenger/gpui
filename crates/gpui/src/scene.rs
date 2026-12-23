@@ -861,9 +861,12 @@ impl Scene {
                         }
                         // Skip the layer body and its matching trailing EndLayer.
                         operations = &rest[body_len + 1..];
-                    } else {
+                    } else if self.composite.recording {
                         self.push_layer();
                         operations = rest;
+                    } else {
+                        self.stage_nested_layer(recorded, header, &rest[..body_len]);
+                        operations = &rest[body_len + 1..];
                     }
                 }
                 PaintOperation::StartLayer => {
@@ -880,6 +883,45 @@ impl Scene {
                 }
             }
         }
+    }
+
+    fn stage_nested_layer<C>(
+        &mut self,
+        recorded: &PaintOperations<C>,
+        header: &FlatLayerHeader,
+        body: &[PaintOperation<C>],
+    ) {
+        self.push_layer();
+        for operation in body {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    self.layer_primitives.push(primitive.clone())
+                }
+                PaintOperation::MonochromeSprites(range) => {
+                    let sprites = &recorded.monochrome_sprites[range.as_range()];
+                    self.layer_primitives
+                        .extend(sprites.iter().copied().map(Primitive::MonochromeSprite));
+                }
+                PaintOperation::SubpixelSprites(range) => {
+                    let sprites = &recorded.subpixel_sprites[range.as_range()];
+                    self.layer_primitives
+                        .extend(sprites.iter().copied().map(Primitive::SubpixelSprite));
+                }
+                PaintOperation::AnimatedSprite(_)
+                | PaintOperation::StartLayer
+                | PaintOperation::FlatLayer(_)
+                | PaintOperation::EndLayer
+                | PaintOperation::Child(_) => {
+                    debug_assert!(false, "unexpected operation in a flat layer");
+                }
+            }
+        }
+        let layer = self.layers.back_mut().expect("just pushed a layer");
+        layer.primitives.end = self.layer_primitives.len();
+        layer.bounds = header.bounds;
+        layer.max_kind = header.max_kind;
+        layer.max_shared_kind = header.max_shared_kind;
+        self.pop_layer();
     }
 
     pub(crate) fn insert_animated_sprite(
@@ -3238,6 +3280,73 @@ mod tests {
             scene.quads.iter().map(|q| q.bounds).collect::<Vec<_>>(),
             [square(0.), square(2.), square(4.), square(1.), square(3.)]
         );
+    }
+
+    #[test]
+    fn replaying_nested_sprite_runs_preserves_parent_and_sibling_order() {
+        let mut recorded = PaintOperations::default();
+        let mut direct = Scene::default();
+        let begin = |scene: &mut Scene| {
+            scene.push_layer();
+            scene.insert_primitive(quad(0.));
+            scene.push_layer();
+            scene.insert_primitive(underline(2.));
+        };
+        let end = |scene: &mut Scene| {
+            scene.insert_primitive(quad(4.));
+            scene.pop_layer();
+            scene.insert_primitive(underline(5.));
+            scene.pop_layer();
+            scene.insert_primitive(quad(6.));
+        };
+        begin(&mut direct);
+        for x in [0., 4., 20.] {
+            let mut layer = recorded.push_layer();
+            direct.push_layer();
+            let mut first = make_mono_at(x, 0., 1);
+            first.content_mask.bounds = square(x + 2.);
+            let mut subpixel = SubpixelSprite {
+                order: 0,
+                pad: 0,
+                tile: first.tile,
+                bounds: first.bounds,
+                content_mask: first.content_mask,
+                color: first.color,
+                transformation: first.transformation,
+            };
+            subpixel.tile.texture_id.kind = crate::AtlasTextureKind::Subpixel;
+            for primitive in [
+                Primitive::from(first),
+                make_mono_at(x + 3., 0., 0).into(),
+                quad(x).into(),
+                subpixel.into(),
+            ] {
+                layer.record_primitive(&primitive, primitive.clipped_bounds());
+                direct.insert_primitive(primitive.clone());
+                recorded.push_primitive(primitive);
+            }
+            direct.pop_layer();
+            recorded.pop_layer(Some(layer));
+            let empty = recorded.push_layer();
+            recorded.pop_layer(Some(empty));
+            direct.push_layer();
+            direct.pop_layer();
+        }
+        end(&mut direct);
+        let expected = batch_labels(&mut direct);
+        let mut replayed = Scene::default();
+        for _ in 0..2 {
+            replayed.clear();
+            begin(&mut replayed);
+            replayed.replay_operations(&recorded, &mut |_, _: ()| unreachable!());
+            end(&mut replayed);
+            assert_eq!(batch_labels(&mut replayed), expected);
+            assert_eq!(replayed.culled_layers(), direct.culled_layers());
+            assert_eq!(replayed.quads, direct.quads);
+            assert_eq!(replayed.underlines, direct.underlines);
+            assert_eq!(replayed.monochrome_sprites, direct.monochrome_sprites);
+            assert_eq!(replayed.subpixel_sprites, direct.subpixel_sprites);
+        }
     }
 
     #[test]
