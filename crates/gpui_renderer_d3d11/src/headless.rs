@@ -86,7 +86,7 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
     }
 
     fn supports_backdrop_effects(&self) -> bool {
-        false
+        self.renderer.supports_backdrop_effects()
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
@@ -347,6 +347,174 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    #[test]
+    fn hardware_and_warp_backdrop_support_matches_feature_level() -> Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        for devices in [DirectXDevices::new()?, DirectXDevices::new_warp()?] {
+            let renderer =
+                D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+            // SAFETY: devices owns the live device used by this renderer.
+            let level = unsafe { devices.device.GetFeatureLevel() };
+            assert_eq!(
+                renderer.supports_backdrop_effects(),
+                level.0 >= D3D_FEATURE_LEVEL_11_0.0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn effect_mips_raw_buffers_and_indexed_draws_preserve_later_paths() -> Result<()> {
+        use gpui::{
+            BackdropEffect, EffectBinding as Binding, EffectBlend, EffectContents, EffectFormat,
+            EffectImage, EffectShader, EffectStep, EffectTarget as Target, EffectTexture,
+            PaintCustom, PaintedPath, PathBuilder, point, px, test_effects,
+        };
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        if !renderer.supports_backdrop_effects() {
+            return Ok(());
+        }
+        let copy = EffectShader {
+            label: "copy red with offset vertex IDs",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var src: texture_2d<f32>;
+                @vertex fn vs(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+                    let i = id - 1u;
+                    let corner = vec2<f32>(f32(i & 1u), f32(i >> 1u));
+                    return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+                }
+                @fragment fn fs() -> @location(0) vec4<f32> {
+                    return vec4<f32>(textureLoad(src, vec2<i32>(0), 0).r, 0.0, 0.0, 1.0);
+                }
+            ",
+        };
+        let compute = EffectShader {
+            label: "sample into R32",
+            half_source: None,
+            source: "
+                @group(0) @binding(0) var<uniform> bias: vec4<f32>;
+                @group(0) @binding(1) var<storage, read> values: array<f32,1>;
+                @group(0) @binding(2) var src: texture_2d<f32>;
+                @group(0) @binding(3) var linear_sampler: sampler;
+                @group(0) @binding(4) var dst: texture_storage_2d<r32float, write>;
+                @compute @workgroup_size(4,4) fn cs(@builtin(global_invocation_id) id:vec3<u32>){
+                    let pixel = textureSampleLevel(src, linear_sampler, vec2<f32>(0.5), 0.0);
+                    let value = bias.x + values[0] + pixel.r * 0.25;
+                    textureStore(dst,id.xy,vec4<f32>(value,0.0,0.0,1.0));
+                }
+            ",
+        };
+        let bounds = scaled_bounds(0., 0., 32., 32.);
+        let draw = |shader, src, target| EffectStep::Draw {
+            shader,
+            vertex: "vs",
+            fragment: "fs",
+            bindings: vec![src],
+            target,
+            blend: EffectBlend::Replace,
+            vertices: 1..5,
+            area: (target == Target::Frame).then_some(bounds),
+        };
+        let texture = |format| EffectTexture {
+            size: [8, 8],
+            mip_levels: 2,
+            format,
+        };
+        let mask = Rc::new(EffectImage {
+            texture: EffectTexture {
+                size: [1, 1],
+                format: EffectFormat::R8Unorm,
+                mip_levels: 1,
+            },
+            contents: EffectContents::Pixels(vec![255]),
+        });
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0., 0., 32., 32., gpui::blue()));
+        let mut paint = |effect| {
+            scene.insert_primitive(PaintCustom::backdrop_effect(
+                Rc::new(effect),
+                ContentMask { bounds },
+            ))
+        };
+        let mip0 = Target::Texture { index: 0, mip: 0 };
+        paint(BackdropEffect {
+            bounds,
+            textures: vec![],
+            steps: vec![draw(
+                EffectShader {
+                    source: "invalid WGSL",
+                    ..copy
+                },
+                Binding::Frame,
+                Target::Frame,
+            )],
+        });
+        paint(BackdropEffect {
+            bounds,
+            textures: vec![
+                texture(EffectFormat::Rgba8Unorm),
+                texture(EffectFormat::R32Float),
+            ],
+            steps: vec![
+                draw(copy, Binding::Image(mask.clone()), mip0),
+                draw(
+                    copy,
+                    Binding::TextureMip(0, 0),
+                    Target::Texture { index: 0, mip: 1 },
+                ),
+                EffectStep::Compute {
+                    shader: compute,
+                    entry: "cs",
+                    workgroups: [1, 1],
+                    target: Target::Texture { index: 1, mip: 1 },
+                    bindings: vec![
+                        Binding::Uniform(Rc::from([0.25, 0., 0., 0.])),
+                        Binding::Storage(Rc::from([0.125])),
+                        Binding::TextureMip(0, 1),
+                        Binding::LinearSampler,
+                        Binding::Target,
+                    ],
+                },
+                draw(copy, Binding::TextureMip(1, 1), Target::Frame),
+            ],
+        });
+        // The second draw is invalid: the first must not reach the frame either.
+        paint(BackdropEffect {
+            bounds,
+            textures: vec![texture(EffectFormat::R8Unorm)],
+            steps: vec![
+                draw(copy, Binding::Image(mask.clone()), Target::Frame),
+                draw(copy, Binding::Image(mask), mip0),
+            ],
+        });
+        paint(test_effects::image_over(
+            test_effects::green_image(),
+            [4., 4., 4., 4.],
+            [32, 32],
+        ));
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(10.), px(10.)));
+        path.line_to(point(px(30.), px(10.)));
+        path.line_to(point(px(20.), px(30.)));
+        path.close();
+        scene.insert_primitive(PaintedPath::new(
+            path.build()?,
+            1.,
+            ContentMask {
+                bounds: Bounds::new(point(px(0.), px(0.)), gpui::size(px(32.), px(32.))),
+            },
+            gpui::blue().into(),
+        ));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+        let pixel = |x: usize, y: usize| image.pixels()[32 * y + x];
+        assert_eq!(pixel(1, 1), [0, 0, 159, 255]);
+        assert_eq!(pixel(5, 5), [0, 255, 0, 255]);
+        assert_eq!(pixel(20, 16), [255, 0, 0, 255]);
+        Ok(())
     }
 
     #[test]

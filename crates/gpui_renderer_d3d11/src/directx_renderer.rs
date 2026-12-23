@@ -1,3 +1,5 @@
+mod effect;
+
 use std::{
     ops::Range,
     rc::Rc,
@@ -30,10 +32,11 @@ use windows::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BUFFER_DESC,
-                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC,
+                D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE,
+                D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
+                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
                 D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
@@ -177,6 +180,7 @@ struct DirectXResources {
 }
 
 struct DirectXRenderPipelines {
+    effects: Option<effect::Effects>,
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
@@ -468,11 +472,11 @@ impl D3D11Renderer {
     }
 
     /// Fails if the device was removed, which offscreen renderers don't recover from.
-    #[cfg(any(test, feature = "headless-renderer"))]
     pub(crate) fn check_device(&self) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
+        // SAFETY: devices owns the live D3D11 device.
         unsafe { devices.device.GetDeviceRemovedReason() }
-            .context("DirectX device was lost during headless rendering")
+            .context("DirectX device was lost during rendering")
     }
 
     #[cfg(test)]
@@ -490,11 +494,11 @@ impl D3D11Renderer {
         let count = scene.quads.len();
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, false)?;
         self.upload_scene_buffers(scene)?;
-        self.draw_opaque_quads(&scene.quads, true)?;
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         let opaque = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, false)?;
         self.draw_quads(0, count)?;
         Ok((opaque, self.read_render_target(raw)?))
     }
@@ -508,15 +512,20 @@ impl D3D11Renderer {
         let count = scene.quads.len();
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
-        self.pre_draw(&[0.0; 4], scale, None)?;
+        self.pre_draw(&[0.0; 4], scale, None, false)?;
         self.upload_scene_buffers(scene)?;
-        self.clear_opaque_quads(&scene.quads, scale, None)?;
+        self.clear_opaque_quads(&scene.quads, 0..scene.quads.len(), scale, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
-        self.pre_draw(&[0.0; 4], scale, None)?;
-        self.draw_opaque_quads(&scene.quads, true)?;
+        self.pre_draw(&[0.0; 4], scale, None, false)?;
+        self.draw_opaque_quads(&scene.quads, 0..scene.quads.len(), true)?;
         self.draw_quads(0, count)?;
         Ok((cleared, self.read_render_target(raw)?))
+    }
+
+    /// Whether this device can draw WGSL backdrop effects.
+    pub fn supports_backdrop_effects(&self) -> bool {
+        self.pipelines.effects.is_some()
     }
 
     pub(crate) fn supports_sparse_damage(&self) -> bool {
@@ -530,7 +539,8 @@ impl D3D11Renderer {
         clear_color: &[f32; 4],
         depth_scale: f32,
         damage: Option<&Damage>,
-    ) -> Result<()> {
+        paths: bool,
+    ) -> Result<RECT> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().expect("devices missing");
         let device_context = &devices.device_context;
@@ -610,21 +620,9 @@ impl D3D11Renderer {
                 device_context.ClearRenderTargetView(render_target_view, clear_color);
                 device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             }
-            device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
-            device_context.RSSetState(&self.globals.rasterizer);
-            device_context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
-            device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
-            device_context
-                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
-            device_context
-                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
-            device_context
-                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
-        Ok(())
+        self.bind_scene_state(scissor, paths)?;
+        Ok(scissor)
     }
 
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
@@ -694,6 +692,7 @@ impl D3D11Renderer {
 
         self.resources.take();
         self.direct_composition.take();
+        self.pipelines.effects.take();
         self.devices.take();
 
         #[cfg(debug_assertions)]
@@ -841,8 +840,15 @@ impl D3D11Renderer {
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.use_depth_format(scene_depth_format(depth_scale))?;
-        self.pre_draw(&clear_color, depth_scale, damage)?;
+        let has_effects = self.supports_backdrop_effects() && scene.has_effects();
+        if let Some(effects) = &mut self.pipelines.effects {
+            effects.begin_frame(has_effects);
+        }
+        // A changed pixel can affect the entire output of an effect that reads it.
+        let damage = damage.filter(|_| !has_effects);
         self.upload_scene_buffers(scene)?;
+        let paths = !scene.paths.is_empty();
+        let scissor = self.pre_draw(&clear_color, depth_scale, damage, paths)?;
 
         let annotation = self
             .devices
@@ -850,6 +856,17 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
+        // Each effect must see only the opaque quads below it.
+        let mut effect_quads = scene
+            .customs
+            .iter()
+            .filter(|custom| has_effects && custom.effect().is_some())
+            .map(|custom| {
+                scene
+                    .quads
+                    .partition_point(|quad| quad.order <= custom.order)
+            });
+        let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
         if !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
@@ -857,11 +874,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            if self.supports_sparse_damage() {
-                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
-            } else {
-                self.draw_opaque_quads(&scene.quads, true)?;
-            }
+            self.paint_opaque_quads(&scene.quads, 0..painted, depth_scale, damage)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -904,11 +917,20 @@ impl D3D11Renderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                // Custom passes have no D3D11 renderer yet.
-                PrimitiveBatch::Customs(_) => Ok(()),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Customs(range) => {
+                    if has_effects {
+                        for placed in scene.customs[range].iter().filter_map(gpui::PaintCustom::effect) {
+                            self.draw_effect(placed, scissor, paths)?;
+                            let start = painted;
+                            painted = effect_quads.next().unwrap_or(scene.quads.len());
+                            self.paint_opaque_quads(&scene.quads, start..painted, depth_scale, damage)?;
+                        }
+                    }
+                    continue;
+                }
             }
             .with_context(|| {
                 format!(
@@ -1034,11 +1056,29 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn paint_opaque_quads(
+        &self,
+        quads: &[Quad],
+        range: Range<usize>,
+        depth_scale: f32,
+        damage: Option<&Damage>,
+    ) -> Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if self.supports_sparse_damage() {
+            self.clear_opaque_quads(quads, range, depth_scale, damage)
+        } else {
+            self.draw_opaque_quads(quads, range, true)
+        }
+    }
+
     /// Has the same result as [`draw_opaque_quads`](Self::draw_opaque_quads), but clears the
     /// color and depth of solid quads instead of drawing them, which is much cheaper on WARP.
     fn clear_opaque_quads(
         &self,
         quads: &[Quad],
+        range: Range<usize>,
         depth_scale: f32,
         damage: Option<&Damage>,
     ) -> Result<()> {
@@ -1070,7 +1110,8 @@ impl D3D11Renderer {
         };
 
         let mut draw_solid = false;
-        for (quad_id, quad) in quads.iter().enumerate() {
+        for (offset, quad) in quads[range.clone()].iter().enumerate() {
+            let quad_id = range.start + offset;
             let (region, color) = match solid_fill(quad) {
                 SolidFill::None => continue,
                 SolidFill::Uncertain => {
@@ -1106,10 +1147,15 @@ impl D3D11Renderer {
             }
         }
         // The depth test skips the pixels that were cleared.
-        self.draw_opaque_quads(quads, draw_solid)
+        self.draw_opaque_quads(quads, range, draw_solid)
     }
 
-    fn draw_opaque_quads(&self, quads: &[Quad], draw_solid: bool) -> Result<()> {
+    fn draw_opaque_quads(
+        &self,
+        quads: &[Quad],
+        range: Range<usize>,
+        draw_solid: bool,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -1119,6 +1165,7 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quads,
+            range,
             draw_solid,
         )
     }
@@ -1148,6 +1195,9 @@ impl D3D11Renderer {
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
         unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+        if let Some(effects) = &mut self.pipelines.effects {
+            effects.discard_frame();
+        }
         let resources = self.resources.as_mut().context("resources missing")?;
         resources.render_target.take();
         resources.render_target_view.take();
@@ -1264,7 +1314,7 @@ impl D3D11Renderer {
         if shrunk {
             // Release any replaced buffers still bound to shader resource slots on the
             // immediate context. Active passes rebind slot 1 before drawing, and slots
-            // 2..=3 are rebound below whenever this frame draws paths.
+            // 2..=3 are rebound by bind_scene_state whenever this frame draws paths.
             let unbound = [None, None, None];
             // SAFETY: the immediate context is live and `unbound` holds three null SRV slots.
             unsafe {
@@ -1274,22 +1324,6 @@ impl D3D11Renderer {
                 devices
                     .device_context
                     .PSSetShaderResources(1, Some(&unbound));
-            }
-        }
-
-        if !scene.paths.is_empty() {
-            let buffers = [
-                self.pipelines.path_curves.view.clone(),
-                self.pipelines.path_paints.view.clone(),
-            ];
-            // SAFETY: the immediate context is live and both SRVs belong to this device.
-            unsafe {
-                devices
-                    .device_context
-                    .VSSetShaderResources(2, Some(&buffers));
-                devices
-                    .device_context
-                    .PSSetShaderResources(2, Some(&buffers));
             }
         }
 
@@ -1445,6 +1479,69 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    fn draw_effect(
+        &mut self,
+        placed: &gpui::PlacedEffect,
+        scissor: RECT,
+        paths: bool,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let effects = self
+            .pipelines
+            .effects
+            .as_mut()
+            .context("effects unavailable")?;
+        let pass = effect::Pass {
+            device: &devices.device,
+            cx: &devices.device_context,
+            frame: self.resources.as_ref().context("resources missing")?,
+            size: [self.width, self.height],
+            placed,
+            globals: &self.globals,
+        };
+        // SAFETY: release the scene's outputs before copying the render target.
+        unsafe { pass.cx.OMSetRenderTargets(None, None) };
+        if let Err(error) = effects.draw(&pass) {
+            self.check_device()?;
+            log::error!("Skipping D3D11 backdrop effect: {error:#}");
+        }
+        self.bind_scene_state(scissor, paths)
+    }
+
+    fn bind_scene_state(&self, scissor: RECT, paths: bool) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = &self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .device_context;
+        // SAFETY: the target, buffers and states belong to this context's device.
+        unsafe {
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            context.RSSetState(&self.globals.rasterizer);
+            context.RSSetScissorRects(Some(slice::from_ref(&scissor)));
+            context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
+            context
+                .VSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            context
+                .VSSetConstantBuffers(1, Some(slice::from_ref(&self.globals.batch_params_buffer)));
+            context
+                .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
+            if paths {
+                let buffers = [
+                    self.pipelines.path_curves.view.clone(),
+                    self.pipelines.path_paints.view.clone(),
+                ];
+                context.VSSetShaderResources(2, Some(&buffers));
+                context.PSSetShaderResources(2, Some(&buffers));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1575,21 +1672,21 @@ impl DirectXRenderPipelines {
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let quad_pipeline = PipelineState::new(
             device,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let path_tile_pipeline = PipelineState::new(
             device,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
         let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
@@ -1598,14 +1695,14 @@ impl DirectXRenderPipelines {
             "underline_pipeline",
             ShaderModule::Underline,
             4,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let subpixel_sprites = PipelineState::new(
             device,
@@ -1619,11 +1716,15 @@ impl DirectXRenderPipelines {
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let effects = crate::directx_devices::supports_backdrop_effects(device)
+            .then(|| effect::Effects::new(device))
+            .transpose()?;
 
         Ok(Self {
+            effects,
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
@@ -1663,8 +1764,10 @@ impl DirectComposition {
 
 impl DirectXGlobalElements {
     fn new(device: &ID3D11Device) -> Result<Self> {
-        let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
-        let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
+        let global_params_buffer =
+            create_constant_buffer(device, std::mem::size_of::<GlobalParams>())?;
+        let batch_params_buffer =
+            create_constant_buffer(device, std::mem::size_of::<BatchParams>())?;
 
         let sampler = unsafe {
             let desc = D3D11_SAMPLER_DESC {
@@ -1857,7 +1960,10 @@ impl<T> PipelineState<T> {
             fragment,
             instances: StructuredBuffer::new(device, label, buffer_size)?,
             blend_state,
-            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+            depth_stencil_state: create_depth_stencil_state(
+                device,
+                Some(D3D11_DEPTH_WRITE_MASK_ZERO),
+            )?,
         })
     }
 
@@ -1971,7 +2077,10 @@ impl OpaqueQuadPipeline {
             gradient_vertex,
             gradient_fragment,
             blend_state: create_opaque_blend_state(device)?,
-            depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ALL)?,
+            depth_stencil_state: create_depth_stencil_state(
+                device,
+                Some(D3D11_DEPTH_WRITE_MASK_ALL),
+            )?,
         })
     }
 
@@ -1983,19 +2092,21 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quads: &[Quad],
+        range: Range<usize>,
         draw_solid: bool,
     ) -> Result<()> {
-        let draw_gradients = quads
+        let selected = &quads[range.clone()];
+        let draw_gradients = selected
             .iter()
             .any(|quad| quad.background.as_solid().is_none());
-        if quads.is_empty() || !(draw_solid || draw_gradients) {
+        if selected.is_empty() || !(draw_solid || draw_gradients) {
             return Ok(());
         }
-        let quad_count = quads.len() as u32;
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = selected.len() as u32;
+        quad_pipeline.ensure_range(range.start as u32, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, range.end as u32 - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -2260,12 +2371,12 @@ fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerStat
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
 #[inline]
-fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+fn create_blend_state(device: &ID3D11Device, src_blend: D3D11_BLEND) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     desc.RenderTarget[0].BlendEnable = true.into();
     desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    desc.RenderTarget[0].SrcBlend = src_blend;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
@@ -2298,7 +2409,7 @@ fn create_opaque_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> 
 #[inline]
 fn create_depth_stencil_state(
     device: &ID3D11Device,
-    write_mask: D3D11_DEPTH_WRITE_MASK,
+    write_mask: Option<D3D11_DEPTH_WRITE_MASK>,
 ) -> Result<ID3D11DepthStencilState> {
     let stencil_op = D3D11_DEPTH_STENCILOP_DESC {
         StencilFailOp: D3D11_STENCIL_OP_KEEP,
@@ -2307,8 +2418,8 @@ fn create_depth_stencil_state(
         StencilFunc: D3D11_COMPARISON_ALWAYS,
     };
     let desc = D3D11_DEPTH_STENCIL_DESC {
-        DepthEnable: true.into(),
-        DepthWriteMask: write_mask,
+        DepthEnable: write_mask.is_some().into(),
+        DepthWriteMask: write_mask.unwrap_or(D3D11_DEPTH_WRITE_MASK_ZERO),
         DepthFunc: D3D11_COMPARISON_GREATER,
         StencilEnable: false.into(),
         StencilReadMask: D3D11_DEFAULT_STENCIL_READ_MASK as u8,
@@ -2363,10 +2474,16 @@ fn create_fragment_shader(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11P
 }
 
 #[inline]
-fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffer>> {
-    const { assert!(std::mem::size_of::<T>() != 0 && std::mem::size_of::<T>().is_multiple_of(16)) };
+fn create_constant_buffer(
+    device: &ID3D11Device,
+    byte_width: usize,
+) -> Result<Option<ID3D11Buffer>> {
+    anyhow::ensure!(
+        byte_width != 0 && byte_width.is_multiple_of(16) && byte_width <= 65536,
+        "invalid constant buffer size"
+    );
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: std::mem::size_of::<T>() as u32,
+        ByteWidth: u32::try_from(byte_width).context("constant buffer is too large")?,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,

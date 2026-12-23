@@ -45,6 +45,22 @@ pub(crate) struct DirectXDevices {
 }
 
 impl DirectXDevices {
+    #[cfg(test)]
+    pub(crate) fn new_warp() -> Result<Self> {
+        let dxgi_factory = get_dxgi_factory(false).context("Creating DXGI factory for WARP")?;
+        // SAFETY: the factory is a live DXGI object and writes a requested adapter interface.
+        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumWarpAdapter()? };
+        let mut device_context = None;
+        let device = get_device(&adapter, Some(&mut device_context), None, false)
+            .context("Creating WARP device")?;
+        Ok(Self {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context: device_context.context("WARP device returned no context")?,
+        })
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
@@ -73,11 +89,14 @@ impl DirectXDevices {
     }
 }
 
+pub(crate) fn supports_backdrop_effects(device: &ID3D11Device) -> bool {
+    // SAFETY: `device` is a live COM object owned by the renderer.
+    unsafe { device.GetFeatureLevel() }.0 >= D3D_FEATURE_LEVEL_11_0.0
+}
+
 /// The width and height of the largest texture that `device` can create.
 pub(crate) fn max_texture_dimension(device: &ID3D11Device) -> u32 {
-    // SAFETY: the device is a live COM object.
-    let feature_level = unsafe { device.GetFeatureLevel() };
-    if feature_level.0 >= D3D_FEATURE_LEVEL_11_0.0 {
+    if supports_backdrop_effects(device) {
         D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
     } else {
         8192

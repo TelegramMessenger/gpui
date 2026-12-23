@@ -18,6 +18,7 @@ use gpui::{
 /// drivers and gradient dithering without pinning exact rasterizer output.
 const TOLERANCE: u8 = 3;
 
+const CYAN: [u8; 4] = [0, 255, 255, 255];
 const RED: [u8; 4] = [255, 0, 0, 255];
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -1195,22 +1196,25 @@ fn assert_pixel(image: &gpui::BgraImage, x: usize, y: usize, expected: [u8; 4]) 
 
 #[test]
 fn renderers_say_whether_they_draw_backdrop_effects() -> Result<()> {
-    assert_eq!(
-        headless_renderer()?.supports_backdrop_effects(),
-        !cfg!(target_os = "windows")
-    );
+    let mut renderer = headless_renderer()?;
+    let supported = renderer.supports_backdrop_effects();
+    if cfg!(not(target_os = "windows")) {
+        assert!(supported);
+    }
+    let mut scene = Scene::default();
+    backdrop_effects::order_scene(&mut scene);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    assert_pixel(&image, 12, 12, if supported { CYAN } else { RED });
     Ok(())
 }
 
-/// Backdrop effects, which the Direct3D renderer doesn't draw yet.
-#[cfg(not(target_os = "windows"))]
 mod backdrop_effects {
     use super::*;
     use gpui::{BackdropEffect, PaintCustom, test_effects};
     use std::rc::Rc;
 
     const SIZE: [u32; 2] = [64, 64];
-    const CYAN: [u8; 4] = [0, 255, 255, 255];
 
     fn whole_frame() -> ContentMask<ScaledPixels> {
         clip(0., 0., 64., 64.)
@@ -1226,13 +1230,19 @@ mod backdrop_effects {
         scene.insert_primitive(PaintCustom::backdrop_effect(Rc::new(effect), clip));
     }
 
-    fn render(scene: &mut Scene) -> Result<BgraImage> {
+    fn render(scene: &mut Scene) -> Result<Option<BgraImage>> {
         scene.finish();
-        headless_renderer()?.render_scene_to_image(scene, device_size(64, 64))
+        let mut renderer = headless_renderer()?;
+        if !renderer.supports_backdrop_effects() {
+            return Ok(None);
+        }
+        renderer
+            .render_scene_to_image(scene, device_size(64, 64))
+            .map(Some)
     }
 
     /// Red below the effect, opaque green above it.
-    fn order_scene(scene: &mut Scene) {
+    pub(super) fn order_scene(scene: &mut Scene) {
         scene.insert_primitive(solid_quad(0., 0., 64., 64., gpui::red()));
         paint(
             scene,
@@ -1243,10 +1253,63 @@ mod backdrop_effects {
     }
 
     #[test]
+    fn vertex_outputs_match_each_fragment_using_the_same_vertex_entry() -> Result<()> {
+        use gpui::{EffectBlend, EffectShader, EffectStep, EffectTarget};
+
+        let shader = EffectShader {
+            label: "shared vertex with different fragment inputs",
+            half_source: None,
+            source: "
+                struct Output {
+                    @builtin(position) position: vec4<f32>,
+                    @location(0) unused: vec4<f32>,
+                    @location(1) uv: vec2<f32>,
+                }
+                @fragment fn only_uv(@location(1) uv: vec2<f32>) -> @location(0) vec4<f32> {
+                    return vec4<f32>(uv, 0.0, 1.0);
+                }
+                @vertex fn vertex(@builtin(vertex_index) id: u32) -> Output {
+                    let corner = vec2<f32>(f32(id & 1u), f32(id >> 1u));
+                    let position = vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+                    return Output(position, vec4<f32>(0.0, 1.0, 0.0, 1.0), vec2<f32>(1.0, 0.0));
+                }
+                @fragment fn both(@location(0) color: vec4<f32>, @location(1) uv: vec2<f32>) -> @location(0) vec4<f32> {
+                    return vec4<f32>(uv.x, color.y, uv.y, 1.0);
+                }
+            ",
+        };
+        let draw = |fragment, x| EffectStep::Draw {
+            shader,
+            vertex: "vertex",
+            fragment,
+            bindings: Vec::new(),
+            target: EffectTarget::Frame,
+            blend: EffectBlend::Replace,
+            vertices: 0..4,
+            area: Some(clip(x, 0., 1., 1.).bounds),
+        };
+        let effect = BackdropEffect {
+            bounds: clip(0., 0., 2., 1.).bounds,
+            textures: Vec::new(),
+            steps: vec![draw("only_uv", 0.), draw("both", 1.)],
+        };
+        let mut scene = Scene::default();
+        paint(&mut scene, effect, whole_frame());
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
+        assert_pixel(&image, 0, 0, RED);
+        assert_pixel(&image, 1, 0, [255, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn an_effect_sees_what_was_painted_before_it_and_nothing_after() -> Result<()> {
         let mut scene = Scene::default();
         order_scene(&mut scene);
-        let image = render(&mut scene)?;
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
         assert_pixel(&image, 2, 2, RED);
         assert_pixel(&image, 12, 12, CYAN);
         assert_pixel(&image, 32, 32, GREEN);
@@ -1259,7 +1322,9 @@ mod backdrop_effects {
         scene.push_layer();
         order_scene(&mut scene);
         scene.pop_layer();
-        let image = render(&mut scene)?;
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
         assert_pixel(&image, 12, 12, CYAN);
         assert_pixel(&image, 32, 32, GREEN);
         Ok(())
@@ -1276,7 +1341,9 @@ mod backdrop_effects {
                 whole_frame(),
             );
         }
-        let image = render(&mut scene)?;
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
         assert_pixel(&image, 10, 10, CYAN);
         assert_pixel(&image, 30, 30, RED);
         assert_pixel(&image, 50, 50, CYAN);
@@ -1286,6 +1353,9 @@ mod backdrop_effects {
     #[test]
     fn a_kept_image_holds_the_frame_of_the_effect_that_wrote_it() -> Result<()> {
         let mut renderer = headless_renderer()?;
+        if !renderer.supports_backdrop_effects() {
+            return Ok(());
+        }
         let kept = test_effects::kept_image(SIZE);
         for (color, inverted) in [(gpui::red(), CYAN), (gpui::blue(), [255, 255, 0, 255])] {
             let mut scene = Scene::default();
@@ -1314,7 +1384,9 @@ mod backdrop_effects {
             test_effects::inversion([8., 8., 48., 48.], SIZE),
             clip(0., 0., 32., 64.),
         );
-        let image = render(&mut scene)?;
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
         assert_pixel(&image, 31, 32, CYAN);
         assert_pixel(&image, 32, 32, RED);
         assert_pixel(&image, 7, 32, RED);
@@ -1332,7 +1404,9 @@ mod backdrop_effects {
             .extend(test_effects::inversion([32.25, 8., 16., 48.], SIZE).steps);
         paint(&mut scene, effect, clip(0., 0., 16., 64.));
 
-        let image = render(&mut scene)?;
+        let Some(image) = render(&mut scene)? else {
+            return Ok(());
+        };
         assert_pixel(&image, 12, 32, CYAN);
         assert_pixel(&image, 32, 32, RED);
         Ok(())
@@ -1355,6 +1429,9 @@ mod backdrop_effects {
         );
         scene.finish();
         let mut renderer = headless_renderer()?;
+        if !renderer.supports_backdrop_effects() {
+            return Ok(());
+        }
         for _ in 0..2 {
             let rendered = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
             assert_pixel(&rendered, 16, 32, BLUE);
@@ -1374,6 +1451,9 @@ mod backdrop_effects {
         with_effect.finish();
 
         let mut renderer = headless_renderer()?;
+        if !renderer.supports_backdrop_effects() {
+            return Ok(());
+        }
         let before = renderer.render_scene_to_image(&plain, device_size(64, 64))?;
         renderer.render_scene_to_image(&with_effect, device_size(64, 64))?;
         let after = renderer.render_scene_to_image(&plain, device_size(64, 64))?;
