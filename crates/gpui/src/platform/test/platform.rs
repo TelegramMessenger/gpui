@@ -66,6 +66,8 @@ pub struct TestPlatform {
     weak: Weak<Self>,
     pub(crate) app_lifecycle_callback: RefCell<Option<Box<dyn FnMut(AppLifecyclePhase)>>>,
     pub(crate) memory_warning_callback: RefCell<Option<Box<dyn FnMut()>>>,
+    pub(crate) open_urls_callback: RefCell<Option<Box<dyn FnMut(Vec<String>)>>>,
+    pub(crate) reopen_callback: RefCell<Option<Box<dyn FnMut()>>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -263,6 +265,8 @@ impl TestPlatform {
             headless_renderer_factory,
             app_lifecycle_callback: Default::default(),
             memory_warning_callback: Default::default(),
+            open_urls_callback: Default::default(),
+            reopen_callback: Default::default(),
         })
     }
 
@@ -684,8 +688,8 @@ impl Platform for TestPlatform {
         *self.opened_url.borrow_mut() = Some(url.to_string())
     }
 
-    fn on_open_urls(&self, _callback: Box<dyn FnMut(Vec<String>)>) {
-        unimplemented!()
+    fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+        self.open_urls_callback.replace(Some(callback));
     }
 
     /// Queues the prompt so a test can later answer it through
@@ -749,8 +753,8 @@ impl Platform for TestPlatform {
 
     fn on_quit(&self, _callback: Box<dyn FnMut() -> bool>) {}
 
-    fn on_reopen(&self, _callback: Box<dyn FnMut()>) {
-        unimplemented!()
+    fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        self.reopen_callback.replace(Some(callback));
     }
 
     fn on_app_lifecycle(&self, callback: Box<dyn FnMut(AppLifecyclePhase)>) {
@@ -890,5 +894,64 @@ impl PlatformKeyboardLayout for TestKeyboardLayout {
 
     fn name(&self) -> &str {
         "gpui.keyboard.example"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Application, TestAppContext};
+
+    struct DropFlag(Rc<Cell<bool>>);
+
+    impl DropFlag {
+        fn hold(&self) {}
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    fn assert_callback_lifecycle(
+        cx: &mut TestAppContext,
+        register: fn(&Application, DropFlag) -> &Application,
+        replace: fn(&TestPlatform, DropFlag),
+    ) {
+        let platform = TestPlatform::new(cx.foreground_executor().clone());
+        let first_dropped = Rc::new(Cell::new(false));
+        let second_dropped = Rc::new(Cell::new(false));
+
+        let app = Application::with_platform(platform.clone());
+        register(&app, DropFlag(first_dropped.clone()));
+        let handle = app.run_embedded(|_| {});
+
+        assert!(!first_dropped.get());
+        replace(&platform, DropFlag(second_dropped.clone()));
+        assert!(first_dropped.get());
+        assert!(!second_dropped.get());
+
+        drop(handle);
+        drop(platform);
+        assert!(second_dropped.get());
+    }
+
+    #[gpui::test]
+    fn on_open_urls_registers_and_replaces_handler(cx: &mut TestAppContext) {
+        assert_callback_lifecycle(
+            cx,
+            |app, guard| app.on_open_urls(move |_| guard.hold()),
+            |platform, guard| platform.on_open_urls(Box::new(move |_| guard.hold())),
+        );
+    }
+
+    #[gpui::test]
+    fn on_reopen_registers_and_replaces_handler(cx: &mut TestAppContext) {
+        assert_callback_lifecycle(
+            cx,
+            |app, guard| app.on_reopen(move |_| guard.hold()),
+            |platform, guard| platform.on_reopen(Box::new(move || guard.hold())),
+        );
     }
 }
