@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::{
     DeriveInput, Field, FieldsNamed, PredicateType, TraitBound, Type, TypeParamBound, WhereClause,
@@ -229,6 +229,19 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         .collect();
 
     let debug_impl = if impl_debug_on_refinement {
+        let mut where_clause = where_clause.clone();
+        for ty in &wrapped_types {
+            if generics
+                .type_params()
+                .any(|param| mentions_ident(quote!(#ty), &param.ident))
+                && !mentions_ident(quote!(#ty), &refinement_ident)
+            {
+                where_clause
+                    .predicates
+                    .push(parse_quote!(#ty: ::std::fmt::Debug));
+            }
+        }
+
         let refinement_field_debugs: Vec<TokenStream2> = fields
             .iter()
             .map(|field| {
@@ -513,6 +526,14 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
         #debug_impl
     };
     r#gen.into()
+}
+
+fn mentions_ident(tokens: TokenStream2, ident: &syn::Ident) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Ident(name) => name == *ident,
+        TokenTree::Group(group) => mentions_ident(group.stream(), ident),
+        _ => false,
+    })
 }
 
 fn is_serde_derive(path: &syn::Path, name: &str) -> bool {

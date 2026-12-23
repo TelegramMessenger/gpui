@@ -3,11 +3,13 @@ extern crate gpui_refineable as refineable;
 use refineable::Refineable;
 
 #[derive(Clone, Refineable)]
+#[refineable(Debug)]
 struct Size<T: Clone + Default + PartialEq> {
     width: T,
 }
 
 #[derive(Clone, Refineable)]
+#[refineable(Debug)]
 struct Frame<T>
 where
     T: Clone + Default + PartialEq,
@@ -21,9 +23,14 @@ fn a_refinement_keeps_the_where_clause_of_its_struct() {
     let mut frame = Frame {
         size: Size { width: 4 },
     };
-    frame.refine(&FrameRefinement {
+    let refinement = FrameRefinement {
         size: SizeRefinement { width: Some(8) },
-    });
+    };
+    assert_eq!(
+        format!("{refinement:?}"),
+        "FrameRefinement { size: SizeRefinement { width: Some(8) } }"
+    );
 
+    frame.refine(&refinement);
     assert_eq!(frame.size.width, 8);
 }
