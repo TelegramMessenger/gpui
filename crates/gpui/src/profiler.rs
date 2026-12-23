@@ -1069,6 +1069,7 @@ impl FrameTiming {
     /// [`UNKNOWN_REFRESH_FRAME_BUDGET`] when the interval is unknown.
     pub fn budget(&self) -> Duration {
         self.refresh_interval
+            .filter(|interval| !interval.is_zero())
             .map_or(UNKNOWN_REFRESH_FRAME_BUDGET, |interval| {
                 interval.max(FRAME_BUDGET_FLOOR)
             })
@@ -1077,7 +1078,9 @@ impl FrameTiming {
     /// How many refreshes the frame missed when submitted at `submitted_at`:
     /// zero when its work fit within one refresh interval.
     pub fn missed_refreshes(&self, submitted_at: Instant) -> Option<u64> {
-        let refresh_interval = self.refresh_interval?;
+        let refresh_interval = self
+            .refresh_interval
+            .filter(|interval| !interval.is_zero())?;
         let work = self.work(submitted_at)?;
         let refreshes = work.as_nanos().div_ceil(refresh_interval.as_nanos()).max(1);
         Some(u64::try_from(refreshes - 1).unwrap_or(u64::MAX))
@@ -1511,7 +1514,7 @@ impl WindowProfiler {
     /// Sets the refresh interval of the window's display, which frames drawn
     /// from now on are attributed to.
     pub fn set_refresh_interval(&mut self, refresh_interval: Option<Duration>) {
-        self.refresh_interval = refresh_interval;
+        self.refresh_interval = refresh_interval.filter(|interval| !interval.is_zero());
     }
 
     /// Records the beginning of a window draw.
@@ -2120,6 +2123,65 @@ mod tests {
                 ("SlowChild", ViewPhase::Paint, VIEW_TIMING_FLOOR * 2),
                 ("AtFloor", ViewPhase::Prepaint, VIEW_TIMING_FLOOR),
             ]
+        );
+    }
+
+    #[test]
+    fn zero_refresh_interval_is_unmeasured_and_normalized() {
+        let _trace_test_guard = TraceTestGuard::new();
+        set_trace_enabled(true);
+        let start = Instant::now();
+        let timing = FrameTiming {
+            window_id: WindowId::from(1),
+            dirty_at: Some(start),
+            invalidations: 1,
+            draw_start: start,
+            draw_end: start + Duration::from_millis(1),
+            refresh_interval: Some(Duration::ZERO),
+            signal_at: Some(start),
+            phases: Default::default(),
+        };
+        assert_eq!(timing.budget(), UNKNOWN_REFRESH_FRAME_BUDGET);
+        assert_eq!(
+            timing.is_late(start + Duration::from_millis(10)),
+            Some(false)
+        );
+        assert_eq!(
+            timing.is_late(start + Duration::from_millis(20)),
+            Some(true)
+        );
+        assert_eq!(
+            timing.missed_refreshes(start + Duration::from_millis(10)),
+            None
+        );
+
+        let mut profiler = WindowProfiler::new(WindowId::from(1)).expect("valid histograms");
+        profiler.set_refresh_interval(Some(Duration::ZERO));
+        assert_eq!(profiler.refresh_interval, None);
+        let signal = profiler.now();
+        profiler.record_frame_signal(Some(signal));
+        profiler.begin_draw();
+        profiler.end_draw(Some(signal), 1);
+        let present = profiler.now();
+        profiler.record_present_at(present, present, true, true, false);
+        let buckets = profiler.frame_duration_snapshot().by_refresh_interval;
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].refresh_interval, None);
+        assert_eq!(buckets[0].frames_on_time + buckets[0].frames_late, 1);
+        assert_eq!(buckets[0].missed_refreshes, 0);
+
+        let positive = FrameTiming {
+            refresh_interval: Some(Duration::from_millis(10)),
+            ..timing
+        };
+        assert_eq!(positive.budget(), Duration::from_millis(10));
+        assert_eq!(
+            positive.is_late(start + Duration::from_millis(21)),
+            Some(true)
+        );
+        assert_eq!(
+            positive.missed_refreshes(start + Duration::from_millis(21)),
+            Some(2)
         );
     }
 
