@@ -111,7 +111,6 @@ struct InProgressConfigure {
 
 pub(super) struct WaylandWindowState {
     surface_state: WaylandSurfaceState,
-    parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
@@ -261,6 +260,7 @@ impl WaylandSurfaceState {
             parent.add_child(surface.id(), false);
 
             return Ok(WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
+                parent: parent.clone(),
                 xdg_surface,
                 xdg_popup,
                 options: options.clone(),
@@ -321,6 +321,7 @@ impl WaylandSurfaceState {
             toplevel,
             decoration,
             dialog,
+            dialog_parent: parent.filter(|_| params.kind == WindowKind::Dialog),
             target_output,
         }))
     }
@@ -331,6 +332,9 @@ pub(super) struct WaylandXdgSurfaceState {
     toplevel: xdg_toplevel::XdgToplevel,
     decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
     dialog: Option<XdgDialogV1>,
+    /// The window that a dialog blocks, which closes the dialog when it closes. Other windows can
+    /// outlive the one they were opened from, so they must not keep it.
+    dialog_parent: Option<WaylandWindowStatePtr>,
     /// The output of the display that the window was opened for.
     target_output: Option<wl_output::WlOutput>,
 }
@@ -392,6 +396,8 @@ impl WaylandLayerSurfaceState {
 }
 
 pub(super) struct WaylandPopupSurfaceState {
+    /// The window or popup this one is anchored to, which closes it when it closes.
+    parent: WaylandWindowStatePtr,
     xdg_surface: xdg_surface::XdgSurface,
     xdg_popup: xdg_popup::XdgPopup,
     // Kept so the popup can be re-anchored via `xdg_popup.reposition` when resized.
@@ -482,6 +488,14 @@ impl WaylandSurfaceState {
             decoration.as_ref()
         } else {
             None
+        }
+    }
+
+    fn parent(&self) -> Option<&WaylandWindowStatePtr> {
+        match self {
+            WaylandSurfaceState::Xdg(surface) => surface.dialog_parent.as_ref(),
+            WaylandSurfaceState::Popup(popup) => Some(&popup.parent),
+            WaylandSurfaceState::LayerShell(_) => None,
         }
     }
 
@@ -607,6 +621,7 @@ impl WaylandSurfaceState {
                 toplevel,
                 decoration: _decoration,
                 dialog,
+                dialog_parent: _,
                 target_output: _,
             }) => {
                 // drop the dialog before toplevel so compositor can explicitly unapply it's effects
@@ -656,7 +671,6 @@ impl WaylandWindowState {
         gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
-        parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
         let mut bounds = options.window_bounds.get_bounds();
         bounds.size = whole_surface_size(bounds.size);
@@ -704,7 +718,6 @@ impl WaylandWindowState {
             .unwrap_or_default();
         Ok(Self {
             surface_state,
-            parent,
             children: FxHashMap::default(),
             surface,
             title: title.to_string(),
@@ -889,7 +902,7 @@ impl Drop for WaylandWindow {
         let mut state = self.0.state.borrow_mut();
         let surface_id = state.surface.id();
 
-        if let Some(parent) = state.parent.as_ref() {
+        if let Some(parent) = state.surface_state.parent() {
             parent.state.borrow_mut().children.remove(&surface_id);
         }
 
@@ -969,7 +982,7 @@ impl WaylandWindow {
             &surface,
             &globals,
             &params,
-            parent.clone(),
+            parent,
             popup_grab,
             target_output,
         )?;
@@ -998,7 +1011,6 @@ impl WaylandWindow {
                 gpu_context,
                 compositor_gpu,
                 params,
-                parent,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             frame_loop: Rc::new(Cell::new(FrameLoop::Unconfigured)),
@@ -1006,7 +1018,7 @@ impl WaylandWindow {
         });
 
         // The parent ignores input while a dialog is open, so only add one that opened.
-        if is_dialog && let Some(parent) = &this.borrow().parent {
+        if is_dialog && let Some(parent) = this.borrow().surface_state.parent() {
             parent.add_child(surface.id(), true);
         }
 
@@ -1058,8 +1070,8 @@ impl WaylandWindowStatePtr {
     /// The window this one is anchored to, if it is a popup.
     pub(crate) fn popup_parent(&self) -> Option<Self> {
         let state = self.state.borrow();
-        match state.surface_state {
-            WaylandSurfaceState::Popup(_) => state.parent.clone(),
+        match &state.surface_state {
+            WaylandSurfaceState::Popup(popup) => Some(popup.parent.clone()),
             WaylandSurfaceState::Xdg(_) | WaylandSurfaceState::LayerShell(_) => None,
         }
     }
@@ -1973,13 +1985,9 @@ impl PlatformWindow for WaylandWindow {
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
         // configure reply drives the buffer resize. Before the first configure the popup is
         // unmapped and cannot reposition, but the initial positioner already carries the size.
-        if matches!(state.surface_state, WaylandSurfaceState::Popup(_)) {
+        if let WaylandSurfaceState::Popup(popup) = &state.surface_state {
             if self.0.is_configured() {
-                let parent_geometry = state
-                    .parent
-                    .as_ref()
-                    .map(|parent| parent.window_geometry())
-                    .unwrap_or_default();
+                let parent_geometry = popup.parent.window_geometry();
                 // The compositor places the popup without its shadow.
                 let geometry = inset_by_tiling(
                     Bounds::new(Point::default(), size),
@@ -3095,6 +3103,7 @@ mod fullscreen_output_tests {
             xdg_surface,
             decoration: None,
             dialog: None,
+            dialog_parent: None,
             target_output: Some(output.clone()),
         };
 

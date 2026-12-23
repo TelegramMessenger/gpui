@@ -5680,6 +5680,35 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_window_is_released_while_a_window_opened_from_it_is_open() {
+        let mut client = TestClient::connect_with_foreground_executor(&[]);
+        for kind in [WindowKind::Normal, WindowKind::PopUp, WindowKind::Floating] {
+            let opener = client.open_window();
+            let content = Rc::new(());
+            opener.on_request_frame(Box::new({
+                let content = content.clone();
+                move |_| _ = &content
+            }));
+            let _window = client.open_window_of_kind(kind.clone(), Some(&opener));
+            drop(opener);
+            // A window closes in a task.
+            client.dispatch();
+            assert_eq!(Rc::strong_count(&content), 1, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn closing_a_dialog_unblocks_its_parent() {
+        let client = TestClient::connect();
+        let parent = client.open_window();
+        let dialog = client.open_window_of_kind(WindowKind::Dialog, Some(&parent));
+        parent.0.add_child(dialog.0.surface().id(), true);
+        assert!(parent.0.is_blocked());
+        drop(dialog);
+        assert!(!parent.0.is_blocked());
+    }
+
+    #[test]
     fn entering_a_blocked_window_restores_the_arrow_before_motion() {
         let cursor = |globals| {
             let client = TestClient::connect_with(globals, &[]);

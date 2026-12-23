@@ -30,12 +30,10 @@ impl WaylandWindow {
         };
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state =
-            WaylandSurfaceState::new(&surface, &globals, &params, parent.clone(), None, None)
-                .unwrap();
+            WaylandSurfaceState::new(&surface, &globals, &params, parent, None, None).unwrap();
         let frame_ping = globals.frame_ping.clone();
         let state = WaylandWindowState {
             surface_state,
-            parent,
             children: FxHashMap::default(),
             surface,
             title: String::new(),
