@@ -1322,7 +1322,7 @@ impl WaylandWindowStatePtr {
             if let Some(size) = configure.size {
                 self.resize(size);
             }
-            if fullscreen_changed {
+            if fullscreen_changed && !resized {
                 self.notify_resize();
             }
             // Same-size mode changes skip the resize callback, so report them as a move.

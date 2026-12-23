@@ -4583,6 +4583,28 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_configures_notify_resize_once_with_or_without_a_size_change() {
+        use xdg_toplevel::State;
+
+        let client = TestClient::connect_with_foreground_executor(&[]);
+        let window = client.open_window();
+        configure_resize_test_window(&client, &window, 1, (800, 600), State::Activated);
+
+        let sizes = Rc::new(RefCell::new(Vec::new()));
+        window.on_resize(Box::new({
+            let sizes = sizes.clone();
+            move |size, _| sizes.borrow_mut().push(size)
+        }));
+
+        let screen = size(px(1400.), px(1000.));
+        configure_resize_test_window(&client, &window, 2, (1400, 1000), State::Fullscreen);
+        assert_eq!(*sizes.borrow(), [screen]);
+
+        configure_resize_test_window(&client, &window, 3, (1400, 1000), State::Maximized);
+        assert_eq!(*sizes.borrow(), [screen, screen]);
+    }
+
+    #[test]
     fn client_inset_after_resize_uses_the_requested_size() {
         use wayland_protocols::xdg::shell::client::xdg_surface;
         use zxdg_toplevel_decoration_v1::Mode;
