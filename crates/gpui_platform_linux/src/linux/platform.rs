@@ -499,9 +499,10 @@ impl LinuxPlatform {
     /// Runs between event-loop iterations, so no event source is mid-dispatch when the
     /// connection's sources are added or removed.
     fn apply_pending_mode(&self) {
-        let Some(mode) = self.pending_mode.borrow().clone() else {
+        let Some(mode) = self.pending_mode.borrow_mut().take() else {
             return;
         };
+        let waiter = self.transition_waiter.borrow_mut().take();
         // `request_mode` rejects open windows, but one can be opened before this runs.
         let result = if self.connection.borrow().has_windows() {
             Err(anyhow!("a window was opened while switching display modes"))
@@ -522,8 +523,7 @@ impl LinuxPlatform {
                 }
             }
         };
-        self.pending_mode.borrow_mut().take();
-        if let Some(waiter) = self.transition_waiter.borrow_mut().take() {
+        if let Some(waiter) = waiter {
             waiter.send(result).ok();
         }
     }
@@ -582,7 +582,12 @@ impl LinuxPlatform {
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
         let headless = HeadlessConnection::new(self.foreground_executor());
-        self.replace_connection(DisplayConnection::Headless(headless));
+        // Drop the connection before waiting for clipboard handovers without running callbacks.
+        let previous = std::mem::replace(
+            &mut *self.connection.borrow_mut(),
+            DisplayConnection::Headless(headless),
+        );
+        drop(previous);
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
@@ -2953,6 +2958,179 @@ mod display_mode_tests {
                 })
             },
         );
+    }
+
+    #[test]
+    fn dropping_platform_does_not_invoke_callbacks() {
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let keyboard_calls = Rc::new(Cell::new(0usize));
+        let display_calls = Rc::new(Cell::new(0usize));
+        platform.on_keyboard_layout_change(Box::new({
+            let keyboard_calls = keyboard_calls.clone();
+            move || keyboard_calls.set(keyboard_calls.get() + 1)
+        }));
+        platform.on_displays_changed(Box::new({
+            let display_calls = display_calls.clone();
+            move || display_calls.set(display_calls.get() + 1)
+        }));
+
+        drop(platform);
+
+        assert_eq!((keyboard_calls.get(), display_calls.get()), (0, 0));
+    }
+
+    #[test]
+    fn apply_pending_mode_clears_state_before_callbacks() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        let keyboard_saw_cleared = Rc::new(Cell::new(false));
+        let displays_saw_cleared = Rc::new(Cell::new(false));
+        let keyboard_reentrant = Rc::new(RefCell::new(None));
+        let displays_reentrant = Rc::new(RefCell::new(None));
+
+        platform.on_keyboard_layout_change(Box::new({
+            let platform = Rc::downgrade(&platform);
+            let keyboard_saw_cleared = keyboard_saw_cleared.clone();
+            let keyboard_reentrant = keyboard_reentrant.clone();
+            move || {
+                let Some(platform) = platform.upgrade() else {
+                    return;
+                };
+                keyboard_saw_cleared.set(
+                    platform.pending_mode.borrow().is_none()
+                        && platform.transition_waiter.borrow().is_none(),
+                );
+                let result = futures::FutureExt::now_or_never(
+                    platform.request_windowing(WindowingRequest::Headless),
+                )
+                .expect("headless-to-headless rejection is immediately ready");
+                *keyboard_reentrant.borrow_mut() = Some(result);
+            }
+        }));
+
+        platform.on_displays_changed(Box::new({
+            let platform = Rc::downgrade(&platform);
+            let displays_saw_cleared = displays_saw_cleared.clone();
+            let displays_reentrant = displays_reentrant.clone();
+            move || {
+                let Some(platform) = platform.upgrade() else {
+                    return;
+                };
+                displays_saw_cleared.set(
+                    platform.pending_mode.borrow().is_none()
+                        && platform.transition_waiter.borrow().is_none(),
+                );
+                let result = futures::FutureExt::now_or_never(
+                    platform.request_windowing(WindowingRequest::Headless),
+                )
+                .expect("headless-to-headless rejection is immediately ready");
+                *displays_reentrant.borrow_mut() = Some(result);
+            }
+        }));
+
+        let (sender, mut receiver) = oneshot::channel();
+        *platform.pending_mode.borrow_mut() = Some(WindowingRequest::Headless);
+        *platform.transition_waiter.borrow_mut() = Some(sender);
+
+        platform.apply_pending_mode();
+
+        assert!(keyboard_saw_cleared.get());
+        assert!(displays_saw_cleared.get());
+        assert_error_contains(
+            keyboard_reentrant
+                .borrow_mut()
+                .take()
+                .expect("keyboard_layout_change callback ran"),
+            "already headless",
+        );
+        assert_error_contains(
+            displays_reentrant
+                .borrow_mut()
+                .take()
+                .expect("displays_changed callback ran"),
+            "already headless",
+        );
+        assert!(
+            receiver
+                .try_recv()
+                .expect("transition waiter was not canceled")
+                .expect("transition waiter received a result")
+                .is_ok()
+        );
+        assert!(platform.pending_mode.borrow().is_none());
+        assert!(platform.transition_waiter.borrow().is_none());
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn displays_changed_callback_can_queue_next_mode_transition() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::all()));
+        let queued_task: Rc<RefCell<Option<Task<anyhow::Result<()>>>>> =
+            Rc::new(RefCell::new(None));
+
+        platform.on_displays_changed(Box::new({
+            let platform = Rc::downgrade(&platform);
+            let queued_task = queued_task.clone();
+            move || {
+                let Some(platform) = platform.upgrade() else {
+                    return;
+                };
+                let environment = GraphicalEnvironment {
+                    wayland_display: Some(MISSING_WAYLAND_DISPLAY.into()),
+                    x11_display: Some(":99".into()),
+                    ..GraphicalEnvironment::default()
+                };
+                let mut task = platform.request_windowing(WindowingRequest::Windowed(environment));
+                assert!(
+                    futures::FutureExt::now_or_never(&mut task).is_none(),
+                    "follow-up mode switch should queue instead of failing as already in progress"
+                );
+                *queued_task.borrow_mut() = Some(task);
+            }
+        }));
+
+        let (sender, mut receiver) = oneshot::channel();
+        *platform.pending_mode.borrow_mut() = Some(WindowingRequest::Headless);
+        *platform.transition_waiter.borrow_mut() = Some(sender);
+
+        platform.apply_pending_mode();
+
+        assert!(queued_task.borrow().is_some());
+        assert!(
+            receiver
+                .try_recv()
+                .expect("first transition waiter was not canceled")
+                .expect("first transition waiter received a result")
+                .is_ok()
+        );
+        assert!(platform.pending_mode.borrow().is_some());
+        assert!(platform.transition_waiter.borrow().is_some());
+        drop(queued_task.borrow_mut().take());
+    }
+
+    #[test]
+    fn panicking_mode_change_callback_clears_pending_mode() {
+        let platform = Rc::new(LinuxPlatform::new(WindowingModes::HEADLESS));
+        platform.on_displays_changed(Box::new(|| {
+            panic!("simulated displays_changed panic");
+        }));
+
+        let (sender, mut receiver) = oneshot::channel();
+        *platform.pending_mode.borrow_mut() = Some(WindowingRequest::Headless);
+        *platform.transition_waiter.borrow_mut() = Some(sender);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            platform.apply_pending_mode();
+        }));
+        assert!(result.is_err());
+        assert!(platform.pending_mode.borrow().is_none());
+        assert!(platform.transition_waiter.borrow().is_none());
+        assert!(receiver.try_recv().is_err());
+
+        let follow_up = futures::FutureExt::now_or_never(
+            platform.request_windowing(WindowingRequest::Headless),
+        )
+        .expect("headless-to-headless rejection is immediately ready");
+        assert_error_contains(follow_up, "already headless");
     }
 
     #[test]
