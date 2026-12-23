@@ -3155,7 +3155,9 @@ impl Interactivity {
                             let press = pending_mouse_down.take();
                             // Сбрасываем нажатие и вне hitbox, чтобы переместившийся элемент не начал drag.
                             // См. https://github.com/zed-industries/zed/issues/24600
-                            if is_current && hitbox.is_hovered(window) {
+                            // Drawing a frame ends the press once a drag starts, but the release
+                            // can come before that frame.
+                            if is_current && !cx.has_active_drag() && hitbox.is_hovered(window) {
                                 captured_mouse_down = press.map(|press| press.event);
                             }
                             window.refresh();
@@ -5395,6 +5397,61 @@ mod tests {
     }
 
     // macOS reports a release as the right button when Control is down, whatever was pressed.
+    #[gpui::test]
+    fn a_drag_released_before_the_next_frame_does_not_click(cx: &mut TestAppContext) {
+        struct Row(Rc<Cell<usize>>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("row")
+                    .size(px(50.))
+                    .on_drag(0_u32, |_, _, _, cx| cx.new(|_| crate::Empty))
+                    .child(
+                        div()
+                            .id("button")
+                            .size_full()
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        for distance in [1., 10.] {
+            // One update draws only at its end, like a slow frame.
+            cx.update(|window, cx| {
+                let start = point(px(10.), px(10.));
+                let end = point(px(10. + distance), px(10.));
+                let button = MouseButton::Left;
+                for event in [
+                    MouseDownEvent {
+                        button,
+                        position: start,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    MouseMoveEvent {
+                        position: end,
+                        pressed_button: Some(button),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    MouseUpEvent {
+                        button,
+                        position: end,
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                ] {
+                    window.dispatch_event(event, cx);
+                }
+            });
+            assert_eq!(clicks.get(), 1, "moved by {distance}");
+        }
+    }
+
     #[gpui::test]
     fn release_reported_as_an_unpressed_button_completes_the_click(cx: &mut TestAppContext) {
         struct Button(Rc<Cell<usize>>);
