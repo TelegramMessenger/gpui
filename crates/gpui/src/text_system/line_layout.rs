@@ -779,8 +779,9 @@ impl LineLayout {
                 continue;
             };
             last_non_empty = Some(run_ix);
-            if last.index <= index && target_run.is_none() {
+            if last.index <= index {
                 target_run = Some(run_ix);
+                break;
             }
         }
         let (mut run_ix, mut glyph_ix, mut current) = match target_run {
