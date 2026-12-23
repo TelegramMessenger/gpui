@@ -2433,6 +2433,14 @@ impl<'a> VisualRow<'a> {
         })
     }
 
+    fn may_intersect(self, range: Range<usize>) -> bool {
+        self.runs_with_monotonicity().any(|(_, glyphs, monotonic)| {
+            let first = glyphs[0].index;
+            let last = glyphs[glyphs.len() - 1].index;
+            !monotonic || (first.min(last) < range.end && first.max(last) >= range.start)
+        })
+    }
+
     pub(super) fn runs_with_position_order(
         self,
     ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], bool)> {
@@ -2611,6 +2619,22 @@ impl<'a> PlacedRow<'a> {
 
     pub(super) fn end_x(self) -> Pixels {
         self.origin.x + self.row.width()
+    }
+
+    fn fully_selected_span(self, range: Range<usize>) -> Option<(usize, Pixels, Pixels)> {
+        let left = self.glyph_x(&self.row.runs().next()?.1[0]);
+        let right = self.end_x();
+        let mut min_index = usize::MAX;
+        for (_, glyphs) in self.row.runs() {
+            for glyph in glyphs {
+                let x = self.glyph_x(glyph);
+                if !range.contains(&glyph.index) || !(left <= x && x <= right) {
+                    return None;
+                }
+                min_index = min_index.min(glyph.index);
+            }
+        }
+        Some((min_index, left, right))
     }
 
     fn glyph_index_at_edge(self, direction: VisualCaretDirection) -> usize {
@@ -3554,10 +3578,17 @@ impl<'a> PlacedLine<'a> {
 
     fn selection_bounds_general(self, range_start: usize, range_end: usize) -> Vec<Bounds<Pixels>> {
         let mut fragments = Vec::new();
+        let wrapped = !self.boundaries.is_empty();
+        let partial = range_start > 0 || range_end < self.layout.len;
+        let mut indices = None;
+        let mut previous_mixed_row = None;
         for placed in self.rows() {
+            if wrapped && partial && !placed.row.may_intersect(range_start..range_end) {
+                continue;
+            }
             let mut prev_index = None;
             let mut order = GlyphIndexOrder::Constant;
-            let mut seen: Option<SeenClusterIndices> = None;
+            let mut seen: Option<&mut SeenClusterIndices> = None;
             let mut prev_cluster: Option<(usize, Pixels)> = None;
             let mut span: Option<(Pixels, Pixels, usize)> = None;
             let mut seen_glyph_count = 0usize;
@@ -3574,6 +3605,14 @@ impl<'a> PlacedLine<'a> {
                     ),
                 ));
             };
+
+            if wrapped
+                && let Some((index, left, right)) =
+                    placed.fully_selected_span(range_start..range_end)
+            {
+                push_span(&mut fragments, left, right, index);
+                continue;
+            }
 
             let visit_cluster = |fragments: &mut Vec<(usize, Bounds<Pixels>)>,
                                  span: &mut Option<(Pixels, Pixels, usize)>,
@@ -3604,7 +3643,11 @@ impl<'a> PlacedLine<'a> {
                     {
                         order = order.combine(GlyphIndexOrder::between(last, index));
                         if order == GlyphIndexOrder::Unordered {
-                            let mut bits = SeenClusterIndices::new(self.layout.len);
+                            let bits = indices
+                                .get_or_insert_with(|| SeenClusterIndices::new(self.layout.len));
+                            if let Some(previous) = previous_mixed_row.replace(placed.row) {
+                                bits.clear_row(previous);
+                            }
                             let mut remaining = seen_glyph_count;
                             'backfill: for (_, prev_glyphs) in placed.row.runs() {
                                 for prev_glyph in prev_glyphs {
@@ -3768,6 +3811,18 @@ impl SeenClusterIndices {
             Self::Stack([0u64; 128])
         } else {
             Self::Heap(vec![0u64; words])
+        }
+    }
+
+    fn clear_row(&mut self, row: VisualRow<'_>) {
+        let words = match self {
+            Self::Stack(buf) => buf.as_mut_slice(),
+            Self::Heap(vec) => vec.as_mut_slice(),
+        };
+        for (_, glyphs) in row.runs() {
+            for glyph in glyphs {
+                words[glyph.index >> 6] = 0;
+            }
         }
     }
 
@@ -10014,6 +10069,84 @@ mod tests {
             current
         };
         visual_index_from_stops(&stops, current, direction, count)
+    }
+
+    #[test]
+    fn fully_selected_rows_include_clusters_beyond_the_wrap_advance() {
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(10., 2),
+            glyph_at(40., 1),
+            glyph_at(20., 2),
+            glyph_at(25., 3),
+            glyph_at(35., 4),
+        ]);
+        layout.len = 5;
+        layout.width = px(45.);
+        let boundaries = [WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 4,
+        }];
+        let placed = PlacedLine::new(&layout, &boundaries, px(18.), TextAlign::Left, px(50.));
+        let bounds = placed.selection_bounds(0..5);
+        assert_eq!(bounds, reference_selection_bounds(placed, 0..5));
+        assert_eq!(bounds[0].size.width, px(40.));
+        assert_eq!(bounds[1].size.width, px(20.));
+    }
+
+    #[test]
+    fn mixed_selection_tracks_repeated_indices_separately_on_each_row() {
+        let run = |start: usize, indices: &[usize]| ShapedRun {
+            font_id: FontId(0),
+            glyphs: ShapedGlyphs::from_vec(
+                indices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &index)| glyph_at(((start + i) * 10) as f32, index))
+                    .collect(),
+            ),
+        };
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(150.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![
+                run(0, &[0, 9000, 64, 9000, 128]),
+                run(5, &[]),
+                run(5, &[16, 128, 64, 64, 9000, 128, 129]),
+                run(12, &[9999, 9000, 128]),
+            ],
+            len: 10000,
+        };
+        let boundaries = [
+            WrapBoundary {
+                run_ix: 2,
+                glyph_ix: 0,
+            },
+            WrapBoundary {
+                run_ix: 3,
+                glyph_ix: 0,
+            },
+        ];
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let placed = PlacedLine::new(&layout, &boundaries, px(18.), align, px(100.))
+                .at(point(px(7.), px(4.)));
+            for range in [
+                0..10000,
+                64..65,
+                9000..9001,
+                128..130,
+                129..9000,
+                9999..10001,
+            ] {
+                assert_eq!(
+                    placed.selection_bounds(range.clone()),
+                    reference_selection_bounds(placed, range.clone()),
+                    "selection mismatch for {range:?}, {align:?}"
+                );
+            }
+        }
     }
 
     #[test]

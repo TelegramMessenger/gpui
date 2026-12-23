@@ -566,17 +566,38 @@ fn truncated_lines(count: &usize, cx: &mut BenchAppContext) {
     cx.bench_renderer(view, |_, _, cx| cx.notify());
 }
 
-#[gpui::bench(inputs = ["label", "paragraph", "wrapped", "rtl", "mixed"], input_name = "selection", group = "LineLayout")]
+#[gpui::bench(
+    inputs = [
+        "label", "paragraph", "wrapped", "rtl", "mixed",
+        "mixed_word_8k", "mixed_word_32k", "mixed_word_128k",
+        "mixed_all_8k", "mixed_all_32k", "mixed_all_128k",
+    ],
+    input_name = "selection",
+    group = "LineLayout"
+)]
 fn selection(case: &&str, cx: &mut BenchAppContext) {
+    let phrase = "abc אבג 456 xyz مرحبا 123 end ";
+    let wrapped = |kib: usize| (phrase.repeat(kib * 1024 / phrase.len()), Some(px(480.)));
     let (text, width) = match *case {
         "label" => ("abcd".repeat(4), None),
         "paragraph" => ("abcdefgh".repeat(512), None),
         "wrapped" => ("abcdefgh".repeat(512), Some(px(480.))),
         "rtl" => ("אבגדהוזח".repeat(512), None),
         "mixed" => ("abc אבג 456 xyz مرحبا 123 end".repeat(128), None),
+        "mixed_word_8k" | "mixed_all_8k" => wrapped(8),
+        "mixed_word_32k" | "mixed_all_32k" => wrapped(32),
+        "mixed_word_128k" | "mixed_all_128k" => wrapped(128),
         _ => unreachable!(),
     };
-    let range = text.len() / 4..3 * text.len() / 4;
+    let word = case.starts_with("mixed_word_");
+    let range = if word {
+        let start = (text.len() / phrase.len() / 2) * phrase.len();
+        start..start + 3
+    } else if case.starts_with("mixed_all_") {
+        0..text.len()
+    } else {
+        text.len() / 4..3 * text.len() / 4
+    };
     let runs = [TextRun {
         len: text.len(),
         font: font("Menlo"),
@@ -589,7 +610,22 @@ fn selection(case: &&str, cx: &mut BenchAppContext) {
         .remove(0);
     let bounds = line.selection_bounds_for_range(range.clone(), px(18.));
     assert!(bounds.iter().any(|rect| rect.size.width > px(0.)));
-    if width.is_some() {
+    if word {
+        let row = line
+            .rows()
+            .position(|row| {
+                row.runs()
+                    .any(|(_, glyphs)| glyphs.iter().any(|glyph| glyph.index == range.start))
+            })
+            .unwrap();
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].origin.y, px(18.) * row);
+    } else if case.starts_with("mixed_all_") {
+        assert_eq!(bounds.len(), line.row_count());
+        for (row, rect) in bounds.iter().enumerate() {
+            assert_eq!(rect.origin.y, px(18.) * row);
+        }
+    } else if width.is_some() {
         assert!(bounds.len() > 1);
     } else if *case != "mixed" {
         assert_eq!(bounds.len(), 1);
