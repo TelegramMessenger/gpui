@@ -3,7 +3,10 @@ use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
     fallback::FontFallbackIter,
-    skrifa::raw::{FontRef, TableProvider as _, tables::cmap::PlatformId},
+    skrifa::raw::{
+        FontRead as _, FontRef, TableProvider as _,
+        tables::cmap::{CmapSubtable, PlatformId},
+    },
 };
 use gpui::{
     Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
@@ -1375,16 +1378,12 @@ impl CosmicTextSystemState {
             // cosmic-text lays a right-to-left line out from its right edge, so
             // its glyphs come back in right-to-left order. GPUI's wrapping and
             // painting expect visual order, left to right, as DirectWrite and
-            // Core Text return. Reverse the clusters, keeping each cluster's
-            // glyphs in order.
+            // Core Text return.
             layout.glyphs.reverse();
-            for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
-                cluster.reverse();
-            }
         }
 
-        // GPUI takes the edge of a cluster from its first glyph. A mark can come before its
-        // letter, and is placed away from that edge.
+        // GPUI takes the edge of a cluster from its first glyph, so the glyphs that take up space
+        // stay in visual order. A mark can come before its letter, and is placed away from that edge.
         for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
             cluster.sort_by_key(|glyph| glyph.w == 0.);
         }
@@ -2061,8 +2060,8 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 /// Skrifa's `Charmap`.
 #[derive(Clone, Copy, Debug)]
 struct Charmap {
-    face_index: u32,
-    subtable_index: u16,
+    subtable_start: usize,
+    subtable_end: usize,
     encoding: CmapEncoding,
 }
 
@@ -2079,37 +2078,29 @@ impl Charmap {
     /// subtable is a Mac Roman one map no characters.
     fn of(data: &[u8], face_index: u32) -> Option<Self> {
         let font = FontRef::from_index(data, face_index).ok()?;
-        let (subtable_index, record, _) = font.cmap().ok()?.best_subtable()?;
+        let (_, record, subtable) = font.cmap().ok()?.best_subtable()?;
         let encoding = match record.platform_id() {
             PlatformId::Macintosh => return None,
             _ if record.is_symbol() => CmapEncoding::Symbol,
             _ => CmapEncoding::Unicode,
         };
+        let bytes = subtable.offset_data().as_bytes();
+        let subtable_start = bytes.as_ptr().addr() - data.as_ptr().addr();
         Some(Self {
-            face_index,
-            subtable_index,
+            subtable_start,
+            subtable_end: subtable_start + bytes.len(),
             encoding,
         })
     }
 
     /// The glyph `font` draws `character` with, if the subtable maps it.
     fn map(self, font: &CosmicTextFont, character: char) -> Option<GlyphId> {
-        let Self {
-            face_index,
-            subtable_index,
-            encoding,
-        } = self;
-        let font = FontRef::from_index(font.data(), face_index).ok()?;
-        let cmap = font.cmap().ok()?;
-        let subtable = cmap
-            .encoding_records()
-            .get(usize::from(subtable_index))?
-            .subtable(cmap.offset_data())
-            .ok()?;
+        let bytes = font.data().get(self.subtable_start..self.subtable_end)?;
+        let subtable = CmapSubtable::read(bytes.into()).ok()?;
         let code_point = u32::from(character);
         let glyph_id = subtable
             .map_codepoint(code_point)
-            .or_else(|| match encoding {
+            .or_else(|| match self.encoding {
                 CmapEncoding::Symbol if code_point <= 0xFF => {
                     subtable.map_codepoint(0xF000 + code_point)
                 }
@@ -2980,6 +2971,58 @@ mod tests {
             layout_line("\u{5d0} x \u{5d0}").x_for_index(3),
         ];
         assert_eq!(marked, plain);
+        Ok(())
+    }
+
+    #[test]
+    fn clusters_in_right_to_left_lines_start_at_their_leftmost_letter() -> Result<()> {
+        let text_system = text_system()?;
+        text_system.add_fonts(vec![
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansDevanagari-Regular.ttf"
+            )),
+        ])?;
+        let font_id = text_system.font_id(&Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "Noto Sans Hebrew".into(),
+                "Noto Sans Devanagari".into(),
+            ])),
+            ..gpui::font("IBM Plex Sans")
+        })?;
+        // The vowel sign is drawn before its consonant, and no font here joins the emoji.
+        for (text, cluster) in [
+            ("\u{5d0} नि \u{5d1}", "नि"),
+            (
+                "\u{5d0} \u{1f469}\u{200d}\u{1f469} \u{5d1}",
+                "\u{1f469}\u{200d}\u{1f469}",
+            ),
+        ] {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = text_system.layout_line(text, gpui::px(16.), &runs);
+            let start = text.find(cluster).unwrap();
+            let glyphs = layout
+                .runs
+                .iter()
+                .flat_map(|run| &run.glyphs)
+                .filter(|glyph| glyph.index == start)
+                .collect::<Vec<_>>();
+            assert!(glyphs.len() > 1, "{text:?}: {glyphs:?}");
+            let left = glyphs.iter().map(|glyph| glyph.position.x);
+            let left = left.reduce(Pixels::min).unwrap();
+            assert_eq!(layout.x_for_index(start), left, "{text:?}: {glyphs:?}");
+
+            let selected = layout.selection_bounds_for_range(0..text.len(), gpui::px(20.));
+            let selected_width: Pixels = selected.iter().map(|bounds| bounds.size.width).sum();
+            assert!(
+                (selected_width - layout.width).abs() < gpui::px(0.01),
+                "{text:?}: {selected_width} of {} is selected",
+                layout.width
+            );
+        }
         Ok(())
     }
 

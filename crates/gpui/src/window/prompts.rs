@@ -253,9 +253,9 @@ impl Deref for PromptBuilder {
 mod tests {
     use crate::{
         App, AppContext as _, Context, Empty, EventEmitter, FocusHandle, Focusable,
-        InteractiveElement as _, IntoElement, Modifiers, PromptLevel, PromptResponse, Render,
-        StatefulInteractiveElement as _, Styled as _, TestAppContext, Window, div,
-        fallback_prompt_renderer, point, px, white,
+        InteractiveElement as _, IntoElement, Modifiers, ParentElement as _, PromptLevel,
+        PromptResponse, Render, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+        Window, div, fallback_prompt_renderer, point, px, white,
     };
     use accesskit::Role;
     use std::{cell::Cell, rc::Rc};
@@ -454,5 +454,77 @@ mod tests {
         cx.simulate_keystrokes("enter");
         assert_eq!(answer.try_recv(), Ok(Some(0)));
         assert!(cx.debug_bounds("prompt").is_none());
+    }
+
+    #[gpui::test]
+    fn custom_prompt_shows_the_tooltips_of_its_elements(cx: &mut TestAppContext) {
+        struct Tooltip(&'static str);
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let name = self.0;
+                div().debug_selector(move || name.into()).size(px(10.))
+            }
+        }
+
+        fn button(tooltip: &'static str) -> impl IntoElement {
+            div()
+                .id(tooltip)
+                .size(px(50.))
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tooltip)).into())
+        }
+
+        struct Beneath;
+
+        impl Render for Beneath {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                button("beneath")
+            }
+        }
+
+        struct PromptWithTooltip(FocusHandle);
+
+        impl EventEmitter<PromptResponse> for PromptWithTooltip {}
+
+        impl Focusable for PromptWithTooltip {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.0.clone()
+            }
+        }
+
+        impl Render for PromptWithTooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .occlude()
+                    .track_focus(&self.0)
+                    .child(button("prompt"))
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_prompt_builder(|_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| PromptWithTooltip(cx.focus_handle()));
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Beneath);
+        let hover = |x: f32, cx: &mut crate::VisualTestContext| {
+            cx.simulate_mouse_move(point(px(x), px(10.)), None, Modifiers::default());
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(500));
+            cx.run_until_parked();
+        };
+        hover(10., cx);
+        assert!(cx.debug_bounds("beneath").is_some());
+
+        let _answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("beneath").is_none());
+
+        hover(20., cx);
+        assert!(cx.debug_bounds("prompt").is_some());
+        assert!(cx.debug_bounds("beneath").is_none());
     }
 }

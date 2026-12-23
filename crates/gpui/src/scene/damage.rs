@@ -3,7 +3,7 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use gpui_util::collections::FxHasher;
+use gpui_util::collections::{FxHashMap, FxHasher};
 use smallvec::SmallVec;
 
 use super::painted_frame::has_outside_content;
@@ -197,6 +197,7 @@ impl FrameDamage {
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
     pub fn reset(&mut self) {
         self.target = None;
+        self.painted = Vec::new();
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
@@ -217,8 +218,12 @@ impl FrameDamage {
             right: target.width as i32,
             bottom: target.height as i32,
         };
-        let painted = painted_in_order(scene);
         let has_outside_content = has_outside_content(scene);
+        let painted = if has_outside_content {
+            Vec::new()
+        } else {
+            painted_in_order(scene)
+        };
         if has_outside_content || self.target != Some(target) {
             self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
@@ -398,7 +403,20 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         &after[..after.len() - suffix],
     );
 
-    let kept = longest_increasing(&matches(before, after));
+    // После отсечения одинаковых краёв два одиночных элемента заведомо различаются.
+    if before.is_empty() || after.is_empty() || (before.len() == 1 && after.len() == 1) {
+        for painted in before.iter().chain(after) {
+            add(painted.region);
+        }
+        return;
+    }
+
+    let pairs = matches(before, after);
+    let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
+        pairs
+    } else {
+        longest_increasing(&pairs)
+    };
     let (mut kept_before, mut kept_after) = (vec![false; before.len()], vec![false; after.len()]);
     for (before, after) in kept {
         kept_before[before] = true;
@@ -417,36 +435,30 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
 
 /// Pairs equal primitives by their indices, ordered by the index in `after`.
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
-    // Sorting whole numbers that hold the key above the index takes a third of the
-    // instructions of sorting indices by the keys they stand for.
-    let by_key = |painted: &[Painted]| {
-        let mut entries = painted
-            .iter()
-            .enumerate()
-            .map(|(index, painted)| (u128::from(painted.key) << 64) | index as u128)
-            .collect::<Vec<_>>();
-        entries.sort_unstable();
-        entries
-    };
-    let split = |entry: u128| ((entry >> 64) as u64, entry as u64 as usize);
-    let (old, new) = (by_key(before), by_key(after));
-    let mut old = old.into_iter().map(split).peekable();
-    let mut new = new.into_iter().map(split).peekable();
-    let mut pairs = Vec::new();
-    while let (Some(&(old_key, old_index)), Some(&(new_key, new_index))) = (old.peek(), new.peek())
-    {
-        let order = old_key.cmp(&new_key);
-        if order.is_eq() {
-            pairs.push((old_index, new_index));
-        }
-        if order.is_le() {
-            old.next();
-        }
-        if order.is_ge() {
-            new.next();
+    // Одинаковые ключи сопоставляем в порядке рисования. Обход с конца
+    // оставляет в таблице первое вхождение, остальные образуют цепочку.
+    let mut first = FxHashMap::with_capacity_and_hasher(before.len(), Default::default());
+    let mut next = Vec::new();
+    let end = before.len();
+    for (index, item) in before.iter().enumerate().rev() {
+        if let Some(later) = first.insert(item.key, index) {
+            // Ссылки нужны только для повторов. Все следующие индексы меньше.
+            if next.is_empty() {
+                next.resize(index + 1, end);
+            }
+            next[index] = later;
         }
     }
-    pairs.sort_unstable_by_key(|&(_, new_index)| new_index);
+
+    let mut pairs = Vec::new();
+    for (new_index, item) in after.iter().enumerate() {
+        if let Some(old_index) = first.get_mut(&item.key)
+            && *old_index != end
+        {
+            pairs.push((*old_index, new_index));
+            *old_index = next.get(*old_index).copied().unwrap_or(end);
+        }
+    }
     pairs
 }
 
@@ -560,6 +572,20 @@ mod tests {
     }
 
     #[test]
+    fn equal_primitives_are_paired_in_paint_order() {
+        let painted = |key| Painted {
+            key,
+            region: DamageRegion::default(),
+        };
+        let before = [7, 9, 7, 7, 4, 9, 1].map(painted);
+        let after = [9, 7, 9, 9, 1, 7, 1, 4].map(painted);
+        assert_eq!(
+            matches(&before, &after),
+            [(1, 0), (0, 1), (5, 2), (6, 4), (2, 5), (4, 7)]
+        );
+    }
+
+    #[test]
     fn damage_covers_where_a_primitive_was_and_is() {
         let mut damage = FrameDamage::default();
         let still = quad(80.0, 80.0);
@@ -655,10 +681,13 @@ mod tests {
             clear_color,
             ..TARGET
         };
-        assert_eq!(advance(&mut damage, &[], target, 1), whole);
-        assert!(advance(&mut damage, &[], target, 1).is_empty());
+        let quads = [quad(5.0, 10.0)];
+        assert_eq!(advance(&mut damage, &quads, target, 1), whole);
+        assert!(advance(&mut damage, &quads, target, 1).is_empty());
+        assert_eq!(damage.painted.len(), 1);
         damage.reset();
-        assert_eq!(advance(&mut damage, &[], target, 1), whole);
+        assert_eq!(damage.painted.capacity(), 0);
+        assert_eq!(advance(&mut damage, &quads, target, 1), whole);
     }
 
     #[test]
@@ -682,6 +711,42 @@ mod tests {
         }
         assert_eq!(advance(&mut damage, &[], TARGET, 1), whole);
         assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
+    }
+
+    #[test]
+    fn a_backdrop_effect_discards_the_snapshot_until_regular_frames_resume() {
+        let tile = quad(10.0, 10.0);
+        let mut mixed = Scene::default();
+        mixed.insert_primitive(tile);
+        mixed.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(crate::BackdropEffect {
+                bounds: tile.bounds,
+                textures: Vec::new(),
+                steps: Vec::new(),
+            }),
+            tile.content_mask,
+        ));
+        mixed.finish();
+
+        let whole = region(0, 0, 100, 100);
+        for buffers in [0, 1, 3] {
+            let mut damage = FrameDamage::default();
+            advance(&mut damage, &[tile], TARGET, buffers);
+            let expected = if buffers == 0 {
+                DamageRegion::default()
+            } else {
+                whole
+            };
+            for _ in 0..2 {
+                let changes = damage.advance(&mixed, &AtlasChanges::default(), TARGET, buffers);
+                assert_eq!(changes.bounds, expected);
+                assert_eq!(damage.painted.capacity(), 0);
+            }
+            for _ in 0..buffers {
+                assert_eq!(advance(&mut damage, &[tile], TARGET, buffers), whole);
+            }
+            assert!(advance(&mut damage, &[tile], TARGET, buffers).is_empty());
+        }
     }
 
     #[test]

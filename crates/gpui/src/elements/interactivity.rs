@@ -10,8 +10,11 @@ use crate::{
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
     OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
     ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility,
-    Window, WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
-    window::ElementMouseListener,
+    Window, WindowControlArea,
+    element::ElementBox,
+    geometry::PrecisePixels,
+    point, size,
+    window::{DeferredOpacityScope, ElementMouseListener},
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -218,7 +221,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MousePressureEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Capture
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx)
                     }
                 },
@@ -1960,6 +1965,7 @@ struct DragDropInteractivity {
         Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> StyleRefinement>,
     )>,
     group_drag_over_styles: Vec<(TypeId, GroupStyle)>,
+    deferred_opacity_scope: Option<Rc<DeferredOpacityScope>>,
     drop_listeners: Vec<(TypeId, DropListener)>,
     can_drop_predicate: Option<CanDropPredicate>,
     drag_listener: Option<DragListener>,
@@ -2131,17 +2137,23 @@ impl Interactivity {
             |mut element_state, window| {
                 if let Some(element_state) = element_state.as_ref() {
                     let has_active_drag = cx.has_active_drag();
-                    // The listeners that end a press aren't painted while the element is hidden or
-                    // disabled, so they can miss the release.
+                    // Отключённый элемент может пропустить отпускание между кадрами.
                     if let Some(pending_mouse_down) = element_state.pending_mouse_down.as_ref() {
-                        pending_mouse_down.borrow_mut().take_if(|mouse_down| {
-                            has_active_drag || !window.pressed_buttons.contains(&mouse_down.button)
+                        pending_mouse_down.borrow_mut().take_if(|press| {
+                            has_active_drag
+                                || press.generation.is_none()
+                                || !press.is_current(window)
                         });
                     }
-                    if let Some(clicked_state) = element_state.clicked_state.as_ref()
-                        && (has_active_drag || window.pressed_buttons.is_empty())
+                    if let Some(active_press) = element_state.active_press.as_ref()
+                        && active_press.get().is_some_and(|press| {
+                            has_active_drag
+                                || press.generation != window.mouse_press_generation
+                                || press.button_generation
+                                    != window.button_press_generation(press.button)
+                        })
                     {
-                        *clicked_state.borrow_mut() = ElementClickedState::default();
+                        active_press.set(None);
                     }
                 }
 
@@ -2265,13 +2277,13 @@ impl Interactivity {
                 }
 
                 if let Some(element_state) = element_state.as_mut() {
-                    // Identified elements are inactive until a press, even before
-                    // paint installs the handlers that allocate clicked_state.
+                    // До первого нажатия элемент с идентификатором считается неактивным.
                     self.active = Some(
                         element_state
-                            .clicked_state
+                            .active_press
                             .as_ref()
-                            .is_some_and(|state| state.borrow().element),
+                            .and_then(|press| press.get())
+                            .is_some_and(|press| press.clicked.element),
                     );
                     if self.hover_style.is_some() || self.group_hover_style.is_some() {
                         element_state
@@ -2345,9 +2357,21 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(style, scroll_offset, hitbox, window, cx)
+                            let drag = self.drag_drop.as_mut().filter(|drag| {
+                                cx.has_active_drag()
+                                    && (!drag.drag_over_styles.is_empty()
+                                        || !drag.group_drag_over_styles.is_empty())
                             });
+                            let prepaint =
+                                |window: &mut Window| f(style, scroll_offset, hitbox, window, cx);
+                            let result = if let Some(drag) = drag {
+                                let (result, scope) =
+                                    window.with_drag_opacity_scope(style.opacity, prepaint);
+                                drag.deferred_opacity_scope = Some(scope);
+                                result
+                            } else {
+                                window.with_element_opacity(style.opacity, prepaint)
+                            };
                             if pushed_group {
                                 window.prepaint_group_hover.pop();
                             }
@@ -2475,6 +2499,13 @@ impl Interactivity {
             }
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                // Запоминаем позицию после ограничения по размеру содержимого.
+                // Само ограничение не должно отменять отложенную прокрутку.
+                if scroll_handle_state.active_item_hidden
+                    && let Some(item) = scroll_handle_state.active_item.as_mut()
+                {
+                    item.hidden_at = Some(*scroll_offset);
+                }
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
             }
@@ -2518,6 +2549,13 @@ impl Interactivity {
                     computed = self.compute_style_for(conditions, hitbox, window, cx);
                     &computed
                 };
+                if let Some(scope) = self
+                    .drag_drop
+                    .as_mut()
+                    .and_then(|drag| drag.deferred_opacity_scope.take())
+                {
+                    scope.set_painted(style.opacity);
+                }
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2529,7 +2567,10 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
-                    // An active style can show the element, or be what hides it.
+                    // A hover or an active style can show the element, or be what hides it.
+                    if let Some(hitbox) = hitbox {
+                        self.paint_hover_listener(hitbox, element_state.as_deref(), window);
+                    }
                     if (self.active_style.is_some() || self.group_active_style.is_some())
                         && let Some(element_state) = element_state
                     {
@@ -2600,8 +2641,9 @@ impl Interactivity {
 
                                         if window.a11y.is_active() {
                                             if let Some(global_id) = global_id {
+                                                let node_id = global_id.accesskit_node_id();
+                                                window.a11y.mark_hitbox_painted(node_id);
                                                 if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
                                                     for (action, listener) in
                                                         self.a11y_action_listeners.drain(..)
                                                     {
@@ -2799,23 +2841,10 @@ impl Interactivity {
             .unwrap_or_default();
 
         if self.hover_style.is_some() {
-            let hover_state = hover_state.clone();
-            let hitbox_id = hitbox.id;
             // Content can move under a still pointer, which changes what is painted but not the state.
-            let painted_hovered = hitbox_id.is_hovered(window);
-            painted_hover.element = painted_hovered;
-            let current_view = window.current_view();
-
-            window.on_hover_input(move |window, cx| {
-                let hovered = hitbox_id.is_hovered(window);
-                let state_changed = hover_state.as_ref().is_some_and(|state| {
-                    mem::replace(&mut state.borrow_mut().element, hovered) != hovered
-                });
-                if state_changed || hovered != painted_hovered {
-                    cx.notify(current_view);
-                }
-            });
+            painted_hover.element = hitbox.is_hovered(window);
         }
+        self.paint_hover_listener(hitbox, element_state.as_deref(), window);
 
         if let Some(group_hover) = self.group_hover_style.as_ref() {
             if let Some(group_hitbox_id) = GroupHitboxes::get(&group_hover.group, window, cx) {
@@ -2927,12 +2956,17 @@ impl Interactivity {
                             && hitbox.is_hovered(window)
                         {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            let left_is_pending = pending_mouse_down
-                                .as_ref()
-                                .is_some_and(|mouse_down| mouse_down.button == MouseButton::Left)
-                                && window.pressed_buttons.contains(&MouseButton::Left);
+                            let left_is_pending =
+                                pending_mouse_down.as_ref().is_some_and(|press| {
+                                    press.event.button == MouseButton::Left
+                                        && press.generation.is_some()
+                                        && press.is_current(window)
+                                });
                             if event.button == MouseButton::Left || !left_is_pending {
-                                *pending_mouse_down = Some(event.clone());
+                                *pending_mouse_down = Some(PendingMouseDown {
+                                    event: event.clone(),
+                                    generation: window.button_press_generation(event.button),
+                                });
                                 window.refresh();
                             }
                         }
@@ -2940,8 +2974,8 @@ impl Interactivity {
                 });
 
                 if drag_listener.is_some() {
-                    let clicked_state = element_state
-                        .clicked_state
+                    let active_press = element_state
+                        .active_press
                         .get_or_insert_with(Default::default)
                         .clone();
                     let drag_cursor_style = self.base_style.mouse_cursor;
@@ -2953,7 +2987,7 @@ impl Interactivity {
                             if event.pressed_button.is_none()
                                 && pending_mouse_down.borrow_mut().take().is_some()
                             {
-                                *clicked_state.borrow_mut() = ElementClickedState::default();
+                                active_press.set(None);
                                 window.refresh();
                             }
                             return;
@@ -2961,13 +2995,15 @@ impl Interactivity {
 
                         let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                         if event.dragging()
-                            && let Some(mouse_down) = pending_mouse_down.clone()
-                            && mouse_down.button == MouseButton::Left
+                            && let Some(press) = pending_mouse_down.as_ref()
+                            && press.event.button == MouseButton::Left
+                            && press.is_current(window)
                             && !cx.has_active_drag()
-                            && (event.position - mouse_down.position).magnitude() > DRAG_THRESHOLD
+                            && (event.position - press.event.position).magnitude() > DRAG_THRESHOLD
                             && let Some(listener) = drag_listener.take()
                         {
-                            *clicked_state.borrow_mut() = ElementClickedState::default();
+                            let mouse_down = &press.event;
+                            active_press.set(None);
                             let cursor_offset = mouse_down.position - origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
@@ -3088,24 +3124,23 @@ impl Interactivity {
                             // A stopped release never reaches the bubble phase to take this.
                             captured_mouse_down = None;
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
-                            if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
-                                mouse_down.button != event.button
-                                    && window.pressed_buttons.contains(&event.button)
-                            }) {
+                            let Some(press) = pending_mouse_down.as_ref() else {
+                                return;
+                            };
+                            let is_current = press.is_current(window);
+                            if is_current
+                                && press.event.button != event.button
+                                && window.is_mouse_button_pressed(event.button)
+                            {
                                 return;
                             }
-                            if pending_mouse_down.is_some() && hitbox.is_hovered(window) {
-                                captured_mouse_down = pending_mouse_down.take();
-                                window.refresh();
-                            } else if pending_mouse_down.is_some() {
-                                // Clear the pending mouse down event (without firing click handlers)
-                                // if the hitbox is not being hovered.
-                                // This avoids dragging elements that changed their position
-                                // immediately after being clicked.
-                                // See https://github.com/zed-industries/zed/issues/24600 for more details
-                                pending_mouse_down.take();
-                                window.refresh();
+                            let press = pending_mouse_down.take();
+                            // Сбрасываем нажатие и вне hitbox, чтобы переместившийся элемент не начал drag.
+                            // См. https://github.com/zed-industries/zed/issues/24600
+                            if is_current && hitbox.is_hovered(window) {
+                                captured_mouse_down = press.map(|press| press.event);
                             }
+                            window.refresh();
                         }
                         // Fire click handlers during the bubble phase.
                         DispatchPhase::Bubble => {
@@ -3248,6 +3283,31 @@ impl Interactivity {
         }
     }
 
+    fn paint_hover_listener(
+        &self,
+        hitbox: &Hitbox,
+        element_state: Option<&InteractiveElementState>,
+        window: &mut Window,
+    ) {
+        if self.hover_style.is_none() {
+            return;
+        }
+        let hover_state = element_state.and_then(|state| state.hover_state.clone());
+        let hitbox_id = hitbox.id;
+        let painted_hovered = hitbox_id.is_hovered(window);
+        let current_view = window.current_view();
+
+        window.on_hover_input(move |window, cx| {
+            let hovered = hitbox_id.is_hovered(window);
+            let state_changed = hover_state.as_ref().is_some_and(|state| {
+                mem::replace(&mut state.borrow_mut().element, hovered) != hovered
+            });
+            if state_changed || hovered != painted_hovered {
+                cx.notify(current_view);
+            }
+        });
+    }
+
     /// `hitbox` is `None` for a hidden element, which can only be pressed through its group.
     fn paint_active_state_listeners(
         &self,
@@ -3258,16 +3318,15 @@ impl Interactivity {
     ) {
         // We unconditionally bind both the mouse up and mouse down active state handlers
         // Because we might not get a chance to render a frame before the mouse up event arrives.
-        let active_state = element_state
-            .clicked_state
+        let active_press = element_state
+            .active_press
             .get_or_insert_with(Default::default)
             .clone();
 
         {
-            let active_state = active_state.clone();
+            let active_press = active_press.clone();
             window.on_mouse_event(move |_: &MouseUpEvent, phase, window, _cx| {
-                if phase == DispatchPhase::Capture && active_state.borrow().is_clicked() {
-                    *active_state.borrow_mut() = ElementClickedState::default();
+                if phase == DispatchPhase::Capture && active_press.take().is_some() {
                     window.refresh();
                 }
             });
@@ -3279,7 +3338,7 @@ impl Interactivity {
                 .as_ref()
                 .and_then(|group_active| GroupHitboxes::get(&group_active.group, window, cx));
             let hitbox = hitbox.cloned();
-            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _cx| {
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _cx| {
                 if phase == DispatchPhase::Bubble && !window.default_prevented() {
                     let group_hovered = active_group_hitbox
                         .as_ref()
@@ -3288,10 +3347,15 @@ impl Interactivity {
                         .as_ref()
                         .is_some_and(|hitbox| hitbox.is_hovered(window));
                     if group_hovered || element_hovered {
-                        *active_state.borrow_mut() = ElementClickedState {
-                            group: group_hovered,
-                            element: element_hovered,
-                        };
+                        active_press.set(Some(ActivePress {
+                            generation: window.mouse_press_generation,
+                            button: event.button,
+                            button_generation: window.button_press_generation(event.button),
+                            clicked: ElementClickedState {
+                                group: group_hovered,
+                                element: element_hovered,
+                            },
+                        }));
                         window.refresh();
                     }
                 }
@@ -3538,10 +3602,9 @@ impl Interactivity {
             }
         }
 
-        if let Some(clicked_state) = element_state.and_then(|state| state.clicked_state.as_ref()) {
-            let clicked_state = clicked_state.borrow();
-            conditions.group_active = self.group_active_style.is_some() && clicked_state.group;
-            conditions.active = self.active_style.is_some() && clicked_state.element;
+        if let Some(press) = element_state.and_then(|state| state.active_press.as_ref()?.get()) {
+            conditions.group_active = self.group_active_style.is_some() && press.clicked.group;
+            conditions.active = self.active_style.is_some() && press.clicked.element;
         }
 
         conditions
@@ -3587,6 +3650,14 @@ impl Interactivity {
                 let Some(drag) = &self.drag_drop else {
                     return;
                 };
+                let dragged_type = value.type_id();
+                if drag
+                    .drag_over_styles
+                    .iter()
+                    .any(|(state_type, _)| *state_type == dragged_type)
+                {
+                    window.record_drag_over_hover(hitbox.id, dragged_type);
+                }
                 if let Some(predicate) = &drag.can_drop_predicate
                     && !predicate(value, window, cx)
                 {
@@ -3595,14 +3666,14 @@ impl Interactivity {
                 for (state_type, group_drag_style) in &drag.group_drag_over_styles {
                     if let Some(group_hitbox_id) =
                         GroupHitboxes::get(&group_drag_style.group, window, cx)
-                        && *state_type == value.type_id()
+                        && *state_type == dragged_type
                         && group_hitbox_id.is_hovered(window)
                     {
                         style.refine(&group_drag_style.style);
                     }
                 }
                 for (state_type, build_drag_over_style) in &drag.drag_over_styles {
-                    if *state_type == value.type_id() && hitbox.is_hovered(window) {
+                    if *state_type == dragged_type && hitbox.is_hovered(window) {
                         style.refine(&build_drag_over_style(value, window, cx));
                     }
                 }
@@ -3726,12 +3797,12 @@ impl AriaProperties {
 #[derive(Default)]
 pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
-    pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
+    active_press: Option<Rc<Cell<Option<ActivePress>>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     /// How many frames in a row painted a different hover than they laid out.
     hover_corrections: u8,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
-    pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
+    pending_mouse_down: Option<Rc<RefCell<Option<PendingMouseDown>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
     /// recording that we are waiting for the matching keyup to fire a keyboard
@@ -3759,9 +3830,23 @@ pub struct ElementClickedState {
     pub element: bool,
 }
 
-impl ElementClickedState {
-    fn is_clicked(&self) -> bool {
-        self.group || self.element
+#[derive(Clone, Copy)]
+struct ActivePress {
+    generation: u64,
+    button: MouseButton,
+    button_generation: Option<u64>,
+    clicked: ElementClickedState,
+}
+
+struct PendingMouseDown {
+    event: MouseDownEvent,
+    /// У синтетического тапа нет поколения физической кнопки.
+    generation: Option<u64>,
+}
+
+impl PendingMouseDown {
+    fn is_current(&self, window: &Window) -> bool {
+        self.generation == window.button_press_generation(self.event.button)
     }
 }
 
@@ -4052,6 +4137,7 @@ struct ScrollHandleState {
     max_offset: Point<PrecisePixels>,
     child_bounds: ChildBounds,
     scroll_to_bottom: bool,
+    active_item_hidden: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
 }
@@ -4210,6 +4296,7 @@ impl ScrollHandleState {
 struct ScrollActiveItem {
     index: usize,
     strategy: ScrollStrategy,
+    hidden_at: Option<Point<PrecisePixels>>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4232,12 +4319,25 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
-    pub(super) fn set_children(&self, children: Vec<Bounds<Pixels>>) {
-        self.0.borrow_mut().child_bounds = ChildBounds::Explicit(children);
+    pub(super) fn set_children(
+        &self,
+        children: Vec<Bounds<Pixels>>,
+        layouts: &[LayoutId],
+        window: &Window,
+    ) {
+        let mut state = self.0.borrow_mut();
+        // Скрытый элемент и видимый якорь 0×0 могут иметь одинаковые границы.
+        state.active_item_hidden = state
+            .active_item
+            .and_then(|item| layouts.get(item.index))
+            .is_some_and(|id| window.layout_is_hidden(*id));
+        state.child_bounds = ChildBounds::Explicit(children);
     }
 
     pub(super) fn set_uniform_children(&self, children: UniformChildBounds) {
-        self.0.borrow_mut().child_bounds = ChildBounds::Uniform(children);
+        let mut state = self.0.borrow_mut();
+        state.active_item_hidden = false;
+        state.child_bounds = ChildBounds::Uniform(children);
     }
 
     /// Construct a new scroll handle.
@@ -4298,6 +4398,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
+            hidden_at: None,
         });
     }
 
@@ -4309,6 +4410,7 @@ impl ScrollHandle {
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
+            hidden_at: None,
         });
     }
 
@@ -4321,6 +4423,17 @@ impl ScrollHandle {
         let Some(active_item) = state.active_item else {
             return;
         };
+        // Пока цель была скрыта, пользователь или приложение могли прокрутить список.
+        if active_item
+            .hidden_at
+            .is_some_and(|offset| offset != *state.offset.borrow())
+        {
+            state.active_item = None;
+            return;
+        }
+        if state.active_item_hidden {
+            return;
+        }
 
         let active_item = match state.child_bounds.get(active_item.index) {
             Some(bounds) => {
@@ -4375,7 +4488,13 @@ impl ScrollHandle {
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
     pub fn set_offset(&self, position: Point<Pixels>) {
-        let state = self.0.borrow();
+        let mut state = self.0.borrow_mut();
+        if state
+            .active_item
+            .is_some_and(|item| item.hidden_at.is_some())
+        {
+            state.active_item = None;
+        }
         *state.offset.borrow_mut() = position.map(PrecisePixels::from);
     }
 
@@ -4605,7 +4724,7 @@ mod tests {
                                         |state, _| {
                                             let state = state.unwrap();
                                             assert_eq!(
-                                                state.clicked_state.is_some(),
+                                                state.active_press.is_some(),
                                                 id == "button"
                                             );
                                             assert!(state.pending_keyboard_down.is_none());
@@ -4917,6 +5036,292 @@ mod tests {
         }
     }
 
+    struct ActiveStyleButton {
+        enabled: bool,
+        painted: Rc<Cell<(bool, bool)>>,
+    }
+
+    impl Render for ActiveStyleButton {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let painted = self.painted.clone();
+            div().group("row").size(px(50.)).child(
+                div()
+                    .id("button")
+                    .size_full()
+                    .when(self.enabled, |button| {
+                        button
+                            .active(|style| style.text_color(crate::red()))
+                            .group_active("row", |style| style.font_weight(crate::FontWeight::BOLD))
+                            .on_drag((), |_, _, _, cx| cx.new(|_| crate::Empty))
+                    })
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            let style = window.text_style();
+                            painted.set((
+                                style.color == crate::red(),
+                                style.font_weight == crate::FontWeight::BOLD,
+                            ));
+                        },
+                    )),
+            )
+        }
+    }
+
+    fn press_active_style_button(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<ActiveStyleButton>,
+        &mut VisualTestContext,
+        Rc<Cell<(bool, bool)>>,
+    ) {
+        let painted = Rc::new(Cell::new((false, false)));
+        let (button, cx) = cx.add_window_view(|_, _| ActiveStyleButton {
+            enabled: true,
+            painted: painted.clone(),
+        });
+        cx.platform_window().simulate_active_status_change(true);
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(painted.get(), (true, true));
+        (button, cx, painted)
+    }
+
+    fn set_active_style_button_enabled(
+        button: &Entity<ActiveStyleButton>,
+        enabled: bool,
+        cx: &mut VisualTestContext,
+    ) {
+        button.update(cx, |button, cx| {
+            button.enabled = enabled;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_another_button_remains_pressed(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(outside, MouseButton::Right, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_the_button_is_pressed_again_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_the_window_deactivates(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.platform_window().simulate_active_status_change(false);
+        set_active_style_button_enabled(&button, true, cx);
+
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(
+            point(px(200.), px(200.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+    }
+
+    #[gpui::test]
+    fn disabled_active_styles_end_when_a_later_press_starts_a_drag(cx: &mut TestAppContext) {
+        let (button, cx, painted) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_up(
+            point(px(200.), px(200.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        set_active_style_button_enabled(&button, true, cx);
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert_eq!(painted.get(), (true, true));
+
+        let drag_position = point(px(30.), px(30.));
+        cx.simulate_mouse_move(drag_position, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(drag_position, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_ends_when_the_button_is_pressed_again_between_frames(
+        cx: &mut TestAppContext,
+    ) {
+        let (button, cx, _) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                MouseUpEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                MouseDownEvent {
+                    position: outside,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_ends_after_deactivation_and_a_new_press(cx: &mut TestAppContext) {
+        let (button, cx, _) = press_active_style_button(cx);
+        set_active_style_button_enabled(&button, false, cx);
+        cx.platform_window().simulate_active_status_change(false);
+        cx.platform_window().simulate_active_status_change(true);
+        let outside = point(px(200.), px(200.));
+        cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn disabled_pending_drag_survives_the_release_of_another_button(cx: &mut TestAppContext) {
+        let (button, cx, _) = press_active_style_button(cx);
+        let outside = point(px(200.), px(200.));
+        set_active_style_button_enabled(&button, false, cx);
+        cx.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(outside, MouseButton::Right, Modifiers::none());
+        set_active_style_button_enabled(&button, true, cx);
+
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, MouseButton::Left, Modifiers::none());
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_release_missed_by_the_window_ends_the_press(cx: &mut TestAppContext) {
+        #[derive(Clone, Default)]
+        struct Button {
+            painted_active: Rc<Cell<bool>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_active = self.painted_active.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                let record = |name| {
+                    let clicks = self.clicks.clone();
+                    move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                        clicks.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .active(|style| style.text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .on_click(record("left"))
+                    .on_aux_click(record("aux"))
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            painted_active.set(window.text_style().color == crate::red())
+                        },
+                    ))
+            }
+        }
+
+        let button = Button::default();
+        let (_, cx) = cx.add_window_view({
+            let button = button.clone();
+            |_, _| button
+        });
+        let inside = point(px(10.), px(10.));
+        let left = MouseButton::Left;
+
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        cx.simulate_mouse_down(inside, left, Modifiers::none());
+        assert!(button.painted_active.get());
+
+        // The window manager takes over the pointer to move the window, and keeps the release.
+        cx.simulate_event(MouseExitEvent {
+            position: inside,
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        assert_eq!(*button.hover_transitions.borrow(), [true, false]);
+        cx.simulate_mouse_move(inside, None, Modifiers::none());
+        assert!(!button.painted_active.get());
+        assert_eq!(*button.hover_transitions.borrow(), [true, false, true]);
+
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(*button.clicks.borrow(), ["aux"]);
+    }
+
     #[gpui::test]
     fn clicks_use_the_release_of_their_own_button(cx: &mut TestAppContext) {
         struct Button(Rc<RefCell<Vec<&'static str>>>);
@@ -5039,6 +5444,64 @@ mod tests {
             });
             assert_eq!(events.take(), expected);
         }
+    }
+
+    #[gpui::test]
+    fn pressure_reaches_its_position_in_both_phases_after_a_key_press(cx: &mut TestAppContext) {
+        struct Panes(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let events = self.0.clone();
+                    move |_: &MousePressureEvent, _: &mut Window, _: &mut App| {
+                        events.borrow_mut().push(name)
+                    }
+                };
+                let events = self.0.clone();
+                div()
+                    .id("panes")
+                    .focusable()
+                    .flex()
+                    .on_modifiers_changed(move |_, _, _| events.borrow_mut().push("modifiers"))
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .capture_mouse_pressure(record("left capture"))
+                            .on_mouse_pressure(record("left bubble")),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .capture_mouse_pressure(record("right capture"))
+                            .on_mouse_pressure(record("right bubble")),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        cx.simulate_mouse_down(
+            point(px(49.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_keystrokes("a");
+        let position = point(px(51.), px(10.));
+        cx.simulate_event(MousePressureEvent {
+            position,
+            stage: crate::PressureStage::Force,
+            modifiers: Modifiers::shift(),
+            pressure: 0.75,
+        });
+        assert_eq!(events.take(), ["right capture", "right bubble"]);
+        cx.update(|window, _| {
+            assert_eq!(window.mouse_position(), position);
+            assert_eq!(window.modifiers(), Modifiers::shift());
+            assert!(window.last_input_was_keyboard());
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(events.take(), ["modifiers"]);
     }
 
     #[gpui::test]
@@ -5804,6 +6267,58 @@ mod tests {
 
         cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
         assert_eq!(hover_styles(cx), (2, px(30.), px(30.)));
+    }
+
+    #[gpui::test]
+    fn hover_ends_when_a_file_drag_leaves_the_window(cx: &mut TestAppContext) {
+        struct View {
+            painted_red: Rc<Cell<bool>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.painted_red.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .hover(|style| style.text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            painted_red.set(window.text_style().color == crate::red())
+                        },
+                    ))
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            painted_red: painted_red.clone(),
+            hover_transitions: hover_transitions.clone(),
+        });
+        let position = point(px(10.), px(10.));
+        let entered = || FileDropEvent::Entered {
+            position,
+            paths: Default::default(),
+        };
+
+        cx.simulate_event(entered());
+        // The test window opens with the pointer at its origin.
+        hover_transitions.borrow_mut().clear();
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(!painted_red.get());
+        assert!(hover_transitions.borrow().is_empty());
+
+        // macOS also reports an exit after a drop, which leaves the pointer in the window.
+        cx.simulate_event(entered());
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(painted_red.get());
+        assert_eq!(*hover_transitions.borrow(), [true]);
     }
 
     #[gpui::test]
@@ -7872,6 +8387,40 @@ mod tests {
         assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
     }
 
+    /// The release of a key goes to the window that is active by then, so a press that another
+    /// window took over must not click when a later release arrives.
+    #[test]
+    fn keyboard_activation_does_not_leak_when_the_window_is_reactivated() {
+        let (mut cx, window, clicks, focus_a, _focus_b) = setup_keyboard_activation_test();
+        let activate = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        // Enter pressed on "a", then a dialog opens and gets its release...
+        activate(&mut cx);
+        focus_and_draw(&mut cx, window, &focus_a);
+        key_down(&mut cx, window, "enter");
+        let dialog = cx.add_window(|_, _| crate::Empty).into();
+        cx.update_window(dialog, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        key_up(&mut cx, dialog, "enter");
+
+        // ...and the next Enter press closes the dialog, which leaves its release to "a".
+        key_down(&mut cx, dialog, "enter");
+        cx.update_window(dialog, |_, window, _| window.remove_window())
+            .unwrap();
+        activate(&mut cx);
+        key_up(&mut cx, window, "enter");
+        assert!(clicks.borrow().is_empty(), "clicks: {:?}", clicks.borrow());
+
+        key_down(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+        assert_eq!(*clicks.borrow(), ["a"]);
+    }
+
     /// A non-activation key *released* during the press must cancel the pending
     /// activation. For the sequence escape-down, space-down, escape-up,
     /// space-up the space forms a clean down/up pair, but the intervening
@@ -8416,6 +8965,71 @@ mod tests {
         });
         assert_eq!(state.max_offset_for_scrollbar().y, px(40.));
         assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(40.));
+    }
+
+    #[gpui::test]
+    fn scroll_to_item_waits_for_a_hidden_row(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let mut draw = |hidden| {
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let rows = div()
+                    .id("rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&handle)
+                    .child(div().size(px(0.)))
+                    .children((0..10).map(|row| {
+                        let item = div().h(px(50.));
+                        if hidden && row == 6 {
+                            item.hidden()
+                        } else {
+                            item
+                        }
+                    }));
+                ScrollView::wrap(rows, cx)
+            });
+        };
+
+        draw(false);
+        for (strategy, expected) in [
+            (ScrollStrategy::FirstVisible, -250.),
+            (ScrollStrategy::Top, -300.),
+        ] {
+            handle.set_offset(point(px(0.), px(-100.)));
+            // Учитываем нулевой якорь перед первой строкой.
+            match strategy {
+                ScrollStrategy::FirstVisible => handle.scroll_to_item(7),
+                ScrollStrategy::Top => handle.scroll_to_top_of_item(7),
+            }
+            draw(true);
+            assert_eq!(handle.offset().y, px(-100.));
+            draw(false);
+            assert_eq!(handle.offset().y, px(expected));
+        }
+
+        // Явная позиция важнее отложенного запроса даже при возврате к исходной.
+        for expected in [-150., -100.] {
+            handle.set_offset(point(px(0.), px(-100.)));
+            handle.scroll_to_top_of_item(7);
+            draw(true);
+            handle.set_offset(point(px(0.), px(-150.)));
+            handle.set_offset(point(px(0.), px(expected)));
+            draw(false);
+            assert_eq!(handle.offset().y, px(expected));
+        }
+
+        handle.set_offset(point(px(0.), px(-400.)));
+        handle.scroll_to_top_of_item(7);
+        draw(true);
+        assert_eq!(handle.offset().y, px(-350.));
+        draw(false);
+        assert_eq!(handle.offset().y, px(-300.));
+
+        // Видимый якорь 0×0 по-прежнему должен прокручивать к началу.
+        handle.scroll_to_top_of_item(0);
+        draw(false);
+        assert_eq!(handle.offset().y, px(0.));
     }
 
     #[gpui::test]
@@ -8987,6 +9601,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hover_styles_can_show_and_hide_an_element(cx: &mut TestAppContext) {
+        struct Buttons([Rc<Cell<bool>>; 2]);
+
+        impl Render for Buttons {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [shown, hidden] = self.0.each_ref().map(|painted| {
+                    painted.set(false);
+                    let painted = painted.clone();
+                    canvas(|_, _, _| {}, move |_, _, _, _| painted.set(true))
+                });
+                div()
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .invisible()
+                            .hover(|style| style.visible())
+                            .child(shown),
+                    )
+                    .child(
+                        div()
+                            .id("hidden")
+                            .size(px(10.))
+                            .hover(|style| style.invisible())
+                            .child(hidden),
+                    )
+            }
+        }
+
+        let painted = [(); 2].map(|_| Rc::new(Cell::new(false)));
+        let (_, cx) = cx.add_window_view(|_, _| Buttons(painted.clone()));
+        for (position, expected) in [
+            (point(px(50.), px(50.)), [false, true]),
+            (point(px(5.), px(5.)), [true, true]),
+            (point(px(5.), px(15.)), [false, false]),
+            (point(px(50.), px(50.)), [false, true]),
+        ] {
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            assert_eq!(
+                painted.each_ref().map(|painted| painted.get()),
+                expected,
+                "pointer at {position:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn active_styles_apply_to_elements_without_other_mouse_interactivity(cx: &mut TestAppContext) {
         struct View {
             element_width: Rc<Cell<Pixels>>,
@@ -9134,6 +9794,88 @@ mod tests {
         cx.simulate_event(exit);
         cx.simulate_mouse_move(point(px(-20.), px(10.)), Some(left), Modifiers::none());
         assert!(cx.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
+    fn a_missed_release_is_replaced_by_a_new_press_on_reentry(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        let left = MouseButton::Left;
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+
+        // Окно не получило отпускания. Следующее нажатие начинается вне элемента,
+        // прежде чем окно получит движение без зажатой кнопки.
+        cx.simulate_mouse_down(point(px(100.), px(100.)), left, Modifiers::none());
+        let inside = point(px(30.), px(30.));
+        cx.simulate_mouse_move(inside, left, Modifiers::none());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(painted.get(), (false, false));
+        cx.simulate_mouse_up(inside, left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_missed_release_of_another_button_keeps_the_active_styles(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        let left = MouseButton::Left;
+        let right = MouseButton::Right;
+        let outside = point(px(100.), px(100.));
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(painted.get(), (true, true));
+        cx.simulate_mouse_up(outside, right, Modifiers::none());
+        cx.simulate_mouse_up(outside, left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_missed_release_redraws_active_styles_after_a_held_button_reentry(cx: &mut TestAppContext) {
+        let (_, cx, painted) = press_active_style_button(cx);
+        // В тестовом режиме окно рисуется при завершении обработки события.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let left = MouseButton::Left;
+        let right = MouseButton::Right;
+        let outside = point(px(100.), px(100.));
+        cx.simulate_mouse_down(outside, right, Modifiers::none());
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), px(10.)),
+            pressed_button: Some(left),
+            ..Default::default()
+        });
+        cx.simulate_mouse_move(outside, right, Modifiers::none());
+
+        let mut platform = cx.platform_window();
+        platform.simulate_frame_request(Default::default());
+        cx.update(|window, _| {
+            assert!(!window.pointer_left);
+            assert!(!window.invalidator.is_dirty());
+        });
+        assert_eq!(painted.get(), (true, true));
+
+        platform.simulate_input(
+            MouseDownEvent {
+                position: outside,
+                button: left,
+                modifiers: Modifiers::none(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+        );
+        let dirty = cx.update(|window, _| window.invalidator.is_dirty());
+        platform.simulate_frame_request(Default::default());
+        assert_eq!((dirty, painted.get()), (true, (false, false)));
+
+        cx.simulate_mouse_up(outside, right, Modifiers::none());
+        cx.simulate_mouse_up(outside, left, Modifiers::none());
     }
 
     #[gpui::test]

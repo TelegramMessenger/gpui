@@ -156,11 +156,18 @@ enum PendingDispatchUpdate {
     },
 }
 
+// Most elements have no keyboard handlers. A clickable element usually registers
+// one key-down and one key-up handler together.
+#[derive(Default)]
+pub(crate) struct KeyboardListeners {
+    pub(crate) keys: SmallVec<[KeyListener; 2]>,
+    pub(crate) modifiers: SmallVec<[ModifiersChangedListener; 1]>,
+}
+
 #[derive(Default)]
 pub(crate) struct DispatchNode {
-    pub(crate) key_listeners: Vec<KeyListener>,
+    pub(crate) keyboard_listeners: Option<Box<KeyboardListeners>>,
     pub(crate) action_listeners: Vec<DispatchActionListener>,
-    pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
     pub(crate) context: Option<KeyContext>,
     focus_id: Option<FocusId>,
     view_id: Option<EntityId>,
@@ -333,8 +340,14 @@ impl DispatchTree {
                 view: node.view_id.is_some(),
                 focusable: node.focus_id.is_some(),
                 context: node.context.clone(),
-                keys: node.key_listeners.len(),
-                modifiers: node.modifiers_changed_listeners.len(),
+                keys: node
+                    .keyboard_listeners
+                    .as_ref()
+                    .map_or(0, |listeners| listeners.keys.len()),
+                modifiers: node
+                    .keyboard_listeners
+                    .as_ref()
+                    .map_or(0, |listeners| listeners.modifiers.len()),
                 actions: node
                     .action_listeners
                     .iter()
@@ -629,12 +642,18 @@ impl DispatchTree {
     }
 
     pub(crate) fn on_key_event(&mut self, listener: KeyListener) {
-        self.active_node().key_listeners.push(listener);
+        self.active_node()
+            .keyboard_listeners
+            .get_or_insert_default()
+            .keys
+            .push(listener);
     }
 
     pub(crate) fn on_modifiers_changed(&mut self, listener: ModifiersChangedListener) {
         self.active_node()
-            .modifiers_changed_listeners
+            .keyboard_listeners
+            .get_or_insert_default()
+            .modifiers
             .push(listener);
     }
 
@@ -969,9 +988,8 @@ impl DispatchTree {
 
 impl DispatchNode {
     fn clear_paint_state(&mut self) {
-        self.key_listeners.clear();
+        self.keyboard_listeners = None;
         self.action_listeners.clear();
-        self.modifiers_changed_listeners.clear();
         self.context = None;
     }
 }
@@ -3657,5 +3675,26 @@ mod tests {
 
         tree.free_nodes([id]);
         assert_eq!(tree.nodes[id.0].action_listeners.capacity(), 0);
+    }
+
+    #[test]
+    fn hidden_nodes_release_keyboard_listener_storage() {
+        let mut tree = test_dispatch_tree(Vec::new());
+        let root = tree.push_node();
+        let child = tree.push_node();
+        for _ in 0..32 {
+            tree.on_key_event(Rc::new(|_, _, _, _| {}));
+            tree.on_modifiers_changed(Rc::new(|_, _, _| {}));
+        }
+        tree.pop_node();
+        tree.pop_node();
+        tree.publish(Some(root));
+
+        let (nodes, _) = tree.snapshot_live_nodes(&[root, child]);
+        assert_eq!((nodes[1].keys, nodes[1].modifiers), (32, 32));
+        tree.clear_paint_state([child]);
+        let node = tree.node(child);
+        assert_eq!(node.parent, Some(root));
+        assert!(node.keyboard_listeners.is_none());
     }
 }

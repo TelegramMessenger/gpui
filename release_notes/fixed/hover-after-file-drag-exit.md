@@ -1,0 +1,1 @@
+gpui: `.hover()` styles and `on_hover` listeners no longer start when files dragged from another application leave the window. The element under the last position of the drag stayed hovered until the pointer came back.

@@ -479,13 +479,7 @@ impl AppContext for AsyncWindowContext {
             return None;
         }
         // An entity created outside a window has no current window until it is rendered.
-        let window_id = app
-            .current_window_by_entity
-            .get(&entity_id)
-            .copied()
-            .unwrap_or(self.window.window_id());
-        app.update_window_id(window_id, |_, window, cx| f(window, cx))
-            .ok()
+        app.with_window_or(entity_id, self.window.window_id(), f)
     }
 
     fn read_window<T, R>(

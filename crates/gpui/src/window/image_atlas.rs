@@ -522,8 +522,30 @@ impl Window {
         if self.glyph_cache.added_tile_bytes <= self.glyph_cache.max_added_tile_bytes {
             return;
         }
-        // Views that are reused in later frames keep the tiles they were painted with.
-        let painted = self.rendered_frame.records.painted_tiles();
+        // Views that are reused in later frames keep the tiles they were painted with,
+        // and uncached root views stream sprites directly into the scene without a record.
+        let mut painted = self.rendered_frame.records.painted_tiles();
+        painted.extend(
+            self.rendered_frame
+                .scene
+                .monochrome_sprites
+                .iter()
+                .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id)),
+        );
+        painted.extend(
+            self.rendered_frame
+                .scene
+                .subpixel_sprites
+                .iter()
+                .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id)),
+        );
+        painted.extend(
+            self.rendered_frame
+                .scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| (sprite.tile.texture_id, sprite.tile.tile_id)),
+        );
         let is_painted = |tile: AtlasTile| painted.contains(&(tile.texture_id, tile.tile_id));
 
         let mut unused = FxHashSet::default();
@@ -1102,6 +1124,49 @@ mod tests {
             most_sprites < 60,
             "{most_sprites} sprites stayed in the atlas"
         );
+        test_cx.quit();
+    }
+
+    #[gpui::test]
+    fn evicting_unused_sprites_keeps_uncached_root_sprites(cx: &mut TestAppContext) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let (view, cx) = test_cx.add_window_view(|_, _| SizedSprites {
+            extent: Rc::new(Cell::new(16.)),
+            child: None,
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(window.rendered_frame.scene.monochrome_sprites.len(), 2);
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+
+            let mut keys = Vec::new();
+            window.sprite_atlas.remove_where(&mut |key| {
+                keys.push(key.clone());
+                false
+            });
+            let live_tiles: Vec<_> = keys
+                .into_iter()
+                .filter_map(|key| {
+                    window
+                        .sprite_atlas
+                        .get_or_insert_with(key, &mut || Ok(None))
+                        .unwrap()
+                })
+                .collect();
+            for sprite in &window.rendered_frame.scene.monochrome_sprites {
+                assert!(live_tiles.contains(&sprite.tile));
+            }
+        });
         test_cx.quit();
     }
 

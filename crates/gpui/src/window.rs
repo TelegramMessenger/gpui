@@ -34,7 +34,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::SpriteAnimation,
+    scene::{BufferRetention, SpriteAnimation, shrink_vec},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -95,8 +95,8 @@ use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
-    CheckoutSlot, DeferredDrawId, ElementStateId, FrameRecordId, FrameRecords,
-    FrameRecordsCheckpoint, FreedRecords,
+    CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
+    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -206,6 +206,10 @@ impl WindowInvalidator {
     pub(crate) fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
         // Observers still need the change when this frame can render it.
         cx.push_effect(Effect::Notify { emitter: entity });
+        self.invalidate_view_locally(entity, cx)
+    }
+
+    fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -218,7 +222,7 @@ impl WindowInvalidator {
         };
         if needs_frame {
             #[cfg(feature = "profiler")]
-            let dirty_at = Self::record_frame_dirty(&mut inner, || cx.background_executor().now());
+            let dirty_at = Self::record_frame_dirty(&mut inner, || _cx.background_executor().now());
             let became_dirty = !inner.dirty;
             inner.dirty = true;
             let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
@@ -924,12 +928,59 @@ pub(crate) struct DeferredDraw {
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     opacity: f32,
+    drag_opacity: Option<DeferredOpacity>,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
     record: Option<FrameRecordId>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+#[derive(Clone)]
+struct DeferredOpacity {
+    scope: Option<Rc<DeferredOpacityScope>>,
+    factor: f32,
+}
+
+impl DeferredOpacity {
+    fn resolve(&self) -> Option<f32> {
+        if let Some(scope) = &self.scope {
+            Some(scope.resolve()? * self.factor)
+        } else {
+            Some(self.factor)
+        }
+    }
+}
+
+pub(crate) struct DeferredOpacityScope {
+    inherited: DeferredOpacity,
+    value: Cell<DeferredOpacityValue>,
+}
+
+#[derive(Clone, Copy)]
+enum DeferredOpacityValue {
+    Unpainted,
+    Painted(f32),
+    Resolved(f32),
+}
+
+impl DeferredOpacityScope {
+    pub(crate) fn set_painted(&self, opacity: Option<f32>) {
+        self.value
+            .set(DeferredOpacityValue::Painted(opacity.unwrap_or(1.0)));
+    }
+
+    fn resolve(&self) -> Option<f32> {
+        let local = match self.value.get() {
+            DeferredOpacityValue::Unpainted => return None,
+            DeferredOpacityValue::Painted(opacity) => opacity,
+            DeferredOpacityValue::Resolved(opacity) => return Some(opacity),
+        };
+        let opacity = self.inherited.resolve()? * local;
+        self.value.set(DeferredOpacityValue::Resolved(opacity));
+        Some(opacity)
+    }
 }
 
 pub(crate) struct ElementStateSlot {
@@ -952,9 +1003,12 @@ pub(crate) struct Frame {
     dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     window_control_hitboxes: Vec<(WindowControlArea, HitboxId)>,
+    window_control_hitboxes_retention: BufferRetention,
     pub(crate) deferred_draws: SlotMap<DeferredDrawId, DeferredDraw>,
     active_deferred_draws: Vec<DeferredDrawId>,
+    active_deferred_draws_retention: BufferRetention,
     painted_images: Vec<ImageTileKey>,
+    painted_images_retention: BufferRetention,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1112,9 +1166,12 @@ impl Frame {
             dispatch_tree,
             scene: Scene::default(),
             window_control_hitboxes: Vec::new(),
+            window_control_hitboxes_retention: BufferRetention::default(),
             deferred_draws: SlotMap::with_key(),
             active_deferred_draws: Vec::new(),
+            active_deferred_draws_retention: BufferRetention::default(),
             painted_images: Vec::new(),
+            painted_images_retention: BufferRetention::default(),
 
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: FxHashMap::default(),
@@ -1384,6 +1441,8 @@ pub struct Window {
     text_style_stack: Vec<TextStyleRefinement>,
     rendered_entity_stack: Vec<EntityId>,
     element_offset_stack: Vec<Point<Pixels>>,
+    deferred_drag_opacity: Option<DeferredOpacity>,
+    pending_drag_over_updates: FxHashSet<EntityId>,
     element_opacity: f32,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
@@ -1403,6 +1462,7 @@ pub struct Window {
     tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
+    dirty_views_retention: BufferRetention,
     processed_view_notifications: usize,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
@@ -1412,8 +1472,11 @@ pub struct Window {
     mouse_hit_test: HitTest,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
     pub(crate) pointer_left: bool,
-    /// Buttons whose press this window has received and whose release it has not.
-    pub(crate) pressed_buttons: FxHashSet<MouseButton>,
+    /// Поколения кнопок, нажатие которых окно получило и ещё не получило отпускания.
+    pressed_buttons: FxHashMap<MouseButton, u64>,
+    button_press_sequence: u64,
+    /// Меняется при отпускании кнопки или деактивации окна и завершает активные стили.
+    pub(crate) mouse_press_generation: u64,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1444,8 +1507,8 @@ pub struct Window {
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
-    /// Incremented every time focus moves. Used to invalidate a
-    /// pending keyboard activation state when focus changes.
+    /// Incremented every time focus moves or the window is deactivated. Used
+    /// to invalidate a pending keyboard activation state when focus changes.
     focus_generation: FocusGeneration,
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
@@ -2431,6 +2494,17 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.active.set(active);
+                        if !active {
+                            // The release of a key that is down goes to another window.
+                            window.focus_generation.advance();
+                            window.mouse_press_generation =
+                                window.mouse_press_generation.wrapping_add(1);
+                            window.button_press_sequence =
+                                window.button_press_sequence.wrapping_add(1);
+                            for generation in window.pressed_buttons.values_mut() {
+                                *generation = window.button_press_sequence;
+                            }
+                        }
                         #[cfg(target_os = "macos")]
                         if active && let Some(tabs) = window.platform_window.tabbed_windows() {
                             SystemWindowTabController::sync_tab_group(cx, tabs);
@@ -2511,13 +2585,17 @@ impl Window {
                     .update(&mut cx, |_, window, _cx| {
                         let areas = &window.rendered_frame.window_control_hitboxes;
                         // Hit hitboxes are ordered front to back, so a button wins over the
-                        // drag area behind it.
-                        window.mouse_hit_test.ids.iter().find_map(|hit_id| {
-                            areas
-                                .iter()
-                                .find(|(_, hitbox_id)| hitbox_id == hit_id)
-                                .map(|(area, _)| *area)
-                        })
+                        // drag area behind it. Those past the hover count are hit for scrolling
+                        // only.
+                        let hit_test = &window.mouse_hit_test;
+                        hit_test.ids[..hit_test.hover_hitbox_count]
+                            .iter()
+                            .find_map(|hit_id| {
+                                areas
+                                    .iter()
+                                    .find(|(_, hitbox_id)| hitbox_id == hit_id)
+                                    .map(|(area, _)| *area)
+                            })
                     })
                     .with_context(|| {
                         format!(
@@ -2603,6 +2681,8 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            deferred_drag_opacity: None,
+            pending_drag_over_updates: FxHashSet::default(),
             element_opacity: 1.0,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
@@ -2617,6 +2697,7 @@ impl Window {
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
             dirty_views: FxHashSet::default(),
+            dirty_views_retention: BufferRetention::default(),
             processed_view_notifications: 0,
             focus_listeners: SingleSubscriberSet::new(),
             focus_lost_listeners: SingleSubscriberSet::new(),
@@ -2625,7 +2706,9 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
-            pressed_buttons: FxHashSet::default(),
+            pressed_buttons: FxHashMap::default(),
+            button_press_sequence: 0,
+            mouse_press_generation: 0,
             modifiers,
             capslock,
             scale_factor,
@@ -4027,11 +4110,19 @@ impl Window {
         self.captured_hitbox
     }
 
+    pub(crate) fn button_press_generation(&self, button: MouseButton) -> Option<u64> {
+        self.pressed_buttons.get(&button).copied()
+    }
+
+    pub(crate) fn is_mouse_button_pressed(&self, button: MouseButton) -> bool {
+        self.pressed_buttons.contains_key(&button)
+    }
+
     pub(crate) fn track_preheld_drag_buttons(&mut self, drag_button: MouseButton) {
         self.secondary_drag_buttons.clear();
         self.secondary_drag_buttons.extend(
             self.pressed_buttons
-                .iter()
+                .keys()
                 .copied()
                 .filter(|&button| button != drag_button),
         );
@@ -4135,7 +4226,13 @@ impl Window {
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
         let prev_root = self.rendered_frame.records.begin_frame();
+        let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
+        shrink_vec(
+            &mut self.rendered_frame.active_deferred_draws,
+            &mut self.rendered_frame.active_deferred_draws_retention,
+            active_deferred_draws_used,
+        );
         self.freed_records.clear();
         self.rendered_frame.dispatch_tree.deactivate();
 
@@ -4161,8 +4258,19 @@ impl Window {
         }
 
         self.sweep_freed_records(prev_root);
+        if !full_refresh && let Some(dragged) = cx.active_drag_value() {
+            self.schedule_drag_over_updates(dragged.as_ref().type_id());
+        }
 
+        let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
+        if let Some(target) = self.dirty_views_retention.shrink_target(
+            dirty_views_used,
+            self.dirty_views.capacity(),
+            size_of::<EntityId>(),
+        ) {
+            self.dirty_views.shrink_to(target);
+        }
         self.rendered_frame.window_active = self.active.get();
 
         // Register the last painted input handler with the platform window.
@@ -4212,9 +4320,23 @@ impl Window {
             self.rendered_frame.scene.clear();
             self.rendered_frame.tab_stops.clear();
         }
+        let painted_images_used = self.rendered_frame.painted_images.len();
+        self.rendered_frame.painted_images.clear();
+        shrink_vec(
+            &mut self.rendered_frame.painted_images,
+            &mut self.rendered_frame.painted_images_retention,
+            painted_images_used,
+        );
         self.rendered_frame
             .records
             .collect_painted_images(&mut self.rendered_frame.painted_images);
+        let window_control_hitboxes_used = self.rendered_frame.window_control_hitboxes.len();
+        self.rendered_frame.window_control_hitboxes.clear();
+        shrink_vec(
+            &mut self.rendered_frame.window_control_hitboxes,
+            &mut self.rendered_frame.window_control_hitboxes_retention,
+            window_control_hitboxes_used,
+        );
         self.rendered_frame
             .records
             .collect_window_control_hitboxes(&mut self.rendered_frame.window_control_hitboxes);
@@ -4519,10 +4641,15 @@ impl Window {
             self.prompt = Some(prompt);
         } else if let Some(element) = cx.prepaint_drag_preview(self) {
             active_drag_element = Some(element);
-        } else {
-            tooltip_element = self.prepaint_tooltip(cx);
         }
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
+
+        // After the prompt, whose elements can ask for a tooltip too.
+        let tooltip_deferred_start = self.rendered_frame.active_deferred_draws.len();
+        if active_drag_element.is_none() {
+            tooltip_element = self.prepaint_tooltip(cx);
+        }
+        self.prepaint_deferred_draws(tooltip_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
@@ -4550,11 +4677,13 @@ impl Window {
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
-        } else if let Some(mut tooltip_element) = tooltip_element {
+        }
+        self.paint_deferred_draws(overlay_deferred_start..tooltip_deferred_start, cx);
+        if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
         self.paint_deferred_draws(
-            overlay_deferred_start..self.rendered_frame.active_deferred_draws.len(),
+            tooltip_deferred_start..self.rendered_frame.active_deferred_draws.len(),
             cx,
         );
 
@@ -4699,6 +4828,7 @@ impl Window {
                         absolute_offset,
                         content_mask,
                         opacity,
+                        drag_opacity,
                     ) = {
                         let deferred_draw = &self.rendered_frame.deferred_draws[draw_id];
                         self.element_id_stack
@@ -4720,6 +4850,7 @@ impl Window {
                             deferred_draw.absolute_offset,
                             deferred_draw.content_mask,
                             deferred_draw.opacity,
+                            deferred_draw.drag_opacity.clone(),
                         )
                     };
                     self.rendered_frame
@@ -4733,7 +4864,12 @@ impl Window {
                                 window.with_absolute_element_offset(absolute_offset, |window| {
                                     window.with_content_mask(content_mask, |window| {
                                         window.with_element_opacity(Some(opacity), |window| {
-                                            element.prepaint(window, cx);
+                                            window.with_deferred_drag_opacity(
+                                                drag_opacity,
+                                                |window| {
+                                                    element.prepaint(window, cx);
+                                                },
+                                            );
                                         });
                                     });
                                 });
@@ -4820,7 +4956,12 @@ impl Window {
                         deferred_draw.current_view,
                         deferred_draw.content_mask,
                         deferred_draw.rem_size,
-                        deferred_draw.opacity,
+                        // Ключ кэша view не учитывает частично вычисленное произведение.
+                        deferred_draw
+                            .drag_opacity
+                            .as_ref()
+                            .and_then(DeferredOpacity::resolve)
+                            .unwrap_or(deferred_draw.opacity),
                     )
                 };
                 self.rendered_frame
@@ -4999,6 +5140,51 @@ impl Window {
         }
     }
 
+    pub(crate) fn record_drag_over_hover(&mut self, hitbox_id: HitboxId, dragged_type: TypeId) {
+        if self.invalidator.is_paint()
+            && !self.rendered_frame.records.is_at_root()
+            && let Some(owner) = self.rendered_entity_stack.last().copied()
+        {
+            let was_hovered = hitbox_id.is_hovered(self);
+            self.rendered_frame
+                .records
+                .record_drag_over_hover(DragOverHoverBinding {
+                    owner,
+                    hitbox_id,
+                    dragged_type,
+                    was_hovered,
+                });
+        }
+    }
+
+    fn schedule_drag_over_updates(&mut self, dragged_type: TypeId) {
+        // После очистки старых записей здесь остаются только hitbox текущей сцены.
+        let mut pending = mem::take(&mut self.pending_drag_over_updates);
+        let needs_callback = pending.is_empty();
+        for binding in self
+            .rendered_frame
+            .records
+            .reused_drag_over_hover_bindings()
+        {
+            if binding.dragged_type == dragged_type
+                && binding.hitbox_id.is_hovered(self) != binding.was_hovered
+            {
+                pending.insert(binding.owner);
+            }
+        }
+        self.pending_drag_over_updates = pending;
+        if needs_callback && !self.pending_drag_over_updates.is_empty() {
+            self.on_next_frame(|window, cx| {
+                let pending = mem::take(&mut window.pending_drag_over_updates);
+                if cx.has_active_drag() {
+                    for owner in pending {
+                        window.invalidator.invalidate_view_locally(owner, cx);
+                    }
+                }
+            });
+        }
+    }
+
     /// Push a text style onto the stack, and call a function with that style active.
     /// Use [`Window::text_style`] to get the current, combined text style. This method
     /// should only be called as part of element drawing.
@@ -5144,6 +5330,11 @@ impl Window {
 
         let previous_opacity = self.element_opacity;
         self.element_opacity = previous_opacity * opacity;
+        let previous_deferred_factor = self.deferred_drag_opacity.as_mut().map(|deferred| {
+            let previous = deferred.factor;
+            deferred.factor *= opacity;
+            previous
+        });
         let record_group = self.invalidator.is_paint()
             && self.rendered_frame.records.is_at_root()
             && self.rendered_frame.scene.composite_recording();
@@ -5156,6 +5347,50 @@ impl Window {
             self.rendered_frame.scene.pop_composite_group();
         }
         self.element_opacity = previous_opacity;
+        if let Some(previous) = previous_deferred_factor {
+            self.deferred_drag_opacity
+                .as_mut()
+                .expect("область opacity должна восстановиться после prepaint")
+                .factor = previous;
+        }
+        result
+    }
+
+    pub(crate) fn with_drag_opacity_scope<R>(
+        &mut self,
+        opacity: Option<f32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, Rc<DeferredOpacityScope>) {
+        let inherited = self
+            .deferred_drag_opacity
+            .clone()
+            .unwrap_or(DeferredOpacity {
+                scope: None,
+                factor: self.element_opacity(),
+            });
+        let scope = Rc::new(DeferredOpacityScope {
+            inherited,
+            value: Cell::new(DeferredOpacityValue::Unpainted),
+        });
+        // Локальный множитель хранится отдельно, чтобы paint мог заменить даже ноль.
+        let deferred = DeferredOpacity {
+            scope: Some(scope.clone()),
+            factor: 1.0,
+        };
+        let result = self.with_element_opacity(opacity, |window| {
+            window.with_deferred_drag_opacity(Some(deferred), f)
+        });
+        (result, scope)
+    }
+
+    fn with_deferred_drag_opacity<R>(
+        &mut self,
+        opacity: Option<DeferredOpacity>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = mem::replace(&mut self.deferred_drag_opacity, opacity);
+        let result = f(self);
+        self.deferred_drag_opacity = previous;
         result
     }
 
@@ -5472,6 +5707,7 @@ impl Window {
             content_mask,
             rem_size: self.rem_size(),
             opacity: self.element_opacity(),
+            drag_opacity: self.deferred_drag_opacity.clone(),
             priority,
             element: Some(element),
             absolute_offset,
@@ -6538,6 +6774,14 @@ impl Window {
             .scrollbar_gutter(layout_id, self.scale_factor())
     }
 
+    pub(crate) fn layout_is_hidden(&self, layout_id: LayoutId) -> bool {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_ref()
+            .expect("движок раскладки доступен во время prepaint")
+            .layout_is_hidden(layout_id)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
@@ -7014,24 +7258,49 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        // macOS also reports an exit after a drop, when the pointer is still in the window.
+        let file_drag_left =
+            matches!(event, PlatformInput::FileDrop(FileDropEvent::Exited)) && cx.has_active_drag();
+
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
             PlatformInput::MouseMove(mouse_move) => {
                 self.mouse_position = mouse_move.position;
                 self.modifiers = mouse_move.modifiers;
+                // The window missed the release, for example because the window manager took over the
+                // pointer to move the window. Drawing drops the presses of buttons that are up.
+                if mouse_move.pressed_button.is_none() && !self.pressed_buttons.is_empty() {
+                    self.pressed_buttons.clear();
+                    self.secondary_drag_buttons.clear();
+                    self.captured_hitbox = None;
+                    self.refresh();
+                }
                 PlatformInput::MouseMove(mouse_move)
             }
             PlatformInput::MouseDown(mouse_down) => {
                 self.mouse_position = mouse_down.position;
                 self.modifiers = mouse_down.modifiers;
-                self.pressed_buttons.insert(mouse_down.button);
+                // Новое нажатие заменяет предыдущее, даже если его отпускание не дошло.
+                self.button_press_sequence = self.button_press_sequence.wrapping_add(1);
+                if self
+                    .pressed_buttons
+                    .insert(mouse_down.button, self.button_press_sequence)
+                    .is_some()
+                {
+                    self.refresh();
+                }
                 PlatformInput::MouseDown(mouse_down)
             }
             PlatformInput::MouseUp(mouse_up) => {
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
+            }
+            PlatformInput::MousePressure(pressure) => {
+                self.mouse_position = pressure.position;
+                self.modifiers = pressure.modifiers;
+                PlatformInput::MousePressure(pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
@@ -7115,10 +7384,7 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::MousePressure(_)
-            | PlatformInput::Touch(_)
-            | PlatformInput::KeyDown(_)
-            | PlatformInput::KeyUp(_) => event,
+            PlatformInput::Touch(_) | PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
         self.pending_modifier.saw_other_input |= match &event {
@@ -7139,6 +7405,9 @@ impl Window {
             | PlatformInput::ModifiersChanged(_) => false,
         };
 
+        if matches!(&event, PlatformInput::MouseUp(_)) {
+            self.mouse_press_generation = self.mouse_press_generation.wrapping_add(1);
+        }
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -7146,10 +7415,15 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        // Runs after the listeners, which check whether they were hovered.
+        if file_drag_left {
+            self.pointer_left = true;
+        }
+
         // A release of a button that was never pressed is a held button's release under another
         // name, so no press can still be held afterwards.
         if let PlatformInput::MouseUp(mouse_up) = &event
-            && !self.pressed_buttons.remove(&mouse_up.button)
+            && self.pressed_buttons.remove(&mouse_up.button).is_none()
         {
             self.pressed_buttons.clear();
             self.secondary_drag_buttons.clear();
@@ -7418,8 +7692,8 @@ impl Window {
         if let Some(mouse_up) = event.downcast_ref::<MouseUpEvent>()
             && !self.capture_button.is_some_and(|button| {
                 button != mouse_up.button
-                    && self.pressed_buttons.contains(&button)
-                    && self.pressed_buttons.contains(&mouse_up.button)
+                    && self.is_mouse_button_pressed(button)
+                    && self.is_mouse_button_pressed(mouse_up.button)
             })
         {
             self.captured_hitbox = None;
@@ -7840,7 +8114,10 @@ impl Window {
         for node_id in dispatch_path {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
 
-            for key_listener in node.key_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for key_listener in listeners.keys.clone() {
                 key_listener(event, DispatchPhase::Capture, self, cx);
                 if !cx.is_propagating() {
                     return;
@@ -7852,7 +8129,10 @@ impl Window {
         for node_id in dispatch_path.iter().rev() {
             // Handle low level key events
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for key_listener in node.key_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for key_listener in listeners.keys.clone() {
                 key_listener(event, DispatchPhase::Bubble, self, cx);
                 if !cx.is_propagating() {
                     return;
@@ -7872,7 +8152,10 @@ impl Window {
         };
         for node_id in dispatch_path.iter().rev() {
             let node = self.rendered_frame.dispatch_tree.node(*node_id);
-            for listener in node.modifiers_changed_listeners.clone() {
+            let Some(listeners) = &node.keyboard_listeners else {
+                continue;
+            };
+            for listener in listeners.modifiers.clone() {
                 listener(event, self, cx);
                 if !cx.is_propagating() {
                     return;
@@ -8540,13 +8823,17 @@ impl Window {
                     .filter(|bounds| !bounds.is_empty());
                 if let Some(bounds) = visible_bounds {
                     let center = bounds.center();
-                    // Something in front of the node, such as the backdrop of a dialog, would
-                    // receive the click in its place.
-                    if let Some(hitbox_id) = self.a11y.node_hitboxes.get(&request.target_node) {
-                        let hit_test = self.rendered_frame.hit_test(center);
-                        if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
-                            return;
+                    // Something in front of the node, such as the backdrop of a dialog, or
+                    // behind it when it is invisible would receive the click in its place.
+                    match self.a11y.node_hitboxes.get(&request.target_node) {
+                        Some(a11y::NodeHitbox::Painted(hitbox_id)) => {
+                            let hit_test = self.rendered_frame.hit_test(center);
+                            if !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id) {
+                                return;
+                            }
                         }
+                        Some(a11y::NodeHitbox::Prepainted(_)) => return,
+                        None => {}
                     }
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
                         button: MouseButton::Left,
@@ -11883,6 +12170,73 @@ mod tests {
         }
     }
 
+    struct InvisibleButtonView {
+        clicked: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for InvisibleButtonView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |name: &'static str| {
+                let clicked = self.clicked.clone();
+                div()
+                    .id(name)
+                    .role(accesskit::Role::Button)
+                    .aria_label(name)
+                    .size(px(20.))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        clicked.borrow_mut().push(name)
+                    })
+            };
+
+            button("row")
+                .size_full()
+                .child(button("delete").invisible())
+                .child(div().invisible().child(button("nested")))
+                .child(button("reply"))
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_on_an_invisible_node_does_not_reach_what_is_behind_it(cx: &mut TestAppContext) {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicked = clicked.clone();
+            move |_, _| InvisibleButtonView { clicked }
+        });
+        cx.simulate_accessibility_activation();
+
+        for (label, expected) in [
+            ("delete", vec![]),
+            ("nested", vec![]),
+            ("reply", vec!["reply"]),
+            ("row", vec!["row"]),
+        ] {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (target_node, target_tree) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .map(|(id, _)| (*id, update.tree_id))
+                    .unwrap();
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action: accesskit::Action::Click,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            });
+            assert_eq!(*clicked.borrow(), expected, "clicking {label:?}");
+            clicked.borrow_mut().clear();
+        }
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn click_accessible_button(window: &mut Window, cx: &mut crate::App) {
         let update = window.last_a11y_tree_update().unwrap();
@@ -12912,6 +13266,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    #[gpui::test]
+    fn pointer_capture_ends_when_the_window_missed_the_release(cx: &mut TestAppContext) {
+        struct Slider;
+
+        impl Render for Slider {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, hitbox, window, _| {
+                        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                            if phase.bubble() {
+                                window.capture_pointer(hitbox.id);
+                            }
+                        });
+                    },
+                )
+                .size(px(50.))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Slider);
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(10.));
+        let captured = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.captured_hitbox().is_some())
+        };
+        let none = crate::Modifiers::none();
+
+        cx.simulate_mouse_down(inside, MouseButton::Left, none);
+        cx.simulate_mouse_move(outside, Some(MouseButton::Left), none);
+        assert!(captured(cx));
+        cx.simulate_mouse_move(outside, None, none);
+        assert!(!captured(cx));
     }
 
     #[gpui::test]
@@ -15053,6 +15442,69 @@ mod tests {
     }
 
     #[gpui::test]
+    fn window_controls_behind_a_blocking_overlay_are_not_hit(cx: &mut TestAppContext) {
+        use crate::WindowControlArea;
+
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(32.))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .size(px(32.))
+                                    .window_control_area(WindowControlArea::Close),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(120.))
+                            .h(px(32.))
+                            .block_mouse_except_scroll(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(168.))
+                            .size(px(32.))
+                            .window_control_area(WindowControlArea::Min)
+                            .block_mouse_except_scroll(),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TitleBar);
+        let mut platform_window = cx.platform().expect_window(window.into());
+        for (position, expected) in [
+            (point(px(16.), px(16.)), None),
+            (point(px(60.), px(16.)), None),
+            (point(px(140.), px(16.)), Some(WindowControlArea::Drag)),
+            (point(px(180.), px(16.)), Some(WindowControlArea::Min)),
+        ] {
+            platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }));
+            assert_eq!(
+                platform_window.simulate_window_control_hit_test(),
+                expected,
+                "at {position:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn cached_view_preserves_window_control_hitboxes(cx: &mut TestAppContext) {
         use crate::{StyleRefinement, WindowControlArea};
 
@@ -16401,6 +16853,52 @@ mod tests {
                 size(px(500.), px(400.))
             ))
         );
+    }
+
+    #[gpui::test]
+    fn frame_per_frame_buffers_shrink_after_sustained_low_usage(cx: &mut TestAppContext) {
+        use crate::{EntityId, HitboxId, WindowControlArea};
+        let window = cx.add_empty_window();
+        let (peak_deferred, peak_images, peak_controls, peak_dirty) = window.update(|window, _| {
+            window.rendered_frame.active_deferred_draws.reserve(4_096);
+            window.rendered_frame.painted_images.reserve(4_096);
+            window.rendered_frame.window_control_hitboxes.reserve(4_096);
+            window.dirty_views.reserve(4_096);
+
+            let peak_deferred = window.rendered_frame.active_deferred_draws.capacity();
+            let peak_images = window.rendered_frame.painted_images.capacity();
+            let peak_controls = window.rendered_frame.window_control_hitboxes.capacity();
+            let peak_dirty = window.dirty_views.capacity();
+
+            assert!(peak_deferred * size_of::<super::DeferredDrawId>() > 16 * 1024);
+            assert!(peak_images * size_of::<super::ImageTileKey>() > 16 * 1024);
+            assert!(peak_controls * size_of::<(WindowControlArea, HitboxId)>() > 16 * 1024);
+            assert!(peak_dirty * size_of::<EntityId>() > 16 * 1024);
+
+            (peak_deferred, peak_images, peak_controls, peak_dirty)
+        });
+
+        window.update(|window, cx| {
+            for _ in 0..63 {
+                window.draw(cx).clear(cx);
+            }
+            assert_eq!(
+                window.rendered_frame.active_deferred_draws.capacity(),
+                peak_deferred
+            );
+            assert_eq!(window.rendered_frame.painted_images.capacity(), peak_images);
+            assert_eq!(
+                window.rendered_frame.window_control_hitboxes.capacity(),
+                peak_controls
+            );
+            assert_eq!(window.dirty_views.capacity(), peak_dirty);
+
+            window.draw(cx).clear(cx);
+            assert!(window.rendered_frame.active_deferred_draws.capacity() < peak_deferred / 4);
+            assert!(window.rendered_frame.painted_images.capacity() < peak_images / 4);
+            assert!(window.rendered_frame.window_control_hitboxes.capacity() < peak_controls / 4);
+            assert!(window.dirty_views.capacity() < peak_dirty / 4);
+        });
     }
 }
 

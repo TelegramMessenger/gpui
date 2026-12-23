@@ -1,7 +1,7 @@
 use crate::{
     AnyView, AnyWindowHandle, AppContext, AsyncApp, DispatchPhase, EntityId, EventEmitter,
     FocusHandle, FocusOutEvent, Focusable, Global, Priority, Reservation, Subscription, Task,
-    WeakEntity, Window, WindowHandle, WindowVisibility, app::Effect,
+    WeakEntity, Window, WindowHandle, WindowId, WindowVisibility, app::Effect,
 };
 use anyhow::Result;
 use futures::FutureExt;
@@ -306,9 +306,10 @@ impl<'a, T: 'static> Context<'a, T> {
     ) {
         let view = self.weak_entity();
         let entity_id = self.entity_id();
-        self.ensure_window(entity_id, window.handle.id);
+        let window_id = window.handle.id;
+        self.ensure_window(entity_id, window_id);
         self.app.defer(move |cx| {
-            cx.with_window(entity_id, |window, cx| {
+            cx.with_window_or(entity_id, window_id, |window, cx| {
                 view.update(cx, |view, cx| f(view, window, cx)).ok();
             });
         });
@@ -329,10 +330,13 @@ impl<'a, T: 'static> Context<'a, T> {
         let observed = observed.downgrade();
         let observer = self.weak_entity();
         let observer_id = self.entity_id();
-        self.ensure_window(observer_id, window.handle.id);
+        let window_id = window.handle.id;
+        self.ensure_window(observer_id, window_id);
         self.new_observer(
             observed_id,
-            Box::new(move |cx| invoke_observer_in(&observer, &observed, cx, &mut on_notify)),
+            Box::new(move |cx| {
+                invoke_observer_in(&observer, &observed, window_id, cx, &mut on_notify)
+            }),
         )
     }
 
@@ -352,13 +356,14 @@ impl<'a, T: 'static> Context<'a, T> {
         let emitter = emitter.downgrade();
         let subscriber = self.weak_entity();
         let subscriber_id = self.entity_id();
-        self.ensure_window(subscriber_id, window.handle.id);
+        let window_id = window.handle.id;
+        self.ensure_window(subscriber_id, window_id);
         self.new_subscription(
             emitter.entity_id(),
             (
                 TypeId::of::<Evt>(),
                 Box::new(move |event, cx| {
-                    invoke_subscriber_in(&subscriber, &emitter, event, cx, &mut on_event)
+                    invoke_subscriber_in(&subscriber, &emitter, window_id, event, cx, &mut on_event)
                 }),
             ),
         )
@@ -887,13 +892,14 @@ fn invoke_subscriber<T: 'static, Emitter: 'static, Event: 'static>(
 fn invoke_observer_in<T: 'static, W: 'static>(
     observer: &WeakEntity<T>,
     observed: &WeakEntity<W>,
+    registered_window: WindowId,
     cx: &mut App,
     on_notify: &mut dyn FnMut(&mut T, Entity<W>, &mut Window, &mut Context<T>),
 ) -> bool {
     let Some((observer, observed)) = observer.upgrade().zip(observed.upgrade()) else {
         return false;
     };
-    cx.with_window(observer.entity_id(), |window, cx| {
+    cx.with_window_or(observer.entity_id(), registered_window, |window, cx| {
         observer.update(cx, |observer, cx| {
             on_notify(observer, observed, window, cx);
         });
@@ -905,6 +911,7 @@ fn invoke_observer_in<T: 'static, W: 'static>(
 fn invoke_subscriber_in<T: 'static, Emitter: 'static, Event: 'static>(
     subscriber: &WeakEntity<T>,
     emitter: &WeakEntity<Emitter>,
+    registered_window: WindowId,
     event: &dyn Any,
     cx: &mut App,
     on_event: &mut dyn FnMut(&mut T, &Entity<Emitter>, &Event, &mut Window, &mut Context<T>),
@@ -913,7 +920,7 @@ fn invoke_subscriber_in<T: 'static, Emitter: 'static, Event: 'static>(
         return false;
     };
     let event = event.downcast_ref().expect("invalid event type");
-    cx.with_window(subscriber.entity_id(), |window, cx| {
+    cx.with_window_or(subscriber.entity_id(), registered_window, |window, cx| {
         subscriber.update(cx, |subscriber, cx| {
             on_event(subscriber, &emitter, event, window, cx);
         });
