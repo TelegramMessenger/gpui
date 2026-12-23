@@ -7707,7 +7707,11 @@ impl Window {
             id,
             bounds,
             clip,
-            behavior,
+            behavior: if self.in_invisible_element {
+                HitboxBehavior::Normal
+            } else {
+                behavior
+            },
         };
         self.rendered_frame.records.current().hitboxes.push(hitbox);
         hitbox

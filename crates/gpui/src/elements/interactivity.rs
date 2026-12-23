@@ -2496,9 +2496,12 @@ impl Interactivity {
                     // Учитываем точные края рамки при проверке попадания указателя.
                     window.overflow_clip(bounds, style),
                     |window| {
+                        let invisible = style.visibility == Visibility::Hidden
+                            && !this.pointer_decides_visibility();
                         let hitbox = if this.should_insert_hitbox(style, window, cx) {
-                            let recorded =
-                                window.insert_recorded_hitbox(bounds, this.hitbox_behavior);
+                            let recorded = window.with_invisible_contents(invisible, |window| {
+                                window.insert_recorded_hitbox(bounds, this.hitbox_behavior)
+                            });
                             // The listeners share this hitbox. Keep it until they register at paint.
                             if let Some(first) = this.mouse_listeners.first_mut() {
                                 first.hitbox = Some(recorded);
@@ -2549,8 +2552,6 @@ impl Interactivity {
                             } else {
                                 false
                             };
-                        let invisible = style.visibility == Visibility::Hidden
-                            && !this.pointer_decides_visibility();
                         let drag = this.drag_drop.as_mut().filter(|drag| {
                             cx.has_active_drag()
                                 && (!drag.drag_over_styles.is_empty()
@@ -8949,6 +8950,50 @@ mod tests {
             ),
             (false, false, false)
         );
+    }
+
+    #[gpui::test]
+    fn invisible_elements_do_not_block_the_mouse(cx: &mut TestAppContext) {
+        struct View {
+            overlay: fn() -> Div,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("button")
+                            .size(px(50.))
+                            .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
+                    )
+                    .child((self.overlay)().absolute().inset_0())
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, _| View {
+            overlay: div,
+            clicks: clicks.clone(),
+        });
+        let received = [
+            (|| div().occlude()) as fn() -> Div,
+            || div().occlude().invisible(),
+            || div().invisible().child(div().size_full().occlude()),
+        ]
+        .map(|overlay| {
+            view.update(cx, |view, cx| {
+                view.overlay = overlay;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.simulate_click(point(px(10.), px(10.)), Modifiers::none());
+            clicks.take()
+        });
+        assert_eq!(received, [0, 1, 1]);
     }
 
     #[gpui::test]
