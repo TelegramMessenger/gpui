@@ -764,7 +764,7 @@ pub trait PlatformDisplay: Debug {
 
     /// Get the default bounds for this display to place a window
     fn default_bounds(&self) -> Bounds<Pixels> {
-        let bounds = self.bounds();
+        let bounds = self.visible_bounds();
         let center = bounds.center();
         let clipped_window_size = DEFAULT_WINDOW_SIZE.min(&bounds.size);
 
@@ -4522,5 +4522,34 @@ mod tests {
         let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
         assert_eq!(layout.left, [None, None, None]);
         assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn default_bounds_uses_visible_bounds() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let cases = [
+            // Top bar (38px) and left dock (60px) shrinking both axes below DEFAULT_WINDOW_SIZE.
+            (
+                Bounds::new(point(px(60.), px(38.)), size(px(1380.), px(862.))),
+                Bounds::new(point(px(60.), px(38.)), size(px(1380.), px(862.))),
+            ),
+            // Left dock (80px) and top bar (38px) offsetting origin and horizontal center.
+            (
+                Bounds::new(point(px(80.), px(38.)), size(px(1840.), px(1042.))),
+                Bounds::new(point(px(232.), px(38.)), size(px(1536.), px(1042.))),
+            ),
+        ];
+
+        for (visible_bounds, expected) in cases {
+            platform.set_display_visible_bounds(DisplayId(1), visible_bounds);
+            let default = platform.primary_display().unwrap().default_bounds();
+            assert_eq!(default, expected);
+            assert_eq!(default.intersect(&visible_bounds), default);
+        }
     }
 }

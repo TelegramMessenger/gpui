@@ -12595,11 +12595,28 @@ mod tests {
 
     #[gpui::test]
     async fn default_window_fits_in_the_visible_area_of_its_display(cx: &mut TestAppContext) {
-        // A taskbar along the bottom, then along the top of the 1920x1080 test display.
-        for top in [px(0.), px(48.)] {
-            let visible_bounds = Bounds::new(point(px(0.), top), size(px(1920.), px(1032.)));
+        use crate::Platform as _;
+
+        // Bottom taskbar, top taskbar, and right dock on the 1920x1080 test display.
+        for (visible_bounds, expected_bounds) in [
+            (
+                Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.))),
+                Bounds::new(point(px(192.), px(0.)), size(px(1536.), px(1032.))),
+            ),
+            (
+                Bounds::new(point(px(0.), px(48.)), size(px(1920.), px(1032.))),
+                Bounds::new(point(px(192.), px(48.)), size(px(1536.), px(1032.))),
+            ),
+            (
+                Bounds::new(point(px(0.), px(0.)), size(px(1700.), px(1080.))),
+                Bounds::new(point(px(82.), px(0.)), size(px(1536.), px(1080.))),
+            ),
+        ] {
             cx.platform()
                 .set_display_visible_bounds(crate::DisplayId(1), visible_bounds);
+            let default_bounds = cx.platform().primary_display().unwrap().default_bounds();
+            assert_eq!(default_bounds, expected_bounds);
+            assert_eq!(default_bounds.intersect(&visible_bounds), default_bounds);
             let window = cx
                 .update(|cx| cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty)))
                 .await
@@ -12607,6 +12624,7 @@ mod tests {
             window
                 .update(cx, |_, window, _| {
                     let bounds = window.bounds();
+                    assert_eq!(bounds, expected_bounds);
                     assert_eq!(bounds.intersect(&visible_bounds), bounds);
                     window.remove_window();
                 })
