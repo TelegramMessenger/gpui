@@ -35,7 +35,7 @@ mod logging;
 mod platform;
 #[cfg(any(target_family = "wasm", test))]
 mod run_replacements;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 mod text_system;
 #[cfg(target_family = "wasm")]
 mod viewport;
