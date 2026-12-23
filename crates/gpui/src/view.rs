@@ -258,7 +258,7 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<Box<StyleRefinement>>,
-    #[cfg(feature = "profiler")]
+    #[cfg(any(feature = "profiler", debug_assertions))]
     view_type_name: &'static str,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
@@ -274,13 +274,16 @@ impl<V: View> ViewElement<V> {
     /// Wraps a view whose draw time profiling attributes to `view_type_name`,
     /// such as an entity's type rather than [`Entity`]'s.
     #[track_caller]
-    #[cfg_attr(not(feature = "profiler"), expect(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "profiler", debug_assertions)),
+        expect(unused_variables)
+    )]
     pub(crate) fn with_type_name(view: V, view_type_name: &'static str) -> Self {
         let entity_id = view.entity_id();
         ViewElement {
             entity_id,
             cached_style: None,
-            #[cfg(feature = "profiler")]
+            #[cfg(any(feature = "profiler", debug_assertions))]
             view_type_name,
             view: Some(view),
             #[cfg(debug_assertions)]
@@ -382,6 +385,8 @@ impl<V: View> Element for ViewElement<V> {
     ) -> PrepaintedView {
         if let Some(entity_id) = self.entity_id {
             // Stateful path.
+            #[cfg(debug_assertions)]
+            window.record_a11y_view_type(entity_id, self.view_type_name);
             #[cfg(feature = "profiler")]
             let start = window.begin_view_profile();
             let prepainted = window.prepaint_view(
@@ -469,6 +474,52 @@ fn request_layout_view(
             }
         }
     })
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use crate::StatefulInteractiveElement;
+    use crate::{AppContext, Context, InteractiveElement, ParentElement, TestAppContext, div};
+
+    struct ChildView;
+
+    impl Render for ChildView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().id("child").role(accesskit::Role::Button)
+        }
+    }
+
+    struct RootView {
+        child: Entity<ChildView>,
+        cached_child: Entity<ChildView>,
+    }
+
+    impl Render for RootView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("root")
+                .role(accesskit::Role::Group)
+                .child(self.child.clone())
+                .child(self.cached_child.clone().cached(Default::default()))
+        }
+    }
+
+    #[crate::test]
+    fn records_type_names_for_child_views_and_cached_child_views(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| RootView {
+            child: cx.new(|_| ChildView),
+            cached_child: cx.new(|_| ChildView),
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let json = window.debug_a11y_tree_json().unwrap();
+            let view = std::any::type_name::<ChildView>();
+            assert!(json.matches(&format!("\"view\": \"{view}\"")).count() >= 2);
+        });
+    }
 }
 
 #[inline(never)]
