@@ -453,9 +453,8 @@ impl Element for UniformList {
                 item: padded_bounds.size,
                 contents: content_size,
             });
-            // A list that is hidden or still empty has nothing to scroll in, so the
-            // request waits.
-            if self.item_count > 0 && list_height > PrecisePixels::ZERO {
+            // A list may know its row count before the rows have a measurable height.
+            if content_height > PrecisePixels::ZERO && list_height > PrecisePixels::ZERO {
                 handle.deferred_scroll_to_item.take()
             } else {
                 None
@@ -1752,6 +1751,39 @@ mod test {
             .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
             .collect::<Vec<_>>();
         assert_eq!(item_tops, expected_tops);
+    }
+
+    #[gpui::test]
+    fn scroll_requests_wait_for_rows_with_height(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for flipped in [false, true] {
+            for target in [Some(50), None] {
+                let handle = UniformListScrollHandle::new();
+                let expected = if let Some(index) = target {
+                    handle.scroll_to_item(index, ScrollStrategy::Bottom);
+                    index
+                } else {
+                    handle.scroll_to_bottom();
+                    if flipped { 0 } else { 99 }
+                };
+                let rows = Rc::new(RefCell::new(Vec::new()));
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
+                    cx.new(|_| TestList {
+                        handle: handle.clone(),
+                        count: 100,
+                        row: px(0.),
+                        padding: px(0.),
+                        flipped,
+                        rows: rows.clone(),
+                    })
+                    .into_any_element()
+                });
+                assert!(rows.borrow().is_empty());
+
+                let rows = draw_list(cx, &handle, 100, px(60.), px(20.), flipped);
+                assert_eq!(rows.last(), Some(&(expected, px(40.))));
+            }
+        }
     }
 
     #[gpui::test]

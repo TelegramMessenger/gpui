@@ -1459,9 +1459,35 @@ pub struct RenderGlyphParams {
     pub dilation: u8,
 }
 
+/// [`RenderGlyphParams`] packed for lookups.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphKey {
+    font_id: usize,
+    flags: u64,
+    sizes: u64,
+}
+
+impl GlyphKey {
+    /// The key of another glyph for a key without a glyph and subpixel variant.
+    #[inline(always)]
+    pub(crate) fn with_glyph(self, glyph_id: GlyphId, subpixel_variant: Point<u8>) -> Self {
+        Self {
+            flags: self.flags | Self::glyph_flags(glyph_id, subpixel_variant),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    fn glyph_flags(glyph_id: GlyphId, subpixel_variant: Point<u8>) -> u64 {
+        u64::from(subpixel_variant.x)
+            | (u64::from(subpixel_variant.y) << 8)
+            | (u64::from(glyph_id.0) << 32)
+    }
+}
+
 impl RenderGlyphParams {
     #[inline]
-    fn key(&self) -> (usize, u64, u64) {
+    pub(crate) fn key(&self) -> GlyphKey {
         let Self {
             font_id,
             glyph_id,
@@ -1472,15 +1498,17 @@ impl RenderGlyphParams {
             subpixel_rendering,
             dilation,
         } = *self;
-        let flags = u64::from(subpixel_variant.x)
-            | (u64::from(subpixel_variant.y) << 8)
+        let flags = GlyphKey::glyph_flags(glyph_id, subpixel_variant)
             | (u64::from(dilation) << 16)
             | (u64::from(is_emoji) << 24)
-            | (u64::from(subpixel_rendering) << 25)
-            | (u64::from(glyph_id.0) << 32);
+            | (u64::from(subpixel_rendering) << 25);
         let sizes = (u64::from(canonical_float_bits(font_size.0)) << 32)
             | u64::from(canonical_float_bits(scale_factor));
-        (font_id.0, flags, sizes)
+        GlyphKey {
+            font_id: font_id.0,
+            flags,
+            sizes,
+        }
     }
 }
 

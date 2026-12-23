@@ -345,16 +345,18 @@ fn client_drag_captures_until_release_and_wheels_use_screen_coordinates() -> any
 fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     let (events, height) = with_custom_title_bar(|window, hwnd, _, platform| {
         let inner = platform.window_for_test(hwnd).unwrap();
-        let lines = &inner
-            .system_settings()
-            .mouse_wheel_settings
-            .wheel_scroll_lines;
+        let settings = &inner.system_settings().mouse_wheel_settings;
+        settings.wheel_scroll_chars.set(5);
         let events = Rc::new(RefCell::new(Vec::new()));
         inner.state.callbacks.input.set(Some(Box::new({
             let events = events.clone();
             move |event| {
                 if let PlatformInput::Scroll(event) = event {
-                    events.borrow_mut().push(event.delta);
+                    events.borrow_mut().push((
+                        event.delta,
+                        event.modifiers.shift,
+                        event.modifiers.control,
+                    ));
                 }
                 DispatchEventResult {
                     propagate: false,
@@ -362,20 +364,31 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
                 }
             }
         })));
-        for (setting, delta) in [(u32::MAX, 120i16), (u32::MAX, -60), (3, 60), (0, 120)] {
-            lines.set(setting);
-            let wheel = WPARAM((delta as u16 as usize) << 16);
+        for (message, setting, delta, flags) in [
+            (WM_MOUSEWHEEL, u32::MAX, 120i16, 0),
+            (WM_MOUSEWHEEL, u32::MAX, -60, 0),
+            (WM_MOUSEWHEEL, 3, 60, MK_CONTROL.0),
+            (WM_MOUSEWHEEL, 0, 120, 0),
+            (WM_MOUSEWHEEL, u32::MAX, 60, MK_SHIFT.0),
+            (WM_MOUSEHWHEEL, 3, 120, (MK_CONTROL | MK_SHIFT).0),
+            (WM_MOUSEHWHEEL, 3, -60, 0),
+        ] {
+            settings.wheel_scroll_lines.set(setting);
+            let wheel = WPARAM(((delta as u16 as usize) << 16) | flags as usize);
             // SAFETY: Only the hidden test window receives the packed wheel delta.
-            unsafe { SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel), Some(LPARAM(0))) };
+            unsafe { SendMessageW(hwnd, message, Some(wheel), Some(LPARAM(0))) };
         }
         (events.take(), window.viewport_size().height)
     })?;
     assert!(height > px(0.));
     let [
-        ScrollDelta::Pixels(up),
-        ScrollDelta::Pixels(down),
-        ScrollDelta::Lines(lines),
-        ScrollDelta::Lines(disabled),
+        (ScrollDelta::Pixels(up), false, false),
+        (ScrollDelta::Pixels(down), false, false),
+        (ScrollDelta::Lines(lines), false, true),
+        (ScrollDelta::Lines(disabled), false, false),
+        (ScrollDelta::Lines(shifted), true, false),
+        (ScrollDelta::Lines(horizontal), true, true),
+        (ScrollDelta::Lines(reverse), false, false),
     ] = events.as_slice()
     else {
         panic!("unexpected wheel events: {events:?}")
@@ -384,6 +397,9 @@ fn page_scroll_uses_the_logical_window_height() -> anyhow::Result<()> {
     assert_eq!(*down, point(px(0.), height * -0.5));
     assert_eq!(*lines, point(0., 1.5));
     assert_eq!(*disabled, point(0., 0.));
+    assert_eq!(*shifted, point(2.5, 0.));
+    assert_eq!(*horizontal, point(-5., 0.));
+    assert_eq!(*reverse, point(2.5, 0.));
     Ok(())
 }
 

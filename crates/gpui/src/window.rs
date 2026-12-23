@@ -34,10 +34,10 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::{BufferRetention, SpriteAnimation, shrink_vec},
+    scene::{BufferRetention, GlyphSprite, SpriteAnimation, shrink_vec},
     size,
     svg_renderer::SvgContent,
-    text_system::LineLayoutIndex,
+    text_system::{GlyphKey, LineLayoutIndex},
     transparent_black,
 };
 #[cfg(target_os = "macos")]
@@ -213,7 +213,7 @@ impl WindowInvalidator {
         self.invalidate_view_locally(entity, cx)
     }
 
-    fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
+    pub(crate) fn invalidate_view_locally(&self, entity: EntityId, _cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
         if inner.notified_view_ids.insert(entity) {
@@ -867,6 +867,7 @@ impl TooltipId {
 pub(crate) struct TooltipBounds {
     id: TooltipId,
     bounds: Bounds<Pixels>,
+    contains_mouse: bool,
 }
 
 #[derive(Clone)]
@@ -1304,11 +1305,9 @@ pub(crate) struct GlyphPaintState {
 /// The resolved rendering parameters shared by a span of glyphs with one font and color.
 pub(crate) struct PreparedGlyphRun {
     content_mask: ContentMask<ScaledPixels>,
-    font_id: FontId,
-    font_size: Pixels,
-    subpixel_rendering: bool,
     color: Hsla,
-    dilation: u8,
+    /// Without a glyph and its subpixel variant.
+    params: RenderGlyphParams,
 }
 
 /// Subpixel text needs both platform support and an opaque background to blend against.
@@ -1318,6 +1317,16 @@ fn can_use_subpixel_rendering(platform_window: &dyn PlatformWindow) -> bool {
 }
 
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
+
+/// Whether any of `bounds` is inside `mask`. Never for a glyph without a finite position.
+// Compares plain floats, unlike `Bounds::intersects`, since this runs for each glyph.
+#[inline(always)]
+fn is_visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> bool {
+    bounds.left().0 < mask.right().0
+        && bounds.right().0 > mask.left().0
+        && bounds.top().0 < mask.bottom().0
+        && bounds.bottom().0 > mask.top().0
+}
 
 #[derive(Clone, Copy)]
 struct CachedGlyph {
@@ -1331,7 +1340,7 @@ struct CachedGlyph {
 /// changes or when [`PlatformAtlas::take_glyphs_invalidated`] reports that the
 /// atlas was cleared or glyph tiles were removed.
 struct WindowGlyphCache {
-    entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
+    entries: FxHashMap<GlyphKey, CachedGlyph>,
     /// Bytes of glyph and SVG tiles added to the atlas since unused ones were last evicted.
     added_tile_bytes: usize,
     /// How many bytes may be added before unused tiles are evicted again.
@@ -1352,9 +1361,7 @@ impl WindowGlyphCache {
         self.added_tile_bytes = 0;
     }
 
-    /// Resolve visible ink at the snapped baseline. Before the tile exists, allow
-    /// one extra pixel on each fractional axis for subpixel rasterization.
-    #[inline]
+    /// Resolve visible ink at the snapped baseline.
     fn resolve_glyph(
         &mut self,
         params: RenderGlyphParams,
@@ -1366,13 +1373,100 @@ impl WindowGlyphCache {
         if mask.is_empty() {
             return Ok(None);
         }
-        let entry = match self.entries.get_mut(&params) {
+        match self.cached_glyph(&params.key(), origin, &mask) {
+            Some(glyph) => Ok(glyph),
+            None => self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas),
+        }
+    }
+
+    /// The visible ink of a glyph that has a tile or no ink at all, or `None` for other glyphs.
+    #[inline(always)]
+    fn cached_glyph(
+        &self,
+        key: &GlyphKey,
+        origin: Point<ScaledPixels>,
+        mask: &Bounds<ScaledPixels>,
+    ) -> Option<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let glyph = self.entries.get(key)?;
+        let Some(tile) = glyph.tile else {
+            return glyph.raster_bounds.is_zero().then_some(None);
+        };
+        let origin = origin + glyph.raster_bounds.origin.map(Into::into);
+        let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
+        Some(is_visible(&bounds, mask).then_some((bounds, tile)))
+    }
+
+    /// Calls `paint` for each visible glyph of a run.
+    #[inline(always)]
+    fn resolve_run(
+        &mut self,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+        mut paint: impl FnMut(Bounds<ScaledPixels>, AtlasTile),
+    ) -> Result<()> {
+        let mask = run.content_mask.bounds;
+        if mask.is_empty() {
+            return Ok(());
+        }
+        let run_key = run.params.key();
+        for (origin, glyph_id) in glyphs {
+            let glyph_origin = origin.scale(run.params.scale_factor);
+            let quantized_origin = Point::new(
+                round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
+                    / SUBPIXEL_VARIANTS_X as f32,
+                round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
+                    / SUBPIXEL_VARIANTS_Y as f32,
+            );
+            // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
+            let integer_origin = quantized_origin.map(f32::floor);
+            let fraction = quantized_origin - integer_origin;
+            let subpixel_variant = Point::new(
+                (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
+                (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
+            );
+            let origin = integer_origin.map(ScaledPixels);
+            let key = run_key.with_glyph(glyph_id, subpixel_variant);
+            if let Some(glyph) = self.cached_glyph(&key, origin, &mask) {
+                if let Some((bounds, tile)) = glyph {
+                    paint(bounds, tile);
+                }
+                continue;
+            }
+            let params = RenderGlyphParams {
+                glyph_id,
+                subpixel_variant,
+                ..run.params
+            };
+            if let Some((bounds, tile)) =
+                self.resolve_new_glyph(params, origin, mask, text_system, sprite_atlas)?
+            {
+                paint(bounds, tile);
+            }
+        }
+        Ok(())
+    }
+
+    /// Before the tile exists, allow one extra pixel on each fractional axis for subpixel
+    /// rasterization.
+    #[cold]
+    fn resolve_new_glyph(
+        &mut self,
+        params: RenderGlyphParams,
+        origin: Point<ScaledPixels>,
+        mask: Bounds<ScaledPixels>,
+        text_system: &WindowTextSystem,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Result<Option<(Bounds<ScaledPixels>, AtlasTile)>> {
+        let key = params.key();
+        let entry = match self.entries.get_mut(&key) {
             Some(entry) => entry,
             None => {
                 if self.entries.len() >= MAX_GLYPH_CACHE_ENTRIES {
                     self.entries = FxHashMap::default();
                 }
-                self.entries.entry(params.clone()).or_insert(CachedGlyph {
+                self.entries.entry(key).or_insert(CachedGlyph {
                     raster_bounds: text_system.raster_bounds(&params)?,
                     tile: None,
                 })
@@ -1380,18 +1474,13 @@ impl WindowGlyphCache {
         };
         let raster_bounds = entry.raster_bounds;
         let origin = origin + raster_bounds.origin.map(Into::into);
-        if let Some(tile) = entry.tile {
-            let bounds = Bounds::new(origin, tile.bounds.size.map(Into::into));
-            return Ok(bounds.intersects(&mask).then_some((bounds, tile)));
-        }
-
         if raster_bounds.is_zero() {
             return Ok(None);
         }
         let mut size = raster_bounds.size.map(ScaledPixels::from);
         size.width += ScaledPixels(f32::from(params.subpixel_variant.x != 0));
         size.height += ScaledPixels(f32::from(params.subpixel_variant.y != 0));
-        if !Bounds::new(origin, size).intersects(&mask) {
+        if !is_visible(&Bounds::new(origin, size), &mask) {
             return Ok(None);
         }
         let tile = sprite_atlas
@@ -1512,6 +1601,8 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     refreshing: bool,
+    /// Whether every view on screen was drawn during the active drag.
+    drag_drawn: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
@@ -1807,6 +1898,8 @@ impl PendingInputTimeout {
 
 #[derive(Debug)]
 struct PendingKeyFlags {
+    // A tapped modifier is pending without a key press.
+    is_key_down: bool,
     is_held: bool,
     prefer_character_input: bool,
 }
@@ -2757,6 +2850,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            drag_drawn: false,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -2999,6 +3093,11 @@ impl Window {
 
     pub(crate) fn invalidate_for_refresh(&mut self) {
         self.refreshing = true;
+        self.mark_dirty();
+    }
+
+    /// Schedules a frame that keeps cached views unless they were notified.
+    fn mark_dirty(&self) {
         self.invalidator.set_dirty(
             true,
             #[cfg(feature = "profiler")]
@@ -4247,6 +4346,7 @@ impl Window {
         }
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
+        self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
         let prev_root = self.rendered_frame.records.begin_frame();
         let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
@@ -4837,6 +4937,7 @@ impl Window {
             self.tooltip_bounds = Some(TooltipBounds {
                 id: tooltip_request.id,
                 bounds: tooltip_bounds,
+                contains_mouse: tooltip_bounds.contains(&self.mouse_position()),
             });
             return Some(element);
         }
@@ -6187,7 +6288,7 @@ impl Window {
 
         let mut state = self.glyph_paint_state();
         let run = self.prepare_glyph_run(&mut state, font_id, font_size, color);
-        self.paint_glyph_with_state(&run, origin, glyph_id)
+        self.paint_glyph_run(&run, [(origin, glyph_id)])
     }
 
     /// Captures what painting glyphs needs from the window, so that painting a line computes
@@ -6227,77 +6328,78 @@ impl Window {
         }
         PreparedGlyphRun {
             content_mask: state.content_mask,
-            font_id,
-            font_size,
-            subpixel_rendering: state.subpixel_rendering,
             color: state.color,
-            dilation: state.dilation,
+            params: RenderGlyphParams {
+                font_id,
+                glyph_id: GlyphId(0),
+                font_size,
+                subpixel_variant: Point::default(),
+                scale_factor: self.scale_factor,
+                is_emoji: false,
+                subpixel_rendering: state.subpixel_rendering,
+                dilation: state.dilation,
+            },
         }
     }
 
-    pub(crate) fn paint_glyph_with_state(
+    /// Paints glyphs that share a font and color. The record they go to is found once for all.
+    pub(crate) fn paint_glyph_run(
         &mut self,
-        state: &PreparedGlyphRun,
-        origin: Point<Pixels>,
-        glyph_id: GlyphId,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
     ) -> Result<()> {
-        let scale_factor = self.scale_factor;
-        let glyph_origin = origin.scale(scale_factor);
+        let PreparedGlyphRun {
+            content_mask,
+            color,
+            ..
+        } = *run;
+        if run.params.subpixel_rendering {
+            self.paint_glyph_sprites(run, glyphs, |bounds, tile| SubpixelSprite {
+                order: 0,
+                pad: 0,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: TransformationMatrix::unit(),
+            })
+        } else {
+            self.paint_glyph_sprites(run, glyphs, |bounds, tile| MonochromeSprite {
+                order: 0,
+                animation: SpriteAnimationId::NONE,
+                bounds,
+                content_mask,
+                color,
+                tile,
+                transformation: TransformationMatrix::unit(),
+            })
+        }
+    }
 
-        let quantized_origin = Point::new(
-            round_half_toward_zero(glyph_origin.x.0 * SUBPIXEL_VARIANTS_X as f32)
-                / SUBPIXEL_VARIANTS_X as f32,
-            round_half_toward_zero(glyph_origin.y.0 * SUBPIXEL_VARIANTS_Y as f32)
-                / SUBPIXEL_VARIANTS_Y as f32,
-        );
-        // Subpixel offsets are measured from the lower pixel edge, even left of the origin.
-        let integer_origin = quantized_origin.map(f32::floor);
-        let fraction = quantized_origin - integer_origin;
-        let subpixel_variant = Point::new(
-            (fraction.x * SUBPIXEL_VARIANTS_X as f32) as u8,
-            (fraction.y * SUBPIXEL_VARIANTS_Y as f32) as u8,
-        );
-        let params = RenderGlyphParams {
-            font_id: state.font_id,
-            glyph_id,
-            font_size: state.font_size,
-            subpixel_variant,
-            scale_factor,
-            is_emoji: false,
-            subpixel_rendering: state.subpixel_rendering,
-            dilation: state.dilation,
-        };
-
-        if let Some((bounds, tile)) = self.glyph_cache.resolve_glyph(
-            params,
-            integer_origin.map(ScaledPixels),
-            state.content_mask.bounds,
+    fn paint_glyph_sprites<S: GlyphSprite>(
+        &mut self,
+        run: &PreparedGlyphRun,
+        glyphs: impl IntoIterator<Item = (Point<Pixels>, GlyphId)>,
+        sprite: impl Fn(Bounds<ScaledPixels>, AtlasTile) -> S,
+    ) -> Result<()> {
+        if self.rendered_frame.records.is_at_root() {
+            let scene = &mut self.rendered_frame.scene;
+            return self.glyph_cache.resolve_run(
+                run,
+                glyphs,
+                &self.text_system,
+                self.sprite_atlas.as_ref(),
+                |bounds, tile| scene.insert_primitive(sprite(bounds, tile)),
+            );
+        }
+        let mut recorder = self.rendered_frame.records.record_sprites();
+        self.glyph_cache.resolve_run(
+            run,
+            glyphs,
             &self.text_system,
             self.sprite_atlas.as_ref(),
-        )? {
-            if state.subpixel_rendering {
-                self.rendered_frame.insert_primitive(SubpixelSprite {
-                    order: 0,
-                    pad: 0,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            } else {
-                self.rendered_frame.insert_primitive(MonochromeSprite {
-                    order: 0,
-                    animation: SpriteAnimationId::NONE,
-                    bounds,
-                    content_mask: state.content_mask,
-                    color: state.color,
-                    tile,
-                    transformation: TransformationMatrix::unit(),
-                });
-            }
-        }
-        Ok(())
+            |bounds, tile| recorder.push(sprite(bounds, tile)),
+        )
     }
 
     /// Paints an emoji glyph into the scene for the next frame at the current z-index.
@@ -7741,7 +7843,7 @@ impl Window {
         }
 
         // An exit says the pointer is no longer here, so it can't claim the drag preview.
-        if !drag_ended && !event.is::<crate::MouseExitEvent>() {
+        if !event.is::<FileDropEvent>() && !event.is::<crate::MouseExitEvent>() {
             cx.move_drag_pointer(self.handle.window_id());
         }
 
@@ -7763,6 +7865,7 @@ impl Window {
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
         self.dispatch_mouse_listeners_capture(root, event, cx);
+        let captured = !cx.is_propagating();
 
         // Bubble phase, where most normal handlers do their work.
         if cx.is_propagating() {
@@ -7778,6 +7881,22 @@ impl Window {
             self.secondary_drag_buttons
                 .retain(|button| *button != mouse_up.button);
         } else if event.is::<MouseMoveEvent>() && cx.has_active_drag() {
+            // The preview is drawn outside the views, and drag-over styles notify theirs. A capture
+            // listener that stopped the event may have kept it from them.
+            if self.drag_drawn && !captured {
+                self.mark_dirty();
+            } else {
+                self.refresh();
+            }
+        }
+
+        // An element that isn't painted has no mouse listeners to update its hoverable tooltip, so
+        // draw again and let prepaint do it.
+        if event.is::<MouseMoveEvent>()
+            && self.tooltip_bounds.as_ref().is_some_and(|tooltip| {
+                tooltip.bounds.contains(&self.mouse_position()) != tooltip.contains_mouse
+            })
+        {
             self.refresh();
         }
 
@@ -7986,6 +8105,12 @@ impl Window {
             self,
         );
         if !cx.is_propagating() {
+            // The tap was consumed, but listeners still track which modifiers are held.
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+            cx.propagate();
+            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -8028,6 +8153,7 @@ impl Window {
             let previous_timeout = currently_pending.timeout.take();
             currently_pending.keystrokes = match_result.pending;
             currently_pending.key_flags.push(PendingKeyFlags {
+                is_key_down: key_down.is_some(),
                 is_held: key_down.is_some_and(|event| event.is_held),
                 prefer_character_input,
             });
@@ -8389,6 +8515,7 @@ impl Window {
             .expect("every pending key has flags");
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+        let context_stack = self.context_stack();
 
         let event = KeyDownEvent {
             keystroke: replay.keystroke.clone(),
@@ -8406,7 +8533,7 @@ impl Window {
                         &replay.keystroke,
                         input_preference,
                         Some(binding.action.as_ref()),
-                        Vec::default(),
+                        context_stack,
                         self,
                     );
                     return;
@@ -8414,15 +8541,17 @@ impl Window {
             }
         }
 
-        self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
-        if !cx.is_propagating() {
-            return;
+        if flags.is_key_down {
+            self.dispatch_key_down_up_event(&event, &dispatch_path, cx);
+            if !cx.is_propagating() {
+                return;
+            }
         }
         cx.dispatch_keystroke_observers(
             &replay.keystroke,
             input_preference,
             None,
-            self.context_stack(),
+            context_stack,
             self,
         );
         if let Some(input) = replay.keystroke.key_char.as_deref()
@@ -11215,7 +11344,8 @@ mod tests {
                     RenderGlyphParams {
                         glyph_id: GlyphId(glyph_index),
                         ..base
-                    },
+                    }
+                    .key(),
                     empty_glyph,
                 );
             }
@@ -12902,6 +13032,9 @@ mod tests {
                 Some(&reentry_position)
             );
 
+            cx.exit_platform_file_drag(second_destination.window_id());
+            assert!(cx.has_active_drag());
+
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
             assert!(!cx.has_active_drag());
 
@@ -13067,6 +13200,21 @@ mod tests {
         assert!(drops.borrow().is_empty(), "unexpected drops: {drops:?}");
         assert!(moves.borrow().is_empty());
         assert!(!still_dragging);
+    }
+
+    #[gpui::test]
+    fn file_drag_exit_only_ends_the_drag_in_its_current_target(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| Empty).window_id();
+        let second = cx.add_window(|_, _| Empty).window_id();
+        cx.update(|cx| {
+            for target in [first, second] {
+                cx.enter_platform_file_drag(target, Point::default(), ExternalPaths::default());
+            }
+            cx.exit_platform_file_drag(first);
+            assert!(cx.has_active_drag());
+            cx.exit_platform_file_drag(second);
+            assert!(!cx.has_active_drag());
+        });
     }
 
     #[gpui::test]

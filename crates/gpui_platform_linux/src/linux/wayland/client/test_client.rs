@@ -3,6 +3,7 @@ use std::{
     io::{self, Read as _, Write as _},
     os::unix::net::UnixStream,
     rc::Rc,
+    time::Duration,
 };
 
 use calloop::EventLoop;
@@ -14,9 +15,9 @@ use crate::linux::LinuxCommon;
 
 /// A client of a compositor that announces its globals and then stays silent.
 /// The test plays the compositor's events, without a display server or a GPU.
-pub(super) struct TestClient {
+pub(in crate::linux::wayland) struct TestClient {
     pub(super) wayland: WaylandConnection,
-    _event_loop: EventLoop<'static, ()>,
+    event_loop: EventLoop<'static, ()>,
 }
 
 /// What the compositor tells about its globals. The name of a global is a number.
@@ -37,7 +38,7 @@ const GLOBALS: [RegistryEvent; 5] = [
 ];
 
 impl TestClient {
-    pub(super) fn connect() -> Self {
+    pub(in crate::linux::wayland) fn connect() -> Self {
         Self::connect_with(&[], &[])
     }
 
@@ -61,12 +62,19 @@ impl TestClient {
         .expect("connection");
         Self {
             wayland,
-            _event_loop: event_loop,
+            event_loop,
         }
     }
 
+    /// Runs what is due on the event loop, like a write to a pipe.
+    pub(super) fn dispatch(&mut self) {
+        self.event_loop
+            .dispatch(Duration::ZERO, &mut ())
+            .expect("event loop");
+    }
+
     /// Opens a window that is never drawn. It must be dropped before the client.
-    pub(super) fn open_window(&self) -> WaylandWindow {
+    pub(in crate::linux::wayland) fn open_window(&self) -> WaylandWindow {
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
@@ -90,13 +98,22 @@ impl TestClient {
         P: Proxy + 'static,
         WaylandClientStatePtr: Dispatch<P, ()>,
     {
+        self.send_with_data(proxy, event, &());
+    }
+
+    /// Like `send`, for an object that was created with `data`.
+    pub(super) fn send_with_data<P, D>(&self, proxy: &P, event: P::Event, data: &D)
+    where
+        P: Proxy + 'static,
+        WaylandClientStatePtr: Dispatch<P, D>,
+    {
         let queue = self.state().globals.qh.clone();
         let mut client = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
-        <WaylandClientStatePtr as Dispatch<P, ()>>::event(
+        <WaylandClientStatePtr as Dispatch<P, D>>::event(
             &mut client,
             proxy,
             event,
-            &(),
+            data,
             &self.connection(),
             &queue,
         );

@@ -20,7 +20,7 @@ use crate::{
     WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperations, Primitive, SpriteAnimation},
+    scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -1424,6 +1424,20 @@ impl FrameRecords {
             .paint_operations
             .push_primitive(primitive);
         true
+    }
+
+    /// Records sprites into the current record and layer, which stay the same until it is dropped.
+    #[inline]
+    pub(crate) fn record_sprites<S: GlyphSprite>(
+        &mut self,
+    ) -> SpriteRecorder<'_, S, FrameRecordId> {
+        let current = self.current;
+        let layer = self
+            .open_layers
+            .last_mut()
+            .filter(|(record_id, _)| *record_id == current)
+            .map(|(_, layer)| layer);
+        SpriteRecorder::new(&mut self.records[current].paint_operations, layer)
     }
 
     pub(crate) fn insert_animated_sprite(

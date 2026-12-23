@@ -1207,14 +1207,15 @@ impl WindowsPlatformInner {
     }
 
     fn new(context: &PlatformWindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {
+        let vsync_refresh_dirty = Arc::new(AtomicBool::new(false));
         Ok(Rc::new(Self {
             state: WindowsPlatformState::new()?,
             clipboard_image_preferences: RefCell::default(),
-            windows: WindowRegistry::new(context.validation_number),
+            windows: WindowRegistry::new(context.validation_number, vsync_refresh_dirty.clone()),
             appearance_override: Cell::new(None),
             shutting_down: Cell::new(false),
             closing_windows: RefCell::default(),
-            vsync_refresh_dirty: Arc::new(AtomicBool::new(false)),
+            vsync_refresh_dirty,
             paint_waiting_since: Cell::new(None),
             moved_since_paint: Cell::new(false),
             foreground: ForegroundQueue::new(hwnd, context.validation_number),
