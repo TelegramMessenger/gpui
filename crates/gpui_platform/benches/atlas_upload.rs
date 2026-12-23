@@ -83,6 +83,90 @@ fn atlas_upload(criterion: &mut Criterion<BenchMeasurement>) {
     group.finish();
 }
 
+fn atlas_image_frame(criterion: &mut Criterion<BenchMeasurement>) {
+    const SIDE: usize = 64;
+    const COLUMNS: usize = 10;
+    const TILES: usize = COLUMNS * COLUMNS;
+    const EDGE: usize = COLUMNS * SIDE;
+
+    let mut group = criterion.benchmark_group("atlas_image_frame");
+    let tile_side = DevicePixels(SIDE as i32);
+    let frame_side = DevicePixels(EDGE as i32);
+    let frame = size(frame_side, frame_side);
+    for misses in [1, COLUMNS, TILES] {
+        let fixture = Fixture::new(
+            AtlasTextureKind::Polychrome,
+            size(tile_side, tile_side),
+            TILES * 2,
+        )
+        .expect("create grid fixture");
+        let mut seeds = 0;
+        fixture
+            .insert(&fixture.seed, &mut seeds)
+            .expect("keep the page alive");
+        assert_eq!(seeds, 1);
+        let mut current = 0;
+        let mut scene = Scene::default();
+        let mut present = |verify: bool| -> Result<usize> {
+            for entry in &fixture.entries[current..current + misses] {
+                fixture.atlas.remove(&entry.key);
+            }
+            current = TILES - current;
+            let entry = |i: usize| &fixture.entries[if i < misses { current + i } else { i }];
+            scene.clear();
+            let mut builds = 0;
+            for i in 0..TILES {
+                let tile = fixture.insert(entry(i), &mut builds)?;
+                let bounds = Bounds {
+                    origin: Point {
+                        x: ScaledPixels((i % COLUMNS * SIDE) as f32),
+                        y: ScaledPixels((i / COLUMNS * SIDE) as f32),
+                    },
+                    size: size(ScaledPixels(SIDE as f32), ScaledPixels(SIDE as f32)),
+                };
+                scene.insert_primitive(image_sprite(tile, bounds));
+            }
+            scene.finish();
+            let mut renderer = fixture.renderer.borrow_mut();
+            if verify {
+                let output = renderer.render_scene_to_image(&scene, frame)?;
+                for i in 0..TILES {
+                    let rows = entry(i).bytes.chunks_exact(SIDE * 4);
+                    for (row, pixels) in rows.enumerate() {
+                        let start = ((i / COLUMNS * SIDE + row) * EDGE + i % COLUMNS * SIDE) * 4;
+                        assert_eq!(&output.as_bytes()[start..start + pixels.len()], pixels);
+                    }
+                }
+            } else {
+                renderer.render_scene(&scene, frame)?;
+            }
+            Ok(builds)
+        };
+        assert_eq!(present(true).expect("populate grid"), TILES);
+        assert_eq!(present(true).expect("replace images"), misses);
+        let report = MetricReport::new();
+        group.bench_function(BenchmarkId::from_parameter(misses), |bencher| {
+            let mut frames = 0;
+            report.discard_pending();
+            bencher.iter(|| {
+                assert_eq!(present(false).expect("submit grid"), misses);
+                frames += 1;
+            });
+            report.record_sample(frames);
+            let stats = fixture.renderer.borrow_mut().take_gpu_stats();
+            match stats {
+                Ok(_) => {}
+                Err(error) if error.is::<gpui::GpuStatsUnsupported>() => fixture.drain_uploads(),
+                Err(error) => panic!("waiting for the grid to finish: {error:#}"),
+            }
+        });
+        eprintln!("atlas_image_frame/{misses}: secondary metrics per submitted frame");
+        report.print("  ");
+        assert_eq!(present(true).expect("check grid after reuse"), misses);
+    }
+    group.finish();
+}
+
 impl Fixture {
     fn new(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, count: usize) -> Result<Self> {
         let renderer = gpui_platform::current_headless_renderer()?
@@ -267,6 +351,20 @@ fn make_entry(kind: AtlasTextureKind, dimensions: Size<DevicePixels>, index: usi
     Entry { key, bytes }
 }
 
+fn image_sprite(tile: AtlasTile, bounds: Bounds<ScaledPixels>) -> PolychromeSprite {
+    PolychromeSprite {
+        order: 0,
+        corner_curve: Default::default(),
+        pad: 0,
+        tile,
+        grayscale: PaddedBool32::from(false),
+        opacity: 1.0,
+        bounds,
+        content_mask: ContentMask { bounds },
+        corner_radii: Corners::default(),
+    }
+}
+
 fn tile_scene(tile: AtlasTile) -> Scene {
     let bounds = Bounds {
         origin: Point::default(),
@@ -292,17 +390,7 @@ fn tile_scene(tile: AtlasTile) -> Scene {
             },
             transformation: TransformationMatrix::default(),
         }),
-        AtlasTextureKind::Polychrome => scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            corner_curve: Default::default(),
-            pad: 0,
-            tile,
-            grayscale: PaddedBool32::from(false),
-            opacity: 1.0,
-            bounds,
-            content_mask,
-            corner_radii: Corners::default(),
-        }),
+        AtlasTextureKind::Polychrome => scene.insert_primitive(image_sprite(tile, bounds)),
         AtlasTextureKind::Subpixel => unreachable!(),
     }
     scene.finish();
@@ -316,6 +404,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = atlas_upload
+    targets = atlas_upload, atlas_image_frame
 }
 gpui::bench_main!(benches);

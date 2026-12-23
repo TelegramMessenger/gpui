@@ -29,6 +29,7 @@ const INITIAL_NON_IMAGE_ATLAS_SIZE: Size<DevicePixels> = Size {
 };
 
 const DEDICATED_TEXTURE_THRESHOLD: i32 = 512;
+const IMAGE_ROW_BYTES: usize = 512 * 4;
 const MAX_PACKED_TILES_PER_TEXTURE: u32 = 16_384;
 
 fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
@@ -100,6 +101,9 @@ struct DirectXAtlasTextures {
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
     max_size: Size<DevicePixels>,
     changes: AtlasChanges,
+    image_strip: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
+    strip_bytes: Vec<u8>,
+    last_image: Option<(AtlasTextureId, Bounds<DevicePixels>)>,
 }
 
 struct DirectXAtlasTexture {
@@ -124,6 +128,9 @@ impl DirectXAtlas {
             subpixel_textures: Default::default(),
             max_size: max_texture_size(device),
             changes: AtlasChanges::default(),
+            image_strip: None,
+            strip_bytes: Vec::new(),
+            last_image: None,
         });
         let glyphs_invalidated = state.glyphs_invalidated_flag();
         DirectXAtlas {
@@ -140,7 +147,15 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        state.backend.last_image = None;
+        if state
+            .backend
+            .image_strip
+            .is_some_and(|(target, _)| target == id)
+        {
+            state.backend.flush_image_strip();
+        }
         let texture = state.backend.texture(id)?;
         Some(texture.view.clone())
     }
@@ -163,6 +178,8 @@ impl DirectXAtlas {
             textures.subpixel_textures = AtlasTextureList::default();
             textures.max_size = max_texture_size(device);
             textures.changes = AtlasChanges::Everything;
+            textures.image_strip = None;
+            textures.last_image = None;
         });
     }
 }
@@ -232,10 +249,30 @@ impl AtlasBackend for DirectXAtlasTextures {
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
-        let texture = self
-            .texture(tile.texture_id)
-            .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        if is_image
+            && kind == AtlasTextureKind::Polychrome
+            && size.width.0 <= 128
+            && size.height.0 <= 64
+            && self.follows_image(tile)
+        {
+            self.stage_image(tile, &bytes[..required]);
+        } else {
+            if self
+                .image_strip
+                .is_some_and(|(target, _)| target == tile.texture_id)
+            {
+                self.flush_image_strip();
+            }
+            let texture = self
+                .texture(tile.texture_id)
+                .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
+            texture.upload(
+                &self.device_context,
+                tile.bounds,
+                bytes,
+                size.width.to_bytes(bytes_per_pixel as u8),
+            );
+        }
         self.changes.add(tile.texture_id, tile.bounds);
         Ok(tile)
     }
@@ -257,6 +294,12 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.allocator.deallocate(tile.tile_id.into());
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
+                if self.image_strip.is_some_and(|(target, _)| target == id) {
+                    self.image_strip = None;
+                }
+                if self.last_image.is_some_and(|(target, _)| target == id) {
+                    self.last_image = None;
+                }
                 textures.free_list.push(texture.id.index as usize);
                 self.changes.add_texture(texture.id);
             } else {
@@ -272,6 +315,64 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    fn follows_image(&mut self, tile: AtlasTile) -> bool {
+        let bounds = tile.bounds;
+        let Some((id, last)) = self.last_image.replace((tile.texture_id, bounds)) else {
+            return false;
+        };
+        if id != tile.texture_id || last.size.height != bounds.size.height {
+            return false;
+        }
+        let same_row = last.top() == bounds.top() && last.right() == bounds.left();
+        let next_row =
+            self.image_strip.is_some() && last.bottom() == bounds.top() && bounds.left().0 == 0;
+        same_row || next_row
+    }
+
+    fn stage_image(&mut self, tile: AtlasTile, bytes: &[u8]) {
+        let row_bytes = tile.bounds.size.width.0 as usize * 4;
+        let offset = if let Some((id, strip)) = &mut self.image_strip
+            && *id == tile.texture_id
+            && strip.right() == tile.bounds.left()
+            && strip.top() == tile.bounds.top()
+            && strip.size.height == tile.bounds.size.height
+            && strip.size.width.0 as usize * 4 + row_bytes <= IMAGE_ROW_BYTES
+        {
+            let offset = strip.size.width.0 as usize * 4;
+            strip.size.width += tile.bounds.size.width;
+            offset
+        } else {
+            self.flush_image_strip();
+            self.image_strip = Some((tile.texture_id, tile.bounds));
+            let length = IMAGE_ROW_BYTES * tile.bounds.size.height.0 as usize;
+            if self.strip_bytes.len() < length {
+                self.strip_bytes
+                    .reserve_exact(length - self.strip_bytes.len());
+                self.strip_bytes.resize(length, 0);
+            }
+            0
+        };
+        for (row, src) in self
+            .strip_bytes
+            .chunks_exact_mut(IMAGE_ROW_BYTES)
+            .zip(bytes.chunks_exact(row_bytes))
+        {
+            row[offset..offset + row_bytes].copy_from_slice(src);
+        }
+    }
+
+    fn flush_image_strip(&mut self) {
+        if let Some((id, bounds)) = self.image_strip.take() {
+            let texture = self.texture(id).expect("pending image page was released");
+            texture.upload(
+                &self.device_context,
+                bounds,
+                &self.strip_bytes,
+                IMAGE_ROW_BYTES as u32,
+            );
+        }
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -472,7 +573,14 @@ impl DirectXAtlasTexture {
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
+        row_pitch: u32,
     ) {
+        let width = bounds.size.width.to_bytes(self.bytes_per_pixel as u8);
+        assert!(row_pitch >= width);
+        assert!(
+            bytes.len()
+                >= (bounds.size.height.0 as usize - 1) * row_pitch as usize + width as usize
+        );
         // SAFETY: `insert` checked that `bytes` covers every row of the box, which `allocate`
         // placed inside this texture.
         unsafe {
@@ -488,7 +596,7 @@ impl DirectXAtlasTexture {
                     back: 1,
                 }),
                 bytes.as_ptr() as _,
-                bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+                row_pitch,
                 0,
             );
         }
@@ -574,6 +682,81 @@ mod tests {
             })
             .expect("allocation should succeed")
             .expect("callback returns Some")
+    }
+
+    #[test]
+    fn separate_images_skip_the_copy() {
+        let atlas = create_atlas();
+        for index in 1..=8 {
+            let size = Size::new(
+                DevicePixels(64),
+                DevicePixels(if index % 2 == 0 { 32 } else { 64 }),
+            );
+            insert_tile(&atlas, make_image_key(index), size);
+        }
+        let state = atlas.state.borrow();
+        assert!(state.backend.image_strip.is_none());
+        assert!(state.backend.strip_bytes.is_empty());
+    }
+
+    #[test]
+    fn adjacent_images_share_a_write_until_the_page_is_sampled() -> anyhow::Result<()> {
+        let atlas = create_atlas();
+        let size = Size::new(DevicePixels(64), DevicePixels(64));
+        let insert = |key, value| {
+            atlas.get_or_insert_with(make_image_key(key), &mut || {
+                Ok(Some((size, Cow::Owned(vec![value; 64 * 64 * 4 + 8]))))
+            })
+        };
+        let single = insert(0, 17)?.unwrap();
+        assert!(atlas.state.borrow().backend.strip_bytes.is_empty());
+        let first = insert(1, 37)?.unwrap();
+        assert_eq!(single.texture_id, first.texture_id);
+        let next = insert(2, 91)?.unwrap();
+        assert_eq!(first.texture_id, next.texture_id);
+        {
+            let state = atlas.state.borrow();
+            let (id, bounds) = state.backend.image_strip.unwrap();
+            assert_eq!(id, first.texture_id);
+            assert_eq!(bounds.origin, first.bounds.origin);
+            assert_eq!(bounds.size, Size::new(DevicePixels(128), DevicePixels(64)));
+            for row in state
+                .backend
+                .strip_bytes
+                .chunks_exact(IMAGE_ROW_BYTES)
+                .take(64)
+            {
+                assert_eq!(&row[..256], &[37; 256]);
+                assert_eq!(&row[256..512], &[91; 256]);
+            }
+        }
+        assert!(atlas.get_texture_view(first.texture_id).is_some());
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        insert(3, 73)?;
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn image_writes_do_not_survive_page_or_device_replacement() {
+        let atlas = create_atlas();
+        let key = make_image_key(1);
+        let small = Size::new(DevicePixels(64), DevicePixels(64));
+        insert_tile(&atlas, make_image_key(2), small);
+        let first = insert_tile(&atlas, key.clone(), small);
+        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        atlas.remove(&key);
+        atlas.remove(&make_image_key(2));
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        let next = insert_tile(&atlas, key, small);
+        assert_eq!(first.texture_id, next.texture_id);
+        insert_tile(&atlas, make_image_key(3), small);
+        assert!(atlas.state.borrow().backend.image_strip.is_some());
+        let replacement = create_atlas();
+        let state = replacement.state.borrow();
+        atlas.handle_device_lost(&state.backend.device, &state.backend.device_context);
+        assert!(atlas.state.borrow().backend.image_strip.is_none());
+        assert!(atlas.get_texture_view(next.texture_id).is_none());
     }
 
     #[test]

@@ -761,6 +761,28 @@ fn alpha_mode_is_per_sprite_and_precedes_opacity() -> Result<()> {
 }
 
 #[test]
+fn replacing_images_before_the_first_draw_preserves_neighbors() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let small = device_size(64, 64);
+    let first = insert_image(&*atlas, 1, small, &bgra(RED).repeat(64 * 64))?;
+    let second = insert_image(&*atlas, 2, small, &bgra(GREEN).repeat(64 * 64))?;
+    insert_image(&*atlas, 3, small, &bgra(BLUE).repeat(64 * 64))?;
+    atlas.remove(&image_key(3));
+    let large = device_size(192, 64);
+    let replacement = insert_image(&*atlas, 3, large, &bgra(WHITE).repeat(192 * 64))?;
+    for (tile, color) in [(replacement, WHITE), (second, GREEN), (first, RED)] {
+        let image = renderer.render_scene_to_image(&sprite_scene(tile, 64.), small)?;
+        for x in [1, 16, 32, 63] {
+            for y in [0, 31, 63] {
+                assert_pixel(&image, x, y, color);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn removing_a_tile_frees_its_space_for_reuse() -> Result<()> {
     let renderer = headless_renderer()?;
     let atlas = renderer.sprite_atlas();
