@@ -3410,70 +3410,85 @@ impl Interactivity {
                         .get_or_insert_with(Default::default)
                         .clone();
 
-                    // Record the focus generation at which an enter/space key
-                    // down event happened on this element. The next key up
-                    // event will be mapped to a click event if both of the
-                    // following are true:
-                    // - no other key events happen in between
-                    // - the focus generation is the same (implying focus did not move)
-                    //
-                    // This design avoids an ABA problem that happens if you
-                    // store the focus handle that registered the keypress.
+                    // Run this button's handlers between tracking the press and dispatching
+                    // the default click. They can move focus or stop an intervening key event.
+                    let (down_listeners, up_listeners) = self
+                        .keyboard
+                        .as_mut()
+                        .map(|keyboard| {
+                            (
+                                mem::take(&mut keyboard.key_down_listeners),
+                                mem::take(&mut keyboard.key_up_listeners),
+                            )
+                        })
+                        .unwrap_or_default();
+
                     window.on_key_event({
                         let pending_keyboard_down = pending_keyboard_down.clone();
-                        move |event: &KeyDownEvent, phase, window, _cx| {
-                            if phase.bubble() && !window.default_prevented() {
-                                let stroke = &event.keystroke;
-                                let is_activation_key = (stroke.key.eq("enter")
-                                    || stroke.key.eq("space"))
-                                    && !stroke.modifiers.modified();
-                                // A repeat belongs to the original press, even if focus moved.
-                                if is_activation_key && event.is_held {
-                                    return;
+                        move |event: &KeyDownEvent, phase, window, cx| {
+                            let stroke = &event.keystroke;
+                            let activation = matches!(stroke.key.as_str(), "enter" | "space")
+                                && !stroke.modifiers.modified();
+                            // A repeat belongs to the original press, even if focus moved.
+                            let repeat = activation && event.is_held;
+                            if phase.bubble() && !repeat {
+                                // Track the original generation before a handler can move focus
+                                // away and back, or dispatch another key that cancels the press.
+                                pending_keyboard_down.set(
+                                    (activation && !window.default_prevented())
+                                        .then_some(window.focus_generation()),
+                                );
+                            }
+                            for listener in &down_listeners {
+                                listener(event, phase, window, cx);
+                                if !cx.is_propagating() {
+                                    break;
                                 }
-                                pending_keyboard_down
-                                    .set(is_activation_key.then_some(window.focus_generation()));
+                            }
+                            if !repeat && (window.default_prevented() || !cx.is_propagating()) {
+                                pending_keyboard_down.set(None);
                             }
                         }
                     });
 
-                    // Press enter, space to trigger click, when the element is focused.
                     window.on_key_event({
                         let click_listeners = click_listeners.clone();
                         let hitbox = hitbox.clone();
                         move |event: &KeyUpEvent, phase, window, cx| {
-                            if phase.bubble() && !window.default_prevented() {
-                                let stroke = &event.keystroke;
-                                let keyboard_button = if stroke.key.eq("enter") {
-                                    Some(KeyboardButton::Enter)
-                                } else if stroke.key.eq("space") {
-                                    Some(KeyboardButton::Space)
-                                } else {
-                                    None
-                                };
-
-                                if let Some(button) = keyboard_button
-                                    && !stroke.modifiers.modified()
-                                {
-                                    let pending = pending_keyboard_down.take();
-                                    if pending != Some(window.focus_generation()) {
-                                        return;
+                            let pending = if phase.bubble() {
+                                pending_keyboard_down.take()
+                            } else {
+                                None
+                            };
+                            for listener in &up_listeners {
+                                listener(event, phase, window, cx);
+                                if !cx.is_propagating() {
+                                    if phase.capture() {
+                                        pending_keyboard_down.set(None);
                                     }
-
-                                    let click_event = ClickEvent::Keyboard(KeyboardClickEvent {
-                                        button,
-                                        bounds: hitbox.bounds,
-                                    });
-
-                                    for listener in &click_listeners {
-                                        listener(&click_event, window, cx);
-                                    }
-                                } else {
-                                    // Releasing any other key mid-press means
-                                    // this isn't a clean activation, so cancel
-                                    // the pending keydown.
-                                    pending_keyboard_down.set(None);
+                                    return;
                                 }
+                            }
+                            if pending != Some(window.focus_generation())
+                                || window.default_prevented()
+                            {
+                                return;
+                            }
+                            let stroke = &event.keystroke;
+                            if stroke.modifiers.modified() {
+                                return;
+                            }
+                            let button = match stroke.key.as_str() {
+                                "enter" => KeyboardButton::Enter,
+                                "space" => KeyboardButton::Space,
+                                _ => return,
+                            };
+                            let click = ClickEvent::Keyboard(KeyboardClickEvent {
+                                button,
+                                bounds: hitbox.bounds,
+                            });
+                            for listener in &click_listeners {
+                                listener(&click, window, cx);
                             }
                         }
                     });
@@ -9506,6 +9521,7 @@ mod tests {
     /// Two focusable, clickable elements ("a" and "b") used to exercise the
     /// Enter/Space -> synthesized click press/release pairing.
     struct KeyboardActivationTest {
+        configure: fn(Stateful<Div>) -> Stateful<Div>,
         focus_a: FocusHandle,
         focus_b: FocusHandle,
         clicks: Rc<RefCell<Vec<&'static str>>>,
@@ -9523,6 +9539,7 @@ mod tests {
                         .w(px(50.))
                         .h(px(50.))
                         .track_focus(&self.focus_a)
+                        .map(self.configure)
                         .on_click(move |_, _, _| clicks_a.borrow_mut().push("a")),
                 )
                 .child(
@@ -9536,13 +9553,21 @@ mod tests {
         }
     }
 
-    fn setup_keyboard_activation_test() -> (
+    type KeyboardActivationFixture = (
         TestAppContext,
         AnyWindowHandle,
         Rc<RefCell<Vec<&'static str>>>,
         FocusHandle,
         FocusHandle,
-    ) {
+    );
+
+    fn setup_keyboard_activation_test() -> KeyboardActivationFixture {
+        setup_keyboard_activation_with(|button| button)
+    }
+
+    fn setup_keyboard_activation_with(
+        configure: fn(Stateful<Div>) -> Stateful<Div>,
+    ) -> KeyboardActivationFixture {
         let mut cx = TestAppContext::single();
         let (focus_a, focus_b) = cx.update(|cx| (cx.focus_handle(), cx.focus_handle()));
         let clicks: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
@@ -9551,6 +9576,7 @@ mod tests {
             let focus_b = focus_b.clone();
             let clicks = clicks.clone();
             move |_, _| KeyboardActivationTest {
+                configure,
                 focus_a,
                 focus_b,
                 clicks,
@@ -9642,6 +9668,83 @@ mod tests {
 
             assert_eq!(*clicks.borrow(), vec!["a"], "is_held: {is_held}");
         }
+    }
+
+    #[test]
+    fn keyboard_activation_respects_the_buttons_own_key_handlers() {
+        let (mut cx, window, clicks, a, _) = setup_keyboard_activation_with(|button| {
+            button
+                .on_key_down(|event, window, _| {
+                    if event.keystroke.key == "enter" {
+                        window.prevent_default();
+                    }
+                })
+                .on_key_up(|event, window, _| {
+                    if event.keystroke.key == "space" {
+                        window.prevent_default();
+                    }
+                })
+        });
+        focus_and_draw(&mut cx, window, &a);
+        // The prevented Space release must not leave a press for the next Enter release.
+        for key in ["enter", "space", "enter"] {
+            key_down(&mut cx, window, key);
+            key_up(&mut cx, window, key);
+            assert!(clicks.borrow().is_empty(), "{key}");
+        }
+    }
+
+    #[test]
+    fn keyboard_activation_cleared_by_stopped_key_events() {
+        let (mut cx, window, clicks, a, _) = setup_keyboard_activation_with(|button| {
+            button
+                .on_key_up(|event, window, cx| {
+                    if event.keystroke.key == "escape" || event.keystroke.key == "b" {
+                        if event.keystroke.key == "b" {
+                            window.prevent_default();
+                        }
+                        cx.stop_propagation();
+                    }
+                })
+                .on_key_down(|event, _, cx| {
+                    if event.keystroke.key == "a" {
+                        cx.stop_propagation();
+                    }
+                })
+        });
+        focus_and_draw(&mut cx, window, &a);
+        for key in ["escape", "b"] {
+            key_down(&mut cx, window, key);
+            key_down(&mut cx, window, "space");
+            key_up(&mut cx, window, key);
+            key_up(&mut cx, window, "space");
+            assert!(clicks.borrow().is_empty(), "{key} up");
+        }
+        key_down(&mut cx, window, "space");
+        key_down(&mut cx, window, "a");
+        key_up(&mut cx, window, "space");
+        key_up(&mut cx, window, "a");
+        assert!(clicks.borrow().is_empty(), "a down");
+
+        key_down(&mut cx, window, "space");
+        key_up(&mut cx, window, "space");
+        assert_eq!(*clicks.borrow(), ["a"]);
+    }
+
+    #[test]
+    fn keyboard_activation_cleared_when_key_down_moves_focus_away_and_back() {
+        let (mut cx, window, clicks, a, _) = setup_keyboard_activation_with(|button| {
+            button.on_key_down(|_, window, cx| {
+                let original = window.focused(cx).unwrap();
+                let other = cx.focus_handle();
+                window.focus(&other, cx);
+                window.focus(&original, cx);
+            })
+        });
+        focus_and_draw(&mut cx, window, &a);
+        key_down(&mut cx, window, "enter");
+        key_up(&mut cx, window, "enter");
+        assert!(clicks.borrow().is_empty());
     }
 
     /// Pressing and releasing Enter on the same focused element fires a click.
