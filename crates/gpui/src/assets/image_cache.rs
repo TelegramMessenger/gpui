@@ -90,9 +90,9 @@ impl ImageCacheItem {
         self.0.use_by(window.current_view())
     }
 
-    fn discard(self, window: &mut Window, cx: &mut App) {
+    fn discard<'a>(self, window: impl Into<Option<&'a mut Window>>, cx: &mut App) {
         if let Some(Ok(image)) = self.get() {
-            cx.drop_image(image, Some(window));
+            cx.drop_image(image, window.into());
         }
         self.0.notify_waiting_views(cx);
     }
@@ -142,9 +142,7 @@ impl RetainAllImageCache {
         let e = cx.new(|_cx| RetainAllImageCache(FxHashMap::default()));
         cx.observe_release(&e, |image_cache, cx| {
             for (_, item) in std::mem::take(&mut image_cache.0) {
-                if let Some(Ok(image)) = item.get() {
-                    cx.drop_image(image, None);
-                }
+                item.discard(None::<&mut Window>, cx);
             }
         })
         .detach();
@@ -171,7 +169,7 @@ impl RetainAllImageCache {
     /// Clear the image cache.
     pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
         for (_, item) in std::mem::take(&mut self.0) {
-            item.discard(window, cx);
+            item.discard(&mut *window, cx);
         }
     }
 
@@ -330,5 +328,48 @@ mod tests {
             assert_eq!(renders.get(), renders_before + 1, "clear: {clear}");
             cache.read_with(cx, |cache, _| assert_eq!(cache.len(), 1, "clear: {clear}"));
         }
+    }
+
+    #[gpui::test]
+    fn releasing_a_cache_with_a_pending_image_rerenders_the_views_waiting_for_it(
+        cx: &mut TestAppContext,
+    ) {
+        struct SharedCache(Entity<RetainAllImageCache>);
+        impl crate::Global for SharedCache {}
+
+        struct GlobalImageView {
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for GlobalImageView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let cache = cx.global::<SharedCache>().0.clone();
+                img(IMAGE_URI).image_cache(&cache)
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_http_client(FakeHttpClient::create(|_| std::future::pending()));
+            let cache = RetainAllImageCache::new(cx);
+            cx.set_global(SharedCache(cache));
+        });
+        let renders = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let renders = renders.clone();
+            move |_, _| GlobalImageView { renders }
+        });
+
+        cx.update(|_, cx| assert_eq!(cx.global::<SharedCache>().0.read(cx).len(), 1));
+        let renders_before = renders.get();
+        let replacement = cx.update(|_, cx| {
+            let replacement = RetainAllImageCache::new(cx);
+            cx.set_global(SharedCache(replacement.clone()));
+            replacement
+        });
+        cx.run_until_parked();
+
+        assert_eq!(renders.get(), renders_before + 1);
+        replacement.read_with(cx, |cache, _| assert_eq!(cache.len(), 1));
     }
 }
