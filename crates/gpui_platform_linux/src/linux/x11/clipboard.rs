@@ -49,8 +49,10 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use crate::linux::platform::{clipboard_image, is_utf8_plain_text};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use crate::linux::platform::{clipboard_image, is_utf8_plain_text, paths_from_uri_list};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+};
 use gpui_util::collections::{FxHashMap, FxHashSet};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -94,7 +96,7 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
 
         // This is just some random name for the property on our window, into which
         // the clipboard owner writes the data we requested.
@@ -359,6 +361,7 @@ impl ClipboardData {
 }
 
 enum ReadData {
+    Files(ExternalPaths, Option<ClipboardData>),
     Image(Image),
     Text(ClipboardData),
 }
@@ -590,14 +593,31 @@ impl Inner {
             }
         };
 
-        read_representations(
-            &images,
+        let paths = targets
+            .as_ref()
+            .filter(|targets| {
+                matches!(selection, ClipboardKind::Clipboard)
+                    && targets.contains(&self.atoms.URI_LIST)
+            })
+            .and_then(|_| {
+                let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                let uri_list = self.read_single(&reader, selection, self.atoms.URI_LIST, deadline);
+                let paths = paths_from_uri_list(std::str::from_utf8(&uri_list.ok()?.bytes).ok()?);
+                (!paths.is_empty()).then_some(ExternalPaths(paths))
+            });
+        let data = read_representations(
+            if paths.is_some() { &[] } else { &images },
             text_formats,
             &utf8_aliases,
             targets.as_deref(),
             Instant::now() + LONG_TIMEOUT_DUR,
             |atom, deadline| self.read_single(&reader, selection, atom, deadline),
-        )
+        );
+        match (paths, data) {
+            (Some(paths), Ok(ReadData::Text(text))) => Ok(ReadData::Files(paths, Some(text))),
+            (Some(paths), _) => Ok(ReadData::Files(paths, None)),
+            (None, data) => data,
+        }
     }
 
     fn parse_formats(bytes: &[u8]) -> Vec<Atom> {
@@ -1453,13 +1473,17 @@ impl Clipboard {
             fallback: &[atoms.STRING, atoms.TEXT, atoms.TEXT_MIME_UNKNOWN],
         };
 
-        let result = match self.inner.read(selection, preferences, &text_formats)? {
-            ReadData::Image(image) => return Ok(image.into()),
-            ReadData::Text(data) => data,
-        };
-
-        let text = result.into_text(self.inner.atoms.STRING)?;
-        Ok(ClipboardItem::new_string(text))
+        let latin1 = self.inner.atoms.STRING;
+        match self.inner.read(selection, preferences, &text_formats)? {
+            ReadData::Files(paths, text) => {
+                let mut item = ClipboardItem::from(ClipboardEntry::ExternalPaths(paths));
+                let text = text.and_then(|text| text.into_text(latin1).ok());
+                item.entries.extend(text.map(ClipboardEntry::from));
+                Ok(item)
+            }
+            ReadData::Image(image) => Ok(image.into()),
+            ReadData::Text(text) => Ok(ClipboardItem::new_string(text.into_text(latin1)?)),
+        }
     }
 
     pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
@@ -1671,6 +1695,7 @@ impl Error {
 mod tests {
     use super::*;
     use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::path::PathBuf;
     use std::sync::{
         Arc,
         atomic::{AtomicU32, AtomicUsize},
@@ -2185,6 +2210,66 @@ mod tests {
             panic!("ожидался текст");
         };
         assert_eq!(data.into_text(4).unwrap(), "é");
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn copied_files_are_read_as_paths_with_their_text() {
+        let display = std::env::var("DISPLAY").unwrap();
+        let guard = CLIPBOARD_TEST.lock();
+        let source = Clipboard::new(&display).unwrap();
+        let reader = Clipboard::new(&display).unwrap();
+        let intern = |name: &str| {
+            let cookie = source.inner.server.conn.intern_atom(false, name.as_bytes());
+            cookie.unwrap().reply().unwrap().atom
+        };
+        let read = |entries: &[(&str, &str)]| {
+            let data = entries
+                .iter()
+                .map(|(target, text)| {
+                    Arc::new(ClipboardData {
+                        bytes: text.as_bytes().to_vec(),
+                        format: intern(target),
+                    })
+                })
+                .collect();
+            source
+                .inner
+                .write(data, ClipboardKind::Clipboard, WaitConfig::None)
+                .unwrap();
+            assert!(source.is_owner(ClipboardKind::Clipboard));
+            reader
+                .get_any(
+                    ClipboardKind::Clipboard,
+                    &ClipboardImagePreferences::new(&[]),
+                )
+                .unwrap()
+                .entries
+        };
+        let files = "file:///tmp/a%20b.txt\r\nfile:///tmp/c.txt\r\n";
+        let paths = ClipboardEntry::ExternalPaths(ExternalPaths(
+            ["/tmp/a b.txt", "/tmp/c.txt"]
+                .map(PathBuf::from)
+                .into_iter()
+                .collect(),
+        ));
+        let text = ClipboardEntry::from("text".to_owned());
+
+        assert_eq!(
+            read(&[("text/uri-list", files), ("UTF8_STRING", "text")]),
+            [paths.clone(), text.clone()]
+        );
+        assert_eq!(read(&[("text/uri-list", files)]), [paths]);
+        assert_eq!(
+            read(&[
+                ("text/uri-list", "https://example.invalid/"),
+                ("UTF8_STRING", "text"),
+            ]),
+            [text]
+        );
+        drop((source, reader));
+        drop(guard);
+        wait_for_clipboard_handovers();
     }
 
     #[test]

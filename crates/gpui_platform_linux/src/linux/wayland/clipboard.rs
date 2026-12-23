@@ -11,9 +11,12 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{
-    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, read_fd_with_timeout,
+    PIPE_READ_TIMEOUT, clipboard_image, is_utf8_plain_text, paths_from_uri_list,
+    read_fd_with_timeout,
 };
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+};
 use gpui_util::ResultExt as _;
 
 /// Text mime types that we'll offer to other programs.
@@ -102,6 +105,30 @@ impl<T: ReceiveData> DataOffer<T> {
                 None
             }
         }
+    }
+
+    fn read(
+        &self,
+        connection: &Connection,
+        preferences: &ClipboardImagePreferences,
+    ) -> Option<ClipboardItem> {
+        let text = self.read_text(connection);
+        if let Some(paths) = self.read_paths(connection) {
+            let mut item = ClipboardItem::from(ClipboardEntry::ExternalPaths(paths));
+            item.entries
+                .extend(text.into_iter().flat_map(ClipboardItem::into_entries));
+            return Some(item);
+        }
+        text.or_else(|| self.read_image(connection, preferences))
+    }
+
+    fn read_paths(&self, connection: &Connection) -> Option<ExternalPaths> {
+        if !self.has_mime_type(FILE_LIST_MIME_TYPE) {
+            return None;
+        }
+        let uri_list = self.read_bytes(connection, FILE_LIST_MIME_TYPE)?;
+        let paths = paths_from_uri_list(std::str::from_utf8(&uri_list).log_err()?);
+        (!paths.is_empty()).then_some(ExternalPaths(paths))
     }
 
     fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -277,9 +304,7 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        let item = offer
-            .read_text(&self.connection)
-            .or_else(|| offer.read_image(&self.connection, preferences))?;
+        let item = offer.read(&self.connection, preferences)?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -356,7 +381,9 @@ impl Clipboard {
 mod tests {
     use super::*;
     use calloop::EventLoop;
-    use std::{io::Read as _, os::unix::net::UnixStream, sync::mpsc, time::Duration};
+    use std::{
+        io::Read as _, os::unix::net::UnixStream, path::PathBuf, sync::mpsc, time::Duration,
+    };
 
     #[test]
     fn primary_selection_sends_only_offered_text_formats() {
@@ -582,6 +609,53 @@ mod tests {
         assert_eq!(
             offer.read_image(&connection, &preferences),
             Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
+        );
+    }
+
+    #[test]
+    fn copied_files_are_read_as_paths_with_their_text() {
+        struct Source(&'static str);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, mime_type: String, fd: BorrowedFd<'_>) {
+                let bytes = if mime_type == "text/uri-list" {
+                    self.0
+                } else {
+                    "text"
+                };
+                File::from(fd.try_clone_to_owned().unwrap())
+                    .write_all(bytes.as_bytes())
+                    .unwrap();
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let preferences = ClipboardImagePreferences::new(&[]);
+        let read = |uri_list, mime_types: &[&str]| {
+            let mut offer = DataOffer::new(Source(uri_list));
+            for &mime_type in mime_types {
+                offer.add_mime_type(mime_type.into());
+            }
+            offer.read(&connection, &preferences).unwrap().entries
+        };
+        let files = "file:///tmp/a%20b.txt\r\nfile:///tmp/c.txt\r\n";
+        let paths = ClipboardEntry::ExternalPaths(ExternalPaths(
+            ["/tmp/a b.txt", "/tmp/c.txt"]
+                .map(PathBuf::from)
+                .into_iter()
+                .collect(),
+        ));
+        let text = ClipboardEntry::from("text".to_owned());
+
+        assert_eq!(
+            read(files, &["text/uri-list", "text/plain"]),
+            [paths.clone(), text.clone()]
+        );
+        assert_eq!(read(files, &["text/uri-list"]), [paths]);
+        assert_eq!(
+            read("https://example.invalid/", &["text/uri-list", "text/plain"]),
+            [text]
         );
     }
 }
