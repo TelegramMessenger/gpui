@@ -21,10 +21,10 @@
 //!       accessible actions, and also increments on click. The numeric value
 //!       is clamped to a minimum of 0.
 //!     - A button labelled "Reset counter" that resets the count to 0.
-//!   - A row containing two elements:
-//!     - A switch, that can be toggled, and starts disabled. Toggling the switch
-//!       does nothing.
-//!     - The text "Enable feature".
+//!   - An "Enable feature" switch with a visible label:
+//!     - The switch starts off.
+//!     - Click the switch or its label to toggle it.
+//!     - The switch exposes its current state to assistive technology.
 //!   - A "to-do" list, with three items, each represented with a `Text` element:
 //!     - "1. Write code"
 //!     - "2. Run tests"
@@ -154,28 +154,32 @@ impl Render for A11yDemo {
                             .child(text!("Reset")),
                     ),
             )
-            // A toggle switch
             .child(
                 div()
+                    .id("toggle")
+                    .focusable()
+                    .tab_stop(true)
+                    .role(Role::Switch)
+                    .aria_label("Enable feature")
+                    .aria_toggled(if self.enabled {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .self_start()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.enabled = !this.enabled;
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .id("toggle")
-                            .focusable()
-                            .tab_stop(true)
-                            .role(Role::Switch)
-                            .aria_label("Enable feature")
-                            .aria_toggled(if self.enabled {
-                                Toggled::True
-                            } else {
-                                Toggled::False
-                            })
                             .w(px(44.))
                             .h(px(24.))
                             .rounded_full()
-                            .cursor_pointer()
                             .when(self.enabled, |el| el.bg(rgb(0x89b4fa)))
                             .when(!self.enabled, |el| el.bg(rgb(0x585b70)))
                             .child(
@@ -186,13 +190,9 @@ impl Render for A11yDemo {
                                     .mt(px(2.))
                                     .when(self.enabled, |el| el.ml(px(22.)))
                                     .when(!self.enabled, |el| el.ml(px(2.))),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.enabled = !this.enabled;
-                                cx.notify();
-                            })),
+                            ),
                     )
-                    .child(text!("Enable feature")),
+                    .child(gpui::Text::new_inaccessible("Enable feature".into())),
             )
             // A short list
             .child(
