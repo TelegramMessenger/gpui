@@ -390,6 +390,41 @@ pub(super) struct WaylandPopupSurfaceState {
     next_reposition_token: Cell<u32>,
 }
 
+fn popup_anchor_rect(
+    anchor_rect: Bounds<Pixels>,
+    parent_geometry: Bounds<Pixels>,
+) -> (i32, i32, i32, i32) {
+    // The protocol wants the anchor rect relative to the parent's window geometry, while
+    // `anchor_rect` is in gpui window coordinates (surface-local). A rect extending
+    // outside the geometry or with a zero size is a protocol error, so translate, then clamp
+    // to at least one pixel inside the geometry, pulling the origin inward at the edges.
+    let anchor_rect = Bounds {
+        origin: anchor_rect.origin - parent_geometry.origin,
+        size: anchor_rect.size,
+    };
+    let one = Point::new(px(1.0), px(1.0));
+    // The geometry is sent to the compositor truncated.
+    let geometry_bottom_right: Point<Pixels> = parent_geometry.size.map(|side| side.floor()).into();
+    let top_left = anchor_rect
+        .origin
+        .min(&(geometry_bottom_right - one))
+        .max(&Point::default());
+    let bottom_right = anchor_rect
+        .bottom_right()
+        .min(&geometry_bottom_right)
+        .max(&(top_left + one));
+    // The protocol takes whole numbers. Round each edge, not the size, so that the
+    // far edges stay on the anchor.
+    let edge = |value: Pixels| value.as_f32().round() as i32;
+    let (left, top) = (edge(top_left.x), edge(top_left.y));
+    (
+        left,
+        top,
+        edge(bottom_right.x) - left,
+        edge(bottom_right.y) - top,
+    )
+}
+
 fn build_popup_positioner(
     globals: &Globals,
     options: &PopupOptions,
@@ -403,31 +438,8 @@ fn build_popup_positioner(
         f32::from(size.height).max(1.0) as i32,
     );
 
-    // The protocol wants the anchor rect relative to the parent's window geometry, while
-    // `options.anchor_rect` is in gpui window coordinates (surface-local). A rect extending
-    // outside the geometry or with a zero size is a protocol error, so translate, then clamp
-    // to at least one pixel inside the geometry, pulling the origin inward at the edges.
-    let anchor_rect = Bounds {
-        origin: options.anchor_rect.origin - parent_geometry.origin,
-        size: options.anchor_rect.size,
-    };
-    let one = Point::new(px(1.0), px(1.0));
-    let geometry_bottom_right: Point<Pixels> = parent_geometry.size.into();
-    let top_left = anchor_rect
-        .origin
-        .min(&(geometry_bottom_right - one))
-        .max(&Point::default());
-    let bottom_right = anchor_rect
-        .bottom_right()
-        .min(&geometry_bottom_right)
-        .max(&(top_left + one));
-    let anchor_rect = Bounds::from_corners(top_left, bottom_right);
-    positioner.set_anchor_rect(
-        f32::from(anchor_rect.origin.x) as i32,
-        f32::from(anchor_rect.origin.y) as i32,
-        f32::from(anchor_rect.size.width) as i32,
-        f32::from(anchor_rect.size.height) as i32,
-    );
+    let (x, y, width, height) = popup_anchor_rect(options.anchor_rect, parent_geometry);
+    positioner.set_anchor_rect(x, y, width, height);
 
     positioner.set_anchor(super::popup::wayland_anchor(options.anchor));
     positioner.set_gravity(super::popup::wayland_gravity(options.gravity));
@@ -2826,6 +2838,28 @@ mod toplevel_size_tests {
             ),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod popup_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn a_fractional_anchor_rect_keeps_its_edges() {
+        // Device pixels divided by a scale factor of 1.5.
+        let anchor = Bounds::new(
+            point(px(32. / 3.), px(8. / 3.)),
+            size(px(200. / 3.), px(20.)),
+        );
+        let parent = Bounds::new(Point::default(), size(px(400.), px(300.)));
+        // The right edge is at 77.33 and the bottom at 22.67.
+        assert_eq!(popup_anchor_rect(anchor, parent), (11, 3, 66, 20));
+
+        // The geometry sent for a parent 400.7 wide ends at 400, and going past it is an error.
+        let parent = Bounds::new(Point::default(), size(px(400.7), px(300.)));
+        let anchor = Bounds::new(point(px(390.), px(0.)), size(px(20.), px(20.)));
+        assert_eq!(popup_anchor_rect(anchor, parent), (390, 0, 10, 20));
     }
 }
 
