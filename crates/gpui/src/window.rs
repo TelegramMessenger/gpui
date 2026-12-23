@@ -15346,13 +15346,13 @@ mod tests {
         (window, clicks)
     }
 
-    /// One event of the test's finger at `y` on the page, sampled `age_ms` ago.
+    /// One event of the test's finger at `y` on the page.
     fn fling_touch(
         window: crate::WindowHandle<FlingPage>,
         cx: &mut TestAppContext,
         phase: TouchPhase,
         y: f32,
-        age_ms: u64,
+        sampled_at: std::time::Instant,
     ) {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_event(
@@ -15362,7 +15362,7 @@ mod tests {
                     position: point(px(100.), px(y)),
                     predicted_position: None,
                     force: None,
-                    timestamp: Some(std::time::Instant::now() - Duration::from_millis(age_ms)),
+                    timestamp: Some(sampled_at),
                 }
                 .to_platform_input(),
                 cx,
@@ -15379,11 +15379,14 @@ mod tests {
         } else {
             [100., 133., 166., 199., 200.]
         };
-        fling_touch(window, cx, TouchPhase::Started, ys[0], 80);
-        fling_touch(window, cx, TouchPhase::Moved, ys[1], 64);
-        fling_touch(window, cx, TouchPhase::Moved, ys[2], 48);
-        fling_touch(window, cx, TouchPhase::Moved, ys[3], 32);
-        fling_touch(window, cx, TouchPhase::Ended, ys[4], 16);
+        // Times count from one moment, so that a slow machine doesn't slow down the finger.
+        let start = std::time::Instant::now() - Duration::from_millis(80);
+        let at = |ms| start + Duration::from_millis(ms);
+        fling_touch(window, cx, TouchPhase::Started, ys[0], at(0));
+        fling_touch(window, cx, TouchPhase::Moved, ys[1], at(16));
+        fling_touch(window, cx, TouchPhase::Moved, ys[2], at(32));
+        fling_touch(window, cx, TouchPhase::Moved, ys[3], at(48));
+        fling_touch(window, cx, TouchPhase::Ended, ys[4], at(64));
         assert!(has_fling(window, cx), "the flick leaves a fling running");
     }
 
@@ -15404,8 +15407,9 @@ mod tests {
 
     /// A touch down and up at `y` on the page, without movement.
     fn fling_tap(window: crate::WindowHandle<FlingPage>, cx: &mut TestAppContext, y: f32) {
-        fling_touch(window, cx, TouchPhase::Started, y, 0);
-        fling_touch(window, cx, TouchPhase::Ended, y, 0);
+        let now = std::time::Instant::now();
+        fling_touch(window, cx, TouchPhase::Started, y, now);
+        fling_touch(window, cx, TouchPhase::Ended, y, now);
     }
 
     /// A fling towards the end the content is already at moves nothing, so it
