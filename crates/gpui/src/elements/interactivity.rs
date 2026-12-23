@@ -9,8 +9,8 @@ use crate::{
     KeyboardClickEvent, LayoutId, ModifiersChangedEvent, MouseButton, MouseClickEvent,
     MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
     OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point, Render, ScrollEvent,
-    SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility, Window,
-    WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
+    ScrollSource, SharedString, Size, Style, StyleRefinement, Styled, TooltipId, Visibility,
+    Window, WindowControlArea, element::ElementBox, geometry::PrecisePixels, point, size,
     window::ElementMouseListener,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -2215,16 +2215,16 @@ impl Interactivity {
                             };
 
                             // Window prepaint checks whether the active tooltip is still hovered
-                            // after this, so it needs the bounds from this frame rather than the
-                            // ones from when the tooltip was scheduled.
+                            // after this, so it needs the hitbox from this frame rather than the
+                            // one from when the tooltip was scheduled.
                             if self.tooltip_builder.is_some()
                                 && let Some(hitbox) = hitbox.as_ref()
                                 && let Some(element_state) = element_state.as_mut()
                             {
                                 element_state
-                                    .tooltip_source_bounds
+                                    .tooltip_source_hitbox
                                     .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                    .set(Some(hitbox.id));
                             }
 
                             let scroll_offset =
@@ -2340,7 +2340,15 @@ impl Interactivity {
                 .map(|handle| handle.0.borrow_mut());
 
             let insets = window.element_padding() + window.element_border();
-            let insets = size(insets.left + insets.right, insets.top + insets.bottom);
+            let mut insets = size(insets.left + insets.right, insets.top + insets.bottom);
+            // Taffy keeps the scrollbar gutter out of the children's space, so scrolling has to
+            // reach past it too. A uniform list lays out its own rows and doesn't use the gutter.
+            if style.overflow.x == Overflow::Scroll
+                && style.overflow.y == Overflow::Scroll
+                && self.uniform_scroll_max_y.is_none()
+            {
+                insets = insets + window.element_scrollbar_gutter();
+            }
             // The floating point values produced by Taffy and ours often vary
             // slightly after ~5 decimal places. This can lead to cases where after
             // subtracting these, the container becomes scrollable for less than
@@ -2780,8 +2788,15 @@ impl Interactivity {
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
-                            *pending_mouse_down.borrow_mut() = Some(event.clone());
-                            window.refresh();
+                            let mut pending_mouse_down = pending_mouse_down.borrow_mut();
+                            let left_is_pending = pending_mouse_down
+                                .as_ref()
+                                .is_some_and(|mouse_down| mouse_down.button == MouseButton::Left)
+                                && window.pressed_buttons.contains(&MouseButton::Left);
+                            if event.button == MouseButton::Left || !left_is_pending {
+                                *pending_mouse_down = Some(event.clone());
+                                window.refresh();
+                            }
                         }
                     }
                 });
@@ -2926,8 +2941,7 @@ impl Interactivity {
                         DispatchPhase::Capture => {
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
-                                mouse_down.button == MouseButton::Left
-                                    && event.button != MouseButton::Left
+                                mouse_down.button != event.button
                                     && window.pressed_buttons.contains(&event.button)
                             }) {
                                 return;
@@ -3011,10 +3025,12 @@ impl Interactivity {
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
                     move |_: &MouseMoveEvent, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble {
-                            let is_hovered = has_mouse_down.borrow().is_none()
-                                && !cx.has_active_drag()
-                                && hover_listener_mode.is_hovered(&hitbox, window);
+                        let is_hovered = has_mouse_down.borrow().is_none()
+                            && !cx.has_active_drag()
+                            && hover_listener_mode.is_hovered(&hitbox, window);
+                        // Hover ends in the capture phase, because the element that is hovered now
+                        // can stop the propagation of the event.
+                        if phase == DispatchPhase::Bubble || !is_hovered {
                             update_hover(is_hovered, window, cx);
                         }
                     }
@@ -3022,10 +3038,8 @@ impl Interactivity {
 
                 // The pointer can leave the window without a final MouseMove, so also
                 // clear hover on MouseExited.
-                window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble {
-                        update_hover(false, window, cx);
-                    }
+                window.on_mouse_event(move |_: &MouseExitEvent, _phase, window, cx| {
+                    update_hover(false, window, cx);
                 });
             }
 
@@ -3047,17 +3061,21 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint. They
-                // are updated every prepaint, so the check follows the element when it moves.
+                // This is called during prepaint, before the window's hit test is updated, so test
+                // the hitboxes of this frame. The source hitbox is updated every prepaint, so the
+                // check follows the element when it moves.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = element_state.tooltip_source_bounds.clone();
+                    let source_hitbox = element_state.tooltip_source_hitbox.clone();
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
-                            })
+                            && source_hitbox
+                                .as_ref()
+                                .and_then(|hitbox_id| hitbox_id.get())
+                                .is_some_and(|hitbox_id| {
+                                    hitbox_id.is_hovered_at(window.mouse_position(), window)
+                                })
                     }
                 });
                 let check_is_hovered = Rc::new({
@@ -3195,15 +3213,20 @@ impl Interactivity {
                         && event.delta.precise()
                         && let Some(ongoing_scroll) = &ongoing_scroll
                     {
-                        ongoing_scroll
-                            .borrow_mut()
-                            .filter(&mut delta, event.touch_phase);
+                        ongoing_scroll.borrow_mut().filter_at(
+                            &mut delta,
+                            event.touch_phase,
+                            cx.background_executor().now(),
+                        );
                     }
 
+                    // A wheel may have only one axis, but a finger can move along either.
+                    let scroll_from_other_axis =
+                        !restrict_scroll_to_axis && event.source != ScrollSource::Touch;
                     let mut delta_x = match overflow.x {
                         Overflow::Scroll if !delta.x.is_zero() => delta.x,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll =>
+                            if scroll_from_other_axis && overflow.y != Overflow::Scroll =>
                         {
                             delta.y
                         }
@@ -3215,7 +3238,7 @@ impl Interactivity {
                     let mut delta_y = match overflow.y {
                         Overflow::Scroll if !delta.y.is_zero() => delta.y,
                         Overflow::Scroll
-                            if !restrict_scroll_to_axis && overflow.x != Overflow::Scroll =>
+                            if scroll_from_other_axis && overflow.x != Overflow::Scroll =>
                         {
                             delta.x
                         }
@@ -3498,9 +3521,9 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
-    /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
-    /// or visible tooltip is still hovered after the element has moved.
-    tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    /// The element's hitbox in the latest prepaint, used to check whether a pending or visible
+    /// tooltip is still hovered after the element has moved or was covered.
+    tooltip_source_hitbox: Option<Rc<Cell<Option<HitboxId>>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -4457,6 +4480,48 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn clicks_use_the_release_of_their_own_button(cx: &mut TestAppContext) {
+        struct Button(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Button {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let clicks = self.0.clone();
+                    move |_: &ClickEvent, _: &mut Window, _: &mut App| {
+                        clicks.borrow_mut().push(name)
+                    }
+                };
+                div()
+                    .id("button")
+                    .size(px(50.))
+                    .on_click(record("left"))
+                    .on_aux_click(record("aux"))
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Button(clicks.clone()));
+        let inside = point(px(10.), px(10.));
+        let outside = point(px(200.), px(200.));
+
+        // Pressing the right button doesn't replace the left press.
+        cx.simulate_mouse_down(inside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert_eq!(clicks.take(), ["left"]);
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert!(clicks.take().is_empty());
+
+        // Releasing the left button doesn't complete the right click.
+        cx.simulate_mouse_down(outside, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
+        assert!(clicks.take().is_empty());
+        cx.simulate_mouse_up(inside, MouseButton::Right, Modifiers::none());
+        assert_eq!(clicks.take(), ["aux"]);
+    }
+
     // macOS reports a release as the right button when Control is down, whatever was pressed.
     #[gpui::test]
     fn release_reported_as_an_unpressed_button_completes_the_click(cx: &mut TestAppContext) {
@@ -4583,6 +4648,61 @@ mod tests {
             assert_eq!(dropped.get(), accepts.then_some(7));
             assert!(cx.debug_bounds("preview").is_none(), "accepts = {accepts}");
         }
+    }
+
+    #[gpui::test]
+    fn only_the_window_under_the_pointer_draws_the_drag_preview(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(20.))
+                    .bg(crate::rgb(0xff0000))
+                    .debug_selector(|| "preview".into())
+            }
+        }
+
+        struct Slot;
+
+        impl Render for Slot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("slot")
+                    .size(px(50.))
+                    .on_drag(7_u32, |_, _, _, cx| cx.new(|_| Preview))
+            }
+        }
+
+        let source = cx.add_window(|_, _| Slot);
+        let other = cx.add_window(|_, _| Slot);
+        let mut source = VisualTestContext::from_window(source.into(), cx);
+        let mut other = VisualTestContext::from_window(other.into(), cx);
+
+        source.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        source.simulate_mouse_move(
+            point(px(30.), px(30.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert!(source.debug_bounds("preview").is_some());
+
+        // The other window redraws for a reason of its own while the drag goes on.
+        other.update(|window, _| window.refresh());
+        assert!(other.debug_bounds("preview").is_none());
+
+        // The preview follows the pointer into a window that receives it.
+        other.simulate_mouse_move(
+            point(px(30.), px(30.)),
+            Some(MouseButton::Left),
+            Modifiers::none(),
+        );
+        assert!(other.debug_bounds("preview").is_some());
+        assert!(source.debug_bounds("preview").is_none());
     }
 
     #[gpui::test]
@@ -4964,6 +5084,39 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true, false]);
     }
 
+    #[gpui::test]
+    fn hover_listener_ends_when_the_next_element_stops_propagation(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<bool>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_transitions = self.0.clone();
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("first")
+                            .size(px(20.))
+                            .on_hover(move |is_hovered, _, _| {
+                                hover_transitions.borrow_mut().push(*is_hovered)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                    )
+            }
+        }
+
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View(hover_transitions.clone()));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true]);
+        cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
+        assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
     struct HoverListenerModeLayoutTestView {
         target_left: Pixels,
         hover_transitions: Rc<RefCell<Vec<bool>>>,
@@ -5213,6 +5366,55 @@ mod tests {
                     .into_any_element(),
                 captured_active_tooltip: self.captured_active_tooltip.clone(),
             }
+        }
+    }
+
+    struct DebuggedTooltip;
+
+    impl Render for DebuggedTooltip {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(20.))
+                .h(px(20.))
+                .debug_selector(|| "tooltip".into())
+        }
+    }
+
+    struct TooltipUnderPointer;
+
+    impl Render for TooltipUnderPointer {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .id("target")
+                    .w(px(50.))
+                    .h(px(50.))
+                    .tooltip(|_, cx| cx.new(|_| DebuggedTooltip).into()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn tooltip_goes_away_when_the_pointer_leaves_the_window(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| TooltipUnderPointer);
+        let position = point(px(10.), px(10.));
+        let exit = MouseExitEvent {
+            position,
+            ..Default::default()
+        };
+
+        for leave_before_shown in [true, false] {
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            if leave_before_shown {
+                cx.simulate_event(exit.clone());
+            }
+            cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+            if !leave_before_shown {
+                assert!(cx.debug_bounds("tooltip").is_some());
+                cx.simulate_event(exit.clone());
+            }
+            assert_eq!(cx.debug_bounds("tooltip"), None);
         }
     }
 
@@ -5937,6 +6139,65 @@ mod tests {
         assert!(active_tooltip.borrow().is_none());
     }
 
+    #[gpui::test]
+    fn tooltip_is_not_shown_over_an_element_that_covers_its_target(cx: &mut TestAppContext) {
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View {
+            menu_open: bool,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("target")
+                            .size(px(50.))
+                            .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                    )
+                    .when(self.menu_open, |this| {
+                        this.child(crate::deferred(
+                            div().absolute().top_0().size(px(100.)).occlude(),
+                        ))
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| View { menu_open: false });
+        let set_menu_open = |cx: &mut VisualTestContext, menu_open| {
+            view.update(cx, |view, cx| {
+                view.menu_open = menu_open;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        let wait = |cx: &mut VisualTestContext| {
+            cx.background_executor
+                .advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+            cx.run_until_parked();
+        };
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_some());
+        set_menu_open(cx, true);
+        assert!(cx.debug_bounds("tooltip").is_none(), "kept over the menu");
+
+        set_menu_open(cx, false);
+        cx.simulate_mouse_move(point(px(12.), px(10.)), None, Modifiers::none());
+        set_menu_open(cx, true);
+        wait(cx);
+        assert!(cx.debug_bounds("tooltip").is_none(), "shown over the menu");
+    }
+
     #[test]
     fn pending_hoverable_tooltip_does_not_show_after_target_moves() {
         let (mut test_app, any_window, captured_active_tooltip) = create_tooltip_owner_test(None);
@@ -6008,6 +6269,73 @@ mod tests {
             .unwrap();
 
         assert!(active_tooltip.borrow().is_none());
+    }
+
+    #[gpui::test]
+    fn tooltip_is_not_shown_by_a_hover_during_a_drag(cx: &mut TestAppContext) {
+        struct Preview;
+
+        impl Render for Preview {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(10.))
+            }
+        }
+
+        struct Tooltip;
+
+        impl Render for Tooltip {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(20.)).debug_selector(|| "tooltip".into())
+            }
+        }
+
+        struct View;
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(50.))
+                            .on_drag((), |_, _, _, cx| cx.new(|_| Preview)),
+                    )
+                    .child(
+                        div()
+                            .id("target")
+                            .size(px(50.))
+                            .tooltip(|_, cx| cx.new(|_| Tooltip).into()),
+                    )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View);
+        cx.simulate_mouse_down(
+            point(px(25.), px(25.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        for x in [35., 60.] {
+            cx.simulate_mouse_move(
+                point(px(x), px(25.)),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+        }
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        cx.simulate_mouse_up(
+            point(px(60.), px(25.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(cx.debug_bounds("tooltip").is_none());
+
+        cx.simulate_mouse_move(point(px(70.), px(25.)), None, Modifiers::none());
+        cx.executor().advance_clock(DEFAULT_TOOLTIP_SHOW_DELAY);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tooltip").is_some());
     }
 
     struct MouseDownOutOwner {
@@ -6904,6 +7232,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_group_container_comes_before_its_tab_stops(cx: &mut TestAppContext) {
+        struct IndexedGroup([FocusHandle; 3]);
+
+        impl Render for IndexedGroup {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [container, item, after] = &self.0;
+                div()
+                    .child(
+                        div()
+                            .track_focus(container)
+                            .tab_group()
+                            .child(div().track_focus(item)),
+                    )
+                    .child(div().track_focus(after))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            IndexedGroup([
+                cx.focus_handle().tab_index(1),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_index(2).tab_stop(true),
+            ])
+        });
+
+        cx.update(|window, cx| {
+            let [container, item, _] = view.read(cx).0.clone();
+            window.draw(cx).clear(cx);
+            window.focus(&container, cx);
+            window.focus_next(cx);
+            assert_eq!(window.focused(cx).as_ref(), Some(&item));
+        });
+    }
+
+    #[gpui::test]
     fn hidden_element_is_left_out_of_the_tab_order(cx: &mut TestAppContext) {
         struct HiddenTabStop {
             handles: [FocusHandle; 3],
@@ -6994,6 +7357,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn scroll_extent_does_not_depend_on_the_window_position(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        for origin in [point(px(0.), px(0.)), point(px(-500.), px(-500.))] {
+            handle.scroll_to_bottom();
+            cx.draw(origin, size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&handle)
+                    .child(div().size(px(200.)));
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(
+                (handle.max_offset(), handle.offset().y),
+                (point(px(100.), px(100.)), px(-100.)),
+                "at {origin:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn lists_use_containing_width_for_percentage_padding(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
@@ -7070,6 +7456,25 @@ mod tests {
             list.0.borrow().base_handle.max_offset(),
             point(px(120.), px(120.))
         );
+    }
+
+    #[gpui::test]
+    fn scroll_extent_includes_the_scrollbar_gutter(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (content, max) in [(px(200.), px(110.)), (px(90.), px(0.))] {
+            let handle = ScrollHandle::new();
+            cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                let container = div()
+                    .id("container")
+                    .size_full()
+                    .overflow_scroll()
+                    .scrollbar_width(px(10.))
+                    .track_scroll(&handle)
+                    .child(div().size(content).flex_none());
+                ScrollView::wrap(container, cx)
+            });
+            assert_eq!(handle.max_offset(), point(max, max));
+        }
     }
 
     #[gpui::test]
@@ -7304,6 +7709,27 @@ mod tests {
     }
 
     #[gpui::test]
+    fn touch_pan_does_not_scroll_the_other_axis(cx: &mut TestAppContext) {
+        let builds: [fn() -> Stateful<Div>; 2] = [
+            || div().id("x").overflow_x_scroll(),
+            || div().id("y").overflow_y_scroll(),
+        ];
+        for (build, along) in builds.into_iter().zip([point(-10., 0.), point(0., -10.)]) {
+            let (_, cx) = cx.add_window_view(|_, _| ScrollViewport { build });
+            for (delta, expected) in [(point(along.y, along.x), point(0., 0.)), (along, along)] {
+                cx.simulate_event(ScrollEvent {
+                    position: point(px(25.), px(25.)),
+                    delta: ScrollDelta::Pixels(delta.map(px)),
+                    source: crate::ScrollSource::Touch,
+                    ..Default::default()
+                });
+                let content = cx.debug_bounds("content").unwrap();
+                assert_eq!(content.origin, expected.map(px), "input: {delta:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
     fn scroll_axis_lock_survives_redraws_until_direction_changes_or_gesture_ends(
         cx: &mut TestAppContext,
     ) {
@@ -7333,6 +7759,32 @@ mod tests {
                 "{phase:?} {delta:?}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn scroll_axis_lock_ends_after_a_pause_on_the_executor_clock(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| ScrollViewport {
+            build: || {
+                let mut viewport = div().id("both").overflow_scroll().restrict_scroll_to_axis();
+                viewport.style().allow_concurrent_scroll = Some(true);
+                viewport
+            },
+        });
+        // Platforms without touch phases report every event as a move.
+        let mut scroll = |x, y| {
+            let delta = ScrollDelta::Pixels(point(px(x), px(y)));
+            scroll_content(cx, delta, TouchPhase::Moved)
+        };
+        assert_eq!(scroll(-10., -2.), point(px(-10.), px(0.)));
+        assert_eq!(scroll(-2., -4.), point(px(-12.), px(0.)));
+
+        cx.executor()
+            .advance_clock(crate::gestures::SCROLL_EVENT_SEPARATION);
+        let delta = ScrollDelta::Pixels(point(px(-2.), px(-4.)));
+        assert_eq!(
+            scroll_content(cx, delta, TouchPhase::Moved),
+            point(px(-12.), px(-4.))
+        );
     }
 
     #[gpui::test]

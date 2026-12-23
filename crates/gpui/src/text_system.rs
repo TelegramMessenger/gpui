@@ -817,6 +817,7 @@ const MAX_DENSE_FONT_METRICS: usize = 256;
 
 struct WindowFontCache {
     font_generation: usize,
+    last_font: Option<(Font, FontId)>,
     font_ids_by_font: FxHashMap<Font, FontId>,
     font_metrics: Vec<Option<FontMetrics>>,
 }
@@ -843,6 +844,7 @@ impl WindowTextSystem {
             font_runs_buffer: Cell::default(),
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
+                last_font: None,
                 font_ids_by_font: FxHashMap::default(),
                 font_metrics: Vec::new(),
             }),
@@ -856,10 +858,17 @@ impl WindowTextSystem {
         {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
+                cache.last_font = None;
                 cache.font_ids_by_font.clear();
                 cache.font_generation = generation;
             }
+            if let Some((last_font, font_id)) = &cache.last_font
+                && last_font == font
+            {
+                return *font_id;
+            }
             if let Some(&font_id) = cache.font_ids_by_font.get(font) {
+                cache.last_font = Some((font.clone(), font_id));
                 return font_id;
             }
         }
@@ -867,6 +876,7 @@ impl WindowTextSystem {
         let font_id = self.text_system.resolve_font(font);
         let mut cache = self.font_cache.borrow_mut();
         if cache.font_generation == self.font_generation() {
+            cache.last_font = Some((font.clone(), font_id));
             cache.font_ids_by_font.insert(font.clone(), font_id);
         }
         font_id
@@ -985,7 +995,8 @@ impl WindowTextSystem {
                 decoration_runs: SmallVec::from_buf([run.decoration(run.len)]),
             }]));
         }
-        let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
+        let mut runs = runs.iter().filter(|run| run.len > 0);
+        let mut current_run: Option<(&TextRun, usize)> = runs.next().map(|run| (run, run.len));
         let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
@@ -997,12 +1008,12 @@ impl WindowTextSystem {
             let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
             let mut run_start = line_start;
             while run_start < line_end {
-                let Some(run) = runs.peek_mut() else {
+                let Some((run, run_remaining)) = current_run.as_mut() else {
                     log::warn!("`TextRun`s do not cover the entire to be shaped text");
                     break;
                 };
 
-                let run_len_within_line = cmp::min(line_end - run_start, run.len);
+                let run_len_within_line = cmp::min(line_end - run_start, *run_remaining);
 
                 let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
                     && last_run.color == run.color
@@ -1031,9 +1042,9 @@ impl WindowTextSystem {
                 }
 
                 // Preserve the remainder of the run for the next line
-                run.len -= run_len_within_line;
-                if run.len == 0 {
-                    runs.next();
+                *run_remaining -= run_len_within_line;
+                if *run_remaining == 0 {
+                    current_run = runs.next().map(|next| (next, next.len));
                 }
                 run_start += run_len_within_line;
             }
@@ -1050,10 +1061,10 @@ impl WindowTextSystem {
             });
 
             // Skip `\n` character.
-            if let Some(run) = runs.peek_mut() {
-                run.len -= 1;
-                if run.len == 0 {
-                    runs.next();
+            if let Some((_, run_remaining)) = current_run.as_mut() {
+                *run_remaining -= 1;
+                if *run_remaining == 0 {
+                    current_run = runs.next().map(|next| (next, next.len));
                 }
             }
             remaining != Some(0)
@@ -2011,5 +2022,121 @@ mod raster_bounds_tests {
 
         text_system.add_fonts(Vec::new()).unwrap();
         assert!(text_system.raster_bounds.read().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod window_font_cache_tests {
+    use super::*;
+    use crate::{NoopTextSystem, font};
+
+    struct GenerationTextSystem {
+        inner: NoopTextSystem,
+        font_id: AtomicUsize,
+    }
+
+    impl PlatformTextSystem for GenerationTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            self.font_id.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+
+        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
+            Ok(FontId(self.font_id.load(Ordering::SeqCst)))
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[test]
+    fn resolve_font_clears_last_font_on_add_fonts() {
+        let shared = Arc::new(TextSystem::new(Arc::new(GenerationTextSystem {
+            inner: NoopTextSystem::new(),
+            font_id: AtomicUsize::new(1),
+        })));
+        let window = WindowTextSystem::new(shared.clone());
+        let primary = font("IBM Plex Sans");
+        let secondary = font("Menlo");
+
+        assert_eq!(window.resolve_font(&primary), FontId(1));
+        assert_eq!(window.resolve_font(&primary), FontId(1));
+        assert_eq!(window.resolve_font(&secondary), FontId(1));
+        assert_eq!(window.resolve_font(&primary), FontId(1));
+
+        shared.add_fonts(Vec::new()).unwrap();
+        assert_eq!(window.resolve_font(&primary), FontId(2));
+        assert_eq!(window.resolve_font(&primary), FontId(2));
+    }
+
+    #[test]
+    fn shape_text_borrows_empty_and_multiline_runs() {
+        let window =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let primary = font("Lilex");
+        let secondary = font("Menlo");
+        let runs = [
+            TextRun {
+                len: 0,
+                font: primary.clone(),
+                ..Default::default()
+            },
+            TextRun {
+                len: 3,
+                font: primary,
+                ..Default::default()
+            },
+            TextRun {
+                len: 5,
+                font: secondary,
+                ..Default::default()
+            },
+        ];
+        let lines = window
+            .shape_text(SharedString::from("ab\ncde\nf"), px(14.), &runs, None, None)
+            .unwrap();
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_ref()).collect();
+        assert_eq!(texts, ["ab", "cde", "f"]);
     }
 }

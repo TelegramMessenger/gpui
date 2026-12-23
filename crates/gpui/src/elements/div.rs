@@ -18,7 +18,7 @@
 use crate::{
     AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hitbox,
     ImageCacheProvider, InspectorElementId, InteractiveElement, Interactivity, LayoutId,
-    ParentElement, Pixels, Point, Size, StyleRefinement, Styled, Window,
+    ParentElement, Pixels, Size, StyleRefinement, Styled, Window,
     element::{ElementBox, element_box},
     point,
 };
@@ -213,7 +213,7 @@ impl Element for Div {
         // the first child is part of it.
         let insets = window.element_padding() + window.element_border();
         let mut child_min = bounds.origin + point(insets.left, insets.top);
-        let mut child_max = Point::default();
+        let mut child_max = point(Pixels::MIN, Pixels::MIN);
         self.interactivity
             .update_scroll_anchor(bounds.origin, window);
         let content_size = if request_layout.child_layout_ids.is_empty() {

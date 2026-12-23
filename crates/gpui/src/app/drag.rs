@@ -34,6 +34,8 @@ pub type ExternalDragPayloadSource =
 pub(super) struct DragState {
     active: Option<ActiveDrag>,
     platform: Option<PlatformDrag>,
+    /// The window that last received the pointer. Other windows only know where it used to be.
+    pointer_window: Option<WindowId>,
 }
 
 struct ActiveDrag {
@@ -128,7 +130,21 @@ impl App {
         self.end_platform_drag(window_id);
     }
 
+    pub(crate) fn move_drag_pointer(&mut self, window_id: WindowId) {
+        let previous = self.drag.pointer_window.replace(window_id);
+        if self.has_active_drag()
+            && let Some(previous) = previous.filter(|previous| *previous != window_id)
+            && let Some(Some(window)) = self.windows.get_mut(previous)
+        {
+            window.refresh();
+        }
+    }
+
     pub(crate) fn prepaint_drag_preview(&mut self, window: &mut Window) -> Option<AnyElement> {
+        let window_id = window.window_handle().window_id();
+        if self.drag.pointer_window.is_some_and(|id| id != window_id) {
+            return None;
+        }
         self.with_active_drag_hidden(|drag, cx| {
             let mut element = drag.view.clone().into_any_element();
             let offset = window.mouse_position() - drag.cursor_offset;

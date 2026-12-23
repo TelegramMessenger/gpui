@@ -56,8 +56,67 @@ use smallvec::SmallVec;
 use std::{
     any::{Any, TypeId},
     cell::RefCell,
+    cmp::Reverse,
+    collections::BinaryHeap,
     rc::Rc,
 };
+
+const DISPATCH_BUFFER_SHRINK_DIVISOR: usize = 4;
+const DISPATCH_BUFFER_SHRINK_FRAMES: u32 = 64;
+const MAX_IDLE_DISPATCH_BUFFER_BYTES: usize = 16 * 1024;
+
+#[derive(Default)]
+struct BufferRetention {
+    low_usage_frames: u32,
+    peak_low_usage: usize,
+}
+
+impl BufferRetention {
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_usage = 0;
+    }
+
+    fn shrink_target(
+        &mut self,
+        capacity: usize,
+        used: usize,
+        min_capacity: usize,
+    ) -> Option<usize> {
+        if capacity > min_capacity && used <= capacity / DISPATCH_BUFFER_SHRINK_DIVISOR {
+            self.peak_low_usage = self.peak_low_usage.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= DISPATCH_BUFFER_SHRINK_FRAMES {
+                let target = self.peak_low_usage.saturating_mul(2);
+                self.reset();
+                if target <= capacity / 2 {
+                    return Some(target);
+                }
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+}
+
+fn shrink_vec<T>(vec: &mut Vec<T>, retention: &mut BufferRetention, used: usize) {
+    let min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<T>().max(1);
+    if let Some(target) = retention.shrink_target(vec.capacity(), used, min_capacity) {
+        vec.shrink_to(target);
+    }
+}
+
+fn shrink_map<K: Eq + std::hash::Hash, V>(
+    map: &mut FxHashMap<K, V>,
+    retention: &mut BufferRetention,
+    used: usize,
+) {
+    let min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<(K, V)>().max(1);
+    if let Some(target) = retention.shrink_target(map.capacity(), used, min_capacity) {
+        map.shrink_to(target);
+    }
+}
 
 /// ID of a node within `DispatchTree`. Note that these are **not** stable between frames, and so a
 /// `DispatchNodeId` should only be used with the `DispatchTree` that provided it.
@@ -71,13 +130,19 @@ pub(crate) struct DispatchTree {
     nodes: Vec<DispatchNode>,
     /// Root dispatch node of the last committed frame.
     root_node: Option<DispatchNodeId>,
-    /// Nodes freed by dropped frame records, reused before growing `nodes`.
-    free_nodes: Vec<usize>,
+    /// Nodes freed by dropped frame records, reused lowest-index-first before growing `nodes`
+    /// so live nodes settle near the front and freed tails can be truncated.
+    free_nodes: BinaryHeap<Reverse<usize>>,
     focusable_node_ids: FxHashMap<FocusId, SmallVec<[DispatchNodeId; 1]>>,
     view_node_ids: FxHashMap<EntityId, SmallVec<[DispatchNodeId; 1]>>,
     /// Focus, view, and reparent updates recorded during the in-progress frame and
     /// published at end-of-frame sweep so prepaint queries see the committed tree.
     pending_updates: Vec<PendingDispatchUpdate>,
+    nodes_retention: BufferRetention,
+    free_nodes_retention: BufferRetention,
+    focusable_retention: BufferRetention,
+    view_retention: BufferRetention,
+    pending_updates_retention: BufferRetention,
     keymap: Rc<RefCell<Keymap>>,
     action_registry: Rc<ActionRegistry>,
 }
@@ -153,7 +218,7 @@ impl DispatchTree {
         live_nodes: &[DispatchNodeId],
     ) -> (Vec<DispatchSnapshot>, FxHashMap<DispatchNodeId, usize>) {
         let mut is_free = vec![false; self.nodes.len()];
-        for &ix in &self.free_nodes {
+        for &Reverse(ix) in &self.free_nodes {
             assert!(!is_free[ix], "duplicate free dispatch node {ix}");
             is_free[ix] = true;
         }
@@ -287,10 +352,15 @@ impl DispatchTree {
             view_stack: Vec::new(),
             nodes: Vec::new(),
             root_node: None,
-            free_nodes: Vec::new(),
+            free_nodes: BinaryHeap::new(),
             focusable_node_ids: FxHashMap::default(),
             view_node_ids: FxHashMap::default(),
             pending_updates: Vec::new(),
+            nodes_retention: BufferRetention::default(),
+            free_nodes_retention: BufferRetention::default(),
+            focusable_retention: BufferRetention::default(),
+            view_retention: BufferRetention::default(),
+            pending_updates_retention: BufferRetention::default(),
             keymap,
             action_registry,
         }
@@ -314,7 +384,7 @@ impl DispatchTree {
     }
 
     fn allocate_node(&mut self, parent: Option<DispatchNodeId>) -> DispatchNodeId {
-        if let Some(index) = self.free_nodes.pop() {
+        if let Some(Reverse(index)) = self.free_nodes.pop() {
             self.nodes[index].parent = parent;
             DispatchNodeId(index)
         } else {
@@ -417,6 +487,7 @@ impl DispatchTree {
     /// obsolete nodes from the previous frame.
     pub(crate) fn publish(&mut self, root_node: Option<DispatchNodeId>) {
         self.root_node = root_node;
+        let pending_used = self.pending_updates.len();
         for update in self.pending_updates.drain(..) {
             match update {
                 PendingDispatchUpdate::Focus(focus_id, node_id) => {
@@ -442,6 +513,75 @@ impl DispatchTree {
                 }
             }
         }
+        self.shrink_idle_buffers(pending_used);
+    }
+
+    fn shrink_idle_buffers(&mut self, pending_used: usize) {
+        shrink_vec(
+            &mut self.pending_updates,
+            &mut self.pending_updates_retention,
+            pending_used,
+        );
+
+        let focusable_used = self.focusable_node_ids.len();
+        shrink_map(
+            &mut self.focusable_node_ids,
+            &mut self.focusable_retention,
+            focusable_used,
+        );
+
+        let view_used = self.view_node_ids.len();
+        shrink_map(&mut self.view_node_ids, &mut self.view_retention, view_used);
+
+        let live_nodes = self.nodes.len().saturating_sub(self.free_nodes.len());
+        let nodes_min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<DispatchNode>().max(1);
+        if let Some(target) = self.nodes_retention.shrink_target(
+            self.nodes.capacity(),
+            live_nodes,
+            nodes_min_capacity,
+        ) {
+            self.compact_free_tail(target);
+        }
+
+        let free_used = self.free_nodes.len();
+        let free_min_capacity = MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<Reverse<usize>>().max(1);
+        if let Some(target) = self.free_nodes_retention.shrink_target(
+            self.free_nodes.capacity(),
+            free_used,
+            free_min_capacity,
+        ) {
+            self.free_nodes.shrink_to(target);
+        }
+    }
+
+    fn compact_free_tail(&mut self, target_nodes: usize) {
+        if !self.free_nodes.is_empty() {
+            let mut free = std::mem::take(&mut self.free_nodes).into_vec();
+            free.sort_unstable_by_key(|Reverse(index)| *index);
+            while let Some(&Reverse(last)) = free.last() {
+                if last + 1 == self.nodes.len() {
+                    free.pop();
+                    self.nodes.pop();
+                } else {
+                    break;
+                }
+            }
+            let free_min_capacity =
+                MAX_IDLE_DISPATCH_BUFFER_BYTES / size_of::<Reverse<usize>>().max(1);
+            if free.capacity() > free_min_capacity
+                && free.len() <= free.capacity() / DISPATCH_BUFFER_SHRINK_DIVISOR
+            {
+                let free_target = free.len().saturating_mul(2);
+                if free_target <= free.capacity() / 2 {
+                    free.shrink_to(free_target);
+                }
+            }
+            self.free_nodes = BinaryHeap::from(free);
+            self.free_nodes_retention.reset();
+        }
+        if self.nodes.len().max(target_nodes) < self.nodes.capacity() {
+            self.nodes.shrink_to(target_nodes);
+        }
     }
 
     /// Clears paint-phase listeners and key context on `ids` while preserving prepaint
@@ -466,11 +606,8 @@ impl DispatchTree {
             if let Some(view_id) = node.view_id {
                 Self::remove_lookup_entry(&mut self.view_node_ids, &view_id, id);
             }
-            node.clear_paint_state();
-            node.focus_id = None;
-            node.view_id = None;
-            node.parent = None;
-            self.free_nodes.push(id.0);
+            *node = DispatchNode::default();
+            self.free_nodes.push(Reverse(id.0));
         }
     }
 
@@ -2694,6 +2831,51 @@ mod tests {
     }
 
     #[crate::test]
+    fn test_negated_context_binding_runs_without_key_contexts(cx: &mut TestAppContext) {
+        struct View {
+            plain: FocusHandle,
+            text_input: FocusHandle,
+            action_count: Rc<Cell<usize>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                use crate::{InteractiveElement as _, ParentElement as _};
+                let action_count = self.action_count.clone();
+                crate::div()
+                    .on_action(move |_: &TestAction, _, _| action_count.set(action_count.get() + 1))
+                    .child(crate::div().track_focus(&self.plain))
+                    .child(
+                        crate::div()
+                            .key_context("TextInput")
+                            .track_focus(&self.text_input),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("space", TestAction, Some("!TextInput"))]);
+        });
+        let action_count = Rc::new(Cell::new(0));
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            plain: cx.focus_handle(),
+            text_input: cx.focus_handle(),
+            action_count: action_count.clone(),
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.plain, cx);
+            window.activate_window();
+        });
+
+        cx.simulate_keystrokes("space");
+        assert_eq!(action_count.get(), 1);
+
+        view.update_in(cx, |view, window, cx| window.focus(&view.text_input, cx));
+        cx.simulate_keystrokes("space");
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pending_chords_are_disabled_by_context_depth(cx: &mut TestAppContext) {
         struct NestedContextsView {
             focus_handle: FocusHandle,
@@ -3099,5 +3281,191 @@ mod tests {
 
         cx.simulate_keystrokes("ctrl-b [");
         test.update(cx, |test, _| assert_eq!(test.text.borrow().as_str(), "["))
+    }
+
+    #[test]
+    fn dispatch_tree_reuses_lowest_free_slots_and_shrinks_after_sustained_low_usage() {
+        use super::{DISPATCH_BUFFER_SHRINK_FRAMES, DispatchNodeId};
+        use crate::{EntityId, FocusId};
+        use slotmap::KeyData;
+
+        let mut tree = test_dispatch_tree(Vec::new());
+
+        let focus_id = |index: u64| FocusId::from(KeyData::from_ffi((1u64 << 32) | (index + 1)));
+        let view_id = |index: u64| EntityId::from(KeyData::from_ffi((1u64 << 32) | (index + 1)));
+
+        let push_frame = |tree: &mut DispatchTree, count: usize| -> Vec<DispatchNodeId> {
+            let mut ids = Vec::with_capacity(count);
+            let root = tree.push_node();
+            tree.set_focus_id(focus_id(0));
+            tree.set_view_id(view_id(0));
+            ids.push(root);
+            for index in 1..count {
+                let id = tree.push_node();
+                tree.set_focus_id(focus_id(index as u64));
+                tree.set_view_id(view_id(index as u64));
+                tree.pop_node();
+                ids.push(id);
+            }
+            tree.pop_node();
+            ids
+        };
+
+        // Frame 1: spike with 2,500 dispatch nodes, focus entries, and view entries.
+        let mut live = push_frame(&mut tree, 2_500);
+        tree.publish(live.first().copied());
+        let peak_nodes_capacity = tree.nodes.capacity();
+        let peak_focus_capacity = tree.focusable_node_ids.capacity();
+        let peak_view_capacity = tree.view_node_ids.capacity();
+        let peak_pending_capacity = tree.pending_updates.capacity();
+        assert!(peak_nodes_capacity >= 2_500);
+        assert!(peak_focus_capacity >= 2_500);
+        assert!(peak_view_capacity >= 2_500);
+        assert!(peak_pending_capacity >= 5_000);
+
+        // Frame 2: allocate 5 new nodes BEFORE freeing frame 1 (like Window::draw), so
+        // they briefly land at 2,500..2,505 while frame 1's 0..2,500 move to free_nodes.
+        let frame2 = push_frame(&mut tree, 5);
+        tree.free_nodes(live);
+        live = frame2;
+        tree.publish(live.first().copied());
+
+        // Frame 3: lowest-index-first reuse packs the new 5 nodes into 0..5, freeing
+        // 2,500..2,505 so the whole 5..2,505 tail is free.
+        let frame3 = push_frame(&mut tree, 5);
+        assert!(
+            frame3.iter().all(|id| id.0 < 5),
+            "expected lowest-index reuse, got {frame3:?}"
+        );
+        tree.free_nodes(live);
+        live = frame3;
+        tree.publish(live.first().copied());
+
+        // Run 20 more low frames, then recover with 1,500 nodes to verify hysteresis resets.
+        for _ in 0..20 {
+            let next = push_frame(&mut tree, 5);
+            tree.free_nodes(live);
+            live = next;
+            tree.publish(live.first().copied());
+        }
+        assert_eq!(tree.nodes.capacity(), peak_nodes_capacity);
+
+        let recovery = push_frame(&mut tree, 1_500);
+        tree.free_nodes(live);
+        live = recovery;
+        tree.publish(live.first().copied());
+        assert_eq!(tree.nodes.capacity(), peak_nodes_capacity);
+
+        // Drop back to 5 nodes: SHRINK_FRAMES - 1 low frames must keep peak capacity.
+        for _ in 0..(DISPATCH_BUFFER_SHRINK_FRAMES - 1) {
+            let next = push_frame(&mut tree, 5);
+            tree.free_nodes(live);
+            live = next;
+            tree.publish(live.first().copied());
+        }
+        assert_eq!(tree.nodes.capacity(), peak_nodes_capacity);
+
+        // One more low frame crosses the threshold, truncates the tail, and shrinks maps/vecs.
+        let next = push_frame(&mut tree, 5);
+        tree.free_nodes(live);
+        live = next;
+        tree.publish(live.first().copied());
+
+        // Each frame allocates its 5 new nodes before freeing the previous 5, so live
+        // nodes alternate between 0..5 and 5..10 while the entire 10..2,505 tail is freed.
+        assert!(
+            tree.nodes.len() <= 10,
+            "expected truncated nodes len <= 10, got {}",
+            tree.nodes.len()
+        );
+        assert!(
+            tree.nodes.capacity() < peak_nodes_capacity / 4,
+            "expected nodes capacity to shrink from {peak_nodes_capacity}, got {}",
+            tree.nodes.capacity()
+        );
+        assert!(tree.free_nodes.len() <= 5);
+        assert!(
+            tree.free_nodes.capacity() <= 16,
+            "expected free_nodes capacity <= 16, got {}",
+            tree.free_nodes.capacity()
+        );
+        assert!(tree.focusable_node_ids.capacity() < peak_focus_capacity / 4);
+        assert!(tree.view_node_ids.capacity() < peak_view_capacity / 4);
+        assert!(tree.pending_updates.capacity() < peak_pending_capacity / 4);
+        let _ = tree.snapshot_live_nodes(&live);
+    }
+
+    #[test]
+    fn dispatch_tree_truncation_preserves_high_cached_node_and_shrinks_when_it_closes() {
+        use super::{DISPATCH_BUFFER_SHRINK_FRAMES, DispatchNodeId};
+        use crate::FocusId;
+        use slotmap::KeyData;
+
+        let mut tree = test_dispatch_tree(Vec::new());
+        let cached_focus = FocusId::from(KeyData::from_ffi((1u64 << 32) | 500));
+
+        // Allocate root + 1,000 children; keep root (0) and a simulated cached node (500).
+        let root = tree.push_node();
+        let mut to_free = Vec::new();
+        let mut cached_node = None;
+        for index in 1..1_000 {
+            let id = tree.push_node();
+            if index == 500 {
+                tree.set_focus_id(cached_focus);
+                tree.set_key_context(KeyContext::parse("CachedPanel").unwrap());
+                cached_node = Some(id);
+            } else {
+                to_free.push(id);
+            }
+            tree.pop_node();
+        }
+        tree.pop_node();
+        let cached_node = cached_node.unwrap();
+        assert_eq!(cached_node, DispatchNodeId(500));
+        tree.free_nodes(to_free);
+        tree.publish(Some(root));
+
+        let peak_capacity = tree.nodes.capacity();
+        assert!(peak_capacity >= 1_000);
+
+        for _ in 0..(DISPATCH_BUFFER_SHRINK_FRAMES - 1) {
+            tree.publish(Some(root));
+        }
+
+        // Suffix 501..1,000 was truncated while cached node 500 stayed intact.
+        assert_eq!(tree.nodes.len(), 501);
+        assert_eq!(tree.focusable_node_id(cached_focus), Some(cached_node));
+        assert_eq!(
+            tree.node(cached_node).context,
+            Some(KeyContext::parse("CachedPanel").unwrap())
+        );
+        let _ = tree.snapshot_live_nodes(&[root, cached_node]);
+
+        // Once the cached node closes, the rest of the tail truncates and shrinks too.
+        tree.free_nodes([cached_node]);
+        for _ in 0..DISPATCH_BUFFER_SHRINK_FRAMES {
+            tree.publish(Some(root));
+        }
+        assert_eq!(tree.nodes.len(), 1);
+        assert!(tree.nodes.capacity() <= 16);
+        assert!(tree.free_nodes.is_empty());
+        let _ = tree.snapshot_live_nodes(&[root]);
+    }
+
+    #[test]
+    fn dispatch_tree_free_nodes_releases_listener_capacities() {
+        let mut tree = test_dispatch_tree(Vec::new());
+        let id = tree.push_node();
+        for _ in 0..100 {
+            tree.on_action(
+                std::any::TypeId::of::<TestAction>(),
+                Rc::new(|_, _, _, _| {}),
+            );
+        }
+        tree.pop_node();
+        assert!(tree.nodes[id.0].action_listeners.capacity() >= 100);
+
+        tree.free_nodes([id]);
+        assert_eq!(tree.nodes[id.0].action_listeners.capacity(), 0);
     }
 }

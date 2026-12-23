@@ -141,6 +141,16 @@ impl GraphicsRenderer {
         }
     }
 
+    pub(crate) fn supports_backdrop_effects(&self) -> bool {
+        match *self {
+            // The Direct3D renderer doesn't draw them yet.
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(_) => false,
+            #[cfg(test)]
+            Self::Unrendered => false,
+        }
+    }
+
     pub(crate) fn gpu_specs(&self) -> Option<GpuSpecs> {
         match *self {
             #[cfg(feature = "d3d11")]
