@@ -2445,13 +2445,15 @@ impl Interactivity {
                     // AccessKit exposes the focused node even when it is marked hidden.
                     window.a11y.nodes.hide_if_current(node_id);
                 } else {
-                    if let Some(focus_handle) = this.tracked_focus_handle.as_ref() {
-                        window.a11y.set_focusable(node_id, focus_handle.id);
-                        if focus_handle.is_focused(window) {
-                            window.a11y.set_focus(node_id);
-                        }
-                    }
-                    if this.report_active_descendant_focus {
+                    let focused = if let Some(handle) = this.tracked_focus_handle.as_ref() {
+                        window.a11y.set_focusable(node_id, handle.id);
+                        handle.is_focused(window)
+                    } else {
+                        false
+                    };
+                    if focused {
+                        window.a11y.set_focus(node_id);
+                    } else if this.report_active_descendant_focus {
                         window.a11y.set_active_descendant(node_id);
                     }
                 }
@@ -9669,6 +9671,65 @@ mod tests {
                 assert!(!focused.is_hidden());
             });
         }
+    }
+
+    #[gpui::test]
+    fn active_descendant_can_receive_keyboard_focus(cx: &mut TestAppContext) {
+        struct List {
+            list: FocusHandle,
+            first: FocusHandle,
+            second: FocusHandle,
+        }
+
+        impl Render for List {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("list")
+                    .role(accesskit::Role::ListBox)
+                    .track_focus(&self.list)
+                    .child(
+                        div()
+                            .id("first")
+                            .role(accesskit::Role::ListBoxOption)
+                            .aria_label("First")
+                            .track_focus(&self.first)
+                            .aria_active_descendant(),
+                    )
+                    .child(
+                        div()
+                            .id("second")
+                            .role(accesskit::Role::ListBoxOption)
+                            .aria_label("Second")
+                            .track_focus(&self.second),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, cx| List {
+            list: cx.focus_handle(),
+            first: cx.focus_handle(),
+            second: cx.focus_handle(),
+        });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            let list = view.read(cx);
+            for (handle, label) in [
+                (list.list.clone(), "First"),
+                (list.first.clone(), "First"),
+                (list.second.clone(), "Second"),
+                (list.list.clone(), "First"),
+            ] {
+                window.focus(&handle, cx);
+                window.draw(cx).clear(cx);
+                let update = window.last_a11y_tree_update().unwrap();
+                let (_, focused) = update
+                    .nodes
+                    .iter()
+                    .find(|(id, _)| *id == update.focus)
+                    .unwrap();
+                assert_eq!(focused.label(), Some(label));
+            }
+        });
     }
 
     #[gpui::test]
