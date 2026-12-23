@@ -6,8 +6,8 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, MouseButton, Pixels, Point,
-    ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
+    App, AsyncApp, ClipboardItem, FocusHandle, Image, ImageFormat, KeyBinding, MouseButton, Pixels,
+    Point, ScrollDelta, ScrollSource, Window, WindowHandle, WindowOptions, WindowVisibility,
     WindowingModes, div, point, prelude::*, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -126,6 +126,7 @@ async fn exercise_display(cx: &mut AsyncApp) {
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     compose::check(cx).await;
+    check_shifted_digit_bindings(cx).await;
 }
 
 /// GL and Mesa's Vulkan drivers for GPUs, as far as they are loaded although lavapipe draws the
@@ -1122,6 +1123,76 @@ async fn check_incremental_paste(cx: &mut AsyncApp) {
     owner.await;
 }
 
+gpui::actions!(display_tests, [ShiftedOne, ShiftedTwo]);
+
+struct ShiftedDigits {
+    focus: FocusHandle,
+    pressed: mpsc::UnboundedSender<u32>,
+}
+
+impl Render for ShiftedDigits {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &ShiftedOne, _, _| {
+                let _ = this.pressed.unbounded_send(1);
+            }))
+            .on_action(cx.listener(|this, _: &ShiftedTwo, _, _| {
+                let _ = this.pressed.unbounded_send(2);
+            }))
+    }
+}
+
+async fn check_shifted_digit_bindings(cx: &mut AsyncApp) {
+    fn load_bindings(cx: &mut App) {
+        cx.clear_key_bindings();
+        let one = KeyBinding::load("alt-shift-1", Box::new(ShiftedOne), None, false, None, cx);
+        let two = KeyBinding::load("ctrl-shift-2", Box::new(ShiftedTwo), None, false, None, cx);
+        cx.bind_keys([one.unwrap(), two.unwrap()]);
+    }
+
+    let (layout_changed, mut layouts) = mpsc::unbounded();
+    let _reload = cx.update(|cx| {
+        load_bindings(cx);
+        cx.on_keyboard_layout_change(move |cx| {
+            load_bindings(cx);
+            let _ = layout_changed.unbounded_send(cx.keyboard_layout().name().to_owned());
+        })
+    });
+    let (send, mut pressed) = mpsc::unbounded();
+    let handle = open_window(cx, point(px(40.), px(40.)), move |focus| ShiftedDigits {
+        focus,
+        pressed: send,
+    })
+    .await;
+
+    // wtype uploads a new keymap each time, so on Wayland every press also
+    // needs the mapper of the new keymap.
+    press_keys(handle, &["alt+shift+1"], cx).await;
+    assert_eq!(pressed.next().await, Some(1));
+    press_keys(handle, &["ctrl+shift+2"], cx).await;
+    assert_eq!(pressed.next().await, Some(2));
+
+    if cx.update(|cx| cx.compositor_name() == "X11") {
+        // Shift+2 types `@` on the US layout and `"` on the German one.
+        for (layout, variant, name) in [("de", "", "German"), ("us", "intl", "English")] {
+            let status = Command::new("setxkbmap")
+                .args(["-layout", layout, "-variant", variant])
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            while !layouts.next().await.unwrap().starts_with(name) {}
+            press_keys(handle, &["ctrl+shift+2"], cx).await;
+            assert_eq!(pressed.next().await, Some(2), "{layout}");
+        }
+    }
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
 fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> String {
     handle
         .update(cx, |_, window, _| {
@@ -1135,7 +1206,15 @@ fn x11_window<V: gpui::Render + 'static>(handle: WindowHandle<V>, cx: &mut Async
         .unwrap()
 }
 
-// `keys` are keysym names, with an optional `ctrl+` in front.
+// Translate xdotool's `alt+shift+1` into holding, pressing and releasing.
+fn wtype_args(keys: &str) -> Vec<&str> {
+    let mut modifiers: Vec<_> = keys.split('+').collect();
+    let key = modifiers.pop().unwrap();
+    let hold = modifiers.iter().flat_map(|modifier| ["-M", *modifier]);
+    let release = modifiers.iter().flat_map(|modifier| ["-m", *modifier]);
+    hold.chain(["-k", key]).chain(release).collect()
+}
+
 async fn press_keys<V: gpui::Render + 'static>(
     handle: WindowHandle<V>,
     keys: &[&str],
@@ -1147,10 +1226,7 @@ async fn press_keys<V: gpui::Render + 'static>(
         // send keys only once the compositor has focused our window.
         let mut keyboard = Command::new("wtype")
             .arg("-")
-            .args(keys.iter().flat_map(|key| match key.strip_prefix("ctrl+") {
-                Some(key) => vec!["-M", "ctrl", "-k", key, "-m", "ctrl"],
-                None => vec!["-k", key],
-            }))
+            .args(keys.iter().flat_map(|key| wtype_args(key)))
             .stdin(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()

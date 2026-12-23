@@ -1670,7 +1670,7 @@ pub(super) fn keystroke_from_xkb(
         // we only include the shift for upper-case letters by convention,
         // so don't include for numbers and symbols, but do include for
         // tab/enter, etc.
-        if key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
+        if crate::linux::shift_is_part_of_key(&key) {
             modifiers.shift = false;
         }
     }

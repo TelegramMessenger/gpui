@@ -1089,22 +1089,14 @@ impl WaylandClientStatePtr {
     fn handle_keyboard_layout_change(&self) {
         let client = self.get_client();
         let mut state = client.borrow_mut();
-        let changed = if let Some(keymap_state) = &state.keymap_state {
-            let layout_idx = keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-            let keymap = keymap_state.get_keymap();
-            let layout_name = keymap.layout_get_name(layout_idx);
-            let changed = layout_name != state.keyboard_layout.name();
-            if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(layout_name.to_string().into());
-            }
-            changed
-        } else {
-            let changed = &UNKNOWN_KEYBOARD_LAYOUT_NAME != state.keyboard_layout.name();
-            if changed {
-                state.keyboard_layout = LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME);
-            }
-            changed
+        let layout = match &state.keymap_state {
+            Some(keymap_state) => LinuxKeyboardLayout::from_xkb(keymap_state),
+            None => LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
         };
+        let changed = layout != state.keyboard_layout;
+        if changed {
+            state.keyboard_layout = layout;
+        }
 
         let callback = changed
             .then(|| {
@@ -2509,9 +2501,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                 let mut layout_changed = false;
                 if let Some(mut keymap_state) = state.keymap_state.take() {
-                    let old_layout =
-                        keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
-                    keymap_state.update_mask(
+                    let changed = keymap_state.update_mask(
                         mods_depressed,
                         mods_latched,
                         mods_locked,
@@ -2519,7 +2509,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         0,
                         group,
                     );
-                    layout_changed = group != old_layout;
+                    layout_changed = changed & xkb::STATE_LAYOUT_EFFECTIVE != 0;
                     state.modifiers = modifiers_from_xkb(&keymap_state);
                     state.capslock = capslock_from_xkb(&keymap_state);
                     state.keymap_state = Some(keymap_state);
