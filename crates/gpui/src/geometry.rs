@@ -3685,13 +3685,21 @@ impl Display for DefiniteLength {
         match self {
             DefiniteLength::Absolute(length) => write!(f, "{length}"),
             DefiniteLength::Fraction(fraction) => {
+                let percentage = f64::from(*fraction) * 100.0;
+                if fraction.is_sign_positive() && *fraction <= 1.0 {
+                    // A whole percent that round-trips needs at most two fraction digits.
+                    let whole = (percentage + 0.5) as u32;
+                    if whole as f32 / 100.0 == *fraction {
+                        return write!(f, "{whole}%");
+                    }
+                }
+
                 // Moving the decimal point of the shortest decimal keeps it exact, while
                 // an `f32` product may round to the percentage of another fraction.
                 let shortest = fraction.to_string();
                 let decimals = shortest
                     .split_once('.')
                     .map_or(0, |(_, digits)| digits.len());
-                let percentage = f64::from(*fraction) * 100.0;
                 write!(f, "{percentage:.*}%", decimals.saturating_sub(2))
             }
         }
