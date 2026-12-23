@@ -301,13 +301,17 @@ async fn check_keyboard_grab(
     let (send, mut activations) = mpsc::unbounded();
     let _subscription = handle
         .update(cx, |_, window, cx| {
-            cx.observe_window_activation(window, move |_, window, _| {
-                let _ = send.unbounded_send(window.is_window_active());
+            cx.observe_window_activation(window, move |_, window, cx| {
+                let is_reported = cx.active_window() == Some(handle.into());
+                let _ = send.unbounded_send((window.is_window_active(), is_reported));
             })
         })
         .unwrap();
 
-    for (move_focus, expected) in [(false, &[][..]), (true, &[false, true][..])] {
+    for (move_focus, expected) in [
+        (false, &[][..]),
+        (true, &[(false, false), (true, true)][..]),
+    ] {
         xdotool(&["windowfocus", &id, "keydown", "F8"]).await;
         assert_eq!(events.next().await, Some(Event::Down("f8".into(), false)));
         let mode = GrabMode::ASYNC;

@@ -1348,9 +1348,6 @@ impl X11Client {
                 let mut state = self.0.borrow_mut();
                 state.modifiers = modifiers_from_xkb(&state.xkb);
                 state.capslock = capslock_from_xkb(&state.xkb);
-                drop(state);
-                window.set_active(true);
-                let mut state = self.0.borrow_mut();
                 state.keyboard_focused_window = Some(event.event);
                 // A release that happened while unfocused never arrives.
                 state.held_key = None;
@@ -1358,12 +1355,12 @@ impl X11Client {
                     handler.window = event.event;
                 }
                 drop(state);
+                window.set_active(true);
                 self.enable_ime();
                 self.report_modifiers_change();
             }
             Event::FocusOut(event) => {
                 let window = self.get_window(event.event)?;
-                window.set_active(false);
                 let mut state = self.0.borrow_mut();
                 // Set last scroll values to `None` so that a large delta isn't created if scrolling is done outside the window (the valuator is global)
                 reset_all_pointer_device_scroll_positions(&mut state.pointer_device_states);
@@ -1374,6 +1371,7 @@ impl X11Client {
                 state.pre_edit_text.take();
                 state.restore_cursor_after_hide();
                 drop(state);
+                window.set_active(false);
                 self.reset_ime();
                 window.handle_ime(ImeInput::DeleteText);
             }
