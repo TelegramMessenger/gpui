@@ -104,40 +104,17 @@ impl<T> PriorityQueueState<T> {
         Ok(queues)
     }
 
-    fn try_recv<'a>(&'a self) -> Result<Option<MutexGuard<'a, PriorityQueues<T>>>, RecvError> {
-        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-
-        let sender_count = self.sender_count.load(std::sync::atomic::Ordering::Relaxed);
-        if queues.is_empty() && sender_count == 0 {
+    #[inline(always)]
+    fn try_pop_locked(
+        &self,
+        rand: &mut SmallRng,
+        mut queues: MutexGuard<'_, PriorityQueues<T>>,
+    ) -> Result<Option<T>, RecvError> {
+        let item = PriorityQueueReceiver::pop_from_queues(rand, &mut queues);
+        if item.is_none() && self.sender_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return Err(crate::queue::RecvError);
         }
-
-        if queues.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(queues))
-        }
-    }
-
-    fn spin_try_recv<'a>(&'a self) -> Result<Option<MutexGuard<'a, PriorityQueues<T>>>, RecvError> {
-        let queues = loop {
-            match self.queues.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
-            }
-        };
-
-        let sender_count = self.sender_count.load(std::sync::atomic::Ordering::Relaxed);
-        if queues.is_empty() && sender_count == 0 {
-            return Err(crate::queue::RecvError);
-        }
-
-        if queues.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(queues))
-        }
+        Ok(item)
     }
 }
 
@@ -321,41 +298,14 @@ impl<T> PriorityQueueReceiver<T> {
     ///
     /// Returns [`RecvError`] if the queue is empty and the sender has been dropped.
     pub fn spin_try_pop(&mut self) -> Result<Option<T>, RecvError> {
-        use Priority as P;
-
-        let Some(mut queues) = self.state.spin_try_recv()? else {
-            return Ok(None);
+        let queues = loop {
+            match self.state.queues.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+            }
         };
-
-        let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
-        let medium = P::Medium.weight() * !queues.medium_priority.is_empty() as u32;
-        let low = P::Low.weight() * !queues.low_priority.is_empty() as u32;
-        let mut mass = high + medium + low;
-
-        if !queues.high_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::High.weight(), mass);
-            if flip {
-                return Ok(queues.high_priority.pop_front());
-            }
-            mass -= P::High.weight();
-        }
-
-        if !queues.medium_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::Medium.weight(), mass);
-            if flip {
-                return Ok(queues.medium_priority.pop_front());
-            }
-            mass -= P::Medium.weight();
-        }
-
-        if !queues.low_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::Low.weight(), mass);
-            if flip {
-                return Ok(queues.low_priority.pop_front());
-            }
-        }
-
-        Ok(None)
+        self.state.try_pop_locked(&mut self.rand, queues)
     }
 
     /// Pops an element from the priority queue blocking if necessary.
@@ -386,50 +336,53 @@ impl<T> PriorityQueueReceiver<T> {
     }
 
     #[inline(always)]
-    // algorithm is the loaded die from biased coin from
-    // https://www.keithschwarz.com/darts-dice-coins/
-    fn pop_inner(&mut self, wait: Wait) -> Result<Option<T>, RecvError> {
+    fn pop_from_queues(rand: &mut SmallRng, queues: &mut PriorityQueues<T>) -> Option<T> {
         use Priority as P;
 
-        let mut queues = match wait {
-            Wait::NonBlocking => {
-                let Some(queues) = self.state.try_recv()? else {
-                    return Ok(None);
-                };
-                queues
+        if queues.high_priority.is_empty() {
+            if queues.low_priority.is_empty() {
+                return queues.medium_priority.pop_front();
             }
-            Wait::Blocking => self.state.recv()?,
-        };
+            if queues.medium_priority.is_empty() {
+                return queues.low_priority.pop_front();
+            }
+        } else if queues.medium_priority.is_empty() && queues.low_priority.is_empty() {
+            return queues.high_priority.pop_front();
+        }
 
         let high = P::High.weight() * !queues.high_priority.is_empty() as u32;
         let medium = P::Medium.weight() * !queues.medium_priority.is_empty() as u32;
         let low = P::Low.weight() * !queues.low_priority.is_empty() as u32;
-        let mut mass = high + medium + low; //%
+        let mut ticket = rand.random_range(0..high + medium + low);
 
-        if !queues.high_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::High.weight(), mass);
-            if flip {
-                return Ok(queues.high_priority.pop_front());
-            }
-            mass -= P::High.weight();
+        if ticket < high {
+            return queues.high_priority.pop_front();
+        }
+        ticket -= high;
+
+        if ticket < medium {
+            return queues.medium_priority.pop_front();
         }
 
-        if !queues.medium_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::Medium.weight(), mass);
-            if flip {
-                return Ok(queues.medium_priority.pop_front());
-            }
-            mass -= P::Medium.weight();
-        }
+        queues.low_priority.pop_front()
+    }
 
-        if !queues.low_priority.is_empty() {
-            let flip = self.rand.random_ratio(P::Low.weight(), mass);
-            if flip {
-                return Ok(queues.low_priority.pop_front());
+    #[inline(always)]
+    fn pop_inner(&mut self, wait: Wait) -> Result<Option<T>, RecvError> {
+        match wait {
+            Wait::NonBlocking => {
+                let queues = self
+                    .state
+                    .queues
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.state.try_pop_locked(&mut self.rand, queues)
+            }
+            Wait::Blocking => {
+                let mut queues = self.state.recv()?;
+                Ok(Self::pop_from_queues(&mut self.rand, &mut queues))
             }
         }
-
-        Ok(None)
     }
 }
 
@@ -558,6 +511,72 @@ mod tests {
             rx.iter().collect::<FxHashSet<_>>(),
             [30, 31, 20, 21, 10].into_iter().collect::<FxHashSet<_>>()
         )
+    }
+
+    #[test]
+    fn priority_queue_preserves_fifo_drains_and_weights() {
+        for priority in [Priority::High, Priority::Medium, Priority::Low] {
+            let (sender, mut receiver) = PriorityQueueReceiver::new();
+            for value in 0..100 {
+                sender.send(priority, value).unwrap();
+            }
+            drop(sender);
+
+            for value in 0..100 {
+                assert_eq!(receiver.try_pop().unwrap(), Some(value));
+            }
+            assert!(matches!(receiver.try_pop(), Err(RecvError)));
+        }
+
+        {
+            let (sender, mut receiver) = PriorityQueueReceiver::new();
+            for (index, priority) in [Priority::High, Priority::Medium, Priority::Low]
+                .into_iter()
+                .enumerate()
+            {
+                for value in 0..100 {
+                    sender.send(priority, (index, value)).unwrap();
+                }
+            }
+            drop(sender);
+
+            let mut seen = [0; 3];
+            for _ in 0..300 {
+                let (index, value) = receiver
+                    .spin_try_pop()
+                    .unwrap()
+                    .expect("queued items remain after the sender is dropped");
+                assert_eq!(value, seen[index]);
+                seen[index] += 1;
+            }
+            assert_eq!(seen, [100, 100, 100]);
+            assert!(matches!(receiver.spin_try_pop(), Err(RecvError)));
+        }
+
+        {
+            const SAMPLES: usize = 60_000;
+            let (sender, mut receiver) = PriorityQueueReceiver::new();
+            let priorities = [Priority::High, Priority::Medium, Priority::Low];
+            for (index, priority) in priorities.into_iter().enumerate() {
+                sender.send(priority, index).unwrap();
+            }
+
+            let mut counts = [0; 3];
+            for _ in 0..SAMPLES {
+                let index = receiver.try_pop().unwrap().unwrap();
+                counts[index] += 1;
+                sender.send(priorities[index], index).unwrap();
+            }
+
+            for (count, minimum, maximum) in
+                [(counts[0], 57, 63), (counts[1], 27, 33), (counts[2], 7, 13)]
+            {
+                assert!(
+                    count * 100 >= SAMPLES * minimum && count * 100 <= SAMPLES * maximum,
+                    "priority weight outside tolerance: {counts:?}"
+                );
+            }
+        }
     }
 
     #[test]
