@@ -130,6 +130,12 @@ impl ImageOwners {
             == 0
     }
 
+    fn has_expired_owner(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.image.strong_count() == 0)
+    }
+
     fn any_dropped(&mut self) -> bool {
         if self.entries.is_empty() {
             return false;
@@ -138,11 +144,7 @@ impl ImageOwners {
         if self.checked_generation == generation {
             return false;
         }
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.image.strong_count() == 0)
-        {
+        if self.has_expired_owner() {
             // A paint record may still pin the tile. Retry even without another drop.
             return true;
         }
@@ -279,38 +281,41 @@ impl WindowImageAtlasCache {
         }
         let current_frame = self.frame_counter;
 
+        let mut active_tiles = 0;
         for key in rendered_painted {
-            if let Some(tile) = self.resident_tiles.get_mut(key) {
+            if let Some(tile) = self.resident_tiles.get_mut(key)
+                && tile.last_used_frame != current_frame
+            {
                 tile.last_used_frame = current_frame;
+                active_tiles += 1;
             }
         }
-
-        let mut has_inactive = false;
-        self.retain_tiles(sprite_atlas, |key, tile, owners| {
-            if tile.last_used_frame == current_frame {
-                return true;
-            }
-            if tile.drop_requested || tile.animation_over_budget || owners.is_dropped(*key) {
-                return false;
-            }
-            has_inactive = true;
-            true
-        });
-
-        if !has_inactive {
+        let inactive_tiles = self.resident_tiles.len() - active_tiles;
+        if inactive_tiles == 0 {
             return;
         }
+
+        let check_owners = inactive_tiles < active_tiles || self.owners.has_expired_owner();
         let mut texture_groups = FxHashMap::<AtlasTextureId, InactiveTextureGroup>::default();
-        for tile in self.resident_tiles.values() {
+        self.retain_tiles(sprite_atlas, |key, tile, owners| {
+            let active = tile.last_used_frame == current_frame;
+            if !active
+                && (tile.drop_requested
+                    || tile.animation_over_budget
+                    || (check_owners && owners.is_dropped(*key)))
+            {
+                return false;
+            }
             let group = texture_groups.entry(tile.texture_id).or_default();
-            if tile.last_used_frame == current_frame {
+            if active {
                 group.has_active = true;
             } else {
                 group.has_inactive = true;
                 group.max_last_used_frame = group.max_last_used_frame.max(tile.last_used_frame);
                 group.bytes = group.bytes.saturating_add(tile.bytes);
             }
-        }
+            true
+        });
 
         let mut total_inactive_bytes = 0usize;
         for (&texture_id, group) in &mut texture_groups {
@@ -1588,6 +1593,26 @@ mod tests {
         cache.finish_frame(&atlas, &[]);
         assert!(!atlas.contains(&params.into()));
         drop(image);
+    }
+
+    #[test]
+    fn duplicate_paints_do_not_hide_an_expired_image_on_the_same_texture() {
+        let atlas = FixedTextureBytesAtlas::new(4096);
+        let mut cache = super::WindowImageAtlasCache::new(4096);
+        let visible = make_test_render_image(1, 8, 8);
+        let hidden = make_test_render_image(1, 8, 8);
+        let a = atlas.record(&mut cache, &visible, 0);
+        let b = atlas.record(&mut cache, &hidden, 0);
+        cache.finish_frame(&atlas, &[a, b]);
+        cache.finish_frame(&atlas, &[a, a]);
+        assert_eq!(cache.resident_tiles.len(), 2);
+
+        let hidden = Arc::try_unwrap(hidden).unwrap();
+        cache.finish_frame(&atlas, &[a, a]);
+        assert!(cache.resident_tiles.contains_key(&a));
+        assert!(!cache.resident_tiles.contains_key(&b));
+        assert_eq!(atlas.keys.borrow().len(), 1);
+        drop(hidden);
     }
 
     #[test]
