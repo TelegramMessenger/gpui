@@ -12,15 +12,28 @@ const POOL_BYTES: u64 = 128 << 20;
 /// How many frames a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
 
+fn shader_source(device: &wgpu::Device, shader: &EffectShader) -> &'static str {
+    match shader.half_source {
+        Some(half) if device.features().contains(wgpu::Features::SHADER_F16) => half,
+        _ => shader.source,
+    }
+}
+
+// Static slices may share a start address but end at different entry points.
+type ShaderKey = (*const u8, usize);
+fn shader_key(source: &str) -> ShaderKey {
+    (source.as_ptr(), source.len())
+}
+
 type DrawKey = (
-    *const u8,
+    ShaderKey,
     &'static str,
     &'static str,
     EffectBlend,
     wgpu::TextureFormat,
     Vec<wgpu::BindGroupLayoutEntry>,
 );
-type ComputeKey = (*const u8, &'static str, Vec<wgpu::BindGroupLayoutEntry>);
+type ComputeKey = (ShaderKey, &'static str, Vec<wgpu::BindGroupLayoutEntry>);
 
 #[derive(Clone)]
 enum Pipeline {
@@ -45,7 +58,7 @@ pub(super) struct Effects {
     vertex_storage: bool,
     warned_unsupported: bool,
     warned_unreadable: bool,
-    modules: FxHashMap<*const u8, Result<wgpu::ShaderModule, String>>,
+    modules: FxHashMap<ShaderKey, Result<wgpu::ShaderModule, String>>,
     draws: FxHashMap<DrawKey, Result<Pipeline, String>>,
     computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
     sampler: Option<wgpu::Sampler>,
@@ -1144,22 +1157,19 @@ impl Effects {
     fn module(
         &mut self,
         device: &wgpu::Device,
-        shader: &EffectShader,
+        label: &str,
+        source: &'static str,
     ) -> Result<wgpu::ShaderModule> {
         self.modules
-            .entry(shader.source.as_ptr())
+            .entry(shader_key(source))
             .or_insert_with(|| {
-                let source = match shader.half_source {
-                    Some(half) if device.features().contains(wgpu::Features::SHADER_F16) => half,
-                    _ => shader.source,
-                };
                 checked(device, || {
                     device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(shader.label),
+                        label: Some(label),
                         source: wgpu::ShaderSource::Wgsl(source.into()),
                     })
                 })
-                .map_err(|error| format!("{}: {error}", shader.label))
+                .map_err(|error| format!("{label}: {error}"))
             })
             .clone()
             .map_err(anyhow::Error::msg)
@@ -1172,11 +1182,13 @@ impl Effects {
         entry: &'static str,
         entries: Vec<wgpu::BindGroupLayoutEntry>,
     ) -> Result<Pipeline> {
-        let key = (shader.source.as_ptr(), entry, entries);
+        let source = shader_source(device, shader);
+        let key = (shader_key(source), entry, entries);
         if let Some(pipeline) = self.computes.get(&key) {
             return pipeline.clone().map_err(anyhow::Error::msg);
         }
-        let pipeline = self.module(device, shader).and_then(|module| {
+        let module = self.module(device, shader.label, source);
+        let pipeline = module.and_then(|module| {
             checked(device, || {
                 let (layout, bindings) = pipeline_layout(device, &key.2);
                 let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1207,18 +1219,13 @@ impl Effects {
         format: wgpu::TextureFormat,
         entries: Vec<wgpu::BindGroupLayoutEntry>,
     ) -> Result<Pipeline> {
-        let key = (
-            shader.source.as_ptr(),
-            vertex,
-            fragment,
-            blend,
-            format,
-            entries,
-        );
+        let source = shader_source(device, shader);
+        let key = (shader_key(source), vertex, fragment, blend, format, entries);
         if let Some(pipeline) = self.draws.get(&key) {
             return pipeline.clone().map_err(anyhow::Error::msg);
         }
-        let pipeline = self.module(device, shader).and_then(|module| {
+        let module = self.module(device, shader.label, source);
+        let pipeline = module.and_then(|module| {
             checked(device, || {
                 let (layout, bindings) = pipeline_layout(device, &key.5);
                 let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1481,6 +1488,62 @@ mod tests {
         scene.insert_primitive(quad(24., 24., 16., 16., gpui::rgb(0x00ff00).into()));
         scene.finish();
         scene
+    }
+
+    #[test]
+    fn effect_shader_draws_use_the_source_selected_by_the_device() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let half = renderer
+            .context
+            .device
+            .features()
+            .contains(wgpu::Features::SHADER_F16);
+        let area = [0., 0., 64., 64.];
+        let mirror = test_effects::mirror(area, SIZE);
+        let EffectStep::Draw {
+            shader: alternate, ..
+        } = &mirror.steps[0]
+        else {
+            unreachable!()
+        };
+        for variant in [None, Some(alternate.source), None] {
+            let mut effect = test_effects::inversion(area, SIZE);
+            let EffectStep::Draw { shader, .. } = &mut effect.steps[0] else {
+                unreachable!()
+            };
+            shader.half_source = variant;
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+            paint(&mut scene, effect, 64.);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size())?;
+            let expected = if half && variant.is_some() { RED } else { CYAN };
+            assert_eq!(pixel(&image, 32, 32), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn effect_shader_prefix_error_does_not_hide_a_later_entry() -> anyhow::Result<()> {
+        const SOURCE: &str =
+            "@compute @workgroup_size(1) fn first() {}\n@compute @workgroup_size(1) fn second() {}";
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let device = &renderer.context.device;
+        let effects = &mut renderer.core.effects;
+        let mut shader = EffectShader {
+            label: "two_compute_entries",
+            source: SOURCE.split_once('\n').unwrap().0,
+            half_source: None,
+        };
+        effects.compute_pipeline(device, &shader, "first", vec![])?;
+        assert!(
+            effects
+                .compute_pipeline(device, &shader, "second", vec![])
+                .is_err()
+        );
+        shader.source = SOURCE;
+        effects.compute_pipeline(device, &shader, "second", vec![])?;
+        Ok(())
     }
 
     #[test]

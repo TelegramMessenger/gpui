@@ -23,7 +23,7 @@ pub struct BackdropEffect {
     pub steps: Vec<EffectStep>,
 }
 
-/// A shader module. Renderers cache the compiled module by the address of `source`.
+/// A shader module. Renderers can reuse compiled versions of a static source slice.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectShader {
     /// Shown in GPU debuggers and errors.
@@ -293,14 +293,15 @@ impl EffectStep {
 }
 
 impl EffectShader {
-    /// The sources are static, and renderers tell them apart by address too.
+    /// Static slices with the same address can have different lengths.
     fn hash_address(&self, hasher: &mut impl Hasher) {
         let Self {
             label: _,
             source,
             half_source,
         } = self;
-        (source.as_ptr(), half_source.map(str::as_ptr)).hash(hasher);
+        let slice = |text: &str| (text.as_ptr(), text.len());
+        (slice(source), half_source.map(slice)).hash(hasher);
     }
 }
 

@@ -249,7 +249,7 @@ mod tests {
         assert!(painted.record(&with_effect(|_| {})));
         assert!(painted.matches(&with_effect(|_| {})));
 
-        let changes: [(&str, fn(&mut BackdropEffect)); 8] = [
+        let changes: [(&str, fn(&mut BackdropEffect)); 9] = [
             ("texture", |effect| effect.textures[0].size[0] += 1),
             ("steps", |effect| {
                 effect.steps.pop();
@@ -273,6 +273,11 @@ mod tests {
                             *values = changed.into();
                         }
                     }
+                }
+            }),
+            ("shader source length", |effect| {
+                if let EffectStep::Compute { shader, .. } = &mut effect.steps[0] {
+                    shader.source = shader.source.trim_end();
                 }
             }),
             ("shader", |effect| {
