@@ -711,7 +711,12 @@ impl TaffyLayoutEngine {
         };
         let available_space = size(
             transform(available_space.width),
-            transform(available_space.height),
+            // Both constraints mean the same height in CSS, but Taffy collapses rows of a grid
+            // under a min-content one: <https://github.com/DioxusLabs/taffy/issues/1403>
+            match transform(available_space.height) {
+                AvailableSpace::MinContent => AvailableSpace::MaxContent,
+                height @ (AvailableSpace::Definite(_) | AvailableSpace::MaxContent) => height,
+            },
         );
 
         let nodes = &self.cache.nodes;
@@ -2136,6 +2141,55 @@ mod tests {
             cx,
             vec![with_rem_size(16.), with_rem_size(13.), with_rem_size(13.)],
         );
+    }
+
+    #[crate::test]
+    fn list_rows_are_as_high_as_their_content(cx: &mut TestAppContext) {
+        fn clipped_cells() -> crate::Div {
+            let cell = || div().overflow_hidden().child(div().h(px(20.)));
+            div().grid().grid_cols(2).child(cell()).child(cell())
+        }
+        fn wrapping_column() -> crate::Div {
+            let item = || div().h(px(10.));
+            div()
+                .flex()
+                .flex_col()
+                .flex_wrap()
+                .child(item())
+                .child(item())
+        }
+        for row in [clipped_cells, wrapping_column] {
+            let state = crate::ListState::new(2, crate::ListAlignment::Top, px(0.));
+            let window = cx.open_window(size(px(100.), px(200.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    let list = crate::list(state.clone(), move |ix, _, _| {
+                        row()
+                            .debug_selector(move || format!("list-{ix}"))
+                            .into_any()
+                    });
+                    let uniform = crate::uniform_list("uniform", 2, move |range, _, _| {
+                        range
+                            .map(|ix| row().debug_selector(move || format!("uniform-{ix}")))
+                            .collect()
+                    });
+                    div()
+                        .size_full()
+                        .child(list.h(px(100.)))
+                        .child(uniform.h(px(100.)))
+                        .into_any()
+                })]),
+            });
+            let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+            for (second_row, top) in [("list-1", 20.), ("uniform-1", 120.)] {
+                let bounds = cx.debug_bounds(second_row).unwrap();
+                assert_eq!(
+                    (bounds.top(), bounds.size.height),
+                    (px(top), px(20.)),
+                    "{second_row}"
+                );
+            }
+        }
     }
 
     #[crate::test]
