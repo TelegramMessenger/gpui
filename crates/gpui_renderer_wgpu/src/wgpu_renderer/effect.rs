@@ -57,6 +57,7 @@ pub(super) struct Effects {
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
     pool: Vec<PooledTexture>,
+    pool_first_free: usize,
     pool_bytes_limit: u64,
     images: FxHashMap<*const EffectImage, CachedImage>,
     frame: u64,
@@ -264,6 +265,7 @@ impl Effects {
                 .max(limits.min_storage_buffer_offset_alignment) as usize,
             snapshot: None,
             pool: Vec::new(),
+            pool_first_free: 0,
             pool_bytes_limit: POOL_BYTES,
             images: Default::default(),
             frame: 0,
@@ -320,6 +322,7 @@ impl Effects {
             // A frame that failed may not have returned its textures.
             pooled.in_use = false;
         }
+        self.pool_first_free = 0;
         self.images
             .retain(|_, image| image.owner.strong_count() > 0);
         if !has_effects {
@@ -351,6 +354,7 @@ impl Effects {
         self.clear_views();
         self.uploads.clear();
         self.pool.clear();
+        self.pool_first_free = 0;
         self.pool.shrink_to_fit();
         self.snapshot = None;
     }
@@ -423,6 +427,7 @@ impl Effects {
         for index in runs.iter().flat_map(|run| &run.pool_indices) {
             self.pool[*index].in_use = false;
         }
+        self.pool_first_free = 0;
         // All writes precede the frame's commands. Append across groups, including
         // steps recorded for images, and reuse offsets only after submission.
         for upload in self.uploads.iter_mut().take(self.page + 1).skip(first_page) {
@@ -498,7 +503,9 @@ impl Effects {
             let free = self
                 .pool
                 .iter()
-                .position(|pooled| !pooled.in_use && pooled.description == *description);
+                .skip(self.pool_first_free)
+                .position(|pooled| !pooled.in_use && pooled.description == *description)
+                .map(|offset| self.pool_first_free + offset);
             let index = free.unwrap_or_else(|| {
                 let usage = effect_texture_usage(description.format);
                 self.pool.push(PooledTexture {
@@ -510,6 +517,13 @@ impl Effects {
                 });
                 self.pool.len() - 1
             });
+            if index == self.pool_first_free {
+                let mut first = index + 1;
+                while first < self.pool.len() && self.pool[first].in_use {
+                    first += 1;
+                }
+                self.pool_first_free = first;
+            }
             let pooled = &mut self.pool[index];
             pooled.in_use = true;
             pooled.last_used = self.frame;
@@ -699,6 +713,7 @@ impl Effects {
                 }
                 for index in indices {
                     self.pool[index].in_use = false;
+                    self.pool_first_free = self.pool_first_free.min(index);
                 }
                 texture
             }
