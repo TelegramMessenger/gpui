@@ -1381,16 +1381,11 @@ impl X11WindowStatePtr {
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
         let mut state = self.state.borrow_mut();
         let scale_factor = state.scale_factor;
-        let mut bounds: Option<Bounds<Pixels>> = None;
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            if let Some(selection) = input_handler.selected_text_range(true) {
-                bounds = input_handler.bounds_for_range(selection.range);
-            }
-            let mut state = self.state.borrow_mut();
-            state.input_handler = Some(input_handler);
-        };
-        bounds.map(|b| b.scale(scale_factor))
+        let mut input_handler = state.input_handler.take()?;
+        drop(state);
+        let bounds = input_handler.ime_candidate_bounds();
+        self.state.borrow_mut().input_handler = Some(input_handler);
+        bounds.map(|bounds| bounds.scale(scale_factor))
     }
 
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
