@@ -336,7 +336,8 @@ impl TestWindow {
     pub fn simulate_visual_viewport_change(&self, bounds: Bounds<Pixels>) {
         let callback = {
             let mut state = self.0.lock();
-            state.visual_viewport = Some(bounds);
+            let full = Bounds::new(Point::default(), state.bounds.size);
+            state.visual_viewport = (bounds != full).then_some(bounds);
             state.visual_viewport_callback.take()
         };
         if let Some(mut callback) = callback {

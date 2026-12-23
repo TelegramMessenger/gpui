@@ -11887,6 +11887,20 @@ mod tests {
                 assert_eq!(window.insets(), crate::WindowInsets::default());
             })
             .unwrap();
+
+        platform_window.simulate_visual_viewport_change(Bounds::new(
+            Point::default(),
+            size(px(400.), px(800.)),
+        ));
+        let expanded = size(px(600.), px(900.));
+        platform_window.simulate_resize(expanded);
+        window
+            .update(cx, |_, window, _| {
+                let full = Bounds::new(Point::default(), expanded);
+                assert_eq!(window.visual_viewport_bounds(), full);
+                assert_eq!(window.fully_visible_bounds(), full);
+            })
+            .unwrap();
     }
 
     #[test]
