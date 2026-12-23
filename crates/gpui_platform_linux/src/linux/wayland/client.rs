@@ -2901,6 +2901,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     return;
                 };
                 let caps_lock = state.capslock.on;
+                let shift = state.modifiers.shift;
                 drop(state);
 
                 let committed = pending.commit.is_some();
@@ -2917,7 +2918,11 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     (None, Some(commit)) if commit.len() == 1 => {
                         // Name the key as bindings do, like `space` and `shift-g`.
                         let modifiers = Modifiers {
-                            shift: !caps_lock && commit.chars().all(|c| c.is_ascii_uppercase()),
+                            shift: if caps_lock {
+                                shift && commit.as_bytes()[0].is_ascii_lowercase()
+                            } else {
+                                commit.as_bytes()[0].is_ascii_uppercase()
+                            },
                             ..Modifiers::default()
                         };
                         let key = match commit.as_str() {
@@ -6306,15 +6311,19 @@ mod tests {
         client.wayland.0.borrow_mut().ime_enabled = Some(true);
         let text_input = zwp_text_input_v3::ZwpTextInputV3::inert(backend);
 
-        for (caps_lock, committed, binding) in [
-            (false, " ", "space"),
-            (false, "G", "shift-g"),
-            (false, "g", "g"),
-            (false, "?", "?"),
+        for (caps_lock, shift, committed, binding) in [
+            (false, false, " ", "space"),
+            (false, false, "G", "shift-g"),
+            (false, false, "g", "g"),
+            (false, false, "?", "?"),
             // Caps Lock types an upper case letter without Shift.
-            (true, "G", "g"),
+            (true, false, "G", "g"),
+            (true, true, "g", "shift-g"),
+            (true, false, "g", "g"),
+            (true, true, "?", "?"),
         ] {
             client.wayland.0.borrow_mut().capslock = gpui::Capslock { on: caps_lock };
+            client.wayland.0.borrow_mut().modifiers.shift = shift;
             client.send(
                 &text_input,
                 zwp_text_input_v3::Event::CommitString {
