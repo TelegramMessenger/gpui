@@ -303,7 +303,21 @@ impl Element for Anchored {
 
         // Match the snapped parent offset already included in layout_bounds.
         let parent_offset = window.pixel_snap_point(window.element_offset());
-        let offset = window.pixel_snap_point(desired.origin) - bounds.origin;
+        let snapped_origin = point(
+            snap_origin_inside(
+                window,
+                desired.origin.x,
+                limits.left(),
+                limits.right() - desired.size.width,
+            ),
+            snap_origin_inside(
+                window,
+                desired.origin.y,
+                limits.top(),
+                limits.bottom() - desired.size.height,
+            ),
+        );
+        let offset = snapped_origin - bounds.origin;
 
         window.with_absolute_element_offset(parent_offset + offset, |window| {
             for child in &mut self.children {
@@ -325,6 +339,23 @@ impl Element for Anchored {
         for child in &mut self.children {
             child.paint(window, cx);
         }
+    }
+}
+
+fn snap_origin_inside(window: &Window, origin: Pixels, start: Pixels, end: Pixels) -> Pixels {
+    let snapped = window.pixel_snap(origin);
+    if end < start || (start..=end).contains(&snapped) {
+        return snapped;
+    }
+
+    // Округление после подгонки может вынести меню в тень окна.
+    // Если между границами нет целого пикселя, сохраняем видимым начальный край.
+    let scale = window.scale_factor();
+    let first_inside = px(start.scale(scale).ceil().as_f32() / scale);
+    if snapped < start {
+        first_inside
+    } else {
+        px(end.scale(scale).floor().as_f32() / scale).max(first_inside)
     }
 }
 
@@ -824,6 +855,33 @@ mod tests {
                 expected,
                 "{corner:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn snapping_keeps_menus_out_of_a_fractional_client_inset(cx: &mut TestAppContext) {
+        let viewport = size(px(800.), px(600.));
+        let inset = px(9.);
+        let limits = Bounds::new(Point::default(), viewport).inset(inset);
+
+        for (position, expected) in [
+            (point(px(-20.), px(-20.)), point(px(9.6), px(9.6))),
+            (point(px(750.), px(550.)), point(px(590.4), px(290.4))),
+        ] {
+            let window = cx.open_window(viewport, |window, _| {
+                window.set_scale_factor(1.25);
+                window.set_client_inset(inset);
+                AnchoredTestView {
+                    position,
+                    mode: AnchoredPositionMode::Window,
+                }
+            });
+            let menu = menu_bounds(window, cx);
+            assert!(
+                menu.is_contained_within(&limits),
+                "{menu:?} выходит за {limits:?}"
+            );
+            assert_eq!(menu.origin, expected);
         }
     }
 
