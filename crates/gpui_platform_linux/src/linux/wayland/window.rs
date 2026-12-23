@@ -66,6 +66,11 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
+/// `wayland-client` panics on a string with a NUL byte.
+fn wayland_string(text: &str) -> String {
+    text.replace('\0', " ")
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawWindow {
     window: *mut c_void,
@@ -176,7 +181,7 @@ impl WaylandSurfaceState {
                 &surface,
                 target_output.as_ref(),
                 super::layer_shell::wayland_layer(options.layer),
-                options.namespace.clone(),
+                wayland_string(&options.namespace),
                 &globals.qh,
                 surface.id(),
             );
@@ -274,10 +279,10 @@ impl WaylandSurfaceState {
             .as_ref()
             .and_then(|titlebar| titlebar.title.as_ref())
         {
-            toplevel.set_title(title.to_string());
+            toplevel.set_title(wayland_string(title));
         }
         if let Some(app_id) = params.app_id.as_ref() {
-            toplevel.set_app_id(app_id.clone());
+            toplevel.set_app_id(wayland_string(app_id));
         }
 
         let xdg_parent = parent.as_ref().and_then(|w| w.toplevel());
@@ -2033,7 +2038,7 @@ impl PlatformWindow for WaylandWindow {
                 PendingActivation::Window(state.surface.id()),
             );
             if let Some(app_id) = state.app_id.clone() {
-                token.set_app_id(app_id);
+                token.set_app_id(wayland_string(&app_id));
             }
             // Without a recent press the compositor won't grant focus, but still request a
             // token: KWin and Mutter mark the window as demanding attention and end their
@@ -2063,7 +2068,7 @@ impl PlatformWindow for WaylandWindow {
                 PendingActivation::Window(state.surface.id()),
             );
             if let Some(app_id) = state.app_id.clone() {
-                token.set_app_id(app_id);
+                token.set_app_id(wayland_string(&app_id));
             }
             token.set_surface(&state.surface);
             token.commit();
@@ -2089,7 +2094,7 @@ impl PlatformWindow for WaylandWindow {
     fn set_title(&mut self, title: &str) {
         let mut state = self.borrow_mut();
         if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel.set_title(title.to_string());
+            toplevel.set_title(wayland_string(title));
             title.clone_into(&mut state.title);
         }
     }
@@ -2097,7 +2102,7 @@ impl PlatformWindow for WaylandWindow {
     fn set_app_id(&mut self, app_id: &str) {
         let mut state = self.borrow_mut();
         if let Some(toplevel) = state.surface_state.toplevel() {
-            toplevel.set_app_id(app_id.to_owned());
+            toplevel.set_app_id(wayland_string(app_id));
         }
         state.app_id = Some(app_id.to_owned());
     }
