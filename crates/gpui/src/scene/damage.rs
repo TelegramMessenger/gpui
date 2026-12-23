@@ -421,25 +421,27 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
         return;
     }
 
-    let pairs = matches(before, after);
+    let mut pairs = matches(before, after);
     let kept = if pairs.is_sorted_by_key(|&(old, _)| old) {
-        pairs
+        pairs.as_slice()
     } else {
-        longest_increasing(&pairs)
+        longest_increasing(&mut pairs)
     };
-    let (mut kept_before, mut kept_after) = (vec![false; before.len()], vec![false; after.len()]);
-    for (before, after) in kept {
-        kept_before[before] = true;
-        kept_after[after] = true;
-    }
-    for (painted, kept) in before
-        .iter()
-        .zip(kept_before)
-        .chain(after.iter().zip(kept_after))
-    {
-        if !kept {
-            add(painted.region);
+    emit_gaps(before, kept.iter().map(|pair| pair.0), &mut add);
+    emit_gaps(after, kept.iter().map(|pair| pair.1), &mut add);
+}
+
+fn emit_gaps(
+    items: &[Painted],
+    kept: impl Iterator<Item = usize>,
+    add: &mut impl FnMut(DamageRegion),
+) {
+    let mut start = 0;
+    for index in kept.chain(std::iter::once(items.len())) {
+        for item in &items[start..index] {
+            add(item.region);
         }
+        start = index + 1;
     }
 }
 
@@ -473,26 +475,31 @@ fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
 }
 
 /// The longest subsequence of `pairs` whose first indices increase.
-fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+fn longest_increasing(pairs: &mut [(usize, usize)]) -> &[(usize, usize)] {
     // `tails[n]` is the pair that ends the best subsequence of `n + 1` pairs so far.
     let mut tails: Vec<usize> = Vec::new();
-    let mut previous = vec![None; pairs.len()];
+    let mut previous = Vec::with_capacity(pairs.len());
     for (index, pair) in pairs.iter().enumerate() {
         let length = tails.partition_point(|&tail| pairs[tail].0 < pair.0);
-        previous[index] = length.checked_sub(1).map(|length| tails[length]);
+        previous.push(if length == 0 {
+            usize::MAX
+        } else {
+            tails[length - 1]
+        });
         if length == tails.len() {
             tails.push(index);
         } else {
             tails[length] = index;
         }
     }
-    let mut next = tails.last().copied();
-    let mut longest = Vec::with_capacity(tails.len());
-    while let Some(index) = next {
-        longest.push(pairs[index]);
-        next = previous[index];
+    let mut start = pairs.len();
+    let mut index = tails.last().copied().unwrap_or(usize::MAX);
+    while index != usize::MAX {
+        start -= 1;
+        pairs[start] = pairs[index];
+        index = previous[index];
     }
-    longest
+    &pairs[start..]
 }
 
 /// Covers the sprites whose pixels in the atlas were replaced since the last frame.
@@ -767,6 +774,19 @@ mod tests {
                 .bounds,
             region(19, 3, 61, 37)
         );
+    }
+
+    #[test]
+    fn reordered_duplicates_emit_old_gaps_before_new_gaps() {
+        let painted = |key| Painted {
+            key,
+            region: region(key as i32, 0, key as i32 + 1, 1),
+        };
+        let before = [0, 1, 2, 1, 3, 4, 5, 6, 9].map(painted);
+        let after = [0, 7, 2, 1, 1, 4, 8, 6, 9].map(painted);
+        let mut changed = Vec::new();
+        changed_primitives(&before, &after, |area| changed.push(area.left));
+        assert_eq!(changed, [2, 3, 5, 7, 2, 8]);
     }
 
     #[test]
