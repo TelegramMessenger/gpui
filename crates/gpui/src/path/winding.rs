@@ -156,34 +156,24 @@ pub(super) fn bin(curves: &[PathCurve], even_odd: bool, scale: f32) -> PathTiles
     }
     BINNER.with_borrow_mut(|binner| {
         let (min, max, length) = binner.scale(curves, scale);
-        let input_used = binner.input.len();
         let Some(grid) = Grid::covering(min, max, curves.len(), length) else {
             log::warn!("path spanning {min:?} to {max:?} device pixels overflows; skipping");
-            binner.shrink_buffers(input_used, 0, 0, 0, 0, 0);
+            binner.shrink_buffers(0);
             return PathTiles::default();
         };
-        let presort = grid.should_presort(curves.len(), length);
-        let spans_used = if presort {
-            binner.list_curves::<true>(&grid)
+        let (tiles, curves, row_runs_used) = if grid.rows == 1 && grid.columns == 1 {
+            binner.bin_single_cell(&grid, even_odd)
         } else {
-            binner.list_curves::<false>(&grid)
+            let presort = grid.should_presort(curves.len(), length);
+            if presort {
+                binner.list_curves::<true>(&grid);
+                binner.merge_cells::<true>(&grid, even_odd)
+            } else {
+                binner.list_curves::<false>(&grid);
+                binner.merge_cells::<false>(&grid, even_odd)
+            }
         };
-        let cell_ends_used = binner.cell_ends.len();
-        let steps_used = binner.steps.len();
-        let keys_used = binner.keys.len();
-        let (tiles, curves, row_runs_used) = if presort {
-            binner.merge_cells::<true>(&grid, even_odd)
-        } else {
-            binner.merge_cells::<false>(&grid, even_odd)
-        };
-        binner.shrink_buffers(
-            input_used,
-            spans_used,
-            cell_ends_used,
-            steps_used,
-            keys_used,
-            row_runs_used,
-        );
+        binner.shrink_buffers(row_runs_used);
         let device = |p: Point<f32>| point(ScaledPixels(p.x), ScaledPixels(p.y));
         PathTiles {
             bounds: Bounds::from_corners(device(min), device(max)),
@@ -294,6 +284,13 @@ struct Binner {
     steps: Vec<i32>,
     /// Each cell's listings: a curve's leftmost x above its index.
     keys: Vec<u64>,
+    /// Scratch buffer for radix-sorting presorted `keys`.
+    radix_scratch: Vec<u64>,
+    /// Precomputed grid column x-coordinates (`0..=columns`) followed by row
+    /// y-coordinates (`0..=rows`).
+    axes: Vec<f32>,
+    /// Number of non-empty cells populated by `list_curves`.
+    non_empty_cells: usize,
     /// The current row's runs.
     runs: Vec<Run>,
     /// The previous row's runs, whose tiles the current row can extend down.
@@ -308,6 +305,8 @@ struct BinnerRetention {
     cell_ends: BufferRetention,
     steps: BufferRetention,
     keys: BufferRetention,
+    radix_scratch: BufferRetention,
+    axes: BufferRetention,
     runs: BufferRetention,
     above: BufferRetention,
 }
@@ -349,48 +348,126 @@ impl Binner {
         (min, max, length)
     }
 
+    fn bin_single_cell(
+        &mut self,
+        grid: &Grid,
+        even_odd: bool,
+    ) -> (Vec<PathTile>, Vec<PathCurve>, usize) {
+        self.keys.clear();
+        self.keys.extend(
+            self.input
+                .iter()
+                .enumerate()
+                .map(|(index, curve)| curve.key(index)),
+        );
+        sort_small_keys(&mut self.keys);
+        let cell = Cell {
+            left: grid.x(0),
+            top: grid.y(0),
+            right: grid.x(1),
+            bottom: grid.y(1),
+        };
+        let mut measure = Measure::new(cell, 0);
+        let mut curves = Vec::with_capacity(self.keys.len());
+        let curve_count = measure.emit_curves(&self.keys, &self.input, &mut curves);
+        let Some((top_left, bottom_right)) = measure.quad(even_odd) else {
+            return (Vec::new(), Vec::new(), 0);
+        };
+        let (curves_top_left, curves_bottom_right) = measure.curves_box();
+        let tiles = vec![PathTile {
+            paint: 0,
+            curve_start: 0,
+            curve_count,
+            top_left,
+            bottom_right,
+            reference: point(cell.left, cell.top),
+            backdrop: 0,
+            curves_top_left,
+            curves_bottom_right,
+        }];
+        (tiles, curves, 1)
+    }
+
     fn list_curves<const PRESORT: bool>(&mut self, grid: &Grid) -> usize {
         let cells = grid.rows * grid.columns;
+        self.axes.clear();
+        self.axes.extend((0..=grid.columns).map(|col| grid.x(col)));
+        self.axes.extend((0..=grid.rows).map(|row| grid.y(row)));
         self.cell_ends.clear();
+        self.cell_ends.resize(cells, 0);
         self.steps.clear();
         self.steps.resize(cells, 0);
-        if cells == 1 || PRESORT {
+        if PRESORT {
+            let first_key = self.input.first().map_or(0, |curve| curve.key(0));
+            let mut diff = 0u64;
             self.keys.clear();
-            self.keys.extend(
-                self.input
-                    .iter()
-                    .enumerate()
-                    .map(|(index, curve)| curve.key(index)),
-            );
+            self.keys
+                .extend(self.input.iter().enumerate().map(|(index, curve)| {
+                    let key = curve.key(index);
+                    diff |= key ^ first_key;
+                    key
+                }));
+            sort_presort_keys(&mut self.keys, &mut self.radix_scratch, diff >> 32);
         }
-        if cells == 1 {
-            // A single cell lists every curve and has no backdrop steps.
-            self.cell_ends.push(self.input.len());
-            0
-        } else {
-            self.cell_ends.resize(cells, 0);
-            if PRESORT {
-                // fill_cells сохранит порядок обхода кривых в каждой ячейке.
-                self.keys.sort_unstable();
-            }
-            self.find_spans::<PRESORT>(grid);
-            self.fill_cells();
-            self.spans.len()
-        }
+        self.find_spans::<PRESORT>(grid);
+        self.fill_cells();
+        self.spans.len()
     }
 
     fn find_spans<const PRESORT: bool>(&mut self, grid: &Grid) {
         self.spans.clear();
-        for (index, curve) in self.input.iter().enumerate() {
+        let columns = grid.columns;
+        let row_ys_offset = columns + 1;
+        for index in 0..self.input.len() {
             let (curve, key) = if PRESORT {
                 let key = self.keys[index];
-                (&self.input[key as u32 as usize], key)
+                (self.input[(key & 0xffff_ffff) as usize], key)
             } else {
+                let curve = self.input[index];
                 (curve, curve.key(index))
             };
-            for row in grid.row_of(curve.p0.y - MARGIN)..=grid.row_of(curve.p1.y + MARGIN) {
-                let row_top = grid.y(row);
-                let (low, high) = curve.x_range(row_top - MARGIN, grid.y(row + 1) + MARGIN);
+            let first_row = grid.row_of(curve.p0.y - MARGIN);
+            let last_row = grid.row_of(curve.p1.y + MARGIN);
+            let p0_x = curve.p0.x;
+            let p0_y = curve.p0.y;
+            let p1_x = curve.p1.x;
+            let p1_y = curve.p1.y;
+            let min_x = curve.min_x();
+            let max_x = curve.max_x();
+            let step = curve.step();
+            let is_linear_y = curve.a.y == 0.0;
+            let is_line = is_linear_y && curve.a.x == 0.0 && curve.b.y != 0.0;
+            let b_x = curve.b.x;
+            let b_y = curve.b.y;
+            let (b_y_sq, four_a_y) = if is_linear_y {
+                (0.0, 0.0)
+            } else {
+                (b_y * b_y, 4.0 * curve.a.y)
+            };
+            for row in first_row..=last_row {
+                let row_top = self.axes[row_ys_offset + row];
+                let top = row_top - MARGIN;
+                let bottom = self.axes[row_ys_offset + row + 1] + MARGIN;
+                let (low, high) = if top <= p0_y && bottom >= p1_y {
+                    (min_x, max_x)
+                } else if is_line {
+                    let x_top = if top <= p0_y {
+                        p0_x
+                    } else {
+                        b_x * ((top - p0_y) / b_y).fast_clamp(0.0, 1.0) + p0_x
+                    };
+                    let x_bottom = if bottom >= p1_y {
+                        p1_x
+                    } else {
+                        b_x * ((bottom - p0_y) / b_y).fast_clamp(0.0, 1.0) + p0_x
+                    };
+                    (
+                        x_top.fast_min(x_bottom).fast_max(min_x),
+                        x_top.fast_max(x_bottom).fast_min(max_x),
+                    )
+                } else {
+                    curve.x_range_cached(top, bottom, min_x, max_x, is_linear_y, b_y_sq, four_a_y)
+                };
                 let first = grid.column_of(low - MARGIN);
                 let last = grid.column_of(high + MARGIN);
                 let cell = row * grid.columns + first;
@@ -406,11 +483,8 @@ impl Binner {
 
                 // If this curve contributes to cell backdrops, record its contribution
                 // in the first cell to the right of its span.
-                if curve.crosses(row_top)
-                    && last + 1 < grid.columns
-                    && let Some(step) = self.steps.get_mut(cell + count)
-                {
-                    *step += curve.step();
+                if last + 1 < columns {
+                    self.steps[cell + count] += step & -i32::from(curve.crosses(row_top));
                 }
             }
         }
@@ -418,11 +492,14 @@ impl Binner {
 
     fn fill_cells(&mut self) {
         let mut total = 0;
+        let mut non_empty = 0;
         for end in self.cell_ends.iter_mut() {
             let count = *end;
+            non_empty += usize::from(count > 0);
             *end = total;
             total += count;
         }
+        self.non_empty_cells = non_empty;
         self.keys.resize(total, 0);
         for span in &self.spans {
             for cursor in self
@@ -448,13 +525,17 @@ impl Binner {
             steps,
             cell_ends,
             keys,
+            axes,
+            non_empty_cells,
             runs,
             above,
             retention,
             ..
         } = self;
-        // A cell contributes at most one tile. Cap the usual first allocation for small grids.
-        let mut tiles: Vec<PathTile> = Vec::with_capacity((grid.rows * grid.columns).min(4));
+        let (col_xs, row_ys) = axes.split_at(grid.columns + 1);
+        let curves_src = input.as_slice();
+        let initial_tiles = (*non_empty_cells).max(4).min(grid.rows * grid.columns);
+        let mut tiles: Vec<PathTile> = Vec::with_capacity(initial_tiles);
         // Each listing is copied at most once.
         let mut curves = Vec::with_capacity(keys.len());
         // An inverted box marks tiles with no curves. Keep even that box
@@ -465,51 +546,108 @@ impl Binner {
             f32::INFINITY
         };
         let mut peak_row_runs = 0;
+        let mut write_pos = 0u32;
         above.clear();
         let mut cell_start = 0;
         for row in 0..grid.rows {
             runs.clear();
             let mut backdrop = 0;
+            let cell_top = row_ys[row];
+            let cell_bottom = row_ys[row + 1];
+            let row_offset = row * grid.columns;
             for column in 0..grid.columns {
-                let index = row * grid.columns + column;
-                backdrop += steps.get(index).copied().unwrap_or(0);
-                let cell_end = cell_ends.get(index).copied().unwrap_or(cell_start);
+                let index = row_offset + column;
+                backdrop += steps[index];
+                let cell_end = cell_ends[index];
                 let list = (cell_start, cell_end);
                 cell_start = cell_end;
 
-                let cell = grid.cell(column, row);
-                let quad = if list.0 == list.1 {
-                    fills(backdrop, even_odd).then(|| (cell.top_left(), cell.bottom_right()))
-                } else {
-                    if !PRESORT {
-                        keys.get_mut(list.0..list.1)
-                            .unwrap_or_default()
-                            .sort_unstable();
+                if list.0 == list.1 {
+                    if !fills(backdrop, even_odd) {
+                        continue;
                     }
-                    let mut measure = Measure::new(cell, backdrop);
-                    for curve in listed(keys, input, list) {
-                        measure.add(curve);
+                    let top_left = point(col_xs[column], cell_top);
+                    let bottom_right = point(col_xs[column + 1], cell_bottom);
+                    match runs.last_mut() {
+                        Some(last)
+                            if last.end == column && last.shades_like(backdrop, list, keys) =>
+                        {
+                            last.end = column + 1;
+                            extend_quad(
+                                &mut last.top_left,
+                                &mut last.bottom_right,
+                                top_left,
+                                bottom_right,
+                            );
+                        }
+                        _ => runs.push(Run {
+                            start: column,
+                            end: column + 1,
+                            backdrop,
+                            list,
+                            curve_start: curves.len(),
+                            curve_count: 0,
+                            curves_top_left: point(empty, empty),
+                            curves_bottom_right: point(-empty, -empty),
+                            top_left,
+                            bottom_right,
+                            tile: 0,
+                        }),
                     }
-                    measure.quad(even_odd)
-                };
-                let Some((top_left, bottom_right)) = quad else {
                     continue;
+                }
+
+                if !PRESORT {
+                    sort_small_keys(&mut keys[list.0..list.1]);
+                }
+                let cell = Cell {
+                    left: col_xs[column],
+                    top: cell_top,
+                    right: col_xs[column + 1],
+                    bottom: cell_bottom,
                 };
-                let run = Run {
-                    start: column,
-                    end: column + 1,
-                    backdrop,
-                    list,
-                    top_left,
-                    bottom_right,
-                    tile: 0,
-                };
-                match runs.last_mut() {
-                    Some(last) if last.end == run.start && last.shades_like(&run, keys) => {
-                        last.end = run.end;
-                        extend_quad(&mut last.top_left, &mut last.bottom_right, &run);
+                let merges_left = runs.last().is_some_and(|last| {
+                    last.end == column && last.shades_like(backdrop, list, keys)
+                });
+                let curve_start = curves.len();
+                let mut measure = Measure::new(cell, backdrop);
+                if merges_left {
+                    for &key in &keys[list.0..list.1] {
+                        measure.add(&curves_src[(key & 0xffff_ffff) as usize]);
                     }
-                    _ => runs.push(run),
+                    let Some((top_left, bottom_right)) = measure.quad(even_odd) else {
+                        continue;
+                    };
+                    if let Some(last) = runs.last_mut() {
+                        last.end = column + 1;
+                        extend_quad(
+                            &mut last.top_left,
+                            &mut last.bottom_right,
+                            top_left,
+                            bottom_right,
+                        );
+                    }
+                } else {
+                    let curve_count =
+                        measure.emit_curves(&keys[list.0..list.1], curves_src, &mut curves);
+                    let Some((top_left, bottom_right)) = measure.quad(even_odd) else {
+                        curves.truncate(curve_start);
+                        continue;
+                    };
+                    let (curves_top_left, curves_bottom_right) = measure.curves_box();
+                    runs.push(Run {
+                        start: column,
+                        end: column + 1,
+                        backdrop,
+                        list,
+                        curve_start,
+                        curve_count,
+                        curves_top_left,
+                        curves_bottom_right,
+                        top_left,
+                        bottom_right,
+                        tile: 0,
+                    });
                 }
             }
 
@@ -521,52 +659,46 @@ impl Binner {
                     .is_some()
                 {}
                 let matching = above_runs.next_if(|other| {
-                    other.start == run.start && other.end == run.end && other.shades_like(run, keys)
+                    other.start == run.start
+                        && other.end == run.end
+                        && other.shades_like(run.backdrop, run.list, keys)
                 });
                 run.tile = match matching {
                     Some(above_run) => {
                         if let Some(tile) = tiles.get_mut(above_run.tile) {
-                            extend_quad(&mut tile.top_left, &mut tile.bottom_right, run);
+                            extend_quad(
+                                &mut tile.top_left,
+                                &mut tile.bottom_right,
+                                run.top_left,
+                                run.bottom_right,
+                            );
                         }
                         above_run.tile
                     }
                     None => {
-                        let curve_start = curves.len();
-                        // Tiles are trimmed to their curves' extents, so the path is known to be
-                        // filled for pixels outside this box.
-                        let mut curves_top_left = point(empty, empty);
-                        let mut curves_bottom_right = point(-empty, -empty);
-                        for curve in listed(keys, input, run.list) {
-                            // The rasterizer snaps tile edges to its subpixel grid, so it can
-                            // shade a pixel just outside a tile. Where the tile is trimmed, that
-                            // pixel would also be outside the box, and be wrongly filled. Dilate
-                            // the box by more than the largest snapping error to prevent this.
-                            const BOX_MARGIN: f32 = MARGIN + 1.0 / 16.0;
-
-                            curves_top_left.x =
-                                curves_top_left.x.fast_min(curve.min_x() - BOX_MARGIN);
-                            curves_top_left.y = curves_top_left.y.fast_min(curve.p0.y - BOX_MARGIN);
-                            curves_bottom_right.x =
-                                curves_bottom_right.x.fast_max(curve.max_x() + BOX_MARGIN);
-                            curves_bottom_right.y =
-                                curves_bottom_right.y.fast_max(curve.p1.y + BOX_MARGIN);
-                            curves.push(*curve);
+                        let count = run.curve_count as usize;
+                        let dst = write_pos as usize;
+                        if count > 0 && run.curve_start != dst {
+                            curves.copy_within(run.curve_start..run.curve_start + count, dst);
                         }
+                        let curve_start = write_pos;
+                        write_pos += run.curve_count;
                         tiles.push(PathTile {
                             paint: 0,
-                            curve_start: curve_start as u32,
-                            curve_count: (curves.len() - curve_start) as u32,
+                            curve_start,
+                            curve_count: run.curve_count,
                             top_left: run.top_left,
                             bottom_right: run.bottom_right,
-                            reference: grid.cell(run.start, row).top_left(),
+                            reference: point(col_xs[run.start], cell_top),
                             backdrop: run.backdrop,
-                            curves_top_left,
-                            curves_bottom_right,
+                            curves_top_left: run.curves_top_left,
+                            curves_bottom_right: run.curves_bottom_right,
                         });
                         tiles.len() - 1
                     }
                 };
             }
+            curves.truncate(write_pos as usize);
             peak_row_runs = peak_row_runs.max(runs.len());
             std::mem::swap(above, runs);
         }
@@ -578,20 +710,21 @@ impl Binner {
         (tiles, curves, peak_row_runs)
     }
 
-    fn shrink_buffers(
-        &mut self,
-        input_used: usize,
-        spans_used: usize,
-        cell_ends_used: usize,
-        steps_used: usize,
-        keys_used: usize,
-        row_runs_used: usize,
-    ) {
+    fn shrink_buffers(&mut self, row_runs_used: usize) {
+        let input_used = self.input.len();
+        let spans_used = self.spans.len();
+        let cell_ends_used = self.cell_ends.len();
+        let steps_used = self.steps.len();
+        let keys_used = self.keys.len();
+        let radix_scratch_used = self.radix_scratch.len();
+        let axes_used = self.axes.len();
         self.input.clear();
         self.spans.clear();
         self.cell_ends.clear();
         self.steps.clear();
         self.keys.clear();
+        self.radix_scratch.clear();
+        self.axes.clear();
         self.runs.clear();
         self.above.clear();
         shrink_vec(&mut self.input, &mut self.retention.input, input_used);
@@ -603,8 +736,82 @@ impl Binner {
         );
         shrink_vec(&mut self.steps, &mut self.retention.steps, steps_used);
         shrink_vec(&mut self.keys, &mut self.retention.keys, keys_used);
+        shrink_vec(
+            &mut self.radix_scratch,
+            &mut self.retention.radix_scratch,
+            radix_scratch_used,
+        );
+        shrink_vec(&mut self.axes, &mut self.retention.axes, axes_used);
         shrink_vec(&mut self.runs, &mut self.retention.runs, row_runs_used);
         shrink_vec(&mut self.above, &mut self.retention.above, row_runs_used);
+    }
+}
+
+fn sort_presort_keys(keys: &mut Vec<u64>, scratch: &mut Vec<u64>, diff_high: u64) {
+    if keys.len() < 128 {
+        keys.sort_unstable();
+        return;
+    }
+    scratch.resize(keys.len(), 0);
+    let mut in_scratch = false;
+    for byte in 0..4u32 {
+        let shift = byte * 8;
+        if (diff_high >> shift) & 0xff == 0 {
+            continue;
+        }
+        let key_shift = 32 + shift;
+        let (src, dst) = if in_scratch {
+            (scratch.as_slice(), keys.as_mut_slice())
+        } else {
+            (keys.as_slice(), scratch.as_mut_slice())
+        };
+        let mut counts = [0usize; 256];
+        for &key in src {
+            counts[((key >> key_shift) & 0xff) as usize] += 1;
+        }
+        let mut offset = 0usize;
+        for count in &mut counts {
+            let c = *count;
+            *count = offset;
+            offset += c;
+        }
+        for &key in src {
+            let bucket = ((key >> key_shift) & 0xff) as usize;
+            dst[counts[bucket]] = key;
+            counts[bucket] += 1;
+        }
+        in_scratch = !in_scratch;
+    }
+    if in_scratch {
+        let len = keys.len();
+        keys.copy_from_slice(&scratch[..len]);
+    }
+}
+
+#[inline(always)]
+fn sort_small_keys(slice: &mut [u64]) {
+    let len = slice.len();
+    if len <= 1 {
+        return;
+    }
+    if len == 2 {
+        if slice[0] > slice[1] {
+            slice.swap(0, 1);
+        }
+        return;
+    }
+    if len <= 16 {
+        for i in 1..len {
+            let key = slice[i];
+            let mut j = i;
+            while j > 0 && slice[j - 1] > key {
+                slice[j] = slice[j - 1];
+                j -= 1;
+            }
+            slice[j] = key;
+        }
+    } else {
+        slice.sort_unstable();
     }
 }
 
@@ -627,37 +834,35 @@ struct Run {
     backdrop: i32,
     /// The cells' list, as a range of `keys`.
     list: (usize, usize),
+    curve_start: usize,
+    curve_count: u32,
+    curves_top_left: Point<f32>,
+    curves_bottom_right: Point<f32>,
     top_left: Point<f32>,
     bottom_right: Point<f32>,
     tile: usize,
 }
 
 impl Run {
-    /// Whether the two have the same backdrop and list the same curves.
-    fn shades_like(&self, other: &Run, keys: &[u64]) -> bool {
-        self.backdrop == other.backdrop
-            && keys.get(self.list.0..self.list.1) == keys.get(other.list.0..other.list.1)
+    /// Whether this run has the same backdrop and lists the same curves.
+    #[inline(always)]
+    fn shades_like(&self, backdrop: i32, list: (usize, usize), keys: &[u64]) -> bool {
+        self.backdrop == backdrop && keys[self.list.0..self.list.1] == keys[list.0..list.1]
     }
 }
 
-/// Grows a quad to cover a run's quad.
-fn extend_quad(top_left: &mut Point<f32>, bottom_right: &mut Point<f32>, run: &Run) {
-    top_left.x = top_left.x.fast_min(run.top_left.x);
-    top_left.y = top_left.y.fast_min(run.top_left.y);
-    bottom_right.x = bottom_right.x.fast_max(run.bottom_right.x);
-    bottom_right.y = bottom_right.y.fast_max(run.bottom_right.y);
-}
-
-/// The curves in a range of `keys`.
-fn listed<'a>(
-    keys: &'a [u64],
-    input: &'a [PathCurve],
-    list: (usize, usize),
-) -> impl Iterator<Item = &'a PathCurve> {
-    keys.get(list.0..list.1)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(move |&key| input.get(key as u32 as usize))
+/// Grows a quad to cover another quad.
+#[inline(always)]
+fn extend_quad(
+    top_left: &mut Point<f32>,
+    bottom_right: &mut Point<f32>,
+    other_top_left: Point<f32>,
+    other_bottom_right: Point<f32>,
+) {
+    top_left.x = top_left.x.fast_min(other_top_left.x);
+    top_left.y = top_left.y.fast_min(other_top_left.y);
+    bottom_right.x = bottom_right.x.fast_max(other_bottom_right.x);
+    bottom_right.y = bottom_right.y.fast_max(other_bottom_right.y);
 }
 
 struct Grid {
@@ -726,15 +931,6 @@ impl Grid {
         let offset = row as f64 * f64::from(self.cell_size);
         ((f64::from(self.top) + offset) as f32).fast_min(f32::MAX)
     }
-
-    fn cell(&self, column: usize, row: usize) -> Cell {
-        Cell {
-            left: self.x(column),
-            top: self.y(row),
-            right: self.x(column + 1),
-            bottom: self.y(row + 1),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -743,16 +939,6 @@ struct Cell {
     top: f32,
     right: f32,
     bottom: f32,
-}
-
-impl Cell {
-    fn top_left(self) -> Point<f32> {
-        point(self.left, self.top)
-    }
-
-    fn bottom_right(self) -> Point<f32> {
-        point(self.right, self.bottom)
-    }
 }
 
 /// Accumulates the bounds and windings of a cell's curves, to trim its quad.
@@ -784,18 +970,44 @@ impl Measure {
     #[inline(always)]
     fn add(&mut self, curve: &PathCurve) {
         let cell = self.cell;
+        let p0_x = curve.p0.x;
+        let p1_x = curve.p1.x;
+        let p0_y = curve.p0.y;
+        let p1_y = curve.p1.y;
         self.min.x = self.min.x.fast_min(curve.min_x());
         self.max.x = self.max.x.fast_max(curve.max_x());
-        self.min.y = self.min.y.fast_min(curve.p0.y);
-        self.max.y = self.max.y.fast_max(curve.p1.y);
-        if curve.crosses(cell.top) {
-            self.right_winding += curve.step();
-        }
-        for (endpoint, step) in curve.endpoints() {
-            if endpoint.x <= cell.left && endpoint.y > cell.top {
-                self.bottom_winding -= step;
-            }
-        }
+        self.min.y = self.min.y.fast_min(p0_y);
+        self.max.y = self.max.y.fast_max(p1_y);
+        let step = curve.step();
+        let p0_end = i32::from(p0_y > cell.top) & i32::from(p0_x <= cell.left);
+        let p1_end = i32::from(p1_y > cell.top) & i32::from(p1_x <= cell.left);
+        self.right_winding += step & -i32::from(curve.crosses(cell.top));
+        self.bottom_winding += step * (p1_end - p0_end);
+    }
+
+    #[inline(always)]
+    fn emit_curves(&mut self, keys: &[u64], input: &[PathCurve], out: &mut Vec<PathCurve>) -> u32 {
+        let mut count = 0u32;
+        out.extend(keys.iter().map(|&key| {
+            let curve = input[(key & 0xffff_ffff) as usize];
+            self.add(&curve);
+            count += 1;
+            curve
+        }));
+        count
+    }
+
+    /// The rasterizer snaps tile edges to its subpixel grid, so it can
+    /// shade a pixel just outside a tile. Where the tile is trimmed, that
+    /// pixel would also be outside the box, and be wrongly filled. Dilate
+    /// the box by more than the largest snapping error to prevent this.
+    #[inline(always)]
+    fn curves_box(&self) -> (Point<f32>, Point<f32>) {
+        const BOX_MARGIN: f32 = MARGIN + 1.0 / 16.0;
+        (
+            point(self.min.x - BOX_MARGIN, self.min.y - BOX_MARGIN),
+            point(self.max.x + BOX_MARGIN, self.max.y + BOX_MARGIN),
+        )
     }
 
     /// The top-left and bottom-right corners of the quad to shade, if any:
@@ -845,75 +1057,85 @@ impl PathCurve {
     }
 
     // The shader exits early on leftmost x. Break ties by input order.
+    #[inline(always)]
     fn key(&self, index: usize) -> u64 {
         u64::from(ordered_bits(self.min_x())) << 32 | index as u64
     }
 
+    #[inline(always)]
     fn min_x(&self) -> f32 {
         self.p0.x.fast_min(self.p1.x)
     }
 
+    #[inline(always)]
     fn max_x(&self) -> f32 {
         self.p0.x.fast_max(self.p1.x)
     }
 
+    #[inline(always)]
     fn step(&self) -> i32 {
         if self.sign < 0.0 { -1 } else { 1 }
     }
 
     /// Whether the curve crosses the horizontal line at `y`. It's half-open,
     /// so where two curves meet on the line, exactly one of them crosses it.
+    #[inline(always)]
     fn crosses(&self, y: f32) -> bool {
         self.p0.y <= y && y < self.p1.y
     }
 
     /// Each endpoint with the step the shader corrects for it.
+    #[cfg(test)]
     fn endpoints(&self) -> [(Point<f32>, i32); 2] {
         [(self.p0, self.step()), (self.p1, -self.step())]
     }
 
-    /// The curve's x extent between two heights.
-    fn x_range(&self, top: f32, bottom: f32) -> (f32, f32) {
-        let top = top.fast_max(self.p0.y);
-        let bottom = bottom.fast_min(self.p1.y);
+    #[inline(always)]
+    fn x_range_cached(
+        &self,
+        top: f32,
+        bottom: f32,
+        min_x: f32,
+        max_x: f32,
+        is_linear_y: bool,
+        b_y_sq: f32,
+        four_a_y: f32,
+    ) -> (f32, f32) {
         let x_top = if top <= self.p0.y {
             self.p0.x
         } else {
-            self.x_at_y(top)
+            self.x_at_y_cached(top, is_linear_y, b_y_sq, four_a_y)
         };
         let x_bottom = if bottom >= self.p1.y {
             self.p1.x
         } else {
-            self.x_at_y(bottom)
+            self.x_at_y_cached(bottom, is_linear_y, b_y_sq, four_a_y)
         };
-        // Clamped so rounding can't carry the range past the curve's extent.
         (
-            x_top.fast_min(x_bottom).fast_max(self.min_x()),
-            x_top.fast_max(x_bottom).fast_min(self.max_x()),
+            x_top.fast_min(x_bottom).fast_max(min_x),
+            x_top.fast_max(x_bottom).fast_min(max_x),
         )
     }
 
-    fn x_at_y(&self, y: f32) -> f32 {
-        if self.a.y == 0.0 {
+    #[inline(always)]
+    fn x_at_y_cached(&self, y: f32, is_linear_y: bool, b_y_sq: f32, four_a_y: f32) -> f32 {
+        if is_linear_y {
             if self.b.y == 0.0 {
                 return self.p0.x;
             }
             let t = ((y - self.p0.y) / self.b.y).fast_clamp(0.0, 1.0);
             return (self.a.x * t + self.b.x) * t + self.p0.x;
         }
-        let t = monotone_quadratic_root(self.a.y, self.b.y, self.p0.y - y, 1.0);
+        let c = self.p0.y - y;
+        let discriminant = (b_y_sq - four_a_y * c).fast_max(0.0);
+        let denominator = self.b.y + discriminant.sqrt();
+        let t = if denominator == 0.0 {
+            0.0
+        } else {
+            (-2.0 * c / denominator).fast_clamp(0.0, 1.0)
+        };
         (self.a.x * t + self.b.x) * t + self.p0.x
     }
-}
-
-/// Solves a*t^2 + b*t + c = 0 for the root in [0, 1] on a monotone piece.
-fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
-    let discriminant = (b * b - 4.0 * a * c).fast_max(0.0);
-    let denominator = b + direction * discriminant.sqrt();
-    if denominator == 0.0 {
-        return 0.0;
-    }
-    (-2.0 * c / denominator).fast_clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -1398,5 +1620,49 @@ mod tests {
         assert!(interior.curves.is_empty());
         assert_eq!(interior.tiles.capacity(), 1);
         assert_eq!(interior.curves.capacity(), 0);
+    }
+
+    #[test]
+    fn radix_presort_and_vertical_tile_merge_match_local_binning() {
+        let mut outline = Outline::default();
+        // >128 curves with repeated min_x values to exercise radix presorting,
+        // plus a vertical bar on the left and distinct diagonal runs on the right
+        // to exercise vertical-merge compaction in the fused merge pass.
+        outline.move_to(point(0.0, 0.0));
+        outline.line_to(point(4.0, 0.0));
+        outline.line_to(point(4.0, 220.0));
+        outline.line_to(point(0.0, 220.0));
+        outline.close();
+        for index in 0..48usize {
+            let x = 32.0 + ((index % 12) as f32) * 3.0;
+            let end_x = x + 128.0 + ((index * 5) % 13) as f32;
+            outline.move_to(point(x, 0.0));
+            outline.curve_to(point(end_x, 220.0), point(x + 48.0, 110.0));
+            outline.line_to(point(end_x + 2.0, 220.0));
+            outline.curve_to(point(x + 2.0, 0.0), point(x + 50.0, 110.0));
+            outline.close();
+        }
+        let curves = outline.into_curves().expect("valid curves");
+        assert!(curves.len() >= 128);
+
+        let mut local = Binner::default();
+        let (min, max, length) = local.scale(&curves, 1.0);
+        let grid = Grid::covering(min, max, curves.len(), length).expect("grid");
+        assert!(grid.should_presort(curves.len(), length));
+        local.list_curves::<false>(&grid);
+
+        for even_odd in [false, true] {
+            let actual = bin(&curves, even_odd, 1.0);
+            let (expected_tiles, expected_curves, _) = local.merge_cells::<false>(&grid, even_odd);
+            assert_eq!(actual.tiles(), expected_tiles.as_slice());
+            assert_eq!(actual.curves(), expected_curves.as_slice());
+
+            let mut expected_start = 0u32;
+            for tile in actual.tiles() {
+                assert_eq!(tile.curve_start, expected_start);
+                expected_start += tile.curve_count;
+            }
+            assert_eq!(expected_start as usize, actual.curves().len());
+        }
     }
 }
