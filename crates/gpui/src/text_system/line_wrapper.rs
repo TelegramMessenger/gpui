@@ -932,14 +932,21 @@ impl LineWrapper {
             .map_or(0, |(ix, _)| ix + 1);
         let budget = wrap_width * max_lines;
         let mut fonts = self.run_fonts(runs);
-        let affix_width = self.affix_width(truncation_affix, &mut fonts, text.len());
+        let mut default_affix_width = None;
+        let wrapper_affix_widths: SmallVec<[Pixels; 1]> = fonts
+            .wrappers
+            .iter_mut()
+            .map(|wrapper| wrapper.width_for_text(truncation_affix))
+            .collect();
+        let mut affix_run = fonts.runs.len();
         let mut width = Pixels::ZERO;
         let mut min_cut = text.len();
         let mut can_keep_all = true;
         for (ix, grapheme) in text[hard_cut..].grapheme_indices(true).rev() {
+            let cut = hard_cut + ix;
             if !matches!(grapheme, "\n" | "\r\n") {
                 let grapheme_width =
-                    self.added_width(&text, 0, hard_cut + ix, grapheme, Kept::After, &mut fonts);
+                    self.added_width(&text, 0, cut, grapheme, Kept::After, &mut fonts);
                 if grapheme_width > wrap_width {
                     can_keep_all = false;
                     break;
@@ -952,8 +959,20 @@ impl LineWrapper {
                 can_keep_all = false;
                 break;
             }
-            if (width + affix_width).floor() <= budget {
-                min_cut = hard_cut + ix;
+            if cut > 0 {
+                let affix_ix = cut - 1;
+                while affix_run > 0 && fonts.runs[affix_run - 1].0 > affix_ix {
+                    affix_run -= 1;
+                }
+                let affix_width = match fonts.runs.get(affix_run).and_then(|&(_, wrapper)| wrapper)
+                {
+                    Some(wrapper) => wrapper_affix_widths[wrapper],
+                    None => *default_affix_width
+                        .get_or_insert_with(|| self.width_for_text(truncation_affix)),
+                };
+                if (width + affix_width).floor() <= budget {
+                    min_cut = cut;
+                }
             }
         }
         if can_keep_all
@@ -1345,7 +1364,8 @@ mod tests {
         (wrapper, WindowTextSystem::new(system))
     }
 
-    /// A letter takes ten pixels, or none if it is combined with the letter before it.
+    /// A letter takes ten pixels by default (six for `"narrow"`, twenty-four for `"wide"`),
+    /// or none if it is combined with the letter before it.
     struct StackingTextSystem;
 
     impl PlatformTextSystem for StackingTextSystem {
@@ -1356,7 +1376,11 @@ mod tests {
             Vec::new()
         }
         fn font_id(&self, font: &Font) -> Result<FontId> {
-            NoopTextSystem::new().font_id(font)
+            match font.family.as_ref() {
+                "narrow" => Ok(FontId(2)),
+                "wide" => Ok(FontId(3)),
+                _ => NoopTextSystem::new().font_id(font),
+            }
         }
         fn font_metrics(&self, font_id: FontId) -> FontMetrics {
             NoopTextSystem::new().font_metrics(font_id)
@@ -1383,7 +1407,7 @@ mod tests {
         fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> TextRenderingMode {
             TextRenderingMode::Grayscale
         }
-        fn layout_line(&self, text: &str, font_size: Pixels, _: &[FontRun]) -> LineLayout {
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
             // The signs that combine the next letter with the one before them in Gurmukhi, Tamil,
             // Kannada, Sinhala and Burmese.
             let is_stacker = |c| {
@@ -1393,14 +1417,25 @@ mod tests {
                 )
             };
             let mut previous = ' ';
-            let mut letters = 0;
-            for c in text.chars() {
-                letters += usize::from(!is_stacker(c) && !is_stacker(previous));
-                previous = c;
+            let mut width = Pixels::ZERO;
+            let mut offset = 0;
+            for run in runs {
+                let per_letter = match run.font_id {
+                    FontId(2) => px(6.),
+                    FontId(3) => px(24.),
+                    _ => px(10.),
+                };
+                let mut letters = 0;
+                for c in text[offset..offset + run.len].chars() {
+                    letters += usize::from(!is_stacker(c) && !is_stacker(previous));
+                    previous = c;
+                }
+                width += per_letter * letters;
+                offset += run.len;
             }
             LineLayout {
                 font_size,
-                width: px(10.) * letters,
+                width,
                 len: text.len(),
                 ..Default::default()
             }
@@ -1759,6 +1794,72 @@ mod tests {
             );
             assert_eq!(actual, text);
             assert!(matches!(styles, Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn wrapped_start_truncation_measures_affix_in_cut_run_font() {
+        let system = Arc::new(TextSystem::new(Arc::new(StackingTextSystem)));
+        let narrow = font("narrow");
+        let wide = font("wide");
+        let mut wrapper = system.line_wrapper(narrow.clone(), px(10.));
+        let run = |len, font: &Font| TextRun {
+            len,
+            font: font.clone(),
+            ..Default::default()
+        };
+
+        for (text, runs, width, max_lines, expected, expected_runs) in [
+            (
+                "HEAD\nhello",
+                vec![run(5, &wide), run(5, &narrow)],
+                px(30.),
+                1,
+                "...lo",
+                vec![(5, narrow.clone())],
+            ),
+            (
+                "WIDE\nfoo bar\nbaz qux",
+                vec![run(5, &wide), run(15, &narrow)],
+                px(42.),
+                2,
+                "... bar\nbaz qux",
+                vec![(15, narrow.clone())],
+            ),
+            (
+                "WIDE foo bar baz",
+                vec![run(5, &wide), run(11, &narrow)],
+                px(42.),
+                2,
+                "...oo bar baz",
+                vec![(13, narrow.clone())],
+            ),
+            (
+                "a\nXY",
+                vec![run(2, &narrow), run(2, &wide)],
+                px(72.),
+                1,
+                "...XY",
+                vec![(3, narrow.clone()), (2, wide.clone())],
+            ),
+        ] {
+            let (actual, styles) = wrapper.truncate_wrapped_line(
+                text.into(),
+                width,
+                max_lines,
+                "...",
+                &runs,
+                TruncateFrom::Start,
+            );
+            assert_eq!(actual, expected, "{text:?}");
+            assert_eq!(
+                styles
+                    .iter()
+                    .map(|r| (r.len, r.font.clone()))
+                    .collect::<Vec<_>>(),
+                expected_runs,
+                "{text:?}",
+            );
         }
     }
 
