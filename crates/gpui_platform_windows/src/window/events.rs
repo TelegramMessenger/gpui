@@ -238,9 +238,10 @@ impl WindowsWindowInner {
         self.report_visibility();
 
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            // Entering fullscreen repeats this message while the window is minimized.
+            if let Some(request_frame) = self.state.callbacks.request_frame.take() {
+                self.state.restore_from_minimized.set(Some(request_frame));
+            }
             return Some(0);
         }
 

@@ -4908,6 +4908,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn entering_fullscreen_while_minimized_keeps_the_window_drawing() -> anyhow::Result<()> {
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
+
+        let _desktop = private_desktop()?;
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                inner.show_initially();
+                update_and_wait(cx, |window| window.minimize_window()).await;
+                anyhow::ensure!(minimized_after_pending_shows(hwnd));
+                update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                restore(hwnd);
+                update_and_wait(cx, |_| {}).await;
+
+                let drawn = Rc::new(Cell::new(false));
+                let bounds = cx.update(|window, _| {
+                    let drawn = drawn.clone();
+                    window.on_next_frame(move |_, _| drawn.set(true));
+                    window.bounds().to_device_pixels(window.scale_factor())
+                })?;
+                inner.handle_msg(hwnd, WM_PAINT, super::WPARAM(0), super::LPARAM(0));
+                anyhow::ensure!(drawn.get(), "the restored window doesn't draw: {bounds:?}");
+                anyhow::ensure!(bounds == inner.state.display.get().physical_bounds());
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn leaving_fullscreen_while_minimized_restores_the_window() -> anyhow::Result<()> {
         use super::{IsIconic, IsZoomed, SW_RESTORE, SW_SHOWMINNOACTIVE, ShowWindow};
 
