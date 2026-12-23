@@ -10,7 +10,7 @@ use gpui::{
     Font, FontData, FontFaceInfo, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
     GenericFontFamily, GlyphId, IsZero as _, LineLayout, MissingGlyph, MissingGlyphSink, Pixels,
     PlatformTextSystem, RenderGlyphParams, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ShapedGlyph,
-    ShapedRun, SharedString, Size, TextRenderingMode, point, size,
+    ShapedRun, SharedString, Size, TextRenderingMode, point, size, swap_rgba_pa_to_bgra,
 };
 
 use gpui_util::{ResultExt as _, collections::FxHashMap};
@@ -966,9 +966,16 @@ impl CosmicTextSystemState {
         let bitmap_size = glyph_bounds.size;
         match image.content {
             swash::scale::image::Content::Color | swash::scale::image::Content::SubpixelMask => {
+                // Swash composites color outline layers into premultiplied alpha, unlike the
+                // color bitmaps it decodes. The sprite shaders expect straight alpha.
+                let premultiplied = matches!(image.source, Source::ColorOutline(_));
                 // Convert from RGBA to BGRA.
                 for pixel in image.data.chunks_exact_mut(4) {
-                    pixel.swap(0, 2);
+                    if premultiplied {
+                        swap_rgba_pa_to_bgra(pixel);
+                    } else {
+                        pixel.swap(0, 2);
+                    }
                 }
                 Ok((bitmap_size, image.data))
             }

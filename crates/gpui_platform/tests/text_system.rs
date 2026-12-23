@@ -2641,6 +2641,41 @@ fn plain_glyphs_rasterized_as_emoji_are_drawn_black() -> Result<()> {
     Ok(())
 }
 
+/// Color glyphs are drawn with straight alpha, so a partly covered pixel keeps the glyph's
+/// color instead of darkening.
+#[test]
+fn color_glyphs_keep_their_color_at_soft_edges() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(COLOR_FONT)])?;
+    let font_id = text_system.font_id(&font("GpuiTestColor"))?;
+    let params = RenderGlyphParams {
+        font_id,
+        glyph_id: text_system
+            .glyph_for_char(font_id, 'A')
+            .context("no glyph for 'A'")?,
+        font_size: px(16.),
+        subpixel_variant: Default::default(),
+        scale_factor: 1.,
+        is_emoji: true,
+        subpixel_rendering: false,
+        dilation: 0,
+    };
+    let bounds = text_system.glyph_raster_bounds(&params)?;
+    let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
+
+    // The glyph is a red square whose sides fall between pixels. Nearly transparent pixels
+    // are left out, as they hold too few levels to compare.
+    let covered: Vec<_> = pixels
+        .chunks_exact(4)
+        .filter(|pixel| pixel[3] >= 32)
+        .collect();
+    assert!(!covered.is_empty(), "the glyph is drawn");
+    for pixel in covered {
+        assert!(pixel[2] >= 240, "{pixel:?} is darker than the glyph's red");
+    }
+    Ok(())
+}
+
 /// A glyph and the face it was drawn from.
 ///
 /// Text systems may give one face several `FontId`s, so faces are told apart by their metrics.
