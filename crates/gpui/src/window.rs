@@ -5669,8 +5669,9 @@ impl Window {
                     self.image_cache_stack = mem::take(&mut deferred_draw.image_cache_stack);
                     self.element_id_stack
                         .restore_from_slice(&deferred_draw.element_ids);
+                    self.text_style_stack.clear();
                     self.text_style_stack
-                        .clone_from(&deferred_draw.text_style_stack);
+                        .append(&mut mem::take(&mut deferred_draw.text_style_stack));
                     (
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
@@ -19405,6 +19406,79 @@ mod tests {
         assert!(map.get_mut(stale_tail_key).is_none());
         assert!(map.remove(stale_tail_key).is_none());
         assert_eq!(map.get(replacement), Some(&[255u8; 64]));
+    }
+
+    #[gpui::test]
+    fn deferred_draws_release_inherited_text_styles_after_paint(cx: &mut TestAppContext) {
+        struct ThemedOverlays {
+            color: crate::Hsla,
+            cells: usize,
+        }
+
+        impl Render for ThemedOverlays {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cells = (0..self.cells).map(|_| {
+                    crate::deferred(
+                        canvas(
+                            |_, window, _| {
+                                assert_eq!(window.text_style().font_size, px(14.).into());
+                            },
+                            |bounds, _, window, _| {
+                                window.paint_quad(crate::fill(bounds, window.text_style().color));
+                            },
+                        )
+                        .size(px(8.))
+                        .flex_none(),
+                    )
+                });
+                let grid = div()
+                    .line_height(px(20.))
+                    .flex()
+                    .flex_wrap()
+                    .children(cells);
+                div().text_color(self.color).child(
+                    div()
+                        .text_size(px(14.))
+                        .child(div().font_weight(crate::FontWeight::BOLD).child(grid)),
+                )
+            }
+        }
+
+        let (theme, cx) = cx.add_window_view(|_, _| ThemedOverlays {
+            color: crate::red(),
+            cells: 32,
+        });
+        let mut retained_bytes = Vec::new();
+        for (cells, color) in [
+            (32, crate::red()),
+            (256, crate::blue()),
+            (1024, crate::red()),
+            (32, crate::blue()),
+        ] {
+            theme.update(cx, |theme, cx| {
+                theme.color = color;
+                theme.cells = cells;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert_eq!(window.rendered_frame.deferred_draws.len(), cells);
+                let quads = &window.rendered_frame.scene.quads;
+                assert_eq!(quads.len(), cells);
+                assert!(quads.iter().all(|quad| quad.background == color.into()));
+                let snapshots = window.rendered_frame.deferred_draws.values();
+                retained_bytes.push(
+                    snapshots
+                        .map(|draw| draw.text_style_stack.capacity())
+                        .sum::<usize>()
+                        * std::mem::size_of::<crate::TextStyleRefinement>(),
+                );
+            });
+        }
+        assert_eq!(
+            retained_bytes, [0; 4],
+            "painted draws retain text style snapshots"
+        );
     }
 
     #[gpui::test]
