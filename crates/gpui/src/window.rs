@@ -2113,6 +2113,8 @@ pub struct Window {
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
+    /// The last [`Self::binding_waits_after_shortcut`] that the platform knows of.
+    binding_waited_after_shortcut: bool,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
@@ -3361,6 +3363,7 @@ impl Window {
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
+            binding_waited_after_shortcut: false,
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
@@ -9114,6 +9117,11 @@ impl Window {
     }
 
     pub(crate) fn pending_input_changed(&mut self, cx: &mut App) {
+        let waits = self.binding_waits_after_shortcut(cx);
+        if mem::replace(&mut self.binding_waited_after_shortcut, waits) != waits {
+            // Platforms ask in their frames whether the input method gets the keys.
+            self.on_next_frame(|_, _| {});
+        }
         self.pending_input_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -9195,6 +9203,21 @@ impl Window {
     /// Determine whether a potential multi-stroke key binding is in progress on this window.
     pub fn has_pending_keystrokes(&self) -> bool {
         self.pending_input().is_some()
+    }
+
+    /// Whether a multi-key binding that began with a shortcut waits for its next key.
+    ///
+    /// Only a shortcut passes an input method that composes letters. A letter that reached the
+    /// window shows that it doesn't compose, and a tap of a modifier may switch it on or off.
+    pub(crate) fn binding_waits_after_shortcut(&self, cx: &App) -> bool {
+        self.pending_input_keystrokes().is_some_and(|keystrokes| {
+            let os = cx.platform_info().os;
+            keystrokes.iter().any(|keystroke| {
+                let types_text =
+                    keystroke.key_char.is_some() && types_key_char(keystroke.modifiers, os);
+                !types_text && !keystroke.is_modifier_key()
+            })
+        })
     }
 
     #[cfg(test)]

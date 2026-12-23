@@ -3783,6 +3783,54 @@ mod tests {
     }
 
     #[crate::test]
+    fn the_input_method_gets_no_keys_while_a_shortcut_waits(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys(
+                ["ctrl-b", "ctrl-b h", "shift shift", "j j"]
+                    .map(|keys| KeyBinding::new(keys, TestAction, None)),
+            );
+        });
+        let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
+        test.update_in(cx, |test, window, cx| {
+            window.focus(&test.focus_handle, cx);
+            window.activate_window();
+        });
+        // How many frames were asked for, and whether the input method gets keys in them.
+        let frame = |cx: &mut VisualTestContext| {
+            let requests = cx.update(|window, cx| window.simulate_next_frame(cx));
+            let mut platform_window = cx.platform_window();
+            let mut input_handler = platform_window.take_input_handler().unwrap();
+            let accepts_text_input = input_handler.query_accepts_text_input();
+            platform_window.set_input_handler(input_handler);
+            (requests, accepts_text_input)
+        };
+        cx.simulate_keystrokes("a");
+        assert_eq!(frame(cx), (0, true));
+        // Shift alone often switches an input method on and off, and one that lets a letter pass
+        // doesn't compose.
+        for start in [
+            |cx: &mut VisualTestContext| simulate_modifier_tap(cx, Modifiers::shift()),
+            |cx: &mut VisualTestContext| cx.simulate_keystrokes("j"),
+        ] {
+            start(cx);
+            cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+            assert_eq!(frame(cx), (0, true));
+        }
+
+        let endings: [fn(&mut VisualTestContext); 3] = [
+            |cx| cx.simulate_keystrokes("h"),
+            |cx| cx.executor().advance_clock(PENDING_INPUT_TIMEOUT),
+            |cx| cx.simulate_keystrokes("x"),
+        ];
+        for end in endings {
+            cx.simulate_keystrokes("ctrl-b");
+            assert_eq!(frame(cx), (1, false));
+            end(cx);
+            assert_eq!(frame(cx), (1, true));
+        }
+    }
+
+    #[crate::test]
     fn test_input_handler_pending(cx: &mut TestAppContext) {
         cx.update(|cx| {
             cx.bind_keys([KeyBinding::new("ctrl-b", TestAction, Some("Terminal"))]);
