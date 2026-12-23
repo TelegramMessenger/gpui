@@ -1854,13 +1854,21 @@ pub(super) fn keystroke_from_xkb(
         }
     };
 
-    if modifiers.shift {
-        // we only include the shift for upper-case letters by convention,
-        // so don't include for numbers and symbols, but do include for
-        // tab/enter, etc.
-        if crate::linux::shift_is_part_of_key(&key) {
-            modifiers.shift = false;
-        }
+    if modifiers.shift && crate::linux::shift_is_part_of_key(&key) {
+        // US Shift+1 is already named "!", but the Canadian French period
+        // needs Shift to distinguish Ctrl+Shift+. from Ctrl+.
+        let keymap = state.get_keymap();
+        let layout = state.key_get_layout(keycode);
+        // Compare literal ASCII symbols only. Dedicated evdev keys (I<number>)
+        // like keypad parentheses and the dollar key can duplicate a symbol
+        // that Shift changes on the main keyboard.
+        modifiers.shift = key_sym.raw() <= 0x7f
+            && state.key_get_level(keycode, layout) <= 1
+            && keymap.key_get_syms_by_level(keycode, layout, 0) == [key_sym]
+            && !matches!(
+                keymap.key_get_name(keycode).map(str::as_bytes),
+                Some([b'I', b'0'..=b'9', ..])
+            );
     }
 
     // Ignore control characters (and DEL) for the purposes of key_char
@@ -1886,7 +1894,7 @@ pub(super) fn apply_composed_text(
         // Keys are named after the character they type, except for blank ones.
         (Some(character), None) if !character.is_whitespace() && !character.is_control() => {
             keystroke.key = character.to_lowercase().collect();
-            // As in `keystroke_from_xkb`, shift is only kept for keys that have a case.
+            // Shift is already reflected in a composed symbol.
             if keystroke.key.to_lowercase() == keystroke.key.to_uppercase() {
                 keystroke.modifiers.shift = false;
             }

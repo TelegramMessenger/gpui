@@ -93,7 +93,7 @@ impl LinuxKeyboardLayout {
     }
 }
 
-/// Whether keystrokes for `key` leave out the Shift that was held to type it.
+/// Whether Shift can be represented by the symbol itself.
 pub(crate) fn shift_is_part_of_key(key: &str) -> bool {
     key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase()
 }
@@ -162,7 +162,7 @@ impl LinuxKeyboardMapper {
             direct: ShiftedKeys,
             fallback: ShiftedKeys,
             symbols: Vec<String>,
-            digit_row_symbols: FxHashSet<String>,
+            distinct_symbols: FxHashSet<String>,
         }
         // XKB includes the extra ISO key even on ANSI keyboards. Use its
         // unshifted symbol only if no other key types it on either level.
@@ -193,8 +193,10 @@ impl LinuxKeyboardMapper {
                     || base.chars().any(|key| key.is_ascii_digit());
                 let shifted_direct = shifted_text.key_char.as_deref() == Some(shifted);
                 if shift_is_part_of_key(shifted) && (shifted_direct || base != shifted) {
-                    if digit_row {
-                        keys.digit_row_symbols.insert(shifted.to_owned());
+                    // A keypad alias must not collapse Ctrl+. and Ctrl+Shift+.
+                    // when the main period key types . on both levels.
+                    if digit_row || (base == shifted && shifted_text.modifiers.shift) {
+                        keys.distinct_symbols.insert(shifted.to_owned());
                     }
                     keys.symbols.push(shifted.to_owned());
                 }
@@ -221,14 +223,14 @@ impl LinuxKeyboardMapper {
         }
 
         // Prefer a key that types the symbol without Shift, then a US fallback
-        // such as German ö for ;. Number-row chords keep plain and shifted
-        // bindings distinct instead of making one of them unreachable.
+        // such as German ö for ;. Keep distinct bindings for number-row
+        // symbols and keys that type the same symbol with and without Shift.
         let finish = |mut keys: Candidates| {
             for (key, shifted) in keys.fallback {
                 keys.direct.entry(key).or_insert(shifted);
             }
             for key in keys.symbols {
-                if keys.digit_row_symbols.contains(&key) {
+                if keys.distinct_symbols.contains(&key) {
                     continue;
                 }
                 keys.direct.entry(key.clone()).or_insert(key);
@@ -248,9 +250,11 @@ mod mapper_tests {
     use crate::linux::keystroke_from_xkb;
     use gpui::{Modifiers, OperatingSystem};
 
-    const LAYOUTS: [(&str, &str, xkb::LayoutIndex); 9] = [
+    const LAYOUTS: [(&str, &str, xkb::LayoutIndex); 11] = [
         ("us", "", 0),
         ("us", "intl", 0),
+        ("ca", "", 0),
+        ("in", "tam", 0),
         ("de", "", 0),
         ("de", "neo", 0),
         ("fr", "", 0),
@@ -401,6 +405,33 @@ mod mapper_tests {
         }
         let bracket = russian.load(parse("ctrl-shift-]"));
         assert_eq!(bracket.unparse(OperatingSystem::Linux), "ctrl-shift-]");
+    }
+
+    #[test]
+    fn shift_stays_distinct_when_it_types_the_same_symbol() {
+        for (keyboard, key, plain, shifted) in [
+            (Keyboard::new("ca", "", 0), "AB09", "ctrl-.", "ctrl-shift-."),
+            (
+                Keyboard::new("in", "tam", 0),
+                "AE01",
+                "alt-1",
+                "alt-shift-1",
+            ),
+        ] {
+            let plain = parse(plain);
+            let shifted = parse(shifted);
+            let without_shift = keyboard.press(key, plain.modifiers, false);
+            let with_shift = keyboard.press(key, shifted.modifiers, false);
+            let plain_binding = keyboard.load(plain);
+            let shifted_binding = keyboard.load(shifted);
+            assert!(without_shift.should_match(&plain_binding));
+            assert!(
+                !without_shift.should_match(&shifted_binding),
+                "{without_shift:?}"
+            );
+            assert!(with_shift.should_match(&shifted_binding), "{with_shift:?}");
+            assert!(!with_shift.should_match(&plain_binding), "{with_shift:?}");
+        }
     }
 
     #[test]
