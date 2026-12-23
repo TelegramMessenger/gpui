@@ -3332,6 +3332,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && group_hitbox_id.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && !window.pointer_left
                         && element_state
                             .hover_state
@@ -3352,6 +3353,7 @@ impl Interactivity {
                     !window.last_input_was_touch() && hitbox.is_hovered(window)
                 } else if let Some(element_state) = element_state {
                     !window.last_input_was_touch()
+                        && !window.last_input_was_keyboard()
                         && !window.pointer_left
                         && element_state
                             .hover_state
@@ -5130,6 +5132,73 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true, false, true]);
         assert!(painted_red.get());
         assert_eq!(width.get(), px(30.));
+    }
+
+    #[gpui::test]
+    fn hover_styles_end_after_key_press(cx: &mut TestAppContext) {
+        struct View {
+            element_width: Rc<Cell<Pixels>>,
+            group_width: Rc<Cell<Pixels>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let element_width = self.element_width.clone();
+                let group_width = self.group_width.clone();
+                let hovered = |style: StyleRefinement| style.w(px(30.)).bg(crate::red());
+                div()
+                    .group("list")
+                    .child(
+                        div().id("element").size(px(20.)).hover(hovered).child(
+                            canvas(
+                                move |bounds, _, _| element_width.set(bounds.size.width),
+                                |_, _, _, _| {},
+                            )
+                            .size_full(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("group-member")
+                            .size(px(20.))
+                            .group_hover("list", hovered)
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| group_width.set(bounds.size.width),
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            ),
+                    )
+            }
+        }
+
+        let element_width = Rc::new(Cell::new(px(0.)));
+        let group_width = Rc::new(Cell::new(px(0.)));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            element_width: element_width.clone(),
+            group_width: group_width.clone(),
+        });
+        // The number of red backgrounds and the widths set during layout.
+        let hover_styles = |cx: &mut VisualTestContext| {
+            let backgrounds = cx.update(|window, _| {
+                let quads = window.painted_quads();
+                quads
+                    .iter()
+                    .filter(|quad| quad.background == crate::red().into())
+                    .count()
+            });
+            (backgrounds, element_width.get(), group_width.get())
+        };
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(hover_styles(cx), (2, px(30.), px(30.)));
+
+        cx.simulate_keystrokes("a");
+        assert_eq!(hover_styles(cx), (0, px(20.), px(20.)));
+
+        cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
+        assert_eq!(hover_styles(cx), (2, px(30.), px(30.)));
     }
 
     #[gpui::test]

@@ -1,0 +1,1 @@
+gpui: A key press now ends the whole `.hover()` and `.group_hover()` style until the pointer moves. The background went back to normal, but the text color and size stayed hovered, which could leave text unreadable.
