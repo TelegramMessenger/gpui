@@ -139,9 +139,10 @@ impl TrackedEntities {
             }
         } else {
             // The view that made the recording may still draw it again.
-            let recordings = recording.0.borrow().recordings.clone();
-            for recording in recordings {
-                self.subtract(recording, removed, spare);
+            let count = recording.0.borrow().recordings.len();
+            for index in 0..count {
+                let child = recording.0.borrow().recordings[index].clone();
+                self.subtract(child, removed, spare);
             }
         }
     }
@@ -152,4 +153,140 @@ impl TrackedEntities {
 pub(super) struct TrackedEntityChanges {
     pub(super) added: Vec<EntityId>,
     pub(super) removed: Vec<EntityId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(value: u64) -> EntityId {
+        EntityId::from(value)
+    }
+
+    fn recording_with(
+        entities: impl IntoIterator<Item = EntityId>,
+        children: impl IntoIterator<Item = AccessRecording>,
+    ) -> AccessRecording {
+        let recording = AccessRecording::default();
+        let mut scope = AccessScope::default();
+        scope.entities.extend(entities);
+        scope.recordings.extend(children);
+        recording.append(&mut scope);
+        recording
+    }
+
+    #[test]
+    fn shared_nested_recordings_track_enter_reuse_and_exit() {
+        let child = recording_with([id(2), id(3)], []);
+        let parent = recording_with([id(1)], [child.clone()]);
+        let mut tracked = TrackedEntities::default();
+        let mut spare = Vec::new();
+        let alive = |_| true;
+
+        let entered = tracked.replace_frame(parent.clone(), &alive, &mut spare);
+        let mut added = entered.added;
+        added.sort_by_key(|entity| entity.as_u64());
+        assert_eq!(added, vec![id(1), id(2), id(3)]);
+        assert!(entered.removed.is_empty());
+        assert_eq!(spare.len(), 1);
+        spare.clear();
+
+        let reused = tracked.replace_frame(parent.clone(), &alive, &mut spare);
+        assert!(reused.added.is_empty());
+        assert!(reused.removed.is_empty());
+        assert!(spare.is_empty());
+
+        let exited = tracked.replace_frame(AccessRecording::default(), &alive, &mut spare);
+        let mut removed = exited.removed;
+        removed.sort_by_key(|entity| entity.as_u64());
+        assert!(exited.added.is_empty());
+        assert_eq!(removed, vec![id(1), id(2), id(3)]);
+        assert!(spare.is_empty());
+        assert!(!tracked.contains(id(1)));
+        assert!(!tracked.contains(id(2)));
+        assert!(!tracked.contains(id(3)));
+        assert_eq!(parent.0.borrow().uses, 0);
+        assert_eq!(child.0.borrow().uses, 0);
+        assert_eq!(Rc::strong_count(&parent.0), 1);
+        assert_eq!(Rc::strong_count(&child.0), 2);
+    }
+
+    #[test]
+    fn duplicate_entities_across_parent_and_child_fire_once() {
+        let child = recording_with([id(10), id(20)], []);
+        let parent = recording_with([id(10)], [child.clone()]);
+        let mut tracked = TrackedEntities::default();
+        let mut spare = Vec::new();
+        let alive = |_| true;
+
+        let entered = tracked.replace_frame(parent.clone(), &alive, &mut spare);
+        let mut added = entered.added;
+        added.sort_by_key(|entity| entity.as_u64());
+        assert_eq!(added, vec![id(10), id(20)]);
+        assert!(entered.removed.is_empty());
+        assert_eq!(tracked.uses[&id(10)], 2);
+        assert_eq!(tracked.uses[&id(20)], 1);
+
+        let moved = tracked.replace_frame(child.clone(), &alive, &mut spare);
+        assert!(moved.added.is_empty());
+        assert!(moved.removed.is_empty());
+        assert_eq!(tracked.uses[&id(10)], 1);
+        assert_eq!(tracked.uses[&id(20)], 1);
+
+        let exited = tracked.replace_frame(AccessRecording::default(), &alive, &mut spare);
+        let mut removed = exited.removed;
+        removed.sort_by_key(|entity| entity.as_u64());
+        assert!(exited.added.is_empty());
+        assert_eq!(removed, vec![id(10), id(20)]);
+        assert!(tracked.uses.is_empty());
+    }
+
+    #[test]
+    fn dead_entities_are_skipped_on_add() {
+        let frame = recording_with([id(1), id(2)], []);
+        let mut tracked = TrackedEntities::default();
+        let mut spare = Vec::new();
+
+        let changes = tracked.replace_frame(frame, &|entity| entity != id(2), &mut spare);
+        assert_eq!(changes.added, vec![id(1)]);
+        assert!(changes.removed.is_empty());
+        assert!(tracked.contains(id(1)));
+        assert!(!tracked.contains(id(2)));
+    }
+
+    #[test]
+    fn spare_pool_keeps_small_unique_recordings_and_drops_oversized_ones() {
+        let mut tracked = TrackedEntities::default();
+        let mut spare = Vec::new();
+        let alive = |_| true;
+
+        let small = recording_with([id(1), id(2)], []);
+        tracked.replace_frame(small, &alive, &mut spare);
+        spare.clear();
+        tracked.replace_frame(AccessRecording::default(), &alive, &mut spare);
+        assert_eq!(spare.len(), 1);
+        spare.clear();
+
+        let spilled = recording_with([id(1), id(2), id(3)], []);
+        assert!(spilled.0.borrow().entities.spilled());
+        tracked.replace_frame(spilled, &alive, &mut spare);
+        spare.clear();
+        tracked.replace_frame(AccessRecording::default(), &alive, &mut spare);
+        assert!(spare.is_empty());
+
+        let children: Vec<_> = (0..=MAX_SPARE_RECORDINGS)
+            .map(|_| AccessRecording::default())
+            .collect();
+        let wide = recording_with([], children);
+        assert!(wide.0.borrow().recordings.capacity() > MAX_SPARE_RECORDINGS);
+        tracked.replace_frame(wide, &alive, &mut spare);
+        spare.clear();
+        tracked.replace_frame(AccessRecording::default(), &alive, &mut spare);
+        assert_eq!(spare.len(), MAX_SPARE_RECORDINGS + 1);
+        assert!(
+            spare
+                .iter()
+                .all(|rec| rec.0.borrow().recordings.capacity() <= MAX_SPARE_RECORDINGS)
+        );
+    }
 }

@@ -28,6 +28,16 @@ impl PaintedFrame {
     /// that can change independently, such as custom passes, surfaces or native views.
     pub fn record(&mut self, scene: &Scene) -> bool {
         if has_outside_content(scene) {
+            record_slice(&mut self.shadows, &[]);
+            record_slice(&mut self.quads, &[]);
+            record_slice(&mut self.paths, &[]);
+            record_slice(&mut self.underlines, &[]);
+            record_slice(&mut self.monochrome_sprites, &[]);
+            record_slice(&mut self.subpixel_sprites, &[]);
+            record_slice(&mut self.polychrome_sprites, &[]);
+            record_slice(&mut self.groups, &[]);
+            record_effects(&mut self.effects, std::iter::empty(), 0);
+            self.effect_images = EffectImages::default();
             self.recorded = false;
             return false;
         }
@@ -38,8 +48,7 @@ impl PaintedFrame {
         record_slice(&mut self.monochrome_sprites, &scene.monochrome_sprites);
         record_slice(&mut self.subpixel_sprites, &scene.subpixel_sprites);
         record_slice(&mut self.polychrome_sprites, &scene.polychrome_sprites);
-        self.effects.clear();
-        self.effects.extend(effects(scene));
+        record_effects(&mut self.effects, effects(scene), scene.customs.len());
         self.effect_images.keep(scene);
         record_slice(&mut self.groups, &scene.composite.groups);
         self.root_opacity = scene.composite.root_opacity;
@@ -61,6 +70,7 @@ impl PaintedFrame {
             && self.monochrome_sprites.len() == scene.monochrome_sprites.len()
             && self.subpixel_sprites.len() == scene.subpixel_sprites.len()
             && self.polychrome_sprites.len() == scene.polychrome_sprites.len()
+            && self.groups.len() == scene.composite.groups.len()
             && self.effects.len() == scene.customs.len()
             // An animated effect is often the only difference.
             && self.effects.iter().copied().eq(effects(scene))
@@ -80,6 +90,20 @@ fn effects(scene: &Scene) -> impl Iterator<Item = (DrawOrder, u64)> {
         .customs
         .iter()
         .filter_map(|custom| Some((custom.order, custom.effect()?.content_key())))
+}
+
+fn record_effects(
+    previous: &mut Vec<(DrawOrder, u64)>,
+    current: impl Iterator<Item = (DrawOrder, u64)>,
+    current_len: usize,
+) {
+    let recent = previous.len().max(current_len);
+    if previous.capacity() > 1024.max(recent * 4) {
+        *previous = current.collect();
+    } else {
+        previous.clear();
+        previous.extend(current);
+    }
 }
 
 fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
@@ -317,5 +341,91 @@ mod tests {
         assert!(!painted.matches(&plain));
         assert!(painted.record(&plain));
         assert!(painted.matches(&plain));
+    }
+
+    #[test]
+    fn outside_content_clears_state_and_releases_large_buffers_after_two_frames() {
+        let image = test_effects::green_image();
+        let mut rich = Scene::default();
+        rich.set_composite_recording(true);
+        rich.push_layer();
+        rich.quads.resize(2048, quad(0.));
+        rich.insert_primitive(PaintCustom::backdrop_effect(
+            Rc::new(test_effects::image_over(
+                image.clone(),
+                [0., 0., 8., 8.],
+                [64, 64],
+            )),
+            ContentMask { bounds: bounds(0.) },
+        ));
+        rich.pop_layer();
+        rich.finish();
+
+        let mut with_custom = scene(&[]);
+        with_custom.customs.push(PaintCustom {
+            order: 0,
+            bounds: bounds(0.),
+            content_mask: ContentMask { bounds: bounds(0.) },
+            reads_target: false,
+            data: Rc::new(()),
+        });
+
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&rich));
+        let peak_quads = painted.quads.capacity();
+        assert!(peak_quads >= 2048);
+        assert_eq!(Rc::weak_count(&image), 1);
+
+        assert!(!painted.record(&with_custom));
+        assert!(painted.quads.is_empty());
+        assert!(painted.effects.is_empty());
+        assert!(painted.groups.is_empty());
+        assert_eq!(Rc::weak_count(&image), 0);
+        assert_eq!(painted.quads.capacity(), peak_quads);
+
+        assert!(!painted.record(&with_custom));
+        assert!(painted.quads.capacity() < peak_quads);
+        assert!(!painted.matches(&rich));
+    }
+
+    #[test]
+    fn releases_a_large_effects_buffer_after_two_empty_frames() {
+        let effect = Rc::new(test_effects::channel_rotation([0., 0., 8., 8.], [64, 64]));
+        let mut large = Scene::default();
+        large.customs.extend((0..2048).map(|_| {
+            PaintCustom::backdrop_effect(effect.clone(), ContentMask { bounds: bounds(0.) })
+        }));
+        let empty = scene(&[]);
+
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&large));
+        let peak = painted.effects.capacity();
+        assert!(peak > 1024);
+
+        assert!(painted.record(&empty));
+        assert_eq!(painted.effects.capacity(), peak);
+        assert!(painted.record(&empty));
+        assert!(painted.effects.capacity() < peak);
+        assert!(painted.matches(&empty));
+    }
+
+    #[test]
+    fn a_scene_with_a_different_group_count_does_not_match() {
+        let with_groups = |count| {
+            let mut scene = Scene::default();
+            scene.set_composite_recording(true);
+            for i in 0..count {
+                scene.push_layer();
+                scene.insert_primitive(quad(i as f32));
+                scene.pop_layer();
+            }
+            scene.finish();
+            scene
+        };
+        let mut painted = PaintedFrame::default();
+        assert!(painted.record(&with_groups(1)));
+        assert!(painted.matches(&with_groups(1)));
+        assert!(!painted.matches(&with_groups(0)));
+        assert!(!painted.matches(&with_groups(2)));
     }
 }
