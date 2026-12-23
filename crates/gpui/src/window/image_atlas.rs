@@ -1,7 +1,7 @@
 use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTile, DevicePixels, ImageId, ParsedSvg, PlatformAtlas,
-    RenderImage, RenderImageParams, Size, Window,
+    RenderImage, RenderImageParams, Size, Window, scene::BufferRetention,
 };
 use anyhow::Result;
 use gpui_util::{ResultExt, collections::FxHashMap};
@@ -74,9 +74,22 @@ struct ImageOwners {
     indices: FxHashMap<ImageId, usize>,
     entries: Vec<ImageOwner>,
     checked_generation: usize,
+    retention: BufferRetention,
 }
 
 impl ImageOwners {
+    fn trim(&mut self) {
+        // The index and the dense owner list always have the same number of entries.
+        if let Some(target) = self.retention.shrink_target(
+            self.entries.len(),
+            self.entries.capacity(),
+            size_of::<ImageOwner>() + size_of::<(ImageId, usize)>(),
+        ) {
+            self.entries.shrink_to(target);
+            self.indices.shrink_to(target);
+        }
+    }
+
     fn add_tile(&mut self, data: &Arc<RenderImage>) {
         let index = self.indices.entry(data.id).or_insert_with(|| {
             let index = self.entries.len();
@@ -136,6 +149,7 @@ pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
+    tile_retention: BufferRetention,
     owners: ImageOwners,
 }
 
@@ -145,6 +159,7 @@ impl WindowImageAtlasCache {
             frame_counter: 0,
             max_inactive_bytes,
             resident_tiles: FxHashMap::default(),
+            tile_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
         }
     }
@@ -245,6 +260,14 @@ impl WindowImageAtlasCache {
         rendered_painted: &[ImageTileKey],
     ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        if let Some(target) = self.tile_retention.shrink_target(
+            self.resident_tiles.len(),
+            self.resident_tiles.capacity(),
+            size_of::<(ImageTileKey, ResidentImageTile)>(),
+        ) {
+            self.resident_tiles.shrink_to(target);
+        }
+        self.owners.trim();
         if self.resident_tiles.is_empty() {
             return;
         }
@@ -1454,6 +1477,48 @@ mod tests {
 
         assert!(!atlas.contains(&AtlasKey::from(params_a)));
         assert!(atlas.contains(&AtlasKey::from(params_b)));
+    }
+
+    #[test]
+    fn image_tracking_shrinks_only_after_sustained_low_usage() {
+        let capacities = |cache: &super::WindowImageAtlasCache| {
+            [
+                cache.resident_tiles.capacity(),
+                cache.owners.indices.capacity(),
+                cache.owners.entries.capacity(),
+            ]
+        };
+        for remaining in [0, 1] {
+            let atlas = FixedTextureBytesAtlas::new(1024 * 1024);
+            let mut cache = super::WindowImageAtlasCache::new(1024 * 1024);
+            let mut images: Vec<_> = (0..4096).map(|_| make_test_render_image(1, 8, 8)).collect();
+            let keys: Vec<_> = images
+                .iter()
+                .map(|image| atlas.record(&mut cache, image, 0))
+                .collect();
+            cache.finish_frame(&atlas, &keys);
+            images.truncate(remaining);
+            let visible = &keys[..remaining];
+            cache.finish_frame(&atlas, visible);
+            assert_eq!(cache.resident_tiles.len(), remaining);
+            let retained = capacities(&cache);
+            assert!(retained.iter().all(|&slots| slots >= keys.len() / 2));
+            for _ in 0..63 {
+                cache.finish_frame(&atlas, visible);
+            }
+            assert_eq!(capacities(&cache), retained);
+            cache.finish_frame(&atlas, visible);
+            for (before, after) in retained.into_iter().zip(capacities(&cache)) {
+                assert!(after < before / 2, "capacity stayed at {after} of {before}");
+            }
+            if let Some(image) = images.first() {
+                assert!(cache.resident_tiles.contains_key(&visible[0]));
+                assert_eq!(Arc::weak_count(image), 1);
+            }
+            drop(images);
+            cache.finish_frame(&atlas, &[]);
+            assert!(atlas.keys.borrow().is_empty());
+        }
     }
 
     #[test]
