@@ -6991,6 +6991,10 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        // macOS also reports an exit after a drop, when the pointer is still in the window.
+        let file_drag_left =
+            matches!(event, PlatformInput::FileDrop(FileDropEvent::Exited)) && cx.has_active_drag();
+
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -7123,6 +7127,11 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        // Runs after the listeners, which check whether they were hovered.
+        if file_drag_left {
+            self.pointer_left = true;
+        }
+
         // A release of a button that was never pressed is a held button's release under another
         // name, so no press can still be held afterwards.
         if let PlatformInput::MouseUp(mouse_up) = &event

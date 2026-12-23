@@ -5553,6 +5553,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn hover_ends_when_a_file_drag_leaves_the_window(cx: &mut TestAppContext) {
+        struct View {
+            painted_red: Rc<Cell<bool>>,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let painted_red = self.painted_red.clone();
+                let hover_transitions = self.hover_transitions.clone();
+                div()
+                    .id("target")
+                    .size(px(20.))
+                    .hover(|style| style.text_color(crate::red()))
+                    .on_hover(move |hovered, _, _| hover_transitions.borrow_mut().push(*hovered))
+                    .child(canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            painted_red.set(window.text_style().color == crate::red())
+                        },
+                    ))
+            }
+        }
+
+        let painted_red = Rc::new(Cell::new(false));
+        let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View {
+            painted_red: painted_red.clone(),
+            hover_transitions: hover_transitions.clone(),
+        });
+        let position = point(px(10.), px(10.));
+        let entered = || FileDropEvent::Entered {
+            position,
+            paths: Default::default(),
+        };
+
+        cx.simulate_event(entered());
+        // The test window opens with the pointer at its origin.
+        hover_transitions.borrow_mut().clear();
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(!painted_red.get());
+        assert!(hover_transitions.borrow().is_empty());
+
+        // macOS also reports an exit after a drop, which leaves the pointer in the window.
+        cx.simulate_event(entered());
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.simulate_event(FileDropEvent::Exited);
+        assert!(painted_red.get());
+        assert_eq!(*hover_transitions.borrow(), [true]);
+    }
+
+    #[gpui::test]
     fn default_hover_listener_ends_after_key_press(cx: &mut TestAppContext) {
         let hover_transitions = Rc::new(RefCell::new(Vec::new()));
         let window = cx.add_window({
