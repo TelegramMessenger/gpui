@@ -10,6 +10,13 @@ use gpui_util::collections::FxHashSet;
 use xkbcommon::xkb;
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
+pub(crate) fn insert_key_char(handler: &mut gpui::PlatformInputHandler, text: &str) {
+    if handler.query_accepts_text_input() {
+        handler.replace_text_in_range(None, text);
+    }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) enum ImeInput {
     InsertText(String),
     CommitOnPointerPress(String),

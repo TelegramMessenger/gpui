@@ -1382,7 +1382,7 @@ impl X11WindowStatePtr {
                 with_input_handler(
                     &self.state,
                     |state| &mut state.input_handler,
-                    |input_handler| input_handler.replace_text_in_range(None, key_char),
+                    |input_handler| crate::linux::insert_key_char(input_handler, key_char),
                 );
             }
         }

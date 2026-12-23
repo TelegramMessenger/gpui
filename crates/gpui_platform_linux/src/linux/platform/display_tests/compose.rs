@@ -7,7 +7,11 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
 enum Edit {
@@ -22,11 +26,16 @@ enum Edit {
 
 #[derive(Clone)]
 struct Client {
+    accepts_input: Rc<Cell<bool>>,
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
 }
 
 impl InputHandler for Client {
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        self.accepts_input.get()
+    }
+
     fn selected_text_range(
         &mut self,
         _: bool,
@@ -134,6 +143,7 @@ async fn field(
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| TextField {
         focus,
         client: Client {
+            accepts_input: Rc::new(Cell::new(true)),
             edits,
             marked: Rc::default(),
         },
@@ -161,6 +171,23 @@ async fn check_closed_window(cx: &mut AsyncApp) {
 
 pub(super) async fn check(cx: &mut AsyncApp) {
     let (handle, mut edits) = field(cx).await;
+    let accepts = handle
+        .update(cx, |field, _, _| field.client.accepts_input.clone())
+        .unwrap();
+    accepts.set(false);
+    let (keys, mut received) = mpsc::unbounded();
+    let observer = cx.update(|cx| {
+        cx.observe_keystrokes(move |event, _, _| {
+            let _ = keys.unbounded_send(event.keystroke.key.clone());
+        })
+    });
+    press_keys(handle, &["a"], cx).await;
+    assert_eq!(received.next().await.as_deref(), Some("a"));
+    drop(observer);
+    accepts.set(true);
+    press_keys(handle, &["b"], cx).await;
+    assert_eq!(edits.next().await, Some(Edit::Commit(None, "b".into())));
+
     press_keys(handle, &["dead_acute", "e"], cx).await;
     {
         let edit = edits.next().await.unwrap();

@@ -1780,7 +1780,7 @@ impl WaylandWindowStatePtr {
             let mut state = self.state.borrow_mut();
             if let Some(mut input_handler) = state.input_handler.take() {
                 drop(state);
-                input_handler.replace_text_in_range(None, key_char);
+                crate::linux::insert_key_char(&mut input_handler, key_char);
                 self.state.borrow_mut().input_handler = Some(input_handler);
             }
         }
