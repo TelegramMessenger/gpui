@@ -15,23 +15,23 @@ use super::{
     PlatformInputHandler, RecordedHitbox, TooltipRequest,
     tab_stop::{TabStopMap, TabStopOperation},
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::Bounds;
 use crate::{
-    App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
-    Window, WindowControlArea,
+    App, AtlasTextureId, EntityId, HitboxBehavior, MonochromeSprite, NativeViewId, Pixels, Point,
+    Scene, SharedString, TileId, Window, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
     text_system::LineLayoutIndex,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{Bounds, Pixels};
 use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 
 type SparseMap<V> = FxHashMap<FrameRecordId, V>;
 use smallvec::SmallVec;
 use std::{
     any::TypeId,
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem,
     ops::{ControlFlow, Range},
     rc::Rc,
@@ -598,6 +598,309 @@ pub(crate) struct FrameRecordsCheckpoint {
 const MAX_RECORD_POOL: usize = 2048;
 const RECORD_POOL_SWEEP_INTERVAL: u64 = 64;
 
+const BLOCKER_CHUNK_SIZE: usize = 16;
+const HOVER_INDEX_BUILD_BUDGET: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ClippedRect {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl ClippedRect {
+    const EMPTY: Self = Self {
+        min_x: f32::INFINITY,
+        min_y: f32::INFINITY,
+        max_x: f32::NEG_INFINITY,
+        max_y: f32::NEG_INFINITY,
+    };
+
+    #[inline]
+    fn from_hitbox(hitbox: &RecordedHitbox) -> Self {
+        match hitbox.clipped_edges() {
+            Some((min_x, min_y, max_x, max_y)) => Self {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            },
+            None => Self::EMPTY,
+        }
+    }
+
+    #[inline]
+    fn include(&mut self, other: Self) {
+        self.min_x = self.min_x.min(other.min_x);
+        self.min_y = self.min_y.min(other.min_y);
+        self.max_x = self.max_x.max(other.max_x);
+        self.max_y = self.max_y.max(other.max_y);
+    }
+
+    #[inline(always)]
+    fn contains(&self, position: Point<Pixels>) -> bool {
+        self.min_x <= position.x.0
+            && position.x.0 < self.max_x
+            && self.min_y <= position.y.0
+            && position.y.0 < self.max_y
+    }
+}
+
+/// Lazy per-generation index for [`FrameRecords::is_hitbox_hovered_at`].
+///
+/// Built only after linear hitbox scans on the current `hitbox_generation`
+/// exhaust `HOVER_INDEX_BUILD_BUDGET`, so frames with zero or a single shallow
+/// query pay zero indexing cost and zero allocations.
+struct HitboxHoverIndex {
+    // Hot query fields kept together at the front of the struct.
+    generation: u64,
+    dense_base: u64,
+    dense: Vec<ClippedRect>,
+    /// Maximum `z` of any active blocker (0 when there are no blockers above `z = 0`).
+    /// Any target with `target_z >= max_blocker_z` cannot be occluded by a blocker.
+    max_blocker_z: u32,
+    /// Inline rect for the single-blocker fast path (`blocker_count == 1`).
+    single_blocker_rect: ClippedRect,
+    blocker_count: u32,
+    built: bool,
+    has_duplicate_ids: bool,
+
+    // Cold / multi-blocker / fallback / retention fields.
+    remaining_visits: usize,
+    by_id: FxHashMap<HitboxId, (u32, ClippedRect)>,
+    blockers: Vec<(u32, ClippedRect)>,
+    blocker_chunks: Vec<ClippedRect>,
+    peak_dense: usize,
+    peak_by_id: usize,
+    peak_blockers: usize,
+    peak_blocker_chunks: usize,
+    dense_retention: BufferRetention,
+    by_id_retention: BufferRetention,
+    blockers_retention: BufferRetention,
+    blocker_chunks_retention: BufferRetention,
+}
+
+impl Default for HitboxHoverIndex {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            dense_base: 0,
+            dense: Vec::new(),
+            max_blocker_z: 0,
+            single_blocker_rect: ClippedRect::EMPTY,
+            blocker_count: 0,
+            built: false,
+            has_duplicate_ids: false,
+            remaining_visits: 0,
+            by_id: FxHashMap::default(),
+            blockers: Vec::new(),
+            blocker_chunks: Vec::new(),
+            peak_dense: 0,
+            peak_by_id: 0,
+            peak_blockers: 0,
+            peak_blocker_chunks: 0,
+            dense_retention: BufferRetention::default(),
+            by_id_retention: BufferRetention::default(),
+            blockers_retention: BufferRetention::default(),
+            blocker_chunks_retention: BufferRetention::default(),
+        }
+    }
+}
+
+impl HitboxHoverIndex {
+    fn reset_for_generation(&mut self, generation: u64) {
+        self.generation = generation;
+        self.built = false;
+        self.has_duplicate_ids = false;
+        self.remaining_visits = HOVER_INDEX_BUILD_BUDGET;
+    }
+
+    fn build(&mut self, records: &FrameRecords) {
+        self.dense.clear();
+        self.by_id.clear();
+        self.blockers.clear();
+        self.blocker_chunks.clear();
+        self.has_duplicate_ids = false;
+        self.dense_base = 0;
+        self.max_blocker_z = 0;
+        self.single_blocker_rect = ClippedRect::EMPTY;
+        self.blocker_count = 0;
+
+        let mut use_dense = true;
+        let mut z: u32 = 0;
+        let mut first_blocker: Option<(u32, ClippedRect)> = None;
+
+        records.walk_hitboxes_fwd(records.root, &mut |hitbox| {
+            let rect = ClippedRect::from_hitbox(hitbox);
+
+            if matches!(
+                hitbox.behavior,
+                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll
+            ) && rect.min_x < rect.max_x
+            {
+                self.max_blocker_z = z;
+                self.blocker_count += 1;
+                if self.blocker_count == 1 {
+                    first_blocker = Some((z, rect));
+                    self.single_blocker_rect = rect;
+                } else {
+                    if let Some(first) = first_blocker.take() {
+                        self.blockers.push(first);
+                    }
+                    self.blockers.push((z, rect));
+                }
+            }
+
+            let raw_id = hitbox.id.as_u64();
+            if use_dense {
+                if z == 0 {
+                    self.dense_base = raw_id;
+                    self.dense.push(rect);
+                } else if raw_id == self.dense_base.wrapping_add(z as u64) {
+                    self.dense.push(rect);
+                } else {
+                    use_dense = false;
+                    self.by_id.reserve(self.dense.len() + 16);
+                    for (prev_z, prev_rect) in self.dense.drain(..).enumerate() {
+                        let prev_id =
+                            HitboxId::from_raw(self.dense_base.wrapping_add(prev_z as u64));
+                        if self
+                            .by_id
+                            .insert(prev_id, (prev_z as u32, prev_rect))
+                            .is_some()
+                        {
+                            self.has_duplicate_ids = true;
+                        }
+                    }
+                    if self.by_id.insert(hitbox.id, (z, rect)).is_some() {
+                        self.has_duplicate_ids = true;
+                    }
+                }
+            } else if self.by_id.insert(hitbox.id, (z, rect)).is_some() {
+                self.has_duplicate_ids = true;
+            }
+
+            z += 1;
+        });
+
+        if self.blockers.len() >= BLOCKER_CHUNK_SIZE * 2 {
+            for chunk in self.blockers.chunks(BLOCKER_CHUNK_SIZE) {
+                let mut bounds = ClippedRect::EMPTY;
+                for &(_, blocker) in chunk {
+                    bounds.include(blocker);
+                }
+                self.blocker_chunks.push(bounds);
+            }
+        }
+
+        self.generation = records.hitbox_generation;
+        self.built = true;
+        self.peak_dense = self.peak_dense.max(self.dense.len());
+        self.peak_by_id = self.peak_by_id.max(self.by_id.len());
+        self.peak_blockers = self.peak_blockers.max(self.blockers.len());
+        self.peak_blocker_chunks = self.peak_blocker_chunks.max(self.blocker_chunks.len());
+    }
+
+    #[inline(always)]
+    fn query_built(&self, id: HitboxId, position: Point<Pixels>) -> bool {
+        let (target_z, target) = if !self.dense.is_empty() {
+            let idx = id.as_u64().wrapping_sub(self.dense_base);
+            let Some(rect) = usize::try_from(idx).ok().and_then(|i| self.dense.get(i)) else {
+                return false;
+            };
+            (idx as u32, *rect)
+        } else {
+            let Some(&(z, rect)) = self.by_id.get(&id) else {
+                return false;
+            };
+            (z, rect)
+        };
+        if !target.contains(position) {
+            return false;
+        }
+        if target_z >= self.max_blocker_z {
+            return true;
+        }
+        if self.blocker_count == 1 {
+            return !self.single_blocker_rect.contains(position);
+        }
+        !self.is_blocked_above_multi(target_z, position)
+    }
+
+    #[inline]
+    fn is_blocked_above_multi(&self, target_z: u32, position: Point<Pixels>) -> bool {
+        if self.blocker_chunks.is_empty() {
+            for &(blocker_z, blocker) in self.blockers.iter().rev() {
+                if blocker_z <= target_z {
+                    break;
+                }
+                if blocker.contains(position) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (chunk_ix, chunk_bounds) in self.blocker_chunks.iter().enumerate().rev() {
+            let start = chunk_ix * BLOCKER_CHUNK_SIZE;
+            let end = (start + BLOCKER_CHUNK_SIZE).min(self.blockers.len());
+            let chunk = &self.blockers[start..end];
+            if chunk[chunk.len() - 1].0 <= target_z {
+                break;
+            }
+            if !chunk_bounds.contains(position) {
+                if chunk[0].0 <= target_z {
+                    break;
+                }
+                continue;
+            }
+            for &(blocker_z, blocker) in chunk.iter().rev() {
+                if blocker_z <= target_z {
+                    return false;
+                }
+                if blocker.contains(position) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn end_frame(&mut self, current_generation: u64) {
+        let dense_used = mem::take(&mut self.peak_dense);
+        let by_id_used = mem::take(&mut self.peak_by_id);
+        let blockers_used = mem::take(&mut self.peak_blockers);
+        let chunks_used = mem::take(&mut self.peak_blocker_chunks);
+        if self.generation != current_generation {
+            self.built = false;
+            self.has_duplicate_ids = false;
+            self.max_blocker_z = 0;
+            self.blocker_count = 0;
+            self.single_blocker_rect = ClippedRect::EMPTY;
+            self.dense.clear();
+            self.by_id.clear();
+            self.blockers.clear();
+            self.blocker_chunks.clear();
+            shrink_vec(&mut self.dense, &mut self.dense_retention, dense_used);
+            shrink_vec(
+                &mut self.blockers,
+                &mut self.blockers_retention,
+                blockers_used,
+            );
+            shrink_vec(
+                &mut self.blocker_chunks,
+                &mut self.blocker_chunks_retention,
+                chunks_used,
+            );
+            let min_cap = min_capacity_for::<(HitboxId, (u32, ClippedRect))>();
+            let cap = self.by_id.capacity();
+            if let Some(target) = self.by_id_retention.shrink_target(cap, by_id_used, min_cap) {
+                self.by_id = FxHashMap::with_capacity_and_hasher(target, FxBuildHasher);
+            }
+        }
+    }
+}
+
 /// All [`FrameRecord`]s alive for a window's persistent [`super::Frame`].
 pub(crate) struct FrameRecords {
     records: CompactSlotMap<FrameRecordId, FrameRecord>,
@@ -641,6 +944,8 @@ pub(crate) struct FrameRecords {
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds: SparseMap<Vec<(String, Bounds<Pixels>)>>,
     sparse_retention: SparseMapRetention,
+    hitbox_generation: u64,
+    hover_index: RefCell<HitboxHoverIndex>,
 }
 
 impl Default for FrameRecords {
@@ -685,11 +990,23 @@ impl Default for FrameRecords {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds: SparseMap::with_hasher(FxBuildHasher),
             sparse_retention: SparseMapRetention::default(),
+            hitbox_generation: 1,
+            hover_index: RefCell::new(HitboxHoverIndex::default()),
         }
     }
 }
 
 impl FrameRecords {
+    #[inline]
+    fn bump_hitbox_generation(&mut self) {
+        self.hitbox_generation = self.hitbox_generation.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    pub(crate) fn push_hitbox(&mut self, hitbox: RecordedHitbox) {
+        self.records[self.current].hitboxes.push(hitbox);
+        self.bump_hitbox_generation();
+    }
     pub(crate) fn root(&self) -> FrameRecordId {
         self.root
     }
@@ -1009,6 +1326,7 @@ impl FrameRecords {
         self.allocated_in_tx.clear();
         self.reused_in_tx.clear();
         self.touched_states_in_tx.clear();
+        self.bump_hitbox_generation();
         prev_root
     }
 
@@ -1071,6 +1389,7 @@ impl FrameRecords {
         }
         self.records.compact_after_frame();
         self.shrink_sparse_maps();
+        self.hover_index.get_mut().end_frame(self.hitbox_generation);
     }
 
     fn shrink_sparse_maps(&mut self) {
@@ -1310,6 +1629,7 @@ impl FrameRecords {
         let parent = self.current();
         let offset = parent.hitboxes.len() as u32;
         parent.prepaint_children.push(Child { record: id, offset });
+        self.bump_hitbox_generation();
     }
 
     /// Begins painting into `id` and inserts a child link and a paint operation
@@ -1560,6 +1880,11 @@ impl FrameRecords {
         let record_id = checkpoint.record;
         let mut freed = FreedRecords::default();
         if let Some(record) = self.records.get_mut(record_id) {
+            if record.hitboxes.len() != checkpoint.hitboxes
+                || record.prepaint_children.len() != checkpoint.prepaint_children
+            {
+                self.hitbox_generation = self.hitbox_generation.wrapping_add(1).max(1);
+            }
             record.hitboxes.truncate(checkpoint.hitboxes);
             freed
                 .dispatch_nodes
@@ -1646,6 +1971,89 @@ impl FrameRecords {
         mut visit: impl FnMut(&'a RecordedHitbox) -> ControlFlow<()>,
     ) {
         let _ = self.walk_hitboxes_rev(self.root, &mut visit);
+    }
+
+    fn walk_hitboxes_fwd<'a>(
+        &'a self,
+        id: FrameRecordId,
+        visit: &mut impl FnMut(&'a RecordedHitbox),
+    ) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        let len = record.hitboxes.len();
+        let mut start = 0;
+        for child in &record.prepaint_children {
+            let end = (child.offset as usize).min(len);
+            if end > start {
+                for hitbox in &record.hitboxes[start..end] {
+                    visit(hitbox);
+                }
+                start = end;
+            }
+            self.walk_hitboxes_fwd(child.record, visit);
+        }
+        if start < len {
+            for hitbox in &record.hitboxes[start..len] {
+                visit(hitbox);
+            }
+        }
+    }
+
+    fn is_hitbox_hovered_at_linear(&self, id: HitboxId, position: Point<Pixels>) -> (bool, usize) {
+        let mut hovered = false;
+        let mut visited = 0usize;
+        self.hitboxes_rev(|hitbox| {
+            visited += 1;
+            let blocks_hover = match hitbox.behavior {
+                HitboxBehavior::Normal => false,
+                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll => true,
+            };
+            if (hitbox.id == id || blocks_hover) && hitbox.contains(position) {
+                hovered = hitbox.id == id;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        });
+        (hovered, visited)
+    }
+
+    /// Checks whether `id` would be hovered at `position` against the current frame's hitboxes.
+    #[inline]
+    pub(crate) fn is_hitbox_hovered_at(&self, id: HitboxId, position: Point<Pixels>) -> bool {
+        {
+            let index = self.hover_index.borrow();
+            if index.generation == self.hitbox_generation && index.built && !index.has_duplicate_ids
+            {
+                return index.query_built(id, position);
+            }
+        }
+        self.is_hitbox_hovered_at_slow(id, position)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_hitbox_hovered_at_slow(&self, id: HitboxId, position: Point<Pixels>) -> bool {
+        let mut index = self.hover_index.borrow_mut();
+        if index.generation != self.hitbox_generation {
+            index.reset_for_generation(self.hitbox_generation);
+        }
+        if index.built {
+            drop(index);
+            return self.is_hitbox_hovered_at_linear(id, position).0;
+        }
+        if index.remaining_visits > 0 {
+            let (hovered, visited) = self.is_hitbox_hovered_at_linear(id, position);
+            index.remaining_visits = index.remaining_visits.saturating_sub(visited);
+            return hovered;
+        }
+
+        index.build(self);
+        if index.has_duplicate_ids {
+            drop(index);
+            return self.is_hitbox_hovered_at_linear(id, position).0;
+        }
+        index.query_built(id, position)
     }
 
     fn walk_hitboxes_rev<'a>(
@@ -1927,18 +2335,24 @@ impl FrameRecords {
             },
         );
         let mut seen = FxHashSet::default();
+        let mut changed = false;
         for (record_id, native_id, hitbox_ix) in ordered {
             if let Some(hitbox) = self
                 .records
                 .get_mut(record_id)
                 .and_then(|record| record.hitboxes.get_mut(hitbox_ix))
             {
-                hitbox.behavior = if seen.insert(native_id) {
+                let behavior = if seen.insert(native_id) {
                     crate::HitboxBehavior::BlockMouse
                 } else {
                     crate::HitboxBehavior::Normal
                 };
+                changed |= hitbox.behavior != behavior;
+                hitbox.behavior = behavior;
             }
+        }
+        if changed {
+            self.bump_hitbox_generation();
         }
     }
 
@@ -1974,6 +2388,9 @@ impl FrameRecords {
                 changed |= hitbox.behavior != behavior;
                 hitbox.behavior = behavior;
             }
+        }
+        if changed {
+            self.bump_hitbox_generation();
         }
         changed
     }
@@ -3099,5 +3516,311 @@ mod tests {
         );
         assert_eq!(records.line_layouts.len(), 1);
         assert!(records.line_layouts.contains_key(&kept));
+    }
+
+    fn test_recorded_hitbox(
+        id: u64,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        behavior: HitboxBehavior,
+    ) -> RecordedHitbox {
+        let bounds = Bounds::new(
+            crate::point(crate::px(x), crate::px(y)),
+            crate::size(crate::px(w), crate::px(h)),
+        );
+        RecordedHitbox {
+            id: HitboxId::for_test(id),
+            bounds,
+            clip: bounds.into(),
+            behavior,
+        }
+    }
+
+    #[test]
+    fn hover_index_dense_and_by_id_match_linear_oracle() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        // Frame 1: contiguous IDs exercising dense direct-index + chunked blockers (>32 blockers).
+        let prev = records.begin_frame();
+        for i in 0..120u64 {
+            let behavior = if i % 3 == 0 {
+                HitboxBehavior::BlockMouse
+            } else if i % 5 == 0 {
+                HitboxBehavior::BlockMouseExceptScroll
+            } else {
+                HitboxBehavior::Normal
+            };
+            let x = (i % 10) as f32 * 10.0;
+            let y = (i / 10) as f32 * 10.0;
+            records.push_hitbox(test_recorded_hitbox(100 + i, x, y, 25.0, 25.0, behavior));
+        }
+        records.finish_frame(prev, &mut freed);
+
+        // Exhaust linear budget and trigger dense index build.
+        let probe = crate::point(crate::px(5.0), crate::px(5.0));
+        assert_eq!(
+            records.is_hitbox_hovered_at(HitboxId::for_test(100), probe),
+            records
+                .is_hitbox_hovered_at_linear(HitboxId::for_test(100), probe)
+                .0
+        );
+        assert_eq!(
+            records.is_hitbox_hovered_at(HitboxId::for_test(100), probe),
+            records
+                .is_hitbox_hovered_at_linear(HitboxId::for_test(100), probe)
+                .0
+        );
+        {
+            let index = records.hover_index.borrow();
+            assert!(index.built);
+            assert!(!index.dense.is_empty());
+            assert!(index.by_id.is_empty());
+            assert!(!index.blocker_chunks.is_empty());
+        }
+
+        for id in [99u64, 100, 101, 105, 160, 218, 219, 220] {
+            let hitbox_id = HitboxId::for_test(id);
+            for (px_x, px_y) in [(5.0, 5.0), (22.0, 15.0), (85.0, 115.0), (500.0, 500.0)] {
+                let pos = crate::point(crate::px(px_x), crate::px(px_y));
+                assert_eq!(
+                    records.is_hitbox_hovered_at(hitbox_id, pos),
+                    records.is_hitbox_hovered_at_linear(hitbox_id, pos).0,
+                    "dense mismatch for id={id} at ({px_x}, {px_y})"
+                );
+            }
+            assert_eq!(
+                records.find_recorded_hitbox(hitbox_id).map(|h| h.id),
+                (100..220).contains(&id).then_some(hitbox_id)
+            );
+        }
+
+        // Frame 2: nested cached child with older non-contiguous IDs exercises `by_id` fallback.
+        freed.clear();
+        let prev = records.begin_frame();
+        let cached_child = records.begin_prepaint();
+        for i in 0..40u64 {
+            records.push_hitbox(test_recorded_hitbox(
+                10 + i,
+                0.0,
+                0.0,
+                40.0,
+                40.0,
+                if i == 20 {
+                    HitboxBehavior::BlockMouseExceptScroll
+                } else {
+                    HitboxBehavior::Normal
+                },
+            ));
+        }
+        records.end_record();
+        records.finish_frame(prev, &mut freed);
+
+        freed.clear();
+        let prev = records.begin_frame();
+        records.push_hitbox(test_recorded_hitbox(
+            500,
+            0.0,
+            0.0,
+            40.0,
+            40.0,
+            HitboxBehavior::Normal,
+        ));
+        records.reuse_prepaint(cached_child);
+        for i in 0..40u64 {
+            records.push_hitbox(test_recorded_hitbox(
+                501 + i,
+                20.0,
+                0.0,
+                40.0,
+                40.0,
+                if i == 10 {
+                    HitboxBehavior::BlockMouse
+                } else {
+                    HitboxBehavior::Normal
+                },
+            ));
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let inside_left = crate::point(crate::px(10.0), crate::px(10.0));
+        let inside_right = crate::point(crate::px(30.0), crate::px(10.0));
+        // Warm index past budget.
+        for _ in 0..3 {
+            let _ = records.is_hitbox_hovered_at(HitboxId::for_test(500), inside_left);
+        }
+        {
+            let index = records.hover_index.borrow();
+            assert!(index.built);
+            assert!(index.dense.is_empty());
+            assert!(!index.by_id.is_empty());
+        }
+        for id in [10u64, 29, 30, 31, 49, 500, 501, 511, 540, 999] {
+            let hitbox_id = HitboxId::for_test(id);
+            for pos in [inside_left, inside_right] {
+                assert_eq!(
+                    records.is_hitbox_hovered_at(hitbox_id, pos),
+                    records.is_hitbox_hovered_at_linear(hitbox_id, pos).0,
+                    "by_id mismatch for id={id} at {pos:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hover_index_invalidates_on_push_rollback_and_native_view_reconcile() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let prev = records.begin_frame();
+
+        let target_id = HitboxId::for_test(1);
+        for i in 1..=80u64 {
+            records.push_hitbox(test_recorded_hitbox(
+                i,
+                0.0,
+                0.0,
+                20.0,
+                20.0,
+                HitboxBehavior::Normal,
+            ));
+        }
+        let pos = crate::point(crate::px(10.0), crate::px(10.0));
+        // Build index during prepaint.
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+        assert!(records.hover_index.borrow().built);
+
+        // Rolling back a newly pushed blocker restores hover immediately.
+        let checkpoint = records.checkpoint();
+        records.push_hitbox(test_recorded_hitbox(
+            81,
+            0.0,
+            0.0,
+            20.0,
+            20.0,
+            HitboxBehavior::BlockMouse,
+        ));
+        assert!(!records.is_hitbox_hovered_at(target_id, pos));
+        assert!(!records.is_hitbox_hovered_at(target_id, pos));
+        let _ = records.rollback_checkpoint(checkpoint);
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+
+        // Native view behavior changes invalidate the cached index.
+        let native_hitbox_id = HitboxId::for_test(82);
+        let native_ix = records.current().hitboxes.len();
+        records.push_hitbox(test_recorded_hitbox(
+            82,
+            0.0,
+            0.0,
+            20.0,
+            20.0,
+            HitboxBehavior::Normal,
+        ));
+        records.push_native_view_hitbox(NativeViewId::for_test(1), native_ix);
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+        records.prepare_native_view_hitboxes();
+        assert!(!records.is_hitbox_hovered_at(target_id, pos));
+
+        // Removing the native view during reconcile unblocks target again.
+        let empty = FxHashSet::default();
+        assert!(records.reconcile_native_view_hitboxes(&empty));
+        assert!(records.is_hitbox_hovered_at(target_id, pos));
+
+        // Keeping it blocks target again.
+        let mut kept = FxHashSet::default();
+        kept.insert(native_hitbox_id);
+        assert!(records.reconcile_native_view_hitboxes(&kept));
+        assert!(!records.is_hitbox_hovered_at(target_id, pos));
+
+        records.finish_frame(prev, &mut freed);
+    }
+
+    #[test]
+    fn hover_index_handles_duplicate_hitbox_ids_without_false_negatives() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+        let prev = records.begin_frame();
+
+        // Lower hitbox with id=7 at x=0..10, upper hitbox with the same id=7 at x=50..60.
+        records.push_hitbox(test_recorded_hitbox(
+            7,
+            0.0,
+            0.0,
+            10.0,
+            10.0,
+            HitboxBehavior::Normal,
+        ));
+        for i in 10..90u64 {
+            records.push_hitbox(test_recorded_hitbox(
+                i,
+                100.0,
+                100.0,
+                10.0,
+                10.0,
+                HitboxBehavior::Normal,
+            ));
+        }
+        records.push_hitbox(test_recorded_hitbox(
+            7,
+            50.0,
+            0.0,
+            10.0,
+            10.0,
+            HitboxBehavior::Normal,
+        ));
+        records.finish_frame(prev, &mut freed);
+
+        let lower_pos = crate::point(crate::px(5.0), crate::px(5.0));
+        let upper_pos = crate::point(crate::px(55.0), crate::px(5.0));
+        for _ in 0..3 {
+            assert!(records.is_hitbox_hovered_at(HitboxId::for_test(7), lower_pos));
+            assert!(records.is_hitbox_hovered_at(HitboxId::for_test(7), upper_pos));
+        }
+        assert!(records.hover_index.borrow().has_duplicate_ids);
+    }
+
+    #[test]
+    fn hover_index_buffers_shrink_after_sustained_low_usage() {
+        let mut records = FrameRecords::default();
+        let mut freed = FreedRecords::default();
+
+        let prev = records.begin_frame();
+        for i in 0..4_096u64 {
+            records.push_hitbox(test_recorded_hitbox(
+                i,
+                0.0,
+                0.0,
+                10.0,
+                10.0,
+                HitboxBehavior::Normal,
+            ));
+        }
+        records.finish_frame(prev, &mut freed);
+
+        let pos = crate::point(crate::px(5.0), crate::px(5.0));
+        assert!(records.is_hitbox_hovered_at(HitboxId::for_test(0), pos));
+        assert!(records.is_hitbox_hovered_at(HitboxId::for_test(0), pos));
+        let peak_dense_cap = records.hover_index.borrow().dense.capacity();
+        assert!(peak_dense_cap >= 4_096);
+
+        for _ in 0..FRAME_RECORD_SHRINK_FRAMES {
+            freed.clear();
+            let prev = records.begin_frame();
+            records.finish_frame(prev, &mut freed);
+        }
+        // One extra frame crosses the threshold after the spike frame's peak is recorded.
+        freed.clear();
+        let prev = records.begin_frame();
+        records.finish_frame(prev, &mut freed);
+
+        let shrunk_cap = records.hover_index.borrow().dense.capacity();
+        assert!(
+            shrunk_cap < peak_dense_cap / 4,
+            "expected hover_index.dense cap < {}, got {shrunk_cap}",
+            peak_dense_cap / 4
+        );
     }
 }

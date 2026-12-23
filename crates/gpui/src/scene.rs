@@ -3039,10 +3039,25 @@ impl HitboxId {
         Self(self.0.wrapping_add(1))
     }
 
+    #[inline]
+    pub(crate) fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
     /// A placeholder for tests where the identity of the hitbox does not matter.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn placeholder() -> Self {
         Self::FIRST
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(id: u64) -> Self {
+        Self(id)
     }
 }
 

@@ -672,21 +672,12 @@ impl HitboxId {
     }
 
     /// See [`Hitbox::is_hovered_at`].
+    #[inline]
     pub(crate) fn is_hovered_at(self, position: Point<Pixels>, window: &Window) -> bool {
-        let mut hovered = false;
-        window.rendered_frame.records.hitboxes_rev(|hitbox| {
-            // На наведение влияют только сама цель и перекрывающие её преграды.
-            let blocks_hover = match hitbox.behavior {
-                HitboxBehavior::Normal => false,
-                HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll => true,
-            };
-            if (hitbox.id == self || blocks_hover) && hitbox.contains(position) {
-                hovered = hitbox.id == self;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        });
-        hovered
+        window
+            .rendered_frame
+            .records
+            .is_hitbox_hovered_at(self, position)
     }
 
     fn hit_test(self, window: &Window) -> bool {
@@ -774,8 +765,39 @@ pub(crate) struct RecordedHitbox {
 }
 
 impl RecordedHitbox {
+    #[inline]
     pub(crate) fn contains(&self, position: Point<Pixels>) -> bool {
         self.clip.contains(position) && self.bounds.contains(&position)
+    }
+
+    /// Returns the non-empty intersection of `clip` and `bounds` as `(min_x, min_y, max_x, max_y)`,
+    /// or `None` if empty or containing any `NaN` coordinate (in which case [`Self::contains`] is
+    /// always `false`).
+    pub(crate) fn clipped_edges(&self) -> Option<(f32, f32, f32, f32)> {
+        let clip_min_x = self.clip.min.x.0;
+        let clip_min_y = self.clip.min.y.0;
+        let clip_max_x = self.clip.max.x.0;
+        let clip_max_y = self.clip.max.y.0;
+        let bounds_min_x = self.bounds.origin.x.0;
+        let bounds_min_y = self.bounds.origin.y.0;
+        let bounds_max_x = (self.bounds.origin.x + self.bounds.size.width).0;
+        let bounds_max_y = (self.bounds.origin.y + self.bounds.size.height).0;
+        if clip_min_x.is_nan()
+            || clip_min_y.is_nan()
+            || clip_max_x.is_nan()
+            || clip_max_y.is_nan()
+            || bounds_min_x.is_nan()
+            || bounds_min_y.is_nan()
+            || bounds_max_x.is_nan()
+            || bounds_max_y.is_nan()
+        {
+            return None;
+        }
+        let min_x = clip_min_x.max(bounds_min_x);
+        let min_y = clip_min_y.max(bounds_min_y);
+        let max_x = clip_max_x.min(bounds_max_x);
+        let max_y = clip_max_y.min(bounds_max_y);
+        (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
     }
 
     pub(crate) fn public_hitbox(self) -> Hitbox {
@@ -811,6 +833,7 @@ impl Hitbox {
 
     /// Checks whether this hitbox would be hovered at `position`, regardless of the current input
     /// modality or mouse position.
+    #[inline]
     pub fn is_hovered_at(&self, position: Point<Pixels>, window: &Window) -> bool {
         self.id.is_hovered_at(position, window)
     }
@@ -7725,7 +7748,7 @@ impl Window {
             clip,
             behavior,
         };
-        self.rendered_frame.records.current().hitboxes.push(hitbox);
+        self.rendered_frame.records.push_hitbox(hitbox);
         hitbox
     }
 
