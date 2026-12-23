@@ -38,7 +38,7 @@ fn test_action_macros() {
     #[serde(deny_unknown_fields)]
     struct RegisterableAction {}
 
-    register_action!(RegisterableAction);
+    register_action!(r#RegisterableAction);
 
     impl gpui::Action for RegisterableAction {
         fn boxed_clone(&self) -> Box<dyn gpui::Action> {
@@ -72,7 +72,7 @@ fn test_action_macros() {
 
     #[derive(PartialEq, Clone, Deserialize, JsonSchema, Action)]
     #[action(namespace = outer::inner, name = "NestedDataAction")]
-    struct DataAction {
+    struct r#DataAction {
         value: String,
     }
 
