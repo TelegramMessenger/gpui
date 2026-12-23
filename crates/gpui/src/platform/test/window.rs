@@ -41,7 +41,8 @@ pub(super) struct TestWindowState {
     should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
     #[cfg(any(target_os = "windows", test, feature = "test-support"))]
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    hit_test_window_control_callback:
+        Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
@@ -574,11 +575,14 @@ impl TestWindow {
         self.0.lock().pressed_buttons.first().copied()
     }
 
-    /// Returns the window control under the pointer using the platform hit-test callback.
+    /// Returns the window control at the requested position using the platform hit-test callback.
     #[cfg(test)]
-    pub(crate) fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
+    pub(crate) fn simulate_window_control_hit_test(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
-        let area = callback();
+        let area = callback(position);
         self.0.lock().hit_test_window_control_callback = Some(callback);
         area
     }
@@ -997,7 +1001,10 @@ impl PlatformWindow for TestWindow {
     }
 
     #[cfg(any(target_os = "windows", test, feature = "test-support"))]
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 

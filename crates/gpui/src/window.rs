@@ -3194,14 +3194,14 @@ impl Window {
         #[cfg(any(target_os = "windows", test, feature = "test-support"))]
         {
             let mut cx = cx.to_async();
-            let hit_test = Box::new(move || {
+            let hit_test = Box::new(move |position| {
                 handle
                     .update(&mut cx, |_, window, _cx| {
                         let areas = &window.rendered_frame.window_control_hitboxes;
                         // Hit hitboxes are ordered front to back, so a button wins over the
                         // drag area behind it. Those past the hover count are hit for scrolling
                         // only.
-                        let hit_test = &window.mouse_hit_test;
+                        let hit_test = window.rendered_frame.hit_test(position);
                         hit_test.ids[..hit_test.hover_hitbox_count]
                             .iter()
                             .find_map(|hit_id| {
@@ -17475,10 +17475,49 @@ mod tests {
                 modifiers: Default::default(),
             }));
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(position),
                 Some(expected)
             );
         }
+    }
+
+    #[gpui::test]
+    fn window_control_hit_test_uses_the_requested_point(cx: &mut TestAppContext) {
+        use crate::WindowControlArea;
+
+        struct TitleBar;
+
+        impl Render for TitleBar {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(200.))
+                    .h(px(32.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .window_control_area(WindowControlArea::Close),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| TitleBar);
+        let mut platform_window = cx.platform().expect_window(window.into());
+        platform_window.simulate_input(PlatformInput::MouseMove(MouseMoveEvent {
+            position: point(px(100.), px(16.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
+            Some(WindowControlArea::Close),
+            "the close button is hit even though the pointer rests on the drag area"
+        );
+        assert_eq!(
+            platform_window.simulate_window_control_hit_test(point(px(100.), px(16.))),
+            Some(WindowControlArea::Drag)
+        );
     }
 
     #[gpui::test]
@@ -17537,7 +17576,7 @@ mod tests {
                 modifiers: Default::default(),
             }));
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(position),
                 expected,
                 "at {position:?}"
             );
@@ -17587,7 +17626,7 @@ mod tests {
             modifiers: Default::default(),
         }));
         assert_eq!(
-            platform_window.simulate_window_control_hit_test(),
+            platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
             Some(WindowControlArea::Close),
             "the initial paint registers the close button"
         );
@@ -17604,7 +17643,7 @@ mod tests {
             })
             .expect("redraw the window");
             assert_eq!(
-                platform_window.simulate_window_control_hit_test(),
+                platform_window.simulate_window_control_hit_test(point(px(16.), px(16.))),
                 Some(WindowControlArea::Close),
                 "reusing the paint preserves the close button"
             );

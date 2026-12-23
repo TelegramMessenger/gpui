@@ -1668,13 +1668,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     #[cfg(target_os = "windows")]
     fn on_hit_test_window_control(
         &self,
-        callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
     );
 
     #[cfg(all(not(target_os = "windows"), any(test, feature = "test-support")))]
     fn on_hit_test_window_control(
         &self,
-        _callback: Box<dyn FnMut() -> Option<crate::WindowControlArea>>,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<crate::WindowControlArea>>,
     ) {
     }
 
