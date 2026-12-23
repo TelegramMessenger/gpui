@@ -3,7 +3,10 @@ use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Family, Font as CosmicTextFont,
     FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, Stretch, Style, Weight,
     fallback::FontFallbackIter,
-    skrifa::raw::{FontRef, TableProvider as _, tables::cmap::PlatformId},
+    skrifa::raw::{
+        FontRead as _, FontRef, TableProvider as _,
+        tables::cmap::{CmapSubtable, PlatformId},
+    },
 };
 use gpui::{
     Bounds, ColorBitmapSupport, ColorGlyphSupport, ColrSupport, DevicePixels, FallbackFontClass,
@@ -2061,8 +2064,8 @@ const COLOR_GLYPH_SUPPORT: ColorGlyphSupport = ColorGlyphSupport {
 /// Skrifa's `Charmap`.
 #[derive(Clone, Copy, Debug)]
 struct Charmap {
-    face_index: u32,
-    subtable_index: u16,
+    subtable_start: usize,
+    subtable_end: usize,
     encoding: CmapEncoding,
 }
 
@@ -2079,37 +2082,29 @@ impl Charmap {
     /// subtable is a Mac Roman one map no characters.
     fn of(data: &[u8], face_index: u32) -> Option<Self> {
         let font = FontRef::from_index(data, face_index).ok()?;
-        let (subtable_index, record, _) = font.cmap().ok()?.best_subtable()?;
+        let (_, record, subtable) = font.cmap().ok()?.best_subtable()?;
         let encoding = match record.platform_id() {
             PlatformId::Macintosh => return None,
             _ if record.is_symbol() => CmapEncoding::Symbol,
             _ => CmapEncoding::Unicode,
         };
+        let bytes = subtable.offset_data().as_bytes();
+        let subtable_start = bytes.as_ptr().addr() - data.as_ptr().addr();
         Some(Self {
-            face_index,
-            subtable_index,
+            subtable_start,
+            subtable_end: subtable_start + bytes.len(),
             encoding,
         })
     }
 
     /// The glyph `font` draws `character` with, if the subtable maps it.
     fn map(self, font: &CosmicTextFont, character: char) -> Option<GlyphId> {
-        let Self {
-            face_index,
-            subtable_index,
-            encoding,
-        } = self;
-        let font = FontRef::from_index(font.data(), face_index).ok()?;
-        let cmap = font.cmap().ok()?;
-        let subtable = cmap
-            .encoding_records()
-            .get(usize::from(subtable_index))?
-            .subtable(cmap.offset_data())
-            .ok()?;
+        let bytes = font.data().get(self.subtable_start..self.subtable_end)?;
+        let subtable = CmapSubtable::read(bytes.into()).ok()?;
         let code_point = u32::from(character);
         let glyph_id = subtable
             .map_codepoint(code_point)
-            .or_else(|| match encoding {
+            .or_else(|| match self.encoding {
                 CmapEncoding::Symbol if code_point <= 0xFF => {
                     subtable.map_codepoint(0xF000 + code_point)
                 }
