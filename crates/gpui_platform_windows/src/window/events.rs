@@ -187,10 +187,10 @@ impl WindowsWindowInner {
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            // Rounded like the size a window is created and resized with.
+            let min_size = min_size.to_device_pixels(scale_factor);
+            minmax_info.ptMinTrackSize.x = min_size.width.0 + boarder_offset.width_offset.get();
+            minmax_info.ptMinTrackSize.y = min_size.height.0 + boarder_offset.height_offset.get();
         }
         Some(0)
     }
