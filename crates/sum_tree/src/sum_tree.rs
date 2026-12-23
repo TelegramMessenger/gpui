@@ -372,15 +372,8 @@ impl<T: Item> SumTree<T> {
         }
     }
 
-    pub fn items<'a>(&'a self, cx: <T::Summary as Summary>::Context<'a>) -> Vec<T> {
-        let mut items = Vec::new();
-        let mut cursor = self.cursor::<()>(cx);
-        cursor.next();
-        while let Some(item) = cursor.item() {
-            items.push(item.clone());
-            cursor.next();
-        }
-        items
+    pub fn items<'a>(&'a self, _cx: <T::Summary as Summary>::Context<'a>) -> Vec<T> {
+        self.iter().cloned().collect()
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
