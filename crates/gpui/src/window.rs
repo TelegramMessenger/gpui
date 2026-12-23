@@ -8326,11 +8326,17 @@ impl Window {
                         modifiers: Modifiers::default(),
                         click_count: 1,
                     });
+                    // Only the synthetic click needs mouse hit testing and unmodified input.
                     let pointer_position = self.mouse_position;
+                    let pointer_left = self.pointer_left;
+                    let input_modality = self.last_input_modality;
+                    let modifiers = self.modifiers;
                     self.dispatch_event(mouse_down, cx);
                     self.dispatch_event(mouse_up, cx);
-                    // The pointer has not moved, so the node must not stay hovered.
                     self.mouse_position = pointer_position;
+                    self.pointer_left = pointer_left;
+                    self.last_input_modality = input_modality;
+                    self.modifiers = modifiers;
                     self.mouse_hit_test = self.rendered_frame.hit_test(pointer_position);
                     self.reset_cursor_style(cx);
                 }
@@ -11540,6 +11546,25 @@ mod tests {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn click_accessible_button(window: &mut Window, cx: &mut crate::App) {
+        let update = window.last_a11y_tree_update().unwrap();
+        let (target_node, _) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Button)
+            .unwrap();
+        window.handle_a11y_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: update.tree_id,
+                target_node: *target_node,
+                data: None,
+            },
+            cx,
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
     fn a11y_click_does_not_move_the_pointer(cx: &mut TestAppContext) {
         struct ButtonView {
@@ -11580,27 +11605,88 @@ mod tests {
 
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            let update = window.last_a11y_tree_update().unwrap();
-            let (target_node, target_tree) = update
-                .nodes
-                .iter()
-                .find(|(_, node)| node.role() == accesskit::Role::Button)
-                .map(|(id, _)| (*id, update.tree_id))
-                .unwrap();
-            window.handle_a11y_action(
-                accesskit::ActionRequest {
-                    action: accesskit::Action::Click,
-                    target_tree,
-                    target_node,
-                    data: None,
-                },
-                cx,
-            );
+            click_accessible_button(window, cx);
             assert_eq!(clicks.get(), 1);
 
             window.draw(cx).clear(cx);
             assert!(!hovered.get(), "the button looks hovered");
             assert_eq!(window.mouse_position(), pointer);
+        });
+
+        let position = point(px(10.), px(10.));
+        cx.simulate_mouse_move(position, None, crate::Modifiers::none());
+        cx.simulate_event(crate::MouseExitEvent {
+            position,
+            ..Default::default()
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!hovered.get());
+            click_accessible_button(window, cx);
+            assert_eq!(clicks.get(), 2);
+            window.draw(cx).clear(cx);
+            assert!(!hovered.get(), "the pointer is still outside the window");
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a11y_click_preserves_keyboard_focus_styling_and_modifiers(cx: &mut TestAppContext) {
+        struct InputView {
+            focus: FocusHandle,
+            clicked: Rc<Cell<Option<crate::Modifiers>>>,
+        }
+
+        impl Render for InputView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicked = self.clicked.clone();
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("input")
+                            .role(accesskit::Role::TextInput)
+                            .track_focus(&self.focus)
+                            .size(px(40.))
+                            .focus_visible(|style| style.w(px(80.))),
+                    )
+                    .child(
+                        div()
+                            .id("button")
+                            .role(accesskit::Role::Button)
+                            .focusable()
+                            .size(px(40.))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(move |event, _, _| clicked.set(Some(event.modifiers()))),
+                    )
+            }
+        }
+
+        let clicked = Rc::new(Cell::new(None));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            InputView {
+                focus,
+                clicked: clicked.clone(),
+            }
+        });
+        cx.simulate_accessibility_activation();
+        cx.simulate_keystrokes("left");
+        cx.simulate_modifiers_change(crate::Modifiers::shift());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let focused = window.last_a11y_tree_update().unwrap().focus;
+            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(window.modifiers(), crate::Modifiers::shift());
+            click_accessible_button(window, cx);
+            assert_eq!(clicked.get(), Some(crate::Modifiers::none()));
+            window.draw(cx).clear(cx);
+            assert_eq!(window.last_a11y_tree_update().unwrap().focus, focused);
+            assert_eq!(window.a11y.node_bounds[&focused].size.width, px(80.));
+            assert_eq!(window.modifiers(), crate::Modifiers::shift());
         });
     }
 
