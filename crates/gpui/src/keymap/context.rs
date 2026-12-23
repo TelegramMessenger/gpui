@@ -270,10 +270,26 @@ impl KeyBindingContextPredicate {
         if contexts.is_empty() {
             return self.eval(contexts).then_some(0);
         }
+        // Test both sides of a conjunction at the same depth. Only compound predicates
+        // need to recurse into the stack, including contexts below the current one.
+        let (first, second) = match self {
+            Self::And(left, right) => (left.as_ref(), Some(right.as_ref())),
+            _ => (self, None),
+        };
         let mut predicate_matches = None;
-        for depth in (0..=contexts.len()).rev() {
-            let context_slice = &contexts[0..depth];
-            if self.eval_with_matches(context_slice, contexts, &mut predicate_matches) {
+        for depth in (1..=contexts.len()).rev() {
+            let context = &contexts[depth - 1];
+            let mut matches = |predicate: &Self| match predicate {
+                Self::Identifier(name) => context.contains(name),
+                Self::Equal(key, value) => context.get(key) == Some(value),
+                Self::NotEqual(key, value) => context.get(key) != Some(value),
+                _ => predicate.eval_with_matches(
+                    &contexts[..depth],
+                    contexts,
+                    &mut predicate_matches,
+                ),
+            };
+            if matches(first) && second.is_none_or(matches) {
                 return Some(depth);
             }
         }
@@ -968,6 +984,30 @@ mod tests {
             let predicate = KeyBindingContextPredicate::parse(source).unwrap();
             assert_eq!(predicate.depth_of(&[]), expected, "{source}");
             assert_eq!(predicate.eval(&[]), expected.is_some(), "{source}");
+        }
+    }
+
+    #[test]
+    fn conjunctions_check_both_predicates_at_the_same_depth() {
+        let contexts = [
+            "Workspace",
+            "Editor mode = browse",
+            "Editor mode = rename",
+            "Menu mode = browse",
+        ]
+        .map(|context| KeyContext::parse(context).unwrap());
+        for (source, expected) in [
+            ("Editor", Some(3)),
+            ("Editor && mode == browse", Some(2)),
+            ("Editor && mode != rename", Some(2)),
+            ("Editor && missing != browse", Some(3)),
+            ("mode == rename && Editor", Some(3)),
+            ("Editor && !Menu", None),
+            ("Editor && (Workspace > Editor)", Some(3)),
+            ("Editor && Menu", None),
+        ] {
+            let predicate = KeyBindingContextPredicate::parse(source).unwrap();
+            assert_eq!(predicate.depth_of(&contexts), expected, "{source}");
         }
     }
 
