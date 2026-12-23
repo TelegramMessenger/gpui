@@ -2624,7 +2624,7 @@ impl Interactivity {
             return;
         };
         let offset = window.element_offset();
-        let ancestor_offset = offset - anchor.handle.offset();
+        let ancestor_offset = offset - window.pixel_snap_point(anchor.handle.offset());
         *anchor.last_origin.borrow_mut() =
             origin - window.pixel_snap_point(offset) + window.pixel_snap_point(ancestor_offset);
     }
@@ -8279,6 +8279,45 @@ mod tests {
             assert_eq!(inner.bounds().top(), px(50. + offset.round()));
             assert_eq!(inner.offset().y, px(-95.));
             assert_eq!(target.get(), inner.bounds().top());
+        }
+    }
+
+    #[gpui::test]
+    fn nested_scroll_content_keeps_its_place_while_the_outer_container_scrolls(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        for scale_factor in [1., 1.25, 1.5, 2.] {
+            cx.update(|window, _| window.set_scale_factor(scale_factor));
+            let outer = ScrollHandle::new();
+            let inner = ScrollHandle::new();
+            inner.set_offset(point(px(0.), px(-20.3)));
+            let mut places = Vec::new();
+            for step in 0..20 {
+                outer.set_offset(point(px(0.), px(step as f32 * -0.3)));
+                cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+                    let inner = div()
+                        .id("inner")
+                        .h(px(60.))
+                        .overflow_y_scroll()
+                        .track_scroll(&inner)
+                        .debug_selector(|| "inner".into())
+                        .child(div().h(px(200.)).debug_selector(|| "content".into()));
+                    let outer = div()
+                        .id("outer")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&outer)
+                        .child(inner)
+                        .child(div().h(px(200.)));
+                    ScrollView::wrap(outer, cx)
+                });
+                let content = cx.debug_bounds("content").unwrap().top();
+                let place = (content - cx.debug_bounds("inner").unwrap().top()) * scale_factor;
+                places.push(f32::from(place).round());
+            }
+            places.dedup();
+            assert_eq!(places.len(), 1, "at scale {scale_factor}: {places:?}");
         }
     }
 

@@ -277,6 +277,9 @@ impl Element for Div {
                     return hitbox;
                 }
 
+                // Snapped on its own, so that the content of a nested scroll container doesn't
+                // move inside it by a device pixel while an outer one scrolls.
+                let scroll_offset = window.pixel_snap_point(scroll_offset);
                 window.with_image_cache(image_cache, |window| {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
