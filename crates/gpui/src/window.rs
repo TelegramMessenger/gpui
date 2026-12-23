@@ -26,7 +26,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
-    app::Effect,
+    app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
     elements::{EnclosingGroup, GroupHitboxes},
@@ -588,10 +588,44 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
+#[derive(Default)]
 pub(crate) struct HitTest {
     pub(crate) ids: SmallVec<[HitboxId; 8]>,
     pub(crate) hover_hitbox_count: usize,
+    remaining_comparisons: Cell<usize>,
+    positions: RefCell<FxHashMap<HitboxId, usize>>,
+}
+
+impl HitTest {
+    fn contains(&self, id: HitboxId, count: usize) -> bool {
+        // Для небольших перекрытий линейный поиск обходится без выделения памяти.
+        const LINEAR_SEARCH_LIMIT: usize = 32;
+        if count <= LINEAR_SEARCH_LIMIT {
+            return self.ids[..count].contains(&id);
+        }
+
+        // Строим индекс, только когда суммарный поиск уже стоил полного прохода.
+        let remaining = self.remaining_comparisons.get();
+        if remaining > 0 {
+            let found = self.ids[..count]
+                .iter()
+                .position(|&candidate| candidate == id);
+            let compared = found.map_or(count, |index| index + 1);
+            self.remaining_comparisons
+                .set(remaining.saturating_sub(compared));
+            return found.is_some();
+        }
+
+        // Прокрутка видит весь список, наведение только его начало. Порядок нужен инспектору.
+        let mut positions = self.positions.borrow_mut();
+        if positions.is_empty() {
+            positions.reserve(self.ids.len());
+            for (index, &id) in self.ids.iter().enumerate() {
+                positions.entry(id).or_insert(index);
+            }
+        }
+        positions.get(&id).is_some_and(|&index| index < count)
+    }
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -652,12 +686,7 @@ impl HitboxId {
             return false;
         }
         let hit_test = &window.mouse_hit_test;
-        for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
-            if self == *id {
-                return true;
-            }
-        }
-        false
+        hit_test.contains(self, hit_test.hover_hitbox_count)
     }
 
     /// Checks if the hitbox with this ID contains the mouse and should handle scroll events.
@@ -665,7 +694,8 @@ impl HitboxId {
     /// `is_hovered` should be used. See the documentation of `Hitbox::is_hovered` for details about
     /// this distinction.
     pub fn should_handle_scroll(self, window: &Window) -> bool {
-        window.mouse_hit_test.ids.contains(&self)
+        let hit_test = &window.mouse_hit_test;
+        hit_test.contains(self, hit_test.ids.len())
     }
 }
 
@@ -939,7 +969,7 @@ pub(crate) struct DeferredDraw {
     record: Option<FrameRecordId>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: AccessRecording,
 }
 
 #[derive(Clone)]
@@ -1255,8 +1285,14 @@ impl Frame {
     }
 
     pub(crate) fn hit_test(&self, position: Point<Pixels>) -> HitTest {
-        let mut set_hover_hitbox_count = false;
         let mut hit_test = HitTest::default();
+        self.hit_test_into(position, &mut hit_test);
+        hit_test
+    }
+
+    fn hit_test_into(&self, position: Point<Pixels>, hit_test: &mut HitTest) {
+        hit_test.ids.clear();
+        let mut set_hover_hitbox_count = false;
         self.records.hitboxes_rev(|hitbox| {
             if hitbox.contains(position) {
                 hit_test.ids.push(hitbox.id);
@@ -1275,7 +1311,18 @@ impl Frame {
         if !set_hover_hitbox_count {
             hit_test.hover_hitbox_count = hit_test.ids.len();
         }
-        hit_test
+        hit_test.remaining_comparisons.set(hit_test.ids.len());
+        // Переиспользуем память между событиями, но не держим буферы пикового перекрытия.
+        let positions = hit_test.positions.get_mut();
+        let capacity_limit = hit_test.ids.len().saturating_mul(4);
+        if positions.capacity() > capacity_limit {
+            *positions = FxHashMap::default();
+        } else {
+            positions.clear();
+        }
+        if hit_test.ids.spilled() && hit_test.ids.capacity() > capacity_limit {
+            hit_test.ids.shrink_to_fit();
+        }
     }
 
     pub(crate) fn focus_path(&self) -> SmallVec<[FocusId; 8]> {
@@ -4493,7 +4540,8 @@ impl Window {
                 .records
                 .reconcile_native_view_hitboxes(&kept)
             {
-                self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+                self.rendered_frame
+                    .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
             }
         }
 
@@ -4812,7 +4860,8 @@ impl Window {
         self.prepaint_deferred_draws(tooltip_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.rendered_frame
+            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -5128,8 +5177,11 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .set_active_node(parent_node);
-                let accessed_entities = self.record_paint(record_id, |window| {
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                let accessed_entities = self.rendered_frame.deferred_draws[draw_id]
+                    .accessed_entities
+                    .clone();
+                self.record_paint(record_id, |window| {
+                    cx.extend_accessed_entities(&accessed_entities, |cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
@@ -5140,10 +5192,7 @@ impl Window {
                             });
                         });
                     });
-                    accessed_entities
                 });
-                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                deferred_draw.accessed_entities.extend(accessed_entities);
                 self.element_id_stack.clear();
                 self.text_style_stack.clear();
                 self.image_cache_stack.clear();
@@ -5893,7 +5942,7 @@ impl Window {
             element: Some(element),
             absolute_offset,
             record: None,
-            accessed_entities: FxHashSet::default(),
+            accessed_entities: AccessRecording::default(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
@@ -6966,6 +7015,16 @@ impl Window {
             .layout_is_hidden(layout_id)
     }
 
+    /// How far the margins of a laid out element reach past its bottom right corner.
+    pub(crate) fn layout_end_margin(&mut self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .snapped_end_margin(layout_id, scale_factor)
+    }
+
     /// Obtain the bounds computed for the given LayoutId relative to the window. This method will usually be invoked by
     /// GPUI itself automatically in order to pass your element its `Bounds` automatically.
     ///
@@ -7834,7 +7893,8 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.rendered_frame
+            .hit_test_into(self.mouse_position(), &mut self.mouse_hit_test);
         // Завершение переноса не означает, что указатель вернулся в окно.
         // Для Exited обработчикам ещё нужна последняя позиция над элементом.
         let drag_ended = matches!(
@@ -9449,7 +9509,8 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.rendered_frame
+            .hit_test_into(self.mouse_position, &mut self.mouse_hit_test);
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -13247,6 +13308,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_the_source_window_keeps_its_file_drag_over_another_window(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir().join("torn-off-drag");
+        let drag = start_drag(cx, path.clone(), true);
+        let (_, target) = cx.add_window_view(|_, _| Empty);
+
+        target
+            .update_window(drag.window, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(-1.), px(20.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: Default::default(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(!cx.has_active_drag());
+            })
+            .unwrap();
+        target.update(|window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(20.), px(20.)),
+                    paths: ExternalPaths([path].into_iter().collect()),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        target
+            .update_window(drag.window, |_, window, _| window.remove_window())
+            .unwrap();
+
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
     fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
         let unrelated = cx.add_window(|_, _| Empty);
         let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);
@@ -16585,6 +16683,67 @@ mod tests {
         view.clone()
             .cached(crate::StyleRefinement::default().size(px(px_size)))
             .into_any_element()
+    }
+
+    #[gpui::test]
+    fn overlapping_hitboxes_respect_hover_and_scroll_boundaries(cx: &mut TestAppContext) {
+        use crate::HitboxBehavior::{BlockMouse, BlockMouseExceptScroll, Normal};
+
+        const HITBOX_COUNT: usize = 320;
+        const BLOCK_MOUSE: usize = 16;
+        const BLOCK_MOUSE_EXCEPT_SCROLL: usize = 128;
+
+        let hitboxes = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let hitboxes = hitboxes.clone();
+            move |_, _| {
+                FnView(Box::new(move |_, _| {
+                    let hitboxes = hitboxes.clone();
+                    canvas(
+                        move |bounds, window, _| {
+                            *hitboxes.borrow_mut() = (0..HITBOX_COUNT)
+                                .map(|index| {
+                                    let behavior = match index {
+                                        BLOCK_MOUSE => BlockMouse,
+                                        BLOCK_MOUSE_EXCEPT_SCROLL => BlockMouseExceptScroll,
+                                        _ => Normal,
+                                    };
+                                    let mut bounds = bounds;
+                                    if index % 2 == 1 {
+                                        bounds.size.width = px(10.);
+                                    }
+                                    window.insert_hitbox(bounds, behavior)
+                                })
+                                .collect();
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size(px(20.))
+                    .into_any_element()
+                }))
+            }
+        });
+
+        for x in [5., 15., 25., 5.] {
+            cx.simulate_mouse_move(point(px(x), px(10.)), None, Default::default());
+            cx.update(|window, _| {
+                let hitboxes = hitboxes.borrow();
+                assert_eq!(hitboxes.len(), HITBOX_COUNT);
+                for (index, hitbox) in hitboxes.iter().enumerate() {
+                    let inside = x < 10. || (x < 20. && index % 2 == 0);
+                    assert_eq!(
+                        hitbox.is_hovered(window),
+                        inside && index >= BLOCK_MOUSE_EXCEPT_SCROLL,
+                        "hitbox {index}: наведение при x={x}"
+                    );
+                    assert_eq!(
+                        hitbox.should_handle_scroll(window),
+                        inside && index >= BLOCK_MOUSE,
+                        "hitbox {index}: прокрутка при x={x}"
+                    );
+                }
+            });
+        }
     }
 
     /// Mimics `List` rolling back a first prepaint pass via `Window::transact`

@@ -1379,7 +1379,12 @@ impl WindowsPlatformInner {
 
     fn dispatch_next_message(&self, max_paint_delay: Duration) -> bool {
         let mut msg = MSG::default();
-        if !self.take_overdue_paint(&mut msg, max_paint_delay) {
+        if self.take_overdue_paint(&mut msg, max_paint_delay) {
+            // PeekMessageW can return WM_QUIT even with a WM_PAINT filter.
+            if msg.message == WM_QUIT {
+                return false;
+            }
+        } else {
             // SAFETY: msg is writable and belongs to the calling thread.
             if !unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
                 return false;
@@ -1406,12 +1411,18 @@ impl WindowsPlatformInner {
         self.paint_waiting_since.set(Some(since));
 
         // SAFETY: PeekMessageW writes a message from this UI thread's queue.
-        let peek = |msg: &mut MSG, flags| unsafe { PeekMessageW(msg, None, 0, 0, flags).as_bool() };
+        let peek = |msg: &mut MSG, message, flags| unsafe {
+            PeekMessageW(msg, None, message, message, flags).as_bool()
+        };
         let is_overdue = now.duration_since(since) >= max_delay
             || (self.moved_since_paint.get()
-                && peek(msg, PM_NOREMOVE)
+                && peek(msg, 0, PM_NOREMOVE)
                 && is_mouse_move(msg.message));
-        is_overdue && peek(msg, PM_REMOVE | PM_QS_PAINT)
+
+        // With PM_QS_PAINT, handling a sent message can end the peek while
+        // the paint is still pending. Filter by message ID so the same peek
+        // can continue to the paint before GetMessageW takes more input.
+        is_overdue && peek(msg, WM_PAINT, PM_REMOVE)
     }
 
     fn dispatch_message(&self, msg: &MSG) {

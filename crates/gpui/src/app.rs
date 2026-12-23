@@ -22,6 +22,8 @@ use itertools::Itertools;
 use parking_lot::RwLock;
 use slotmap::SlotMap;
 
+pub(crate) use accessed_entities::AccessRecording;
+use accessed_entities::TrackedEntities;
 pub use async_context::*;
 #[cfg(feature = "bench-support")]
 pub use bench_context::{
@@ -73,6 +75,7 @@ use crate::{
     window::{PromptBuilder, WindowInvalidator},
 };
 
+mod accessed_entities;
 mod actions;
 mod async_context;
 #[cfg(feature = "bench-support")]
@@ -140,6 +143,12 @@ impl AppCell {
     #[doc(hidden)]
     #[track_caller]
     pub fn borrow(&self) -> AppRef<'_> {
+        self.try_borrow().unwrap()
+    }
+
+    #[doc(hidden)]
+    #[track_caller]
+    pub(crate) fn try_borrow(&self) -> Result<AppRef<'_>> {
         if option_env!("TRACK_THREAD_BORROWS").is_some() {
             let thread_id = std::thread::current().id();
             eprintln!("borrowed {thread_id:?}");
@@ -148,20 +157,22 @@ impl AppCell {
         // origin may remain after release; the next group replaces it.
         let starts_borrow_group = self.app.try_borrow_mut().is_ok();
         let attempted = std::panic::Location::caller();
-        let borrow = self
-            .app
-            .try_borrow()
-            .map_err(|_error| AppBorrowError {
-                attempted,
-                kind: "shared",
-                origin: self.borrow_origin.get(),
-            })
-            .unwrap();
+        let borrow = match self.app.try_borrow() {
+            Ok(borrow) => borrow,
+            Err(_error) => {
+                return Err(AppBorrowError {
+                    attempted,
+                    kind: "shared",
+                    origin: self.borrow_origin.get(),
+                }
+                .into());
+            }
+        };
         if starts_borrow_group {
             self.borrow_origin
                 .set(Some((std::panic::Location::caller(), "shared")));
         }
-        AppRef(borrow)
+        Ok(AppRef(borrow))
     }
 
     #[doc(hidden)]
@@ -1136,7 +1147,7 @@ pub struct App {
     propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     window_invalidators_by_entity: FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
-    tracked_entities: FxHashMap<WindowId, FxHashSet<EntityId>>,
+    tracked_entities: FxHashMap<WindowId, TrackedEntities>,
     last_access_window: Option<WindowId>,
     current_window_by_entity: FxHashMap<EntityId, WindowId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1653,7 +1664,7 @@ impl App {
     pub fn is_read_without_view(&self, entity_id: EntityId) -> bool {
         self.tracked_entities
             .iter()
-            .filter(|(_, entities)| entities.contains(&entity_id))
+            .filter(|(_, entities)| entities.contains(entity_id))
             .any(|(window_id, _)| {
                 let Some(Some(window)) = self.windows.get(*window_id) else {
                     return true;
@@ -1707,10 +1718,22 @@ impl App {
     pub(crate) fn detect_accessed_entities<R>(
         &mut self,
         callback: impl FnOnce(&mut App) -> R,
-    ) -> (R, FxHashSet<EntityId>) {
+    ) -> (R, AccessRecording) {
         self.entities.push_access_scope();
         let result = callback(self);
         (result, self.entities.pop_access_scope())
+    }
+
+    /// Adds what `callback` accesses to a recording made earlier in the current draw.
+    pub(crate) fn extend_accessed_entities<R>(
+        &mut self,
+        recording: &AccessRecording,
+        callback: impl FnOnce(&mut App) -> R,
+    ) -> R {
+        self.entities.push_access_scope();
+        let result = callback(self);
+        self.entities.pop_access_scope_into(recording);
+        result
     }
 
     pub(crate) fn clear_accessed_entities(&mut self) {
@@ -1721,8 +1744,8 @@ impl App {
         self.entities.extend_accessed([entity_id]);
     }
 
-    pub(crate) fn replay_accessed_entities(&mut self, entities: &FxHashSet<EntityId>) {
-        self.entities.extend_accessed(entities.iter().copied());
+    pub(crate) fn replay_accessed_entities(&mut self, recording: &AccessRecording) {
+        self.entities.replay_accessed(recording);
     }
 
     pub(crate) fn record_frame_entity_accesses(
@@ -1730,51 +1753,28 @@ impl App {
         window_handle: AnyWindowHandle,
         invalidator: WindowInvalidator,
     ) {
-        let entities = self.entities.take_accessed();
-        let id = window_handle.id;
-        let same_window = self.last_access_window == Some(id);
-        let tracked = self.tracked_entities.entry(id).or_default();
-        let invalidators = &mut self.window_invalidators_by_entity;
-        tracked.retain(|entity| {
-            if entities.contains(entity) {
-                return true;
-            }
-            Self::remove_window_invalidator(invalidators, *entity, id);
-            false
-        });
-
-        let mut subscribe = |entity| {
-            invalidators
+        let window_id = window_handle.id;
+        let tracked = self.tracked_entities.entry(window_id).or_default();
+        let changes = self.entities.track_accessed(tracked);
+        if self.last_access_window != Some(window_id) {
+            self.current_window_by_entity
+                .extend(tracked.iter().map(|entity| (entity, window_id)));
+        }
+        self.last_access_window = Some(window_id);
+        for entity in changes.added {
+            self.window_invalidators_by_entity
                 .entry(entity)
                 .or_default()
-                .insert(id, invalidator.clone());
-        };
-        // After retain, tracked is a subset of entities. Equal lengths rule out additions.
-        if tracked.len() == entities.len() {
-            if !same_window {
-                for &entity in &entities {
-                    self.current_window_by_entity.insert(entity, id);
-                }
-            }
-        } else if tracked.is_empty() {
-            tracked.clone_from(&entities);
-            for &entity in &entities {
-                subscribe(entity);
-                self.current_window_by_entity.insert(entity, id);
-            }
-        } else {
-            tracked.reserve(entities.len() - tracked.len());
-            for &entity in &entities {
-                if tracked.insert(entity) {
-                    subscribe(entity);
-                } else if same_window {
-                    continue;
-                }
-                self.current_window_by_entity.insert(entity, id);
-            }
+                .insert(window_id, invalidator.clone());
+            self.current_window_by_entity.insert(entity, window_id);
         }
-        self.last_access_window = Some(id);
-        self.entities.restore_accessed(entities);
+        for entity in changes.removed {
+            Self::remove_window_invalidator(
+                &mut self.window_invalidators_by_entity,
+                entity,
+                window_id,
+            );
+        }
     }
 
     fn remove_window_invalidator(
@@ -2669,7 +2669,16 @@ impl App {
             for (entity_id, mut entity) in dropped {
                 self.observers.remove(&entity_id);
                 self.event_listeners.remove(&entity_id);
-                self.window_invalidators_by_entity.remove(&entity_id);
+                for window_id in self
+                    .window_invalidators_by_entity
+                    .remove(&entity_id)
+                    .into_iter()
+                    .flat_map(FxHashMap::into_keys)
+                {
+                    if let Some(tracked) = self.tracked_entities.get_mut(&window_id) {
+                        tracked.remove(entity_id);
+                    }
+                }
                 self.current_window_by_entity.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
@@ -3519,7 +3528,7 @@ impl App {
             .filter(|(window_id, _)| {
                 self.tracked_entities
                     .get(window_id)
-                    .is_some_and(|set| set.contains(&entity_id))
+                    .is_some_and(|tracked| tracked.contains(entity_id))
             })
             .map(|(_, invalidator)| invalidator.clone())
             .collect();
@@ -3640,7 +3649,7 @@ impl App {
                     cx.windows.remove(window_id);
                     cx.last_access_window = None;
                     if let Some(tracked) = cx.tracked_entities.remove(&window_id) {
-                        for entity_id in tracked {
+                        for entity_id in tracked.iter() {
                             App::remove_window_invalidator(
                                 &mut cx.window_invalidators_by_entity,
                                 entity_id,
@@ -3658,7 +3667,7 @@ impl App {
                             // Another window may still show the entity without redrawing soon.
                             let Some((other_window, _)) = tracked_entities
                                 .iter()
-                                .find(|(_, entities)| entities.contains(entity_id))
+                                .find(|(_, entities)| entities.contains(*entity_id))
                             else {
                                 return false;
                             };
@@ -4036,19 +4045,21 @@ mod test {
     use std::os::unix::ffi::OsStringExt;
 
     use crate::{
-        AppContext, BorrowAppContext, Context, DisplayId, Empty, Entity, EventEmitter,
-        FallbackFontClass, IntoElement, MissingGlyph, QuitMode, Render, SystemNotificationResponse,
-        TestAppContext, Window, WindowOptions,
+        App, AppContext, BorrowAppContext, Context, DisplayId, Empty, Entity, EntityId,
+        EventEmitter, FallbackFontClass, IntoElement, MissingGlyph, ParentElement as _, QuitMode,
+        Render, StyleRefinement, Styled as _, SystemNotificationResponse, TestAppContext, Window,
+        WindowOptions, div, px,
     };
     #[cfg(target_os = "macos")]
     use crate::{SystemWindowTab, SystemWindowTabController, WindowId};
+    use gpui_util::collections::FxHashSet;
 
     #[gpui::test]
     fn frame_accesses_follow_the_last_window_and_invalidate_both(cx: &mut TestAppContext) {
         let a = cx.add_window(|_, _| Empty);
         let b = cx.add_window(|_, _| Empty);
         let root = b.entity(cx).unwrap().entity_id();
-        assert!(cx.read(|cx| cx.tracked_entities[&b.window_id()].contains(&root)));
+        assert!(cx.read(|cx| cx.tracked_entities[&b.window_id()].contains(root)));
         let other = cx.new(|_| ());
         let replacement = cx.new(|_| ());
         let frame =
@@ -4058,7 +4069,9 @@ mod test {
                 let invalidator = cx.windows[window.id].as_ref().unwrap().invalidator.clone();
                 cx.record_frame_entity_accesses(window, invalidator);
                 assert_eq!(
-                    cx.tracked_entities[&window.id],
+                    cx.tracked_entities[&window.id]
+                        .iter()
+                        .collect::<FxHashSet<_>>(),
                     ids.iter().copied().collect()
                 );
             };
@@ -4300,6 +4313,138 @@ mod test {
         });
         cx.run_until_parked();
         assert!(!cx.read(|cx| cx.window_invalidators_by_entity.contains_key(&model_id)));
+    }
+
+    #[gpui::test(iterations = 20)]
+    fn window_tracks_the_entities_read_by_reused_views(
+        cx: &mut TestAppContext,
+        mut rng: rand::rngs::StdRng,
+    ) {
+        use rand::Rng as _;
+
+        #[derive(Clone, Default)]
+        struct Models(Rc<RefCell<Vec<Entity<usize>>>>);
+
+        /// Reads some of the models and draws its children as cached views.
+        struct Reader {
+            models: Models,
+            reads: Vec<usize>,
+            last_reads: Vec<EntityId>,
+            children: Vec<Entity<Reader>>,
+            shown: usize,
+        }
+
+        impl Reader {
+            fn new(models: &Models, depth: usize, cx: &mut Context<Self>) -> Self {
+                let children = if depth == 0 { 0 } else { 3 };
+                Self {
+                    models: models.clone(),
+                    reads: Vec::new(),
+                    last_reads: Vec::new(),
+                    children: (0..children)
+                        .map(|_| cx.new(|cx| Reader::new(models, depth - 1, cx)))
+                        .collect(),
+                    shown: children,
+                }
+            }
+
+            fn collect_reads(&self, cx: &App, out: &mut FxHashSet<EntityId>) {
+                out.extend(&self.last_reads);
+                for child in &self.children[..self.shown] {
+                    child.read(cx).collect_reads(cx, out);
+                }
+            }
+        }
+
+        impl Render for Reader {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let models = self.models.0.borrow();
+                self.last_reads = self
+                    .reads
+                    .iter()
+                    .map(|&index| {
+                        models[index].read(cx);
+                        models[index].entity_id()
+                    })
+                    .collect();
+                div().children(self.children[..self.shown].iter().map(|child| {
+                    child
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(8.)))
+                }))
+            }
+        }
+
+        let models = Models::default();
+        for value in 0..8 {
+            let model = cx.new(|_| value);
+            models.0.borrow_mut().push(model);
+        }
+        let windows = [(); 2].map(|_| cx.add_window(|_, cx| Reader::new(&models, 2, cx)));
+        cx.run_until_parked();
+        let roots = windows.map(|window| window.root(cx).expect("the window is open"));
+        let mut released = Vec::new();
+
+        for step in 0..60 {
+            let mut reader = roots[rng.random_range(0..roots.len())].clone();
+            while rng.random_bool(0.6) && !cx.read(|cx| reader.read(cx).children.is_empty()) {
+                let index = rng.random_range(0..3);
+                reader = cx.read(|cx| reader.read(cx).children[index].clone());
+            }
+            match rng.random_range(0..4) {
+                0 => {
+                    // A cached view keeps the ID of a model released after it was drawn.
+                    let model = cx.new(|_| step);
+                    let index = rng.random_range(0..8);
+                    let model = std::mem::replace(&mut models.0.borrow_mut()[index], model);
+                    released.push(model.entity_id());
+                }
+                1 => reader.update(cx, |reader, cx| {
+                    reader.shown = rng.random_range(0..=reader.children.len());
+                    cx.notify();
+                }),
+                _ => reader.update(cx, |reader, cx| {
+                    reader.reads = (0..rng.random_range(0..4))
+                        .map(|_| rng.random_range(0..8))
+                        .collect();
+                    cx.notify();
+                }),
+            }
+            cx.run_until_parked();
+            // Draw one window last, reusing the cached views it shows.
+            let last = rng.random_range(0..roots.len());
+            roots[last].update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+
+            cx.read(|cx| {
+                let live = models.0.borrow();
+                let live: FxHashSet<_> = live.iter().map(Entity::entity_id).collect();
+                for (window, root) in windows.iter().zip(&roots) {
+                    let mut expected = FxHashSet::default();
+                    root.read(cx).collect_reads(cx, &mut expected);
+                    expected.retain(|id| live.contains(id));
+                    let tracked: FxHashSet<_> = live
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            cx.window_invalidators_by_entity
+                                .get(id)
+                                .is_some_and(|windows| windows.contains_key(&window.window_id()))
+                        })
+                        .collect();
+                    assert_eq!(tracked, expected, "step {step}");
+                    if *root == roots[last] {
+                        for id in &expected {
+                            let current = cx.current_window_by_entity.get(id);
+                            assert_eq!(current, Some(&window.window_id()), "step {step}");
+                        }
+                    }
+                }
+                for id in &released {
+                    assert!(!cx.window_invalidators_by_entity.contains_key(id));
+                }
+            });
+        }
     }
 
     #[gpui::test]

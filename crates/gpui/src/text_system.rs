@@ -15,6 +15,7 @@ use refineable::Refineable;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::scene::{BufferRetention, shrink_vec};
 use crate::{
     Bounds, DevicePixels, Hsla, Pixels, PlatformTextSystem, Point, Result, SharedString, Size,
     TextRenderingMode, px,
@@ -833,6 +834,8 @@ struct WindowFontCache {
 pub struct WindowTextSystem {
     line_layout_cache: LineLayoutCache,
     font_runs_buffer: Cell<Vec<FontRun>>,
+    font_runs_peak: Cell<usize>,
+    font_runs_retention: Cell<BufferRetention>,
     font_cache: RefCell<WindowFontCache>,
     #[deref]
     text_system: Arc<TextSystem>,
@@ -848,6 +851,8 @@ impl WindowTextSystem {
                 text_system.font_generation.clone(),
             ),
             font_runs_buffer: Cell::default(),
+            font_runs_peak: Cell::default(),
+            font_runs_retention: Cell::default(),
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
                 last_fonts: [None, None],
@@ -1066,6 +1071,7 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
+            self.track_font_runs(font_runs.len());
             let cache = &self.line_layout_cache;
             let (layout, text) = match line_text {
                 Either::Left(text) => (
@@ -1119,7 +1125,18 @@ impl WindowTextSystem {
         Ok(lines)
     }
 
+    // A short final line can follow a large one in the same frame.
+    fn track_font_runs(&self, used: usize) {
+        self.font_runs_peak.set(self.font_runs_peak.get().max(used));
+    }
+
     pub(crate) fn finish_frame(&self) {
+        let mut runs = self.font_runs_buffer.take();
+        let mut retention = self.font_runs_retention.take();
+        runs.clear();
+        shrink_vec(&mut runs, &mut retention, self.font_runs_peak.take());
+        self.font_runs_buffer.set(runs);
+        self.font_runs_retention.set(retention);
         self.line_layout_cache.finish_frame()
     }
 
@@ -1147,6 +1164,7 @@ impl WindowTextSystem {
             );
         }
         let font_runs = self.font_runs(runs);
+        self.track_font_runs(font_runs.len());
         let layout = self
             .line_layout_cache
             .layout_line(text, font_size, &font_runs, force_width);
@@ -1820,6 +1838,55 @@ pub(crate) mod font_resolution_tests {
         assert_eq!(system.get_font_for_id(id), Some(direct));
         system.add_fonts(Vec::new()).unwrap();
         assert_eq!(system.get_font_for_id(id), None);
+    }
+
+    #[test]
+    fn font_run_scratch_tracks_peak_demand_across_lines_and_frames() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let capacity = || {
+            let runs = system.font_runs_buffer.take();
+            let available = runs.capacity();
+            system.font_runs_buffer.set(runs);
+            available
+        };
+        let count = 4096;
+        let runs: Vec<_> = (0..count + 2)
+            .map(|ix| TextRun {
+                len: 1,
+                color: if ix % 2 == 0 {
+                    crate::black()
+                } else {
+                    crate::white()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let text = SharedString::from("x".repeat(count));
+        let layout = || system.layout_line(&text, px(14.), &runs[..count], None);
+        let original = layout();
+        system.finish_frame();
+        let peak = capacity();
+        assert!(peak >= count);
+
+        let light_frames = |frames| {
+            for _ in 0..frames {
+                system.layout_line("x", px(14.), &runs[..1], None);
+                system.finish_frame();
+            }
+        };
+        light_frames(63);
+        assert_eq!(capacity(), peak);
+        let lines = system
+            .shape_text(format!("{text}\ny").into(), px(14.), &runs, None, None)
+            .unwrap();
+        assert_eq!(lines.len(), 2);
+        system.finish_frame();
+        light_frames(63);
+        assert_eq!(capacity(), peak);
+        light_frames(1);
+        assert_eq!(capacity(), 0);
+        assert_eq!(layout().width, original.width);
     }
 
     #[test]
