@@ -15158,6 +15158,104 @@ mod tests {
     }
 
     #[gpui::test]
+    fn emitting_on_scroll_keeps_touch_fling_momentum_active(cx: &mut TestAppContext) {
+        use crate::{Entity, EventEmitter, ScrollEvent, Subscription};
+
+        struct ScrollStep;
+        struct ScrollEmitter {
+            ended: Rc<Cell<usize>>,
+        }
+        impl EventEmitter<ScrollStep> for ScrollEmitter {}
+
+        impl Render for ScrollEmitter {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("scroll-emitter")
+                    .size(px(100.))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        match event.touch_phase {
+                            TouchPhase::Moved => cx.emit(ScrollStep),
+                            TouchPhase::Ended => this.ended.set(this.ended.get() + 1),
+                            TouchPhase::Started | TouchPhase::Cancelled => {}
+                        }
+                    }))
+            }
+        }
+
+        struct Parent {
+            child: Entity<ScrollEmitter>,
+            received: Rc<Cell<usize>>,
+            _subscription: Subscription,
+        }
+
+        impl Render for Parent {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.child.clone()
+            }
+        }
+
+        let ended = Rc::new(Cell::new(0));
+        let received = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view({
+            let ended = ended.clone();
+            let received = received.clone();
+            move |_, cx| {
+                let child = cx.new(|_| ScrollEmitter { ended });
+                let subscription =
+                    cx.subscribe(&child, |this: &mut Parent, _, _: &ScrollStep, cx| {
+                        this.received.set(this.received.get() + 1);
+                        cx.notify();
+                    });
+                Parent {
+                    child,
+                    received,
+                    _subscription: subscription,
+                }
+            }
+        });
+
+        let start = gpui_scheduler::Instant::now() - Duration::from_millis(40);
+        for (phase, y, millis) in [
+            (TouchPhase::Started, 90., 0),
+            (TouchPhase::Moved, 60., 10),
+            (TouchPhase::Moved, 30., 20),
+            (TouchPhase::Ended, 30., 30),
+        ] {
+            cx.simulate_event(TouchEvent {
+                id: TouchId(1),
+                phase,
+                position: point(px(50.), px(y)),
+                predicted_position: None,
+                force: None,
+                timestamp: Some(start + Duration::from_millis(millis)),
+            });
+        }
+
+        let started = cx.update(|window, _| {
+            window
+                .touch_gestures
+                .momentum_curve()
+                .expect("flick should start touch momentum")
+                .0
+        });
+        ended.set(0);
+        received.set(0);
+
+        for n in 1..=10 {
+            cx.update(|window, cx| {
+                window.tick_touch_momentum(started + Duration::from_millis(16) * n, cx);
+            });
+        }
+
+        assert!(
+            cx.update(|window, _| window.touch_gestures.has_momentum()),
+            "touch fling should remain active when on_scroll emits events"
+        );
+        assert_eq!(ended.get(), 0);
+        assert_eq!(received.get(), 10);
+    }
+
+    #[gpui::test]
     fn tap_carries_the_held_modifiers(cx: &mut TestAppContext) {
         use crate::Modifiers;
 

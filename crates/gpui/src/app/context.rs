@@ -748,7 +748,7 @@ impl<T> Context<'_, T> {
             .event_arena
             .alloc(|| event)
             .map(|it| it as &mut dyn Any);
-        self.app.pending_effects.push_back(Effect::Emit {
+        self.app.push_effect(Effect::Emit {
             emitter: self.entity_state.entity_id,
             event_type: TypeId::of::<Evt>(),
             event,
@@ -944,4 +944,34 @@ fn invoke_listener<T: 'static>(
     listener: &dyn Fn(&mut T, &mut Window, &mut Context<T>),
 ) {
     view.update(cx, |view, cx| listener(view, window, cx)).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AppContext, EventEmitter, TestAppContext};
+    use std::{cell::Cell, rc::Rc};
+
+    #[gpui::test]
+    fn emit_increments_changes_told_and_delivers_event(cx: &mut TestAppContext) {
+        struct Emitter;
+        struct Ping(u32);
+
+        impl EventEmitter<Ping> for Emitter {}
+
+        let received = Rc::new(Cell::new(None));
+        let _state = cx.update(|cx| {
+            let emitter = cx.new(|_| Emitter);
+            let subscription = cx.subscribe(&emitter, {
+                let received = received.clone();
+                move |_, event: &Ping, _| received.set(Some(event.0))
+            });
+
+            let before = cx.changes_told();
+            emitter.update(cx, |_, cx| cx.emit(Ping(42)));
+            assert_eq!(cx.changes_told(), before + 1);
+            (emitter, subscription)
+        });
+
+        assert_eq!(received.get(), Some(42));
+    }
 }
