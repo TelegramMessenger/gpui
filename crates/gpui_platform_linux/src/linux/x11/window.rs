@@ -295,6 +295,30 @@ pub(crate) struct Callbacks {
     button_layout_changed: Option<Box<dyn FnMut()>>,
 }
 
+impl Callbacks {
+    fn invoke_hovered_status_change(callbacks: &RefCell<Self>, hovered: bool) {
+        let callback = callbacks.borrow_mut().hovered_status_change.take();
+        if let Some(mut fun) = callback {
+            fun(hovered);
+            callbacks
+                .borrow_mut()
+                .hovered_status_change
+                .get_or_insert(fun);
+        }
+    }
+}
+
+fn with_input_handler<S, R>(
+    state: &RefCell<S>,
+    input_handler: impl Fn(&mut S) -> &mut Option<PlatformInputHandler>,
+    f: impl FnOnce(&mut PlatformInputHandler) -> R,
+) -> Option<R> {
+    let mut handler = input_handler(&mut state.borrow_mut()).take()?;
+    let result = f(&mut handler);
+    input_handler(&mut state.borrow_mut()).get_or_insert(handler);
+    Some(result)
+}
+
 #[derive(Default)]
 struct WmState {
     fullscreen: bool,
@@ -1352,16 +1376,14 @@ impl X11WindowStatePtr {
         }
         if let PlatformInput::KeyDown(event) = input {
             // only allow shift modifier when inserting text
-            if event.keystroke.modifiers.is_subset_of(&Modifiers::shift()) {
-                let mut state = self.state.borrow_mut();
-                if let Some(mut input_handler) = state.input_handler.take() {
-                    if let Some(key_char) = &event.keystroke.key_char {
-                        drop(state);
-                        input_handler.replace_text_in_range(None, key_char);
-                        state = self.state.borrow_mut();
-                    }
-                    state.input_handler = Some(input_handler);
-                }
+            if event.keystroke.modifiers.is_subset_of(&Modifiers::shift())
+                && let Some(key_char) = &event.keystroke.key_char
+            {
+                with_input_handler(
+                    &self.state,
+                    |state| &mut state.input_handler,
+                    |input_handler| input_handler.replace_text_in_range(None, key_char),
+                );
             }
         }
     }
@@ -1370,12 +1392,11 @@ impl X11WindowStatePtr {
         if self.is_blocked() {
             return;
         }
-        let mut state = self.state.borrow_mut();
-        if let Some(mut input_handler) = state.input_handler.take() {
-            drop(state);
-            ime.dispatch(&mut input_handler);
-            self.state.borrow_mut().input_handler = Some(input_handler);
-        }
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            |input_handler| ime.dispatch(input_handler),
+        );
     }
 
     /// The window's area in device pixels of the root window.
@@ -1387,13 +1408,14 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn get_ime_area(&self) -> Option<Bounds<ScaledPixels>> {
-        let mut state = self.state.borrow_mut();
-        let scale_factor = state.scale_factor;
-        let mut input_handler = state.input_handler.take()?;
-        drop(state);
-        let bounds = input_handler.ime_candidate_bounds();
-        self.state.borrow_mut().input_handler = Some(input_handler);
-        bounds.map(|bounds| bounds.scale(scale_factor))
+        let scale_factor = self.state.borrow().scale_factor;
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            PlatformInputHandler::ime_candidate_bounds,
+        )
+        .flatten()
+        .map(|bounds| bounds.scale(scale_factor))
     }
 
     pub(crate) fn set_bounds(&self, bounds: Bounds<i32>, is_synthetic: bool) -> anyhow::Result<()> {
@@ -1495,11 +1517,7 @@ impl X11WindowStatePtr {
 
     pub(crate) fn set_hovered(&self, focus: bool) {
         self.state.borrow_mut().hovered = focus;
-        let callback = self.callbacks.borrow_mut().hovered_status_change.take();
-        if let Some(mut fun) = callback {
-            fun(focus);
-            self.callbacks.borrow_mut().hovered_status_change = Some(fun);
-        }
+        Callbacks::invoke_hovered_status_change(&self.callbacks, focus);
     }
 
     pub(crate) fn set_mapped(&self, is_mapped: bool) {
@@ -2741,5 +2759,297 @@ mod tests {
         }));
         state.close();
         assert!(*close_called.borrow());
+    }
+
+    struct RecordingInputHandler {
+        label: &'static str,
+        events: Rc<RefCell<Vec<String>>>,
+        on_replace: Option<Box<dyn FnOnce()>>,
+        on_bounds: Option<Box<dyn FnOnce()>>,
+        bounds: Bounds<Pixels>,
+    }
+
+    impl RecordingInputHandler {
+        fn new(
+            label: &'static str,
+            events: Rc<RefCell<Vec<String>>>,
+            bounds: Bounds<Pixels>,
+        ) -> Self {
+            Self {
+                label,
+                events,
+                on_replace: None,
+                on_bounds: None,
+                bounds,
+            }
+        }
+    }
+
+    impl gpui::InputHandler for RecordingInputHandler {
+        fn selected_text_range(
+            &mut self,
+            _: bool,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) -> Option<gpui::UTF16Selection> {
+            Some(gpui::UTF16Selection {
+                range: 0..0,
+                reversed: false,
+            })
+        }
+
+        fn marked_text_range(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) -> Option<std::ops::Range<usize>> {
+            None
+        }
+
+        fn text_for_range(
+            &mut self,
+            _: std::ops::Range<usize>,
+            _: &mut Option<std::ops::Range<usize>>,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) -> Option<String> {
+            None
+        }
+
+        fn replace_text_in_range(
+            &mut self,
+            _: Option<std::ops::Range<usize>>,
+            text: &str,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) {
+            self.events
+                .borrow_mut()
+                .push(format!("{}:replace:{text}", self.label));
+            if let Some(callback) = self.on_replace.take() {
+                callback();
+            }
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _: Option<std::ops::Range<usize>>,
+            _: &str,
+            _: Option<std::ops::Range<usize>>,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) {
+        }
+
+        fn unmark_text(&mut self, _: &mut gpui::Window, _: &mut gpui::App) {}
+
+        fn bounds_for_range(
+            &mut self,
+            _: std::ops::Range<usize>,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) -> Option<Bounds<Pixels>> {
+            self.events
+                .borrow_mut()
+                .push(format!("{}:bounds", self.label));
+            if let Some(callback) = self.on_bounds.take() {
+                callback();
+            }
+            Some(self.bounds)
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _: Point<Pixels>,
+            _: &mut gpui::Window,
+            _: &mut gpui::App,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    fn platform_input_handler(
+        window: gpui::WindowHandle<gpui::Empty>,
+        cx: &mut gpui::TestAppContext,
+        handler: RecordingInputHandler,
+    ) -> PlatformInputHandler {
+        window
+            .update(cx, |_, window, cx| {
+                PlatformInputHandler::new(window.to_async(cx), Box::new(handler))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn hovered_status_change_keeps_reentrant_replacement_and_restores_otherwise() {
+        let callbacks = Rc::new(RefCell::new(Callbacks::default()));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+
+        callbacks.borrow_mut().hovered_status_change = Some(Box::new({
+            let seen = seen.clone();
+            move |hovered| seen.borrow_mut().push(("initial", hovered))
+        }));
+        Callbacks::invoke_hovered_status_change(&callbacks, true);
+        Callbacks::invoke_hovered_status_change(&callbacks, false);
+        assert_eq!(*seen.borrow(), [("initial", true), ("initial", false)]);
+
+        seen.borrow_mut().clear();
+        callbacks.borrow_mut().hovered_status_change = Some(Box::new({
+            let callbacks = callbacks.clone();
+            let seen = seen.clone();
+            move |hovered| {
+                seen.borrow_mut().push(("first", hovered));
+                let seen = seen.clone();
+                callbacks.borrow_mut().hovered_status_change = Some(Box::new(move |hovered| {
+                    seen.borrow_mut().push(("second", hovered));
+                }));
+            }
+        }));
+        Callbacks::invoke_hovered_status_change(&callbacks, true);
+        Callbacks::invoke_hovered_status_change(&callbacks, false);
+        assert_eq!(*seen.borrow(), [("first", true), ("second", false)]);
+    }
+
+    #[gpui::test]
+    fn input_handler_restores_after_non_reentrant_calls(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let expected_bounds = Bounds::new(point(px(10.), px(20.)), size(px(30.), px(40.)));
+        let slot = Rc::new(RefCell::new(Some(platform_input_handler(
+            window,
+            cx,
+            RecordingInputHandler::new("only", events.clone(), expected_bounds),
+        ))));
+
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| handler.replace_text_in_range(None, "a"),
+        );
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| ImeInput::InsertText("b".into()).dispatch(handler),
+        );
+        let bounds = with_input_handler(
+            &slot,
+            |slot| slot,
+            PlatformInputHandler::ime_candidate_bounds,
+        )
+        .flatten();
+
+        assert_eq!(bounds, Some(expected_bounds));
+        assert!(slot.borrow().is_some());
+        assert_eq!(
+            *events.borrow(),
+            ["only:replace:a", "only:replace:b", "only:bounds"]
+        );
+    }
+
+    #[gpui::test]
+    fn input_handler_keeps_reentrant_replacement_on_key_input(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let bounds = Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.)));
+        let replacement = platform_input_handler(
+            window,
+            cx,
+            RecordingInputHandler::new("second", events.clone(), bounds),
+        );
+        let slot = Rc::new(RefCell::new(None));
+        let mut first = RecordingInputHandler::new("first", events.clone(), bounds);
+        first.on_replace = Some(Box::new({
+            let slot = slot.clone();
+            move || {
+                *slot.borrow_mut() = Some(replacement);
+            }
+        }));
+        *slot.borrow_mut() = Some(platform_input_handler(window, cx, first));
+
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| handler.replace_text_in_range(None, "a"),
+        );
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| handler.replace_text_in_range(None, "b"),
+        );
+
+        assert_eq!(*events.borrow(), ["first:replace:a", "second:replace:b"]);
+    }
+
+    #[gpui::test]
+    fn input_handler_keeps_reentrant_replacement_on_ime_input(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let bounds = Bounds::new(point(px(1.), px(2.)), size(px(3.), px(4.)));
+        let replacement = platform_input_handler(
+            window,
+            cx,
+            RecordingInputHandler::new("second", events.clone(), bounds),
+        );
+        let slot = Rc::new(RefCell::new(None));
+        let mut first = RecordingInputHandler::new("first", events.clone(), bounds);
+        first.on_replace = Some(Box::new({
+            let slot = slot.clone();
+            move || {
+                *slot.borrow_mut() = Some(replacement);
+            }
+        }));
+        *slot.borrow_mut() = Some(platform_input_handler(window, cx, first));
+
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| ImeInput::InsertText("ka".into()).dispatch(handler),
+        );
+        with_input_handler(
+            &slot,
+            |slot| slot,
+            |handler| ImeInput::InsertText("na".into()).dispatch(handler),
+        );
+
+        assert_eq!(*events.borrow(), ["first:replace:ka", "second:replace:na"]);
+    }
+
+    #[gpui::test]
+    fn input_handler_keeps_reentrant_replacement_on_ime_area(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let first_bounds = Bounds::new(point(px(10.), px(20.)), size(px(30.), px(40.)));
+        let second_bounds = Bounds::new(point(px(50.), px(60.)), size(px(70.), px(80.)));
+        let replacement = platform_input_handler(
+            window,
+            cx,
+            RecordingInputHandler::new("second", events.clone(), second_bounds),
+        );
+        let slot = Rc::new(RefCell::new(None));
+        let mut first = RecordingInputHandler::new("first", events.clone(), first_bounds);
+        first.on_bounds = Some(Box::new({
+            let slot = slot.clone();
+            move || {
+                *slot.borrow_mut() = Some(replacement);
+            }
+        }));
+        *slot.borrow_mut() = Some(platform_input_handler(window, cx, first));
+
+        let returned_first = with_input_handler(
+            &slot,
+            |slot| slot,
+            PlatformInputHandler::ime_candidate_bounds,
+        )
+        .flatten();
+        let returned_second = with_input_handler(
+            &slot,
+            |slot| slot,
+            PlatformInputHandler::ime_candidate_bounds,
+        )
+        .flatten();
+
+        assert_eq!(returned_first, Some(first_bounds));
+        assert_eq!(returned_second, Some(second_bounds));
+        assert_eq!(*events.borrow(), ["first:bounds", "second:bounds"]);
     }
 }
