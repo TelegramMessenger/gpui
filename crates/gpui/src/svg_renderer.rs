@@ -243,11 +243,20 @@ impl SvgRenderer {
     }
 
     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
+    ///
+    /// Returns [`usvg::Error::InvalidSize`] if `font.size` is negative or not finite.
     pub fn measure_text_width(
         &self,
         text: &str,
         font: &SvgTextFont<'_>,
     ) -> Result<f32, usvg::Error> {
+        if !font.size.is_finite() || font.size < 0.0 {
+            return Err(usvg::Error::InvalidSize);
+        }
+        if font.size == 0.0 {
+            return Ok(0.0);
+        }
+
         let mut svg = String::from(
             r#"<svg xmlns="http://www.w3.org/2000/svg"><text xml:space="preserve" text-decoration="underline" font-family=""#,
         );
@@ -1432,6 +1441,60 @@ mod tests {
             renderer.measure_text_width("M", &font)?
         );
         assert!(renderer.measure_text_width("<&\"\u{1}>", &font)? > 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn measure_text_width_rejects_negative_and_non_finite_font_sizes() {
+        let renderer = test_renderer();
+        for size in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -10.,
+            -1.,
+            -f32::MIN_POSITIVE,
+        ] {
+            let font = SvgTextFont {
+                family: "IBM Plex Sans",
+                size,
+                weight: "normal",
+                style: "normal",
+            };
+            for text in ["MMMM", ""] {
+                let result = renderer.measure_text_width(text, &font);
+                assert!(
+                    matches!(result, Err(usvg::Error::InvalidSize)),
+                    "expected InvalidSize for text={text:?}, size={size}, got {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measure_text_width_handles_zero_and_positive_font_sizes() -> Result<()> {
+        let renderer = test_renderer();
+        for size in [0.0, -0.0] {
+            let font = SvgTextFont {
+                family: "IBM Plex Sans",
+                size,
+                weight: "normal",
+                style: "normal",
+            };
+            let width = renderer.measure_text_width("MMMM", &font)?;
+            assert_eq!(width, 0.0, "size={size}");
+            assert!(width.is_sign_positive(), "size={size}");
+        }
+        let positive = renderer.measure_text_width(
+            "MMMM",
+            &SvgTextFont {
+                family: "IBM Plex Sans",
+                size: 12.,
+                weight: "normal",
+                style: "normal",
+            },
+        )?;
+        assert!(positive > 0., "got {positive}");
         Ok(())
     }
 
