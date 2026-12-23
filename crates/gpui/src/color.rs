@@ -203,12 +203,13 @@ impl From<Hsla> for Rgba {
         let l = color.l;
 
         let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let x = c * (1.0 - ((h * 6.0) % 2.0 - 1.0).abs());
+        let x = c * (1.0 - ((h * 3.0).fract() * 2.0 - 1.0).abs());
         let m = l - c / 2.0;
         let cm = c + m;
         let xm = x + m;
 
-        let (r, g, b) = match (h * 6.0).floor() as i32 {
+        let sector = if h < 0.0 { -1 } else { (h * 6.0) as i32 };
+        let (r, g, b) = match sector {
             0 | 6 => (cm, xm, m),
             1 => (xm, cm, m),
             2 => (m, cm, xm),
