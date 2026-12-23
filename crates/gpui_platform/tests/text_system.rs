@@ -1486,12 +1486,14 @@ fn separators_take_no_space_in_shaped_lines() -> Result<()> {
         ..regular.clone()
     };
 
-    let separators = cfg_select! {
+    let separators: &[char] = cfg_select! {
         // DirectWrite also starts a new line at CR, VT, FF and NEL.
-        target_os = "windows" => ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
-        _ => ['\u{2028}', '\u{2029}'],
+        target_os = "windows" => &['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+        // CR and NEL end a paragraph, so cosmic-text shapes them on their own.
+        target_os = "linux" => &['\r', '\u{85}', '\u{2028}', '\u{2029}'],
+        _ => &['\u{2028}', '\u{2029}'],
     };
-    for separator in separators {
+    for &separator in separators {
         let without_separators = |text: &str| -> String {
             text.chars()
                 .filter(|character| *character != separator)

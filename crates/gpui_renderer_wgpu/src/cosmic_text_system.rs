@@ -1220,20 +1220,23 @@ impl CosmicTextSystemState {
             range.start == 0,
         );
 
-        for mut run in segment.runs {
-            run.glyphs.translate(range.start, layout.width);
-            if let Some(same_run) = layout
-                .runs
-                .last_mut()
-                .filter(|last| last.font_id == run.font_id)
-            {
-                same_run.glyphs.append(&mut run.glyphs);
-            } else {
-                layout.runs.push(run);
+        // A separator draws nothing and takes no space, though a font may have a glyph for it.
+        if !text[range.clone()].starts_with(is_paragraph_separator) {
+            for mut run in segment.runs {
+                run.glyphs.translate(range.start, layout.width);
+                if let Some(same_run) = layout
+                    .runs
+                    .last_mut()
+                    .filter(|last| last.font_id == run.font_id)
+                {
+                    same_run.glyphs.append(&mut run.glyphs);
+                } else {
+                    layout.runs.push(run);
+                }
             }
+            layout.width += segment.width;
         }
 
-        layout.width += segment.width;
         layout.ascent = layout.ascent.max(segment.ascent);
         layout.descent = layout.descent.max(segment.descent);
     }
