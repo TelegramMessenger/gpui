@@ -4,7 +4,7 @@ use std::{
     task::Poll,
 };
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures::AsyncRead;
 use http_body::{Body, Frame, SizeHint};
 use serde::Serialize;
@@ -117,9 +117,7 @@ impl futures::AsyncRead for AsyncBody {
         cx: &mut std::task::Context<'_>,
         buf: &mut [u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        // SAFETY: Standard Enum pin projection
-        let inner = unsafe { &mut self.get_unchecked_mut().0 };
-        match inner {
+        match &mut self.get_mut().0 {
             Inner::Empty => Poll::Ready(Ok(0)),
             // Blocking call is over an in-memory buffer
             Inner::Bytes(cursor) => Poll::Ready(cursor.read(buf)),
@@ -149,19 +147,31 @@ impl Body for AsyncBody {
     }
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let mut buffer = vec![0; 8192];
-        match AsyncRead::poll_read(self.as_mut(), cx, &mut buffer) {
-            Poll::Ready(Ok(0)) => Poll::Ready(None),
-            Poll::Ready(Ok(n)) => {
-                let data = Bytes::copy_from_slice(&buffer[..n]);
-                Poll::Ready(Some(Ok(Frame::data(data))))
+        const FRAME_SIZE: usize = 8192;
+        let data = match &mut self.get_mut().0 {
+            Inner::Empty => return Poll::Ready(None),
+            Inner::Bytes(cursor) => {
+                let bytes = cursor.chunk();
+                if bytes.is_empty() {
+                    return Poll::Ready(None);
+                }
+                let data = Bytes::copy_from_slice(&bytes[..bytes.len().min(FRAME_SIZE)]);
+                cursor.advance(data.len());
+                data
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-            Poll::Pending => Poll::Pending,
-        }
+            Inner::AsyncReader(reader) => {
+                let mut buffer = [0; FRAME_SIZE];
+                let n = std::task::ready!(reader.as_mut().poll_read(cx, &mut buffer))?;
+                if n == 0 {
+                    return Poll::Ready(None);
+                }
+                Bytes::copy_from_slice(&buffer[..n])
+            }
+        };
+        Poll::Ready(Some(Ok(Frame::data(data))))
     }
 }
 
@@ -178,5 +188,29 @@ mod tests {
         let bytes = AsyncBody::from("hello");
         assert!(!bytes.is_end_stream());
         assert_eq!(bytes.size_hint().exact(), Some(5));
+    }
+
+    #[test]
+    fn frames_share_the_read_position_with_async_read() {
+        let mut bytes = vec![7; 8194];
+        bytes[0] = 0;
+        let mut body = AsyncBody::from(bytes);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut body = Pin::new(&mut body);
+        let read = body.as_mut().poll_read(&mut cx, &mut [0]);
+        assert!(matches!(read, Poll::Ready(Ok(1))));
+        for (len, remaining) in [(8192, 1), (1, 0)] {
+            let Poll::Ready(Some(Ok(frame))) = body.as_mut().poll_frame(&mut cx) else {
+                panic!("expected a data frame");
+            };
+            let data = frame.into_data().unwrap();
+            assert_eq!(data.len(), len);
+            assert!(data.iter().all(|&byte| byte == 7));
+            assert_eq!(body.size_hint().exact(), Some(remaining));
+        }
+        assert!(matches!(
+            body.as_mut().poll_frame(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }
