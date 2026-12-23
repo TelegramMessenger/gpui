@@ -797,6 +797,43 @@ impl TaffyLayoutEngine {
                 },
             )
             .expect(EXPECT_MESSAGE);
+
+        if let AvailableSpace::Definite(width) = available_space.width {
+            self.resolve_auto_margins_of_root(id, width.0, scale_factor);
+        }
+    }
+
+    /// Taffy counts the `auto` margins of a root as zero, so it always starts at the left.
+    /// Gives them the free width, as they get in any other block element.
+    fn resolve_auto_margins_of_root(
+        &mut self,
+        id: LayoutId,
+        available_width: f32,
+        scale_factor: f32,
+    ) {
+        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+        // Taffy does resolve the margins of absolute roots.
+        if !style.margin.left.is_auto() || style.position == taffy::style::Position::Absolute {
+            return;
+        }
+        let share = if style.margin.right.is_auto() {
+            0.5
+        } else {
+            1.
+        };
+        let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
+        let free_width = available_width - layout.size.width - layout.margin.right;
+        let mut outer_origin = Point::<f32>::from(layout.location);
+        outer_origin.x += free_width.max(0.) * share;
+        let bounds =
+            Self::snap_absolute_bounds(outer_origin, Size::from(layout.size), scale_factor);
+        self.absolute_layouts.insert(
+            id,
+            AbsoluteLayout {
+                bounds,
+                outer_origin,
+            },
+        );
     }
 
     // Pixel snapping
@@ -1960,6 +1997,70 @@ mod tests {
             root_size(cx, || div().flex().h(px(100.)).aspect_square()),
             size(px(100.), px(100.))
         );
+    }
+
+    #[crate::test]
+    fn automatic_margins_place_a_root_like_a_child(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let cases: [(fn(crate::Div) -> crate::Div, f32); 7] = [
+            (|root| root.mx_auto(), 100.),
+            (|root| root.ml_auto(), 200.),
+            (|root| root.mr_auto(), 0.),
+            (|root| root.ml_auto().mr(px(20.)), 180.),
+            (|root| root.mx_auto().left(px(5.)), 105.),
+            (|root| root.mx_auto().min_w(px(400.)), 0.),
+            (|root| root.mx_auto().absolute().inset_0(), 100.),
+        ];
+        for (index, (style, left)) in cases.into_iter().enumerate() {
+            for is_root in [false, true] {
+                cx.draw(Point::default(), size(px(300.), px(100.)), |_, _| {
+                    let element = style(div().w_full().max_w(px(100.)).h(px(10.)))
+                        .debug_selector(|| "element".into());
+                    if is_root {
+                        element
+                    } else {
+                        div().size_full().child(element)
+                    }
+                });
+                assert_eq!(
+                    cx.debug_bounds("element").unwrap().origin,
+                    point(px(left), px(0.)),
+                    "case {index}, root: {is_root}"
+                );
+            }
+        }
+    }
+
+    #[crate::test]
+    fn automatic_margins_center_list_rows(cx: &mut TestAppContext) {
+        let state = crate::ListState::new(1, crate::ListAlignment::Top, px(0.));
+        let window = cx.open_window(size(px(300.), px(100.)), move |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(move |_| {
+                let row = |name: &'static str| {
+                    div()
+                        .w(px(100.))
+                        .h(px(10.))
+                        .mx_auto()
+                        .debug_selector(move || name.into())
+                };
+                let list = crate::list(state.clone(), move |_, _, _| row("list").into_any());
+                let uniform = crate::uniform_list("rows", 1, move |_, _, _| vec![row("uniform")]);
+                div()
+                    .size_full()
+                    .child(list.h(px(50.)))
+                    .child(uniform.h(px(50.)))
+                    .into_any()
+            })]),
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        for (name, top) in [("list", 0.), ("uniform", 50.)] {
+            assert_eq!(
+                cx.debug_bounds(name).unwrap().origin,
+                point(px(100.), px(top)),
+                "{name}"
+            );
+        }
     }
 
     #[crate::test]
