@@ -2078,6 +2078,26 @@ mod tests {
     }
 
     #[crate::test]
+    fn text_layout_drops_punctuation_before_a_hard_break_ellipsis(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        // At 20px a character is 12px wide.
+        for (white_space, text, width, expected) in [
+            (WhiteSpace::Nowrap, "title:\nbody", 160., "title…"),
+            (WhiteSpace::Nowrap, "ab cd\nx", 49., "ab…"),
+            (WhiteSpace::Normal, "title:\nbody", 160., "title…"),
+        ] {
+            let text = StyledText::new(text);
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(width), px(100.)), |_, _| {
+                let mut row = div().w_full().text_size(px(20.)).truncate().line_clamp(1);
+                row.text_style().white_space = Some(white_space);
+                row.child(text)
+            });
+            assert_eq!(layout.text(), expected, "{white_space:?}, width {width}");
+        }
+    }
+
+    #[crate::test]
     fn text_layout_truncates_nowrap_text_with_line_clamp(cx: &mut crate::TestAppContext) {
         let window = cx.add_empty_window();
         let end = TextOverflow::Truncate("…".into());

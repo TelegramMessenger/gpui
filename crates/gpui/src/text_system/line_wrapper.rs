@@ -988,6 +988,11 @@ impl LineWrapper {
                 }
             }
         }
+        // As where wrapped text is cut, no space or punctuation stays before the affix.
+        if !affix.is_empty() {
+            let row_start = visible[..cut].rfind('\n').map_or(0, |ix| ix + 1);
+            cut = row_start + trim_truncation_end(&visible[row_start..cut]).len();
+        }
 
         let truncated = SharedString::from(format!("{}{affix}", &text[..cut]));
         let runs = truncate_runs(runs, cut..text.len(), affix, TruncateFrom::End);
