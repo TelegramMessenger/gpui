@@ -1,6 +1,7 @@
 use std::fmt::Debug;
 
 use gpui_util::collections::FxHashMap;
+use smallvec::SmallVec;
 
 use crate::scene::{BufferRetention, shrink_map, shrink_vec};
 use crate::{FocusHandle, FocusId};
@@ -50,7 +51,12 @@ impl TabStopOperation {
 type TabIndex = isize;
 
 #[derive(Debug, Default, PartialEq, Eq, Clone, Ord, PartialOrd)]
-struct TabStopPath(smallvec::SmallVec<[TabStopPathSegment; 3]>);
+struct TabStopPath {
+    // A leaf and a group cannot share an insertion position. Distinct paths therefore
+    // differ before either reaches the unused slots in this prefix.
+    prefix: [TabStopPathSegment; 3],
+    rest: Box<[TabStopPathSegment]>,
+}
 
 /// A tab index, then the position in `insertion_history` that keeps siblings with
 /// equal tab indices apart and in insertion order.
@@ -172,22 +178,30 @@ impl TabStopMap {
             return;
         }
         self.nodes.clear();
-        let mut group = TabStopPath::default();
+        let mut group = SmallVec::<[TabStopPathSegment; 3]>::new();
         for (index, op) in self.insertion_history.iter().enumerate() {
             match op {
-                TabStopOperation::Group(tab_index) => group.0.push((*tab_index, index)),
+                TabStopOperation::Group(tab_index) => group.push((*tab_index, index)),
                 TabStopOperation::GroupEnd => {
-                    group.0.pop();
+                    group.pop();
                 }
                 TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
                     let tab_index = match op {
                         TabStopOperation::InsertContainer(_) => TabIndex::MIN,
                         _ => handle.tab_index,
                     };
-                    let mut path = group.clone();
-                    path.0.push((tab_index, index));
+                    let leaf = (tab_index, index);
+                    let prefix = std::array::from_fn(|i| group.get(i).copied().unwrap_or(leaf));
+                    let rest = if group.len() >= prefix.len() {
+                        group.push(leaf);
+                        let rest = group[prefix.len()..].into();
+                        group.pop();
+                        rest
+                    } else {
+                        Box::default()
+                    };
                     self.nodes.push(TabStopNode {
-                        path,
+                        path: TabStopPath { prefix, rest },
                         node_insertion_index: index,
                         tab_stop: handle.tab_stop,
                     });
@@ -497,7 +511,7 @@ mod tests {
     #[test]
     fn test_node_equality_agrees_with_ordering() {
         let tab_stop = super::TabStopNode {
-            path: super::TabStopPath(smallvec::smallvec![(0, 0)]),
+            path: super::TabStopPath::default(),
             node_insertion_index: 0,
             tab_stop: true,
         };
