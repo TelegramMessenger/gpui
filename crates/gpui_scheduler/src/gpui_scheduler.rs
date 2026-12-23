@@ -316,9 +316,15 @@ where
     let DedicatedOptions { name, priority } = options;
     let thread_scheduler = scheduler.clone();
     let thread_body = move || {
+        let dedicated_thread = std::thread::current().id();
         let (runnable_sender, runnable_receiver) = flume::unbounded::<Runnable<RunnableMeta>>();
         let dispatch = move |runnable: Runnable<RunnableMeta>| {
-            let _ = runnable_sender.send(runnable);
+            if let Err(err) = runnable_sender.send(runnable)
+                && std::thread::current().id() != dedicated_thread
+            {
+                // A local future cannot be dropped here after its thread has unwound.
+                std::mem::forget(err.into_inner());
+            }
         };
         let executor = LocalExecutor::new(session_id, scheduler, dispatch);
         let root_task = executor.spawn(f(executor.clone()));
@@ -374,5 +380,93 @@ impl Future for Timer {
             return Poll::Ready(());
         };
         Pin::new(receiver).poll(cx).map(|_| ())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn cancel_or_wake_after_dedicated_thread_panics() {
+    struct ThreadScheduler(flume::Sender<std::thread::JoinHandle<()>>);
+
+    impl Scheduler for ThreadScheduler {
+        fn spawn_dedicated_thread(
+            &self,
+            _: String,
+            _: ThreadPriority,
+            body: Box<dyn FnOnce() + Send>,
+        ) {
+            self.0.send(std::thread::spawn(body)).unwrap();
+        }
+
+        fn is_main_thread(&self) -> bool {
+            unreachable!()
+        }
+
+        fn num_cpus(&self) -> usize {
+            unreachable!()
+        }
+
+        fn block(
+            &self,
+            _: Option<SessionId>,
+            _: Pin<&mut dyn Future<Output = ()>>,
+            _: Option<Duration>,
+        ) -> bool {
+            unreachable!()
+        }
+
+        fn schedule_local(&self, _: SessionId, _: Runnable<RunnableMeta>, _: LocalDispatch) {
+            unreachable!()
+        }
+
+        fn schedule_background_with_priority(&self, _: Runnable<RunnableMeta>, _: Priority) {
+            unreachable!()
+        }
+
+        fn schedule_blocking(&self, _: Runnable<RunnableMeta>) {
+            unreachable!()
+        }
+
+        fn timer(&self, _: Duration) -> Timer {
+            unreachable!()
+        }
+
+        fn clock(&self) -> Arc<dyn Clock> {
+            unreachable!()
+        }
+
+        fn spawn_dedicated(
+            self: Arc<Self>,
+            _: Box<
+                dyn FnOnce(
+                        LocalExecutor,
+                    )
+                        -> Pin<Box<dyn Future<Output = Box<dyn Any + Send + Sync>> + 'static>>
+                    + Send
+                    + 'static,
+            >,
+        ) -> Task<Box<dyn Any + Send + Sync>> {
+            unreachable!()
+        }
+    }
+
+    for wake_first in [false, true] {
+        let (sender, handle) = flume::bounded(1);
+        let (wake, wait) = oneshot::channel();
+        let task = spawn_dedicated_thread(
+            SessionId::new(0),
+            Arc::new(ThreadScheduler(sender)),
+            move |executor| async move {
+                let local = std::rc::Rc::new(());
+                executor.spawn(async { panic!("child panicked") }).detach();
+                wait.await.unwrap();
+                drop(local);
+            },
+        );
+        assert!(handle.recv().unwrap().join().is_err());
+        if wake_first {
+            wake.send(()).unwrap();
+        }
+        drop(task);
     }
 }
