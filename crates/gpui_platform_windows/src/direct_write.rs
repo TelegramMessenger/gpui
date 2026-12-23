@@ -595,6 +595,7 @@ impl DirectWriteState {
         factory: &IDWriteFactory5,
         system_font_collection: &IDWriteFontCollection1,
         custom_font_collection: &IDWriteFontCollection1,
+        system_ui_font_name: &SharedString,
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
         if fallback_list.is_empty() {
@@ -608,7 +609,10 @@ impl DirectWriteState {
             ];
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
-                let family_name = HSTRING::from(family_name);
+                let family_name = HSTRING::from(gpui::font_name_with_fallbacks(
+                    family_name,
+                    system_ui_font_name,
+                ));
                 let Some((collection, family_name, fonts)) =
                     font_sets.iter().find_map(|(collection, font_set)| {
                         let matching_fonts = |family: &HSTRING| {
@@ -738,6 +742,7 @@ impl DirectWriteState {
                         factory,
                         system_font_collection,
                         custom_font_collection,
+                        system_ui_font_name,
                     )
                     .log_err()
                     .flatten()
@@ -3032,6 +3037,32 @@ mod tests {
             system.fallback_font(base, character, &[fallback]),
             Some(fallback)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn system_ui_font_can_be_a_fallback() -> Result<()> {
+        let mut system = DirectWriteTextSystem::new()?;
+        // A UI font that the system fallback wouldn't choose for Hebrew, which Consolas lacks.
+        system.components.system_ui_font_name = "Courier New".into();
+        let base = system.font_id(&Font {
+            family: "Consolas".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec![".SystemUIFont".into()])),
+            ..Default::default()
+        })?;
+        let fallback = system
+            .fallback_font(base, '\u{5d0}', &[])
+            .context("missing fallback")?;
+        let fallback = system
+            .font_data(fallback)
+            .context("missing fallback data")?;
+        let expected = system.font_id(&gpui::font("Courier New"))?;
+        let expected = system
+            .font_data(expected)
+            .context("missing Courier New data")?;
+        let fallback: &[u8] = fallback.data.as_ref().as_ref();
+        let expected: &[u8] = expected.data.as_ref().as_ref();
+        assert!(fallback == expected, "the UI font was skipped");
         Ok(())
     }
 
