@@ -4454,6 +4454,14 @@ impl Window {
         if !full_refresh && let Some(dragged) = cx.active_drag_value() {
             self.schedule_drag_over_updates(dragged.as_ref().type_id());
         }
+        let records = &self.rendered_frame.records;
+        let hover_listeners: Vec<_> = records
+            .reused_hover_bindings()
+            .flat_map(|bindings| bindings.hover_listeners.iter().cloned())
+            .collect();
+        for listener in hover_listeners {
+            listener(self, cx);
+        }
 
         let dirty_views_used = self.dirty_views.len();
         self.dirty_views.clear();
@@ -5366,6 +5374,17 @@ impl Window {
         }
     }
 
+    /// Calls `listener` after each frame that reuses the current view without painting it.
+    pub(crate) fn on_hit_test_while_reused(
+        &mut self,
+        listener: impl Fn(&mut Window, &mut App) + 'static,
+    ) {
+        if !self.rendered_frame.records.is_at_root() {
+            let listener = Rc::new(listener);
+            self.rendered_frame.records.record_hover_listener(listener);
+        }
+    }
+
     pub(crate) fn record_drag_over_hover(&mut self, hitbox_id: HitboxId, dragged_type: TypeId) {
         if self.invalidator.is_paint()
             && !self.rendered_frame.records.is_at_root()
@@ -5390,7 +5409,8 @@ impl Window {
         for binding in self
             .rendered_frame
             .records
-            .reused_drag_over_hover_bindings()
+            .reused_hover_bindings()
+            .flat_map(|bindings| &bindings.hitboxes)
         {
             if binding.dragged_type == dragged_type
                 && binding.hitbox_id.is_hovered(self) != binding.was_hovered

@@ -3663,16 +3663,26 @@ impl Interactivity {
         };
         let hover_listener_mode = self.hover_listener_mode;
 
-        if has_mouse_down.borrow().is_none() {
-            let is_hovered =
-                !cx.has_active_drag() && hover_listener_mode.is_hovered(hitbox, window);
-            if is_hovered != was_hovered.get() && (hover_can_start || !is_hovered) {
-                let update_hover = update_hover.clone();
-                window.defer(cx, move |window, cx| {
-                    update_hover(is_hovered, window, cx);
-                });
+        let follow_hit_test = {
+            let update_hover = update_hover.clone();
+            let has_mouse_down = has_mouse_down.clone();
+            let was_hovered = was_hovered.clone();
+            let hitbox = hitbox.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if has_mouse_down.borrow().is_none() {
+                    let is_hovered =
+                        !cx.has_active_drag() && hover_listener_mode.is_hovered(&hitbox, window);
+                    if is_hovered != was_hovered.get() && (hover_can_start || !is_hovered) {
+                        let update_hover = update_hover.clone();
+                        window.defer(cx, move |window, cx| {
+                            update_hover(is_hovered, window, cx);
+                        });
+                    }
+                }
             }
-        }
+        };
+        follow_hit_test(window, cx);
+        window.on_hit_test_while_reused(follow_hit_test);
 
         let hitbox = hitbox.clone();
         let is_hovered = move |window: &Window, cx: &App| {
@@ -6916,6 +6926,75 @@ mod tests {
         cx.update_window(any_window, |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_in_a_cached_view_follows_an_overlay_under_a_still_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        struct Target {
+            transitions: Rc<RefCell<Vec<bool>>>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                let transitions = self.transitions.clone();
+                div()
+                    .id("target")
+                    .size_full()
+                    .on_hover(move |hovered, _, _| transitions.borrow_mut().push(*hovered))
+            }
+        }
+
+        struct Root {
+            target: crate::Entity<Target>,
+            covered: bool,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .relative()
+                    .left(px(100.))
+                    .size(px(100.))
+                    .child(
+                        crate::AnyView::from(self.target.clone())
+                            .cached(crate::StyleRefinement::default().size_full()),
+                    )
+                    .when(self.covered, |this| {
+                        this.child(div().absolute().top_0().left_0().size_full().occlude())
+                    })
+            }
+        }
+
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let renders = Rc::new(Cell::new(0));
+        let (root, cx) = cx.add_window_view({
+            let (transitions, renders) = (transitions.clone(), renders.clone());
+            |_, cx| Root {
+                target: cx.new(|_| Target {
+                    transitions,
+                    renders,
+                }),
+                covered: false,
+            }
+        });
+        // The view is painted while the pointer is elsewhere, and isn't painted again.
+        assert_eq!((transitions.borrow().len(), renders.get()), (0, 1));
+        cx.simulate_mouse_move(point(px(150.), px(50.)), None, Modifiers::none());
+        assert_eq!(*transitions.borrow(), [true]);
+
+        for (covered, expected) in [(true, &[true, false][..]), (false, &[true, false, true])] {
+            root.update(cx, |root, cx| {
+                root.covered = covered;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(*transitions.borrow(), expected);
+        }
+        assert_eq!(renders.get(), 1);
     }
 
     #[gpui::test]

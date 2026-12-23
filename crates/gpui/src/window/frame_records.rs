@@ -16,8 +16,8 @@ use super::{
     tab_stop::{TabStopMap, TabStopOperation},
 };
 use crate::{
-    AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
-    WindowControlArea,
+    App, AtlasTextureId, EntityId, MonochromeSprite, NativeViewId, Scene, SharedString, TileId,
+    Window, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{GlyphSprite, OpenLayer, PaintOperations, Primitive, SpriteAnimation, SpriteRecorder},
@@ -45,10 +45,14 @@ pub(super) struct DragOverHoverBinding {
     pub(super) was_hovered: bool,
 }
 
+/// Compares an `on_hover` listener with the hit test of a frame that doesn't paint it.
+pub(super) type HoverListener = Rc<dyn Fn(&mut Window, &mut App)>;
+
 #[derive(Default)]
-struct DragOverHoverBindings {
+pub(super) struct DragOverHoverBindings {
     paint_generation: u64,
-    hitboxes: SmallVec<[DragOverHoverBinding; 1]>,
+    pub(super) hitboxes: SmallVec<[DragOverHoverBinding; 1]>,
+    pub(super) hover_listeners: SmallVec<[HoverListener; 1]>,
 }
 
 new_key_type! {
@@ -749,13 +753,16 @@ impl FrameRecords {
         bindings.hitboxes.push(hitbox);
     }
 
-    pub(super) fn reused_drag_over_hover_bindings(
-        &self,
-    ) -> impl Iterator<Item = &DragOverHoverBinding> {
+    pub(super) fn record_hover_listener(&mut self, listener: HoverListener) {
+        let bindings = Self::sparse_entry(&mut self.drag_over_hover, self.current);
+        bindings.paint_generation = self.frame_generation;
+        bindings.hover_listeners.push(listener);
+    }
+
+    pub(super) fn reused_hover_bindings(&self) -> impl Iterator<Item = &DragOverHoverBindings> {
         self.drag_over_hover
             .values()
             .filter(|bindings| bindings.paint_generation != self.frame_generation)
-            .flat_map(|bindings| &bindings.hitboxes)
     }
 
     pub(crate) fn bind_outer_group(
