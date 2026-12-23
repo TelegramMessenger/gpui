@@ -291,7 +291,8 @@ impl Effects {
                     &effect.steps,
                 )
                 .and_then(|pipelines| {
-                    let (textures, pool_indices) = self.allocate(device, &effect.textures)?;
+                    let (textures, pool_indices) =
+                        self.allocate(device, &effect.textures, &effect.steps)?;
                     Ok(Run {
                         placed,
                         pipelines,
@@ -392,13 +393,26 @@ impl Effects {
         &mut self,
         device: &wgpu::Device,
         descriptions: &[EffectTexture],
+        steps: &[EffectStep],
     ) -> Result<(Vec<wgpu::Texture>, Vec<usize>)> {
         for description in descriptions {
             check_texture(device, description)?;
         }
-        let mut textures = Vec::with_capacity(descriptions.len());
+        let mut lifetimes = texture_lifetimes(descriptions, steps);
+        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(descriptions.len());
         let mut indices = Vec::with_capacity(descriptions.len());
-        for description in descriptions {
+        for (slot, description) in descriptions.iter().enumerate() {
+            if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
+                && let Some(previous) =
+                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+                        life.clear.is_some() && life.last < first && descriptions[i] == *description
+                    })
+            {
+                lifetimes[previous].clear = None;
+                textures.push(textures[previous].clone());
+                indices.push(indices[previous]);
+                continue;
+            }
             let free = self
                 .pool
                 .iter()
@@ -564,7 +578,7 @@ impl Effects {
                 )?;
                 let usage = effect_texture_usage(description.format);
                 let texture = new_texture(device, &description, usage);
-                let (allocated, indices) = self.allocate(device, textures)?;
+                let (allocated, indices) = self.allocate(device, textures, steps)?;
                 for (step, pipeline) in steps.iter().zip(&pipelines) {
                     let sources = Sources {
                         pipeline,
@@ -1242,6 +1256,39 @@ fn effect_render_pass<'a>(
     })
 }
 
+#[derive(Clone, Default)]
+struct TextureLifetime {
+    clear: Option<usize>,
+    last: usize,
+}
+
+fn texture_lifetimes(
+    textures: &[EffectTexture],
+    steps: &[EffectStep],
+) -> SmallVec<[TextureLifetime; 8]> {
+    if textures.len() < 2 || steps.len() < 2 {
+        return SmallVec::new();
+    }
+    let mut lives: SmallVec<[_; 8]> = smallvec![TextureLifetime::default(); textures.len()];
+    for (step_index, step) in steps.iter().enumerate().rev() {
+        if let EffectTarget::Texture { index, mip: 0 } = step.target()
+            && textures[index].mip_levels == 1
+        {
+            let life = &mut lives[index];
+            life.last = life.last.max(step_index);
+            life.clear = matches!(step, EffectStep::Draw { area: None, .. }).then_some(step_index);
+        }
+        for binding in step.bindings() {
+            if let EffectBinding::Texture(index) | EffectBinding::TextureMip(index, _) = *binding {
+                let life = &mut lives[index];
+                life.last = life.last.max(step_index);
+                life.clear = None;
+            }
+        }
+    }
+    lives
+}
+
 fn effect_texture_usage(format: EffectFormat) -> wgpu::TextureUsages {
     let mut usage = wgpu::TextureUsages::TEXTURE_BINDING;
     if matches!(format, EffectFormat::Rgba8Unorm | EffectFormat::Rgba16Float) {
@@ -1682,6 +1729,86 @@ mod tests {
             }),
             16 * 16
         );
+    }
+
+    fn inversion_chain(count: usize) -> BackdropEffect {
+        let mut effect = test_effects::inversion([0., 0., 64., 64.], SIZE);
+        let mut draw = effect.steps.pop().unwrap();
+        for index in 0..count {
+            effect.textures.push(EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            });
+            let mut offscreen = draw.clone();
+            let EffectStep::Draw { target, area, .. } = &mut offscreen else {
+                unreachable!()
+            };
+            *target = EffectTarget::Texture { index, mip: 0 };
+            *area = None;
+            effect.steps.push(offscreen);
+            let EffectStep::Draw { bindings, .. } = &mut draw else {
+                unreachable!()
+            };
+            bindings[1] = EffectBinding::Texture(index);
+        }
+        effect.steps.push(draw);
+        effect
+    }
+
+    #[test]
+    fn effect_chain_reuses_only_finished_targets() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, inversion_chain(6), 64.);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == CYAN));
+        assert_eq!(renderer.core.effects.pool.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn later_mip_reads_keep_a_target_live() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut effect = inversion_chain(3);
+        let EffectStep::Draw { bindings, .. } = &mut effect.steps[3] else {
+            unreachable!()
+        };
+        bindings[1] = EffectBinding::TextureMip(0, 0);
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        paint(&mut scene, effect, 64.);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size())?;
+        assert!(image.pixels().iter().all(|pixel| *pixel == RED));
+        assert_eq!(renderer.core.effects.pool.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_first_draw_that_clears_the_entire_texture_can_reuse_storage() {
+        let mut effect = inversion_chain(5);
+        let EffectStep::Draw { area, .. } = &mut effect.steps[2] else {
+            unreachable!()
+        };
+        *area = Some(effect.bounds);
+        effect.textures[3].mip_levels = 2;
+        let mut compute = test_effects::channel_rotation([0., 0., 64., 64.], SIZE)
+            .steps
+            .remove(0);
+        let EffectStep::Compute { target, .. } = &mut compute else {
+            unreachable!()
+        };
+        *target = EffectTarget::Texture { index: 4, mip: 0 };
+        effect.steps[4] = compute;
+        let lives = texture_lifetimes(&effect.textures, &effect.steps);
+        assert_eq!(lives[0].clear, Some(0));
+        assert_eq!(lives[0].last, 1);
+        assert_eq!(lives[2].clear, None);
+        assert_eq!(lives[3].clear, None);
+        assert_eq!(lives[4].clear, None);
     }
 
     fn rotation_scene(effect_size: [u32; 2]) -> Scene {
