@@ -599,18 +599,14 @@ impl Element for TextElement {
             .text_system()
             .shape_line(display_text, font_size, &runs, None);
 
-        let cursor_pos = line.x_for_index(cursor);
         let (selection, cursor) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(2.), bounds.bottom() - bounds.top()),
-                    ),
-                    gpui::blue(),
-                )),
-            )
+            let cursor =
+                line.caret_bounds_for_index(cursor, bounds.size.height)
+                    .map(|mut caret| {
+                        caret.size.width = px(2.);
+                        fill(caret + bounds.origin, gpui::blue())
+                    });
+            (None, cursor)
         } else {
             (
                 Some(fill(

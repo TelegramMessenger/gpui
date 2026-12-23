@@ -869,6 +869,27 @@ fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn closest_index_for_x_finds_the_caret_on_right_to_left_lines() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_HEBREW), Cow::Borrowed(NOTO_ARABIC)])?;
+    for text in ["אבג", "אבا", "abc", "aאבb"] {
+        let line = layout_with_script_fallbacks(
+            &*system,
+            text,
+            &["Noto Sans Hebrew", "Noto Sans Arabic"],
+        )?;
+        for index in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+            let caret = line
+                .caret_bounds_for_index(index, px(20.))
+                .context("missing caret at a character boundary")?;
+            let x = caret.origin.x;
+            assert_eq!(line.closest_index_for_x(x), index, "{text:?} at {x:?}");
+        }
+    }
+    Ok(())
+}
+
 /// The first letter of a right-to-left line ends at its right edge, and kerning moves the next
 /// letter towards it.
 #[test]

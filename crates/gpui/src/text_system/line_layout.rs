@@ -726,7 +726,7 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
-        PlacedRow::unwrapped(self, Point::default()).closest_index_for_x(x)
+        PlacedRow::unwrapped(self, Point::default()).closest_caret_index_for_x(x)
     }
 
     /// The x position of the character at the given index
@@ -2009,7 +2009,7 @@ impl<'a> VisualRow<'a> {
                 continue;
             };
             if first.index > last_index
-                || first.position.x < last_x
+                || (first_index.is_some() && first.position.x < last_x)
                 || run.glyphs.position_order == GlyphPositionOrder::Unordered
                 || !matches!(
                     run.glyphs.order,
