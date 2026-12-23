@@ -516,23 +516,27 @@ fn mixed_runs(palette: &Palette) -> impl IntoElement {
     ];
     let text: String = runs.iter().map(|(text, ..)| *text).collect();
     let mut start = 0;
-    let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
-        .iter()
-        .map(|(text, family, weight, style)| {
-            let range = start..start + text.len();
-            start = range.end;
-            let highlight = HighlightStyle {
-                font_weight: Some(*weight),
-                font_style: Some(*style),
-                color: (*family == MONO_FONT).then_some(palette.accent),
+    let mut highlights = Vec::with_capacity(runs.len());
+    let mut font_families = Vec::with_capacity(runs.len());
+    for (run_text, family, weight, style) in runs {
+        let range = start..start + run_text.len();
+        start = range.end;
+        highlights.push((
+            range.clone(),
+            HighlightStyle {
+                font_weight: Some(weight),
+                font_style: Some(style),
+                color: (family == MONO_FONT).then_some(palette.accent),
                 ..HighlightStyle::default()
-            };
-            (range, highlight)
-        })
-        .collect();
-    div()
-        .text_size(px(20.))
-        .child(StyledText::new(SharedString::from(text)).with_highlights(highlights))
+            },
+        ));
+        font_families.push((range, SharedString::from(family)));
+    }
+    div().text_size(px(20.)).child(
+        StyledText::new(SharedString::from(text))
+            .with_highlights(highlights)
+            .with_font_family_overrides(font_families),
+    )
 }
 
 pub(crate) fn text_wrap() -> SceneSpec {
