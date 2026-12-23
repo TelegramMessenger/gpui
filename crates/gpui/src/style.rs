@@ -605,7 +605,10 @@ impl Style {
         rem_size: Pixels,
     ) -> Option<ContentMask<Pixels>> {
         self.overflow_clip(bounds, || {
-            let widths = self.border_widths.to_pixels(rem_size);
+            let widths = self
+                .border_widths
+                .to_pixels(rem_size)
+                .map(|width| px(width.as_f32().max(0.0)));
             ClipBounds::new(
                 bounds.origin + point(widths.left, widths.top),
                 bounds.bottom_right() - point(widths.right, widths.bottom),
@@ -1203,6 +1206,29 @@ mod tests {
     use crate::{Styled, blue, green, px, red, yellow};
 
     use super::*;
+
+    #[test]
+    fn overflow_mask_ignores_nonpositive_and_nan_border_widths() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(80.)));
+        let style = Style {
+            overflow: point(Overflow::Hidden, Overflow::Hidden),
+            border_color: Some(red()),
+            border_widths: Edges {
+                top: rems(-0.5).into(),
+                right: px(2.5).into(),
+                bottom: px(f32::NAN).into(),
+                left: rems(0.25).into(),
+            },
+            ..Style::default()
+        };
+
+        let mask = style.overflow_mask(bounds, px(16.)).unwrap();
+
+        assert_eq!(
+            mask.bounds,
+            Bounds::new(point(px(14.), px(20.)), size(px(93.5), px(80.)))
+        );
+    }
 
     #[test]
     fn opaque_background_requires_visible_style_and_full_coverage() {
