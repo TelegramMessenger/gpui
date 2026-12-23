@@ -86,6 +86,7 @@ pub(crate) struct WebWindowInner {
     mql_handle: RefCell<Option<MqlHandle>>,
     pending_physical_size: Cell<Option<(u32, u32)>>,
     /// The next animation frame has to draw, even if GPUI has nothing new to show.
+    /// Set when the renderer dropped its GPU state, so the next frame rebuilds the scene.
     redraw_requested: Cell<bool>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
@@ -1065,8 +1066,18 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
-        gpui::DrawOutcome::Presented
+        let mut state = self.inner.state.borrow_mut();
+        let presented = state.renderer.draw(scene);
+        if state.renderer.needs_redraw() {
+            self.inner.redraw_requested.set(true);
+        }
+        // A lost browser context does not come back, so there is nothing to retry.
+        if presented || state.renderer.device_lost() {
+            gpui::DrawOutcome::Presented
+        } else {
+            // The surface refused the frame, so the next refresh has to present it again.
+            gpui::DrawOutcome::Deferred
+        }
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
