@@ -7945,6 +7945,12 @@ impl Window {
             self,
         );
         if !cx.is_propagating() {
+            // The tap was consumed, but listeners still track which modifiers are held.
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            let dispatch_path = self.rendered_frame.dispatch_tree.dispatch_path(node_id);
+            cx.propagate();
+            self.dispatch_modifiers_changed_event(event, &dispatch_path, cx);
+            cx.stop_propagation();
             return;
         }
 

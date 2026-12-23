@@ -2004,6 +2004,13 @@ mod tests {
             cx.simulate_modifiers_change(Modifiers::none());
             assert!(!shift_held.get(), "release hidden by {binding:?}");
         }
+
+        let _interceptor =
+            cx.update(|_, cx| cx.intercept_keystrokes(|_, _, cx| cx.stop_propagation()));
+        cx.simulate_modifiers_change(Modifiers::shift());
+        assert!(shift_held.get());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(!shift_held.get(), "release hidden by an interceptor");
     }
 
     #[crate::test]
