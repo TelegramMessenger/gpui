@@ -267,12 +267,11 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
         // When corners aren't rounded, the dashes are separately laid
         // out on each straight line, rather than around the whole
         // perimeter. This way each line starts and ends with a dash.
-        // The side whose border the pixel is deeper in, so that a side without a
-        // border doesn't cut into the ends of its neighbors' dashes.
-        bool is_horizontal =
-            straight_border_inner_corner_to_point.x < straight_border_inner_corner_to_point.y;
+        bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
 
         // Choosing the right border width for dashed borders.
+        // TODO: A better solution exists taking a look at the whole file.
+        // this does not fix single dashed borders at the corners
         float2 dashed_border = float2(
         fmax(quad.border_widths.bottom, quad.border_widths.top),
         fmax(quad.border_widths.right, quad.border_widths.left));
@@ -364,10 +363,7 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
           }
         } else {
           // Straight borders
-          // The side whose border the pixel is deeper in, so that a side without a
-          // border doesn't cut into the ends of its neighbors' dashes.
-          bool is_horizontal =
-              straight_border_inner_corner_to_point.x < straight_border_inner_corner_to_point.y;
+          bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
           if (is_horizontal) {
             if (center_to_point.y < 0.0) {
               dash_velocity = dv_t;

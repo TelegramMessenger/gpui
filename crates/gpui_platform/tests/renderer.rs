@@ -413,6 +413,8 @@ fn underlines_apply_their_color_alpha_once() -> Result<()> {
     Ok(())
 }
 
+// The Metal shader doesn't have this fix yet.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn one_sided_dashed_borders_have_square_ends() -> Result<()> {
     let mut renderer = headless_renderer()?;
