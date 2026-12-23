@@ -1,7 +1,7 @@
 use crate::window::frame_records::FrameRecordId;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels, Size,
-    TextStyle, Window,
+    TextStyle, Window, WindowAppearance,
 };
 use gpui_util::collections::FxHashSet;
 
@@ -17,6 +17,7 @@ struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
     text_style: TextStyle,
+    appearance: WindowAppearance,
     image_cache_id: Option<EntityId>,
     rem_size: Pixels,
     /// Stored as bits so that a NaN opacity still matches itself.
@@ -46,6 +47,7 @@ impl Window {
                     bounds,
                     content_mask: window.content_mask(),
                     text_style: window.text_style(),
+                    appearance: window.appearance(),
                     image_cache_id: window
                         .image_cache_stack
                         .last()

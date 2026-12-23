@@ -11178,6 +11178,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_follows_the_window_appearance(cx: &mut TestAppContext) {
+        let seen = Rc::new(Cell::new(None));
+        let (root, cx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |_, cx| {
+                let child = fn_view(cx, move |window, _| {
+                    seen.set(Some(window.appearance()));
+                    div().size_full().into_any_element()
+                });
+                FnView(Box::new(move |_, _| cached_box(&child, 40.)))
+            }
+        });
+        // Only the root hears about the change, so the child is drawn again only if it
+        // can't be reused.
+        let _subscription = root.update_in(cx, |_, window, cx| {
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+        });
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(WindowAppearance::Light));
+
+        let handle = cx.update(|window, _| window.window_handle());
+        cx.platform()
+            .expect_window(handle)
+            .simulate_appearance_change(WindowAppearance::Dark);
+        cx.run_until_parked();
+        assert_eq!(seen.get(), Some(WindowAppearance::Dark));
+    }
+
+    #[gpui::test]
     fn test_appearance_change_runs_after_app_update(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         let observed_appearance = Rc::new(Cell::new(None));
