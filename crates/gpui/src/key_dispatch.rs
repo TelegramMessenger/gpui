@@ -919,14 +919,19 @@ impl DispatchTree {
     }
 
     pub(crate) fn focus_path(&self, focus_id: FocusId) -> SmallVec<[FocusId; 8]> {
+        use slotmap::Key;
+
+        let mut seen = 0u64;
         let mut focus_path: SmallVec<[FocusId; 8]> = SmallVec::new();
         let mut current_node_id = self.focusable_node_id(focus_id);
         while let Some(node_id) = current_node_id {
             let node = self.node(node_id);
-            if let Some(focus_id) = node.focus_id
-                && !focus_path.contains(&focus_id)
-            {
-                focus_path.push(focus_id);
+            if let Some(focus_id) = node.focus_id {
+                let bit = 1u64.wrapping_shl(focus_id.data().as_ffi() as u32);
+                if seen & bit == 0 || !focus_path.contains(&focus_id) {
+                    seen |= bit;
+                    focus_path.push(focus_id);
+                }
             }
             current_node_id = node.parent;
         }
