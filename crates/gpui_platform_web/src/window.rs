@@ -40,7 +40,6 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
     pub(crate) input_handler: ReentrantSlot<PlatformInputHandler>,
-    pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
     pub(crate) visibility: WindowVisibility,
     pub(crate) is_hovered: bool,
@@ -196,7 +195,6 @@ impl WebWindow {
             scale_factor: dpr,
             max_texture_dimension,
             input_handler: ReentrantSlot::new(),
-            is_fullscreen: false,
             is_active: document_is_active(&browser_window),
             visibility: document_visibility(&browser_window),
             is_hovered: false,
@@ -562,24 +560,8 @@ impl WebWindowInner {
         ))
     }
 
-    /// Tracks `fullscreenchange` instead of toggling a local flag: the user
-    /// can exit fullscreen with Esc, and `requestFullscreen` can be rejected,
-    /// so the document is the only reliable source of truth.
-    pub(crate) fn register_fullscreen_change(self: &Rc<Self>) -> Option<EventListenerHandle> {
-        let document = self.browser_window.document()?;
-        let this = Rc::clone(self);
-
-        Some(EventListenerHandle::add(
-            document.as_ref(),
-            "fullscreenchange",
-            move |_event: JsValue| {
-                let is_fullscreen = this
-                    .browser_window
-                    .document()
-                    .is_some_and(|document| document.fullscreen_element().is_some());
-                this.state.borrow_mut().is_fullscreen = is_fullscreen;
-            },
-        ))
+    fn canvas_is_fullscreen(&self, document: &web_sys::Document) -> bool {
+        document.fullscreen_element().as_ref() == Some(self.canvas.as_ref())
     }
 
     pub(crate) fn with_input_handler<R>(
@@ -991,9 +973,7 @@ impl PlatformWindow for WebWindow {
             return;
         };
 
-        // `is_fullscreen` is updated by the `fullscreenchange` listener once
-        // the transition actually happens (or not, if the request fails).
-        if document.fullscreen_element().is_some() {
+        if self.inner.canvas_is_fullscreen(&document) {
             document.exit_fullscreen();
         } else {
             let canvas: &web_sys::Element = self.inner.canvas.as_ref();
@@ -1002,7 +982,10 @@ impl PlatformWindow for WebWindow {
     }
 
     fn is_fullscreen(&self) -> bool {
-        self.inner.state.borrow().is_fullscreen
+        self.inner
+            .browser_window
+            .document()
+            .is_some_and(|document| self.inner.canvas_is_fullscreen(&document))
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
