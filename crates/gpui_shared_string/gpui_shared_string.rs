@@ -2,7 +2,6 @@
 
 use std::{
     borrow::{Borrow, Cow},
-    iter,
     sync::Arc,
 };
 
@@ -139,7 +138,7 @@ impl From<&str> for SharedString {
 impl From<char> for SharedString {
     #[inline]
     fn from(c: char) -> SharedString {
-        SharedString(SmolStr::from_iter(iter::once(c)))
+        SharedString(SmolStr::new_inline(c.encode_utf8(&mut [0; 4])))
     }
 }
 
