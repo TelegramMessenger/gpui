@@ -11,6 +11,37 @@ use std::rc::Weak;
 const POOL_BYTES: u64 = 128 << 20;
 /// How many frames a temporary texture survives without being used.
 const IDLE_FRAMES: u64 = 2;
+const EFFECT_CACHE_SHRINK_MIN_CAPACITY: usize = 8;
+
+#[derive(Default)]
+struct EffectCacheRetention {
+    low_usage_frames: u32,
+    peak_low_len: usize,
+}
+
+impl EffectCacheRetention {
+    fn shrink_target(&mut self, len: usize, capacity: usize) -> Option<usize> {
+        if capacity > EFFECT_CACHE_SHRINK_MIN_CAPACITY
+            && len <= capacity / INSTANCE_DATA_SHRINK_DIVISOR as usize
+        {
+            self.peak_low_len = self.peak_low_len.max(len);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames >= INSTANCE_DATA_SHRINK_FRAMES {
+                let target = self.peak_low_len.saturating_mul(2);
+                self.reset();
+                return Some(target);
+            }
+        } else {
+            self.reset();
+        }
+        None
+    }
+
+    fn reset(&mut self) {
+        self.low_usage_frames = 0;
+        self.peak_low_len = 0;
+    }
+}
 
 type DrawKey = (
     *const u8,
@@ -50,13 +81,16 @@ pub(super) struct Effects {
     computes: FxHashMap<ComputeKey, Result<Pipeline, String>>,
     sampler: Option<wgpu::Sampler>,
     views: FxHashMap<(wgpu::Texture, Option<u32>), wgpu::TextureView>,
+    views_retention: EffectCacheRetention,
     groups: FxHashMap<GroupKey, (wgpu::BindGroup, u64)>,
+    groups_retention: EffectCacheRetention,
     uploads: Vec<Upload>,
     page: usize,
     alignment: usize,
     /// A copy of the frame. Only the parts below effects are kept up to date.
     snapshot: Option<wgpu::Texture>,
     pool: Vec<PooledTexture>,
+    pool_retention: EffectCacheRetention,
     pool_bytes_limit: u64,
     images: FxHashMap<*const EffectImage, CachedImage>,
     frame: u64,
@@ -218,22 +252,59 @@ enum Resource {
 
 /// Splits effects that follow each other into groups in which no effect reads what another draws.
 pub(super) fn groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffect>> {
-    // Two effects can share a pixel at an edge even if their bounds don't meet.
-    let pixels = |placed: &PlacedEffect| {
+    if effects.is_empty() {
+        return Vec::new();
+    }
+    let pixel_edges = |placed: &PlacedEffect| {
         let bounds = placed.effect.bounds;
-        Bounds::from_corners(
+        let pixel_bounds = Bounds::from_corners(
             gpui::point(bounds.left().floor(), bounds.top().floor()),
             gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
-        )
+        );
+        let bottom_right = pixel_bounds.bottom_right();
+        let edges = [
+            pixel_bounds.origin.x.0,
+            pixel_bounds.origin.y.0,
+            bottom_right.x.0,
+            bottom_right.y.0,
+        ];
+        (!pixel_bounds.is_empty() && edges[0] <= edges[2] && edges[1] <= edges[3]).then_some(edges)
     };
+    let intersects =
+        |a: [f32; 4], b: [f32; 4]| a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
     let mut groups: Vec<Vec<&PlacedEffect>> = Vec::new();
+    let mut group_bounds: SmallVec<[[f32; 4]; 8]> = SmallVec::new();
+    let mut group_union: Option<[f32; 4]> = None;
     for &placed in effects {
-        let bounds = pixels(placed);
-        match groups.last_mut() {
-            Some(group) if group.iter().all(|other| !pixels(other).intersects(&bounds)) => {
-                group.push(placed)
+        let edges = pixel_edges(placed);
+        let overlaps = match (group_union, edges) {
+            (Some(union), Some(edges)) if intersects(union, edges) => {
+                group_bounds.len() == 1
+                    || group_bounds.iter().any(|&other| intersects(other, edges))
             }
-            _ => groups.push(vec![placed]),
+            _ => false,
+        };
+        if let Some(group) = groups.last_mut().filter(|_| !overlaps) {
+            group.push(placed);
+            if let Some(edges) = edges {
+                group_bounds.push(edges);
+                group_union = Some(match group_union {
+                    Some(union) => [
+                        union[0].min(edges[0]),
+                        union[1].min(edges[1]),
+                        union[2].max(edges[2]),
+                        union[3].max(edges[3]),
+                    ],
+                    None => edges,
+                });
+            }
+        } else {
+            groups.push(vec![placed]);
+            group_bounds.clear();
+            if let Some(edges) = edges {
+                group_bounds.push(edges);
+            }
+            group_union = edges;
         }
     }
     groups
@@ -256,7 +327,9 @@ impl Effects {
             computes: Default::default(),
             sampler: None,
             views: Default::default(),
+            views_retention: EffectCacheRetention::default(),
             groups: Default::default(),
+            groups_retention: EffectCacheRetention::default(),
             uploads: Vec::new(),
             page: 0,
             alignment: limits
@@ -264,6 +337,7 @@ impl Effects {
                 .max(limits.min_storage_buffer_offset_alignment) as usize,
             snapshot: None,
             pool: Vec::new(),
+            pool_retention: EffectCacheRetention::default(),
             pool_bytes_limit: POOL_BYTES,
             images: Default::default(),
             frame: 0,
@@ -299,23 +373,40 @@ impl Effects {
         has_effects: bool,
         frame_to_read: Option<&wgpu::Texture>,
     ) {
-        self.groups
-            .retain(|_, (_, used)| has_effects && *used == self.frame);
-        self.uploads.retain_mut(|upload| {
-            let used = !upload.data.is_empty();
-            upload.data.clear();
-            upload.flushed = 0;
-            has_effects && used
-        });
+        if has_effects {
+            let frame = self.frame;
+            self.groups.retain(|_, (_, used)| *used == frame);
+            self.uploads.retain_mut(|upload| {
+                let used = !upload.data.is_empty();
+                upload.data.clear();
+                upload.flushed = 0;
+                used
+            });
+        } else {
+            self.groups.clear();
+            self.uploads.clear();
+        }
+        if self.uploads.is_empty() {
+            self.uploads.shrink_to_fit();
+        }
+        if let Some(target) = self
+            .groups_retention
+            .shrink_target(self.groups.len(), self.groups.capacity())
+        {
+            self.groups.shrink_to(target);
+        }
+        if let Some(target) = self
+            .views_retention
+            .shrink_target(self.views.len(), self.views.capacity())
+        {
+            self.views.shrink_to(target);
+        }
         self.page = 0;
         let counts = (self.pool.len(), self.images.len());
         self.frame += 1;
         let frame = self.frame;
         self.pool
             .retain(|pooled| pooled.last_used + IDLE_FRAMES >= frame);
-        if self.pool.is_empty() {
-            self.pool.shrink_to_fit();
-        }
         for pooled in &mut self.pool {
             // A frame that failed may not have returned its textures.
             pooled.in_use = false;
@@ -324,6 +415,15 @@ impl Effects {
             .retain(|_, image| image.owner.strong_count() > 0);
         if !has_effects {
             self.trim(None);
+        }
+        if self.pool.is_empty() {
+            self.pool.shrink_to_fit();
+            self.pool_retention.reset();
+        } else if let Some(target) = self
+            .pool_retention
+            .shrink_target(self.pool.len(), self.pool.capacity())
+        {
+            self.pool.shrink_to(target);
         }
         if let Some(frame) = frame_to_read {
             self.ensure_snapshot(device, frame);
@@ -349,10 +449,16 @@ impl Effects {
     /// Drops the textures that are only needed while a frame is drawn.
     pub(super) fn release_temporaries(&mut self) {
         self.clear_views();
+        self.groups.shrink_to_fit();
+        self.views.shrink_to_fit();
         self.uploads.clear();
+        self.uploads.shrink_to_fit();
         self.pool.clear();
         self.pool.shrink_to_fit();
         self.snapshot = None;
+        self.groups_retention.reset();
+        self.views_retention.reset();
+        self.pool_retention.reset();
     }
 
     /// Forgets the images, whose steps may sit in an encoder that was never submitted.
@@ -373,7 +479,7 @@ impl Effects {
         let first_page = self.page;
         self.run += 1;
         let snapshot = self.snapshot.clone();
-        let mut runs = Vec::new();
+        let mut runs = Vec::with_capacity(group.len());
         for placed in group {
             let effect = &placed.effect;
             let prepared = self
@@ -1977,6 +2083,221 @@ mod tests {
 
         renderer.core.effects.release_temporaries();
         assert!(renderer.core.effects.pool.is_empty());
+        assert!(renderer.core.effects.snapshot.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn effect_groups_match_naive_reference() {
+        fn naive_groups<'a>(effects: &[&'a PlacedEffect]) -> Vec<Vec<&'a PlacedEffect>> {
+            let pixels = |placed: &PlacedEffect| {
+                let bounds = placed.effect.bounds;
+                Bounds::from_corners(
+                    gpui::point(bounds.left().floor(), bounds.top().floor()),
+                    gpui::point(bounds.right().ceil(), bounds.bottom().ceil()),
+                )
+            };
+            let mut groups: Vec<Vec<&PlacedEffect>> = Vec::new();
+            for &placed in effects {
+                let bounds = pixels(placed);
+                match groups.last_mut() {
+                    Some(group) if group.iter().all(|other| !pixels(other).intersects(&bounds)) => {
+                        group.push(placed)
+                    }
+                    _ => groups.push(vec![placed]),
+                }
+            }
+            groups
+        }
+        let make = |x: f32, y: f32, width: f32, height: f32| {
+            let bounds = pixels(x, y, width, height);
+            PlacedEffect {
+                effect: Rc::new(BackdropEffect {
+                    bounds,
+                    textures: Vec::new(),
+                    steps: Vec::new(),
+                }),
+                clip: ContentMask { bounds },
+            }
+        };
+        let assert_same = |items: &[PlacedEffect]| {
+            let refs: Vec<&PlacedEffect> = items.iter().collect();
+            let actual = groups(&refs);
+            let expected = naive_groups(&refs);
+            assert_eq!(actual.len(), expected.len());
+            for (actual_group, expected_group) in actual.iter().zip(&expected) {
+                assert_eq!(actual_group.len(), expected_group.len());
+                for (&actual_item, &expected_item) in actual_group.iter().zip(expected_group) {
+                    assert!(std::ptr::eq(actual_item, expected_item));
+                }
+            }
+        };
+
+        assert_same(&[]);
+        assert_same(&[make(4., 4., 10., 10.)]);
+
+        let disjoint_chain: Vec<PlacedEffect> = (0..12)
+            .map(|i| make(i as f32 * 20., 0., 16., 16.))
+            .collect();
+        assert_same(&disjoint_chain);
+        assert_eq!(
+            groups(&disjoint_chain.iter().collect::<Vec<_>>()).len(),
+            1
+        );
+
+        let overlapping_cluster = [
+            make(0., 0., 16., 16.),
+            make(8., 8., 16., 16.),
+            make(40., 0., 16., 16.),
+            make(12., 12., 8., 8.),
+            make(48., 4., 8., 8.),
+            make(80., 0., 16., 16.),
+        ];
+        assert_same(&overlapping_cluster);
+        assert_eq!(
+            groups(&overlapping_cluster.iter().collect::<Vec<_>>()).len(),
+            3
+        );
+
+        let touching_edges = [
+            make(0., 0., 16., 16.),
+            make(16., 0., 16., 16.),
+            make(0., 16., 16., 16.),
+            make(16., 16., 16., 16.),
+        ];
+        assert_same(&touching_edges);
+        assert_eq!(groups(&touching_edges.iter().collect::<Vec<_>>()).len(), 1);
+
+        let shared_pixel_edges = [make(0., 0., 10.2, 10.), make(10.8, 0., 10., 10.)];
+        assert_same(&shared_pixel_edges);
+        assert_eq!(
+            groups(&shared_pixel_edges.iter().collect::<Vec<_>>()).len(),
+            2
+        );
+
+        let nested = [
+            make(0., 0., 64., 64.),
+            make(16., 16., 16., 16.),
+            make(18., 18., 4., 4.),
+            make(10., 10., 40., 40.),
+        ];
+        assert_same(&nested);
+        assert_eq!(groups(&nested.iter().collect::<Vec<_>>()).len(), 4);
+
+        let union_hit_member_miss = [
+            make(0., 0., 10., 10.),
+            make(40., 40., 10., 10.),
+            make(20., 20., 10., 10.),
+            make(25., 5., 10., 10.),
+            make(22., 22., 4., 4.),
+        ];
+        assert_same(&union_hit_member_miss);
+
+        let with_empty_and_edge_floats = [
+            make(0., 0., 0., 10.),
+            make(10., 10., 20., 20.),
+            make(5., 5., 0., 0.),
+            make(f32::NAN, 0., 10., 10.),
+            make(15., 15., 10., 10.),
+            make(1e10, 0., 1., 10.),
+            make(1e10 - 10., 0., 20., 10.),
+            make(0., 0., -5., 10.),
+            make(50., 50., 8., 8.),
+        ];
+        assert_same(&with_empty_and_edge_floats);
+
+        let strip_500: Vec<PlacedEffect> = (0..500)
+            .map(|i| make(i as f32 * 12., 0., 10., 10.))
+            .collect();
+        assert_same(&strip_500);
+        assert_eq!(groups(&strip_500.iter().collect::<Vec<_>>()).len(), 1);
+
+        let grid_500: Vec<PlacedEffect> = (0..500)
+            .map(|i| make((i % 25) as f32 * 12., (i / 25) as f32 * 12., 10., 10.))
+            .collect();
+        assert_same(&grid_500);
+        assert_eq!(groups(&grid_500.iter().collect::<Vec<_>>()).len(), 1);
+    }
+
+    #[test]
+    fn effect_cache_retention_waits_for_sustained_low_usage() {
+        let mut retention = EffectCacheRetention::default();
+        assert_eq!(
+            retention.shrink_target(0, EFFECT_CACHE_SHRINK_MIN_CAPACITY),
+            None
+        );
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            assert_eq!(retention.shrink_target(3, 64), None);
+        }
+        assert_eq!(retention.shrink_target(5, 64), Some(10));
+
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            assert_eq!(retention.shrink_target(2, 64), None);
+        }
+        assert_eq!(retention.shrink_target(32, 64), None);
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            assert_eq!(retention.shrink_target(2, 64), None);
+        }
+        assert_eq!(retention.shrink_target(2, 64), Some(4));
+
+        assert_eq!(retention.shrink_target(1, 64), None);
+        retention.reset();
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            assert_eq!(retention.shrink_target(0, 64), None);
+        }
+        assert_eq!(retention.shrink_target(0, 64), Some(0));
+    }
+
+    #[test]
+    fn effect_caches_shrink_after_sustained_low_usage_and_release() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut burst = Scene::default();
+        burst.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
+        for i in 0..24u32 {
+            let x = (i % 8) as f32 * 4.;
+            let y = (i / 8) as f32 * 4.;
+            paint(
+                &mut burst,
+                test_effects::channel_rotation([x, y, 2., 2.], [i + 1, i + 1]),
+                64.,
+            );
+        }
+        burst.finish();
+
+        renderer.render_scene(&burst, size())?;
+        let burst_groups_cap = renderer.core.effects.groups.capacity();
+        let burst_views_cap = renderer.core.effects.views.capacity();
+        let burst_pool_cap = renderer.core.effects.pool.capacity();
+        assert!(burst_groups_cap > EFFECT_CACHE_SHRINK_MIN_CAPACITY);
+        assert!(burst_views_cap > EFFECT_CACHE_SHRINK_MIN_CAPACITY);
+        assert!(burst_pool_cap > EFFECT_CACHE_SHRINK_MIN_CAPACITY);
+        assert_eq!(renderer.core.effects.pool.len(), 24);
+
+        let steady = rotation_scene([16, 16]);
+        for _ in 0..10 {
+            renderer.render_scene(&steady, size())?;
+        }
+        assert_eq!(renderer.core.effects.groups.capacity(), burst_groups_cap);
+        assert_eq!(renderer.core.effects.views.capacity(), burst_views_cap);
+        assert_eq!(renderer.core.effects.pool.capacity(), burst_pool_cap);
+
+        for _ in 0..(IDLE_FRAMES as usize + 2 + INSTANCE_DATA_SHRINK_FRAMES as usize) {
+            renderer.render_scene(&steady, size())?;
+        }
+        assert_eq!(renderer.core.effects.pool.len(), 1);
+        assert!(renderer.core.effects.groups.capacity() < burst_groups_cap);
+        assert!(renderer.core.effects.views.capacity() < burst_views_cap);
+        assert!(renderer.core.effects.pool.capacity() < burst_pool_cap);
+
+        renderer.core.effects.release_temporaries();
+        assert!(renderer.core.effects.groups.is_empty());
+        assert_eq!(renderer.core.effects.groups.capacity(), 0);
+        assert!(renderer.core.effects.views.is_empty());
+        assert_eq!(renderer.core.effects.views.capacity(), 0);
+        assert!(renderer.core.effects.uploads.is_empty());
+        assert_eq!(renderer.core.effects.uploads.capacity(), 0);
+        assert!(renderer.core.effects.pool.is_empty());
+        assert_eq!(renderer.core.effects.pool.capacity(), 0);
         assert!(renderer.core.effects.snapshot.is_none());
         Ok(())
     }
