@@ -109,10 +109,11 @@ impl Animation {
             // Steps rarely start on a whole nanosecond, so count them in integers.
             let (elapsed, duration) = (elapsed.as_nanos(), self.duration.as_nanos());
             let steps = steps.get() as u128;
-            let step = elapsed * steps / duration;
+            let (step, rem) = mul_div_rem(elapsed, steps, duration);
             let delta = step as f32 / steps as f32;
-            let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-            let deadline = now + Duration::from_nanos(starts_in as u64);
+            let starts_in = (duration - rem).div_ceil(steps);
+            let delay = Duration::from_nanos_u128(starts_in.min(MAX_FRAME_DELAY.as_nanos()));
+            let deadline = now + delay;
             return (delta, NextFrame::At(deadline));
         }
 
@@ -120,13 +121,31 @@ impl Animation {
         let next = match self.max_fps {
             Some(fps) if fps.is_finite() && fps > 0.0 => {
                 // A tiny rate must not overflow `Duration` or the deadline.
-                let interval = (1.0 / f64::from(fps)).min(f64::from(u32::MAX));
+                let interval = (1.0 / f64::from(fps)).min(MAX_FRAME_DELAY.as_secs_f64());
                 NextFrame::At(now + Duration::from_secs_f64(interval))
             }
             _ => NextFrame::Immediate,
         };
         (delta, next)
     }
+}
+
+const MAX_FRAME_DELAY: Duration = Duration::from_secs(u32::MAX as u64);
+
+fn mul_div_rem(a: u128, b: u128, d: u128) -> (u128, u128) {
+    let (lo, mut rem) = a.carrying_mul(b, 0);
+    if rem == 0 {
+        return (lo / d, lo % d);
+    }
+    let mut quotient = 0u128;
+    for shift in (0..128).rev() {
+        rem = (rem << 1) | ((lo >> shift) & 1);
+        if rem >= d {
+            rem -= d;
+            quotient |= 1u128 << shift;
+        }
+    }
+    (quotient, rem)
 }
 
 /// When to render an animation again. Layout decides it and prepaint requests it, so that an
@@ -1575,6 +1594,135 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert_eq!(rendered_deltas.borrow().last(), Some(&0.25));
+    }
+
+    #[gpui::test]
+    fn stepped_animation_large_duration_caps_delay(cx: &mut TestAppContext) {
+        let wrap_duration = Duration::from_nanos_u128(1u128 << 64);
+        let max_delay = Duration::from_secs(u32::MAX as u64);
+
+        cx.update(|cx| {
+            let start = cx.background_executor().now();
+            for duration in [wrap_duration, Duration::MAX] {
+                let animation = Animation::new(duration).with_steps(1);
+                let (delta, next) = animation.frame(start, start, cx);
+                assert_eq!(delta, 0.0);
+                let NextFrame::At(deadline) = next else {
+                    panic!("expected NextFrame::At for stepped animation");
+                };
+                assert_eq!(deadline.saturating_duration_since(start), max_delay);
+            }
+        });
+
+        let animation = Animation::new(wrap_duration).with_steps(1);
+        let (deltas, window) = open_test_window_with_animations(cx, vec![animation]);
+        assert_eq!(*deltas.borrow(), [0.0]);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(*deltas.borrow(), [0.0]);
+    }
+
+    #[gpui::test]
+    fn stepped_animation_large_duration_and_steps_avoid_overflow(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let start = cx.background_executor().now();
+            let animation = Animation::new(Duration::MAX).with_steps(usize::MAX);
+
+            for (elapsed, expected_step, expected_delay_64) in [
+                (
+                    Duration::from_nanos_u128((1u128 << 64) + 1),
+                    18_446_744_073_u128,
+                    Duration::from_nanos(290_448_384),
+                ),
+                (
+                    Duration::from_secs(20_000_000_000),
+                    19_999_999_999_u128,
+                    Duration::from_nanos(2),
+                ),
+                (Duration::from_secs(100), 99_u128, Duration::from_nanos(1)),
+            ] {
+                let Some(now) = start.checked_add(elapsed) else {
+                    continue;
+                };
+                let (delta, next) = animation.frame(start, now, cx);
+                assert!(delta.is_finite() && (0.0..1.0).contains(&delta));
+                let NextFrame::At(deadline) = next else {
+                    panic!("expected NextFrame::At for stepped animation");
+                };
+                let delay = deadline.saturating_duration_since(now);
+                assert!(delay > Duration::ZERO);
+                #[cfg(target_pointer_width = "64")]
+                {
+                    assert_eq!(delta, expected_step as f32 / usize::MAX as f32);
+                    assert_eq!(delay, expected_delay_64);
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                let _ = (expected_step, expected_delay_64);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn stepped_animation_regular_deadlines(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let start = cx.background_executor().now();
+            let thirds = || Animation::new(Duration::from_millis(100)).with_steps(3);
+
+            for (animation, cases) in [
+                (
+                    one_second().with_steps(4),
+                    [
+                        (Duration::ZERO, 0.0, Duration::from_millis(250)),
+                        (Duration::from_millis(249), 0.0, Duration::from_millis(1)),
+                        (Duration::from_millis(250), 0.25, Duration::from_millis(250)),
+                        (Duration::from_millis(750), 0.75, Duration::from_millis(250)),
+                    ]
+                    .as_slice(),
+                ),
+                (
+                    thirds(),
+                    [
+                        (Duration::ZERO, 0.0, Duration::from_nanos(33_333_334)),
+                        (
+                            Duration::from_nanos(33_333_333),
+                            0.0,
+                            Duration::from_nanos(1),
+                        ),
+                        (
+                            Duration::from_nanos(33_333_334),
+                            1.0 / 3.0,
+                            Duration::from_nanos(33_333_333),
+                        ),
+                        (
+                            Duration::from_nanos(66_666_667),
+                            2.0 / 3.0,
+                            Duration::from_nanos(33_333_333),
+                        ),
+                    ]
+                    .as_slice(),
+                ),
+                (
+                    thirds().repeat(),
+                    [(
+                        Duration::from_nanos(133_333_334),
+                        1.0 / 3.0,
+                        Duration::from_nanos(33_333_333),
+                    )]
+                    .as_slice(),
+                ),
+            ] {
+                for &(elapsed, expected_delta, expected_delay) in cases {
+                    let now = start + elapsed;
+                    let (delta, next) = animation.frame(start, now, cx);
+                    assert_eq!(delta, expected_delta);
+                    let NextFrame::At(deadline) = next else {
+                        panic!("expected NextFrame::At for stepped animation");
+                    };
+                    assert_eq!(deadline.saturating_duration_since(now), expected_delay);
+                }
+            }
+        });
     }
 
     #[gpui::test]
