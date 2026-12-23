@@ -5902,6 +5902,9 @@ impl Window {
 
     /// Paint a monochrome SVG into the scene for the next frame at the current stacking context.
     ///
+    /// When `data` is provided, the bytes identify the SVG in the atlas. Otherwise
+    /// `path` identifies an embedded asset.
+    ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_svg(
         &mut self,
@@ -5912,8 +5915,8 @@ impl Window {
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
-        let content = data.map_or(SvgContent::Embedded, SvgContent::Bytes);
-        self.paint_animated_svg(bounds, path, content, transformation, None, color, cx)
+        let content = data.map_or(SvgContent::Embedded(&path), SvgContent::Bytes);
+        self.paint_animated_svg(bounds, content, transformation, None, color, cx)
     }
 
     /// Like [`Self::paint_svg`], with an `animation` the window applies before every
@@ -5921,7 +5924,6 @@ impl Window {
     pub(crate) fn paint_animated_svg(
         &mut self,
         bounds: Bounds<Pixels>,
-        path: SharedString,
         content: SvgContent<'_>,
         transformation: TransformationMatrix,
         animation: Option<SpriteAnimation>,
@@ -5940,12 +5942,12 @@ impl Window {
             return Ok(());
         }
         let key = RenderSvgParams {
-            path: content.atlas_path(&path),
+            path: content.atlas_path(),
             size: mask_size,
         };
         let max_dimension = self.sprite_atlas.max_texture_dimension();
         let Some(entry) = self.sprite_atlas.get_or_insert_svg_with(key, &mut || {
-            cx.svg_renderer.with_svg(&path, content, |svg| {
+            cx.svg_renderer.with_svg(content, |svg| {
                 svg.render_alpha_mask(mask_size, max_dimension)
             })
         })?
@@ -5957,7 +5959,7 @@ impl Window {
             None => {
                 let Some(size) = cx
                     .svg_renderer
-                    .with_svg(&path, content, |svg| Ok(svg.intrinsic_size()))?
+                    .with_svg(content, |svg| Ok(svg.intrinsic_size()))?
                 else {
                     return Ok(());
                 };
