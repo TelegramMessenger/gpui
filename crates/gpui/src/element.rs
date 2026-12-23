@@ -34,9 +34,10 @@
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
-    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, ElementId, FocusHandle,
-    InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window, arena::ArenaBox,
-    key_dispatch::DispatchNodeId, util::FluentBuilder, window::with_element_arena,
+    A11ySubtreeBuilder, App, AvailableSpace, Bounds, Context, Div, ElementId, FocusHandle,
+    InspectorElementId, LayoutId, Pixels, Point, SharedString, Size, Stateful, Style, StyledText,
+    Svg, Window, arena::ArenaBox, key_dispatch::DispatchNodeId, util::FluentBuilder,
+    window::with_element_arena,
 };
 use gpui_util::collections::FxHasher;
 use std::{
@@ -387,6 +388,31 @@ impl<E: Element> Drawable<E> {
         }
     }
 
+    /// Whether the element can track focus or handle keys or actions. Any type that isn't listed
+    /// here might, because it gets the window in every phase.
+    #[inline]
+    fn needs_dispatch_node(&self) -> bool {
+        #[inline]
+        fn downcast<T: 'static>(element: &dyn Any) -> Option<&T> {
+            element.downcast_ref().or_else(|| {
+                element
+                    .downcast_ref::<Stateful<T>>()
+                    .map(|stateful| &stateful.element)
+            })
+        }
+
+        let element: &dyn Any = &self.element;
+        if let Some(div) = downcast::<Div>(element) {
+            div.needs_dispatch_node()
+        } else if let Some(svg) = downcast::<Svg>(element) {
+            svg.needs_dispatch_node()
+        } else {
+            !(element.is::<SharedString>()
+                || element.is::<&'static str>()
+                || element.is::<StyledText>())
+        }
+    }
+
     fn request_layout(&mut self, window: &mut Window, cx: &mut App) -> LayoutId {
         match mem::take(&mut self.phase) {
             ElementDrawPhase::Start => {
@@ -492,16 +518,18 @@ impl<E: Element> Drawable<E> {
                     }
                 }
 
-                let (node_id, mut prepaint) = window.prepaint_dispatch_node(layout_id, |window| {
-                    self.element.prepaint(
-                        global_id.as_ref(),
-                        inspector_id.as_ref(),
-                        bounds,
-                        &mut request_layout,
-                        window,
-                        cx,
-                    )
-                });
+                let needs_node = self.needs_dispatch_node();
+                let (node_id, mut prepaint) =
+                    window.prepaint_dispatch_node(layout_id, needs_node, |window| {
+                        self.element.prepaint(
+                            global_id.as_ref(),
+                            inspector_id.as_ref(),
+                            bounds,
+                            &mut request_layout,
+                            window,
+                            cx,
+                        )
+                    });
 
                 if pushed_a11y_node {
                     if let Some(global_id) = global_id.as_ref() {
@@ -645,7 +673,7 @@ impl<E: Element> Drawable<E> {
             | ElementDrawPhase::Painted => panic!("cannot measure after painting"),
         };
 
-        window.layout_bounds(layout_id).size
+        window.layout_root_size(layout_id)
     }
 }
 
@@ -785,7 +813,8 @@ impl AnyElement {
         self.0.paint(window, cx);
     }
 
-    /// Performs layout for this element within the given available space and returns its size.
+    /// Performs layout for this element within the given available space and returns the
+    /// size it takes up, including its margins.
     pub fn layout_as_root(
         &mut self,
         available_space: Size<AvailableSpace>,

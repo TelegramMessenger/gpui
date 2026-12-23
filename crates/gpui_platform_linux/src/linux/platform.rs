@@ -1551,6 +1551,31 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     })
 }
 
+/// The mime types that other programs read copied files from, and the item's files in each.
+/// All files or none: a path that can't be resolved, such as an empty one, isn't just left out.
+#[cfg(feature = "wayland")]
+pub(super) fn clipboard_files(item: &ClipboardItem) -> Option<[(&'static str, String); 2]> {
+    let paths = item.entries().iter().flat_map(|entry| match entry {
+        gpui::ClipboardEntry::ExternalPaths(paths) => paths.paths(),
+        gpui::ClipboardEntry::String(_) | gpui::ClipboardEntry::Image(_) => &[],
+    });
+    let uris = paths
+        .map(|path| url::Url::from_file_path(std::path::absolute(path).ok()?).ok())
+        .collect::<Option<Vec<_>>>()
+        .filter(|uris| !uris.is_empty())?;
+    let mut uri_list = String::new();
+    let mut copied_files = "copy".to_owned();
+    for uri in &uris {
+        uri_list.extend([uri.as_str(), "\r\n"]);
+        copied_files.extend(["\n", uri.as_str()]);
+    }
+    Some([
+        ("text/uri-list", uri_list),
+        // Thunar, for example, only reads this one.
+        ("x-special/gnome-copied-files", copied_files),
+    ])
+}
+
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 

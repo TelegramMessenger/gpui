@@ -3810,6 +3810,12 @@ impl Interactivity {
         }
     }
 
+    /// Whether the element tracks focus or handles keys or actions. Known once its layout is
+    /// requested, which creates the focus handles.
+    pub(crate) fn needs_dispatch_node(&self) -> bool {
+        self.tracked_focus_handle.is_some() || self.keyboard.is_some()
+    }
+
     fn paint_keyboard_listeners(&mut self, window: &mut Window, _cx: &mut App) {
         let Some(keyboard) = self.keyboard.as_mut() else {
             return;
@@ -3984,11 +3990,27 @@ impl Interactivity {
                         | Overflow::Hidden
                         | Overflow::Scroll => Pixels::ZERO,
                     };
+                    match window.locked_scroll_axis {
+                        Some(crate::Axis::Horizontal) => delta_y = Pixels::ZERO,
+                        Some(crate::Axis::Vertical) => delta_x = Pixels::ZERO,
+                        None => {}
+                    }
                     if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
                         if delta_x.abs() > delta_y.abs() {
                             delta_y = Pixels::ZERO;
                         } else {
                             delta_x = Pixels::ZERO;
+                        }
+                    }
+                    // The containers around this element get the event next. Keep them on the axis
+                    // that it scrolls along.
+                    if restrict_scroll_to_axis {
+                        let scrolls_x = !delta_x.is_zero() && scroll_max.x > PrecisePixels::ZERO;
+                        let scrolls_y = !delta_y.is_zero() && scroll_max.y > PrecisePixels::ZERO;
+                        if scrolls_x && delta.y.is_zero() {
+                            window.locked_scroll_axis = Some(crate::Axis::Horizontal);
+                        } else if scrolls_y && delta.x.is_zero() {
+                            window.locked_scroll_axis = Some(crate::Axis::Vertical);
                         }
                     }
                     // A stationary axis may have a programmatic offset for the next layout.

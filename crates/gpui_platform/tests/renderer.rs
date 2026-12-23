@@ -650,6 +650,102 @@ fn images_have_each_requested_size() -> Result<()> {
     Ok(())
 }
 
+/// Where the sides of a border have different widths, its inner edge at a rounded corner is a
+/// quarter of an ellipse.
+#[test]
+fn borders_of_different_widths_have_a_smooth_inner_edge() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut quad = solid_quad(0., 0., 64., 64., gpui::black());
+    quad.border_color = gpui::white();
+    quad.corner_radii = Corners::all(ScaledPixels(20.));
+    quad.border_widths = Edges::all(ScaledPixels(2.));
+    quad.border_widths.top = ScaledPixels(17.);
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+
+    // The ellipse is 18 pixels wide and 3 high, so the first row below the border goes from white
+    // to black over many columns. How soft an edge is differs between the backends, but not where
+    // its middle is.
+    let levels = (5..20)
+        .map(|x| rgba_pixel(&image, x, 17)[0])
+        .collect::<Vec<_>>();
+    assert!(levels[0] > 250 && levels[14] < 25, "{levels:?}");
+    for pair in levels.windows(2) {
+        assert!(pair[0] >= pair[1] && pair[0] - pair[1] < 50, "{levels:?}");
+    }
+    for x in 8..12 {
+        let from_center = (19.5 - x as f32) / 18.;
+        let depth = 3. * (1. - (1. - from_center * from_center).sqrt());
+        let expected = (depth * 255.).round() as u8;
+        let [actual, ..] = rgba_pixel(&image, x, 17);
+        assert!(
+            actual.abs_diff(expected) <= 10,
+            "pixel ({x}, 17) was {actual}, expected {expected}"
+        );
+    }
+
+    // A border that reaches the center of the corner leaves no ellipse.
+    let mut quad = solid_quad(0., 0., 64., 64., gpui::black());
+    quad.border_color = gpui::white();
+    quad.corner_radii = Corners::all(ScaledPixels(12.));
+    quad.border_widths = Edges::all(ScaledPixels(2.));
+    quad.border_widths.top = ScaledPixels(20.);
+    let mut scene = Scene::default();
+    scene.insert_primitive(quad);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(64, 64))?;
+    assert_pixel(&image, 11, 11, WHITE);
+    assert_pixel(&image, 6, 19, WHITE);
+    assert_pixel(&image, 6, 21, BLACK);
+    Ok(())
+}
+
+/// A dashed border on one side of a box that is rounded at the other end of that side.
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_squares_the_ends_of_one_sided_dashed_borders() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for vertical in [false, true] {
+        let mut quad = solid_quad(0., 0., 40., 40., gpui::black());
+        quad.border_color = gpui::white();
+        quad.border_style = BorderStyle::Dashed;
+        quad.corner_radii.top_right = ScaledPixels(8.);
+        if vertical {
+            quad.border_widths.left = ScaledPixels(6.);
+        } else {
+            quad.border_widths.bottom = ScaledPixels(6.);
+        }
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(40, 40))?;
+
+        // Every column of a horizontal border, and every row of a vertical one, is a single
+        // color, so no dash has a slanted end.
+        for along in 0..40 {
+            let position = |depth| {
+                if vertical {
+                    (depth, along)
+                } else {
+                    (along, 39 - depth)
+                }
+            };
+            let (x, y) = position(0);
+            let outer = rgba_pixel(&image, x, y);
+            for depth in 1..6 {
+                let (x, y) = position(depth);
+                assert_pixel(&image, x, y, outer);
+            }
+        }
+        // The border is drawn: a dash starts or ends at this corner.
+        let (x, y) = if vertical { (0, 39) } else { (39, 39) };
+        assert_pixel(&image, x, y, WHITE);
+    }
+    Ok(())
+}
+
 #[test]
 fn invalid_sizes_are_rejected() -> Result<()> {
     let mut renderer = headless_renderer()?;

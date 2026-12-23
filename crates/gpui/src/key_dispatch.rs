@@ -417,6 +417,9 @@ impl DispatchTree {
     }
 
     pub(crate) fn set_active_node(&mut self, node_id: DispatchNodeId) {
+        if self.active_node_id() == Some(node_id) {
+            return;
+        }
         let next_node_parent = self.nodes[node_id.0].parent;
         while self.node_stack.last().copied() != next_node_parent && !self.node_stack.is_empty() {
             self.pop_node();
@@ -3832,6 +3835,58 @@ mod tests {
             assert_eq!(test.action_count.get(), 3);
             assert_eq!(test.text.borrow().as_str(), "øå");
         });
+    }
+
+    #[crate::test]
+    fn the_input_method_gets_no_keys_while_a_shortcut_waits(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys(
+                ["ctrl-b", "ctrl-b h", "shift shift", "j j"]
+                    .map(|keys| KeyBinding::new(keys, TestAction, None)),
+            );
+        });
+        let window = cx.add_window(|_, cx| PendingTextInputTestView::new(cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        window
+            .update(cx, |test, window, cx| {
+                window.focus(&test.focus_handle, cx);
+                window.activate_window();
+            })
+            .unwrap();
+        // How many frames were asked for, and whether the input method gets keys in them.
+        let frame = |cx: &mut VisualTestContext| {
+            #[allow(deprecated, reason = "its successor isn't on every branch yet")]
+            let requests = cx.update(|window, cx| window.simulate_next_frame(cx));
+            let mut platform_window = cx.platform_window();
+            let mut input_handler = platform_window.take_input_handler().unwrap();
+            let accepts_text_input = input_handler.query_accepts_text_input();
+            platform_window.set_input_handler(input_handler);
+            (requests, accepts_text_input)
+        };
+        cx.simulate_keystrokes("a");
+        assert_eq!(frame(cx), (0, true));
+        // Shift alone often switches an input method on and off, and one that lets a letter pass
+        // doesn't compose.
+        for start in [
+            |cx: &mut VisualTestContext| simulate_modifier_tap(cx, Modifiers::shift()),
+            |cx: &mut VisualTestContext| cx.simulate_keystrokes("j"),
+        ] {
+            start(cx);
+            cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+            assert_eq!(frame(cx), (0, true));
+        }
+
+        let endings: [fn(&mut VisualTestContext); 3] = [
+            |cx| cx.simulate_keystrokes("h"),
+            |cx| cx.executor().advance_clock(PENDING_INPUT_TIMEOUT),
+            |cx| cx.simulate_keystrokes("x"),
+        ];
+        for end in endings {
+            cx.simulate_keystrokes("ctrl-b");
+            assert_eq!(frame(cx), (1, false));
+            end(cx);
+            assert_eq!(frame(cx), (1, true));
+        }
     }
 
     #[crate::test]

@@ -84,6 +84,7 @@ x11rb::atom_manager! {
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
         _NET_CLIENT_LIST_STACKING,
+        _XIM_PROTOCOL,
     }
 }
 
@@ -410,6 +411,8 @@ pub(crate) struct X11WindowState {
     colormap: Option<xproto::Colormap>,
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
+    /// The answer to the window manager's last resize, which is due after the next frame.
+    sync_counter_after_frame: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
     /// The last bounds the window had while neither maximized nor fullscreen.
     restore_bounds: Bounds<Pixels>,
@@ -461,6 +464,7 @@ pub(crate) struct X11WindowStatePtr {
     pub(super) state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
     xcb: Rc<XCBConnection>,
+    renderer_xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
 
@@ -616,6 +620,7 @@ impl X11WindowState {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        renderer_xcb: &XCBConnection,
         client_side_decorations_supported: bool,
         net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
@@ -929,7 +934,7 @@ impl X11WindowState {
             let mut renderer = {
                 let raw_window = RawWindow {
                     connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                        xcb,
+                        renderer_xcb,
                     ) as *mut _,
                     screen_id: x_screen_index,
                     window_id: x_window,
@@ -1032,6 +1037,7 @@ impl X11WindowState {
                 accesskit_adapter: None,
                 counter_id: sync_request_counter,
                 last_sync_counter: None,
+                sync_counter_after_frame: None,
             })
         });
 
@@ -1064,6 +1070,8 @@ impl Drop for X11Window {
         // The renderer's GPU objects use the X connection, and a display mode switch closes the
         // connection once no window is left in the client's window map, so both go now.
         state.renderer.take();
+        // The window can be dropped during the frame that its window manager waits for.
+        state.sync_counter_after_frame.take();
 
         maybe!({
             check_reply(
@@ -1109,6 +1117,7 @@ impl X11Window {
         compositor_gpu: Option<CompositorGpuHint>,
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
+        renderer_xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
         net_moveresize_supported_by_screen: &[bool],
         x_main_screen_index: usize,
@@ -1129,6 +1138,7 @@ impl X11Window {
                 compositor_gpu,
                 params,
                 xcb,
+                renderer_xcb,
                 client_side_decorations_supported,
                 net_moveresize_supported_by_screen,
                 x_main_screen_index,
@@ -1142,6 +1152,7 @@ impl X11Window {
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
             xcb: xcb.clone(),
+            renderer_xcb: renderer_xcb.clone(),
             x_window,
         };
 
@@ -1387,6 +1398,18 @@ impl X11WindowStatePtr {
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame.get_or_insert(fun);
         }
+        self.answer_sync_request(&mut self.state.borrow_mut());
+    }
+
+    /// Lets the window manager show the last size it set, and send the next one.
+    fn answer_sync_request(&self, state: &mut X11WindowState) {
+        if let Some(value) = state.sync_counter_after_frame.take() {
+            check_reply(
+                || "X11 sync SetCounter failed.",
+                sync::set_counter(&self.xcb, state.counter_id, value),
+            )
+            .log_err();
+        }
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
@@ -1486,10 +1509,10 @@ impl X11WindowStatePtr {
                 state.scale_factor,
             );
             if let Some(value) = state.last_sync_counter.take() {
-                check_reply(
-                    || "X11 sync SetCounter failed.",
-                    sync::set_counter(&self.xcb, state.counter_id, value),
-                )?;
+                state.sync_counter_after_frame = Some(value);
+                if !is_resize || !state.visibility.is_visible() {
+                    self.answer_sync_request(&mut state);
+                }
             }
             result
         };
@@ -1559,6 +1582,9 @@ impl X11WindowStatePtr {
     pub(crate) fn set_visibility(&self, visibility: WindowVisibility) {
         if std::mem::replace(&mut self.state.borrow_mut().visibility, visibility) == visibility {
             return;
+        }
+        if !visibility.is_visible() {
+            self.answer_sync_request(&mut self.state.borrow_mut());
         }
         let callback = self.callbacks.borrow_mut().visibility_change.take();
         if let Some(mut fun) = callback {
@@ -2093,7 +2119,7 @@ impl PlatformWindow for X11Window {
         if renderer.device_lost() {
             let raw_window = RawWindow {
                 connection: as_raw_xcb_connection::AsRawXcbConnection::as_raw_xcb_connection(
-                    &*self.0.xcb,
+                    &*self.0.renderer_xcb,
                 ) as *mut _,
                 screen_id: inner.x_screen_index,
                 window_id: self.0.x_window,
@@ -2367,6 +2393,7 @@ impl PlatformWindow for X11Window {
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let state = self.0.state.borrow();
         let client = state.client.clone();
+        let bounds = bounds.scale(state.scale_factor);
         drop(state);
         client.update_ime_position(bounds);
     }

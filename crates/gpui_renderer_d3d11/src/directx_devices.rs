@@ -204,3 +204,25 @@ fn get_device(
         ))
     }
 }
+
+/// Whether an adapter is the Microsoft Basic Render Driver, which draws on the processor.
+///
+/// It is the primary adapter where no display driver renders, as in many virtual machines. DXGI
+/// flags it as software only where it has no outputs:
+/// <https://learn.microsoft.com/windows/win32/direct3ddxgi/d3d10-graphics-programming-guide-dxgi>.
+pub(crate) fn is_basic_render_driver(vendor_id: u32, device_id: u32) -> bool {
+    (vendor_id, device_id) == (0x1414, 0x8c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_basic_render_driver;
+
+    #[test]
+    fn only_the_basic_render_driver_is_recognized() {
+        assert!(is_basic_render_driver(0x1414, 0x8c));
+        // Another device of Microsoft, and a GPU.
+        assert!(!is_basic_render_driver(0x1414, 0x8e));
+        assert!(!is_basic_render_driver(0x10de, 0x8c));
+    }
+}

@@ -81,12 +81,16 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod dispatch;
+#[cfg(test)]
+mod dispatch_node_tests;
 mod focus;
 mod frame_records;
 mod image_atlas;
 mod native_view;
 mod prompts;
 mod replay;
+#[cfg(test)]
+mod scroll_tests;
 mod style;
 mod tab_stop;
 
@@ -2065,6 +2069,10 @@ pub struct Window {
     focus_lost_listeners: SingleSubscriberSet<AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
+    scroll_gesture: Option<crate::gestures::ScrollGesture>,
+    /// The axis that the scroll event being dispatched is limited to, because an element with
+    /// `restrict_scroll_to_axis` scrolled along it.
+    pub(crate) locked_scroll_axis: Option<crate::Axis>,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     /// Whether the pointer left the window after `mouse_position`, so that nothing is hovered.
@@ -2113,6 +2121,8 @@ pub struct Window {
     pending_input: Option<PendingInput>,
     pending_modifier: ModifierState,
     pub(crate) pending_input_observers: SingleSubscriberSet<AnyObserver>,
+    /// The last [`Self::binding_waits_after_shortcut`] that the platform knows of.
+    binding_waited_after_shortcut: bool,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
@@ -3328,6 +3338,8 @@ impl Window {
             focus_lost_listeners: SingleSubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
+            scroll_gesture: None,
+            locked_scroll_axis: None,
             mouse_position,
             mouse_hit_test: HitTest::default(),
             pointer_left: false,
@@ -3369,6 +3381,7 @@ impl Window {
             pending_input: None,
             pending_modifier: ModifierState::default(),
             pending_input_observers: SingleSubscriberSet::new(),
+            binding_waited_after_shortcut: false,
             prompt: None,
             client_inset: None,
             image_cache_stack: Vec::new(),
@@ -5298,6 +5311,8 @@ impl Window {
                 x1: (self.viewport_size.width.0 * scale) as f64,
                 y1: (self.viewport_size.height.0 * scale) as f64,
             });
+        } else {
+            self.a11y.clear_frame();
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -6591,12 +6606,16 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        if shadows.is_empty() {
+            return;
+        }
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
         for shadow in shadows {
-            if shadow.inset {
+            let color = shadow.color.opacity(opacity);
+            if shadow.inset || color.is_transparent() {
                 continue;
             }
             let shape_bounds =
@@ -6612,7 +6631,7 @@ impl Window {
                 bounds: shape_bounds.dilate(blur_radius * 3.),
                 content_mask,
                 corner_radii: Corners::default(),
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds,
                 shape_corner_radii: Self::spread_corner_radii(corner_radii, shadow.spread_radius)
                     .scale(scale_factor),
@@ -6644,7 +6663,8 @@ impl Window {
         // Holes are measured from the snapped edges, so the shadow is as wide on opposite sides.
         let snapped_bounds = element_bounds.map(|value| px(value.0 / scale_factor));
         for shadow in shadows {
-            if !shadow.inset {
+            let color = shadow.color.opacity(opacity);
+            if !shadow.inset || color.is_transparent() {
                 continue;
             }
             let hole = (snapped_bounds + shadow.offset).dilate(-shadow.spread_radius);
@@ -6655,7 +6675,7 @@ impl Window {
                 bounds: element_bounds,
                 content_mask,
                 corner_radii: element_corner_radii,
-                color: shadow.color.opacity(opacity),
+                color,
                 shape_bounds: self.cover_bounds(hole),
                 shape_corner_radii: hole_corner_radii.scale(scale_factor),
                 inset: true.into(),
@@ -6741,6 +6761,17 @@ impl Window {
 
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
+        // A scrolled container paints all of its children, and most of them are outside the clip.
+        // The scene drops a hidden quad, so its border and corners aren't snapped and split first.
+        let content_mask = self.snapped_content_mask();
+        if snapped_bounds.intersect(&content_mask.bounds).is_empty() {
+            self.rendered_frame.insert_primitive(Quad {
+                bounds: snapped_bounds,
+                content_mask,
+                ..Quad::default()
+            });
+            return;
+        }
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let corner_radii =
             self.snap_corner_radii(quad.corner_radii, quad.bounds.size, snapped_bounds.size);
@@ -6857,6 +6888,9 @@ impl Window {
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
         let opacity = self.element_opacity();
+        if opacity <= 0. {
+            return;
+        }
         let color: Background = color.into();
         self.rendered_frame.insert_primitive(PaintedPath::scaled(
             path,
@@ -6937,7 +6971,12 @@ impl Window {
     /// it once rather than for every glyph.
     pub(crate) fn glyph_paint_state(&self) -> GlyphPaintState {
         GlyphPaintState {
-            content_mask: self.snapped_content_mask(),
+            // Glyphs without opacity are skipped like those outside the mask.
+            content_mask: if self.element_opacity() <= 0. {
+                ContentMask::default()
+            } else {
+                self.snapped_content_mask()
+            },
             resolved_font: None,
             subpixel_rendering: false,
             raw_color: None,
@@ -7196,7 +7235,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
-        let element_opacity = self.element_opacity();
+        let color = color.opacity(self.element_opacity());
+        if color.is_transparent() {
+            return Ok(());
+        }
         let bounds = self.snap_bounds(bounds);
 
         let mask_size = bounds
@@ -7252,7 +7294,7 @@ impl Window {
             animation: SpriteAnimationId::NONE,
             bounds: final_bounds,
             content_mask,
-            color: color.opacity(element_opacity),
+            color,
             tile: entry.tile,
             transformation,
         };
@@ -7285,6 +7327,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let opacity = self.element_opacity();
+        if opacity <= 0. {
+            return Ok(());
+        }
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
             return Ok(());
@@ -7392,7 +7438,6 @@ impl Window {
         let corner_radii = corner_radii
             .scale(self.scale_factor())
             .clamp_radii_for_quad_size(visible_bounds_snapped.size);
-        let opacity = self.element_opacity();
 
         let sprite = PolychromeSprite {
             order: 0,
@@ -7708,6 +7753,15 @@ impl Window {
         bounds
     }
 
+    /// The space that an element laid out as a root takes up, including its margins.
+    pub(crate) fn layout_root_size(&self, layout_id: LayoutId) -> Size<Pixels> {
+        self.invalidator.debug_assert_prepaint();
+        self.layout_engine
+            .as_ref()
+            .unwrap()
+            .snapped_root_size(layout_id, self.scale_factor())
+    }
+
     /// This method should be called during `prepaint`. You can use
     /// the returned [Hitbox] during `paint` or in an event handler
     /// to determine whether the inserted hitbox was the topmost.
@@ -7748,22 +7802,34 @@ impl Window {
             .push_window_control_hitbox(area, hitbox_id);
     }
 
+    /// Prepaints an element and returns its dispatch node. An element that doesn't need one of
+    /// its own shares the node of its closest ancestor that has one.
     #[inline]
     pub(crate) fn prepaint_dispatch_node<R>(
         &mut self,
         layout_id: LayoutId,
+        needs_node: bool,
         prepaint: impl FnOnce(&mut Self) -> R,
     ) -> (DispatchNodeId, R) {
-        let node_id = self.rendered_frame.dispatch_tree.push_node();
-        self.rendered_frame
-            .records
-            .current()
-            .dispatch_nodes
-            .push(node_id);
+        let tree = &mut self.rendered_frame.dispatch_tree;
+        let nodes = &mut self.rendered_frame.records.current().dispatch_nodes;
+        // Reusing a record moves its first node to another parent, so that one can't be shared.
+        let shared_node = if needs_node || nodes.is_empty() {
+            None
+        } else {
+            tree.active_node_id()
+        };
+        let node_id = shared_node.unwrap_or_else(|| {
+            let node_id = tree.push_node();
+            nodes.push(node_id);
+            node_id
+        });
         let parent = self.prepaint_layout_id.replace(layout_id);
         let result = prepaint(self);
         self.prepaint_layout_id = parent;
-        self.rendered_frame.dispatch_tree.pop_node();
+        if shared_node.is_none() {
+            self.rendered_frame.dispatch_tree.pop_node();
+        }
         (node_id, result)
     }
 
@@ -8643,6 +8709,8 @@ impl Window {
             .map(|mouse_down| mouse_down.button);
 
         let root = self.rendered_frame.records.root();
+        let scrolls_beside_pointer = self.follow_scroll_gesture(event, cx);
+        self.locked_scroll_axis = None;
 
         // Capture phase, events bubble from back to front. Handlers for this phase are used for
         // special purposes, such as detecting events outside of a given Bounds.
@@ -8697,6 +8765,10 @@ impl Window {
             })
         {
             self.captured_hitbox = None;
+        }
+
+        if scrolls_beside_pointer {
+            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
         }
 
         // Runs after the listeners so that a drag they start takes effect in this event. Resolving
@@ -9125,6 +9197,11 @@ impl Window {
     }
 
     pub(crate) fn pending_input_changed(&mut self, cx: &mut App) {
+        let waits = self.binding_waits_after_shortcut(cx);
+        if mem::replace(&mut self.binding_waited_after_shortcut, waits) != waits {
+            // Platforms ask in their frames whether the input method gets the keys.
+            self.on_next_frame(|_, _| {});
+        }
         self.pending_input_observers
             .clone()
             .retain(|callback| callback(self, cx));
@@ -9206,6 +9283,30 @@ impl Window {
     /// Determine whether a potential multi-stroke key binding is in progress on this window.
     pub fn has_pending_keystrokes(&self) -> bool {
         self.pending_input().is_some()
+    }
+
+    /// Whether a multi-key binding that began with a shortcut waits for its next key.
+    ///
+    /// Only a shortcut passes an input method that composes letters. A letter that reached the
+    /// window shows that it doesn't compose, and a tap of a modifier may switch it on or off.
+    pub(crate) fn binding_waits_after_shortcut(&self, cx: &App) -> bool {
+        use crate::OperatingSystem::{Ios, Mac, Windows};
+
+        self.pending_input_keystrokes().is_some_and(|keystrokes| {
+            let os = cx.platform_info().os;
+            keystrokes.iter().any(|keystroke| {
+                let modifiers = keystroke.modifiers;
+                let has_shortcut_modifier = match os {
+                    // Option types, and `key_char` is empty for shortcuts.
+                    Mac | Ios => false,
+                    // AltGr arrives as Control and Alt.
+                    Windows => modifiers.platform || modifiers.control != modifiers.alt,
+                    _ => modifiers.platform || modifiers.control || modifiers.alt,
+                };
+                (keystroke.key_char.is_none() || has_shortcut_modifier)
+                    && !keystroke.is_modifier_key()
+            })
+        })
     }
 
     #[cfg(test)]
@@ -10099,6 +10200,25 @@ impl Window {
                 self.paint_quad(crate::fill(hitbox.bounds, crate::rgba(0x61afef4d)));
             }
         }
+    }
+
+    /// Lets a scroll event of a trackpad gesture hit what is under the place where the gesture
+    /// started. Returns whether the pointer is somewhere else by now.
+    fn follow_scroll_gesture(&mut self, event: &dyn Any, cx: &App) -> bool {
+        let Some(scroll) = event.downcast_ref::<crate::ScrollEvent>() else {
+            return false;
+        };
+        let now = cx.background_executor().now();
+        self.scroll_gesture =
+            crate::gestures::ScrollGesture::follow(self.scroll_gesture, scroll, now);
+        let Some(start) = self.scroll_gesture.map(|gesture| gesture.position) else {
+            return false;
+        };
+        if start == scroll.position {
+            return false;
+        }
+        self.mouse_hit_test = self.rendered_frame.hit_test(start);
+        true
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -16515,6 +16635,152 @@ mod tests {
                 assert_eq!(quad.corner_radii, expected);
             }
         });
+    }
+
+    #[gpui::test]
+    fn nothing_is_painted_without_opacity(cx: &mut TestAppContext) {
+        use crate::{BoxShadow, FontId, GlyphId, TextSystem, WindowTextSystem};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let text_system =
+            Arc::new(crate::text_system::font_resolution_tests::CountingTextSystem::new(1));
+        let opacity = Rc::new(Cell::new(0.));
+        let window = cx.add_window(|window, _| {
+            window.text_system = Rc::new(WindowTextSystem::new(Arc::new(TextSystem::new(
+                text_system.clone(),
+            ))));
+            let opacity = opacity.clone();
+            PaintTestView(Rc::new(move |window| {
+                let color = crate::red();
+                let area = Bounds::new(point(px(10.), px(10.)), size(px(40.), px(20.)));
+                let origin = area.origin;
+                window.with_element_opacity(Some(opacity.get()), |window| {
+                    let shadow = BoxShadow::new(px(0.), px(2.), color).blur_radius(px(4.));
+                    let shadows = [shadow.clone(), shadow.inset()];
+                    window.paint_drop_shadows(area, Corners::default(), &shadows);
+                    window.paint_inset_shadows(area, Corners::default(), &shadows);
+
+                    let mut path = crate::PathBuilder::fill();
+                    path.move_to(origin);
+                    path.line_to(area.top_right());
+                    path.line_to(area.bottom_right());
+                    path.close();
+                    window.paint_path(path.build().unwrap(), color);
+
+                    window
+                        .paint_glyph(origin, FontId(1), GlyphId(1), px(12.), color)
+                        .unwrap();
+                    window
+                        .paint_emoji(origin, FontId(1), GlyphId(2), px(12.))
+                        .unwrap();
+                });
+            }))
+        });
+        for (value, count) in [(0., 0), (0.5, 1)] {
+            opacity.set(value);
+            cx.update_window(window.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let scene = &window.rendered_frame.scene;
+                let mut paths = Vec::new();
+                for path in &scene.paths {
+                    path.append_to(&mut paths, &mut Vec::new(), &mut Vec::new());
+                }
+                let shadows = scene.shadows.iter().map(|shadow| shadow.color);
+                let glyphs = scene.monochrome_sprites.iter().map(|sprite| sprite.color);
+                let paths = paths.iter().map(|path| path.color.as_solid().unwrap());
+                let colors: Vec<_> = shadows.chain(glyphs).chain(paths).collect();
+                assert_eq!(colors, vec![crate::red().alpha(value); 4 * count]);
+                let emoji = scene.polychrome_sprites.iter().map(|sprite| sprite.opacity);
+                assert_eq!(emoji.collect::<Vec<_>>(), vec![value; count]);
+                assert_eq!(
+                    text_system.rasterize_calls.load(Ordering::SeqCst),
+                    2 * count
+                );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn only_quads_outside_the_clip_are_dropped(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let clip = Bounds::new(point(px(30.3), px(40.3)), size(px(20.), px(20.)));
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let mask = window.snapped_content_mask().bounds;
+                let mut hidden = 0;
+                for (x, y) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (1., 1.)] {
+                    for half_pixels in -5..=5 {
+                        // Over an edge of the clip, or up to three device pixels beside it.
+                        let distance = 20. + half_pixels as f32 * 0.5 / scale;
+                        let bounds = clip + point(px(x * distance), px(y * distance));
+                        let snapped = window.snap_bounds(bounds);
+                        let is_visible = snapped.left() < mask.right()
+                            && snapped.right() > mask.left()
+                            && snapped.top() < mask.bottom()
+                            && snapped.bottom() > mask.top();
+                        for quad in [
+                            crate::fill(bounds, crate::red()),
+                            crate::fill(bounds, crate::red()).corner_radii(px(4.)),
+                            crate::fill(bounds, crate::red())
+                                .border_widths(px(2.))
+                                .border_color(crate::blue()),
+                            crate::outline(bounds, crate::blue(), Default::default())
+                                .corner_radii(px(4.)),
+                        ] {
+                            window.clear_painted_scene();
+                            window.paint_quad(quad);
+                            let scene = window.flatten_painted_scene();
+                            let message = format!("scale={scale}, bounds={snapped:?}, {mask:?}");
+                            assert_eq!(!scene.quads.is_empty(), is_visible, "{message}");
+                            let mut quads = scene.quads.iter();
+                            assert!(
+                                quads.all(|quad| !quad.background.is_transparent()
+                                    || !quad.border_color.is_transparent()),
+                                "{message}"
+                            );
+                            hidden += usize::from(!is_visible);
+                        }
+                    }
+                }
+                assert!(hidden > 40);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn tooltip_with_a_margin_stays_inside_the_window(cx: &mut TestAppContext) {
+        use crate::StatefulInteractiveElement as _;
+
+        let window = cx.add_window(|_, _| {
+            FnView(Box::new(|_, _| {
+                div()
+                    .id("hover-target")
+                    .size_full()
+                    .tooltip(|_, cx| {
+                        fn_view(cx, |_, _| {
+                            div()
+                                .m(px(20.))
+                                .size(px(100.))
+                                .debug_selector(|| "tooltip".into())
+                                .into_any_element()
+                        })
+                        .into()
+                    })
+                    .into_any_element()
+            }))
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.simulate_mouse_move(point(px(790.), px(590.)), None, crate::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            cx.debug_bounds("tooltip").unwrap().origin,
+            point(px(669.), px(469.))
+        );
     }
 
     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);

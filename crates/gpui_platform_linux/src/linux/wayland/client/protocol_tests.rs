@@ -1,0 +1,439 @@
+//! Tests with a small compositor that speaks the wire protocol, without a display server.
+use super::WaylandConnection;
+use crate::linux::{LinuxCommon, wayland::clipboard::TEXT_MIME_TYPES};
+use gpui::{
+    Bounds, ClipboardEntry, ClipboardItem, Empty, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, GraphicalEnvironment, PlatformWindow, Point, WindowBounds, WindowHandle,
+    WindowKind, WindowParams, point, popup::PopupOptions, px, size,
+};
+use std::{
+    any::Any,
+    cell::RefCell,
+    io::{Read as _, Write as _},
+    os::{fd::AsRawFd as _, unix::net::UnixStream},
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use url::Url;
+use wayland_client::{
+    Connection, Proxy as _,
+    protocol::{
+        wl_data_device_manager::{self, DndAction},
+        wl_data_source, wl_display, wl_pointer, wl_registry, wl_seat, wl_shm,
+    },
+};
+use wayland_protocols::{
+    wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1,
+    xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_wm_base},
+};
+
+const DISPLAY: u32 = 1;
+
+/// Its arguments are the words of the message, so a string takes several of them.
+struct Request {
+    object: u32,
+    opcode: u16,
+    arguments: Vec<u32>,
+}
+
+/// A client without an app, so a test decides when it handles its events. Its compositor announces
+/// globals, answers round trips and writes every request down. The rest is up to the test.
+struct Session {
+    event_loop: calloop::EventLoop<'static, ()>,
+    client: WaylandConnection,
+    socket: UnixStream,
+    globals: Vec<(&'static str, u32)>,
+    requests: Arc<Mutex<Vec<Request>>>,
+    _receivers: Box<dyn Any>,
+    _only_session: MutexGuard<'static, ()>,
+}
+
+/// NVIDIA's Vulkan driver can crash when two threads open windows at the same time.
+static ONLY_SESSION: Mutex<()> = Mutex::new(());
+
+impl Session {
+    /// Connects to a compositor that has these globals beside the ones that every window needs.
+    fn connect(more_globals: &[(&'static str, u32)]) -> Self {
+        let only_session = ONLY_SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut globals = vec![
+            ("wl_compositor", 6),
+            ("wl_shm", 1),
+            ("wl_seat", 7),
+            ("wl_output", 4),
+            ("xdg_wm_base", 6),
+        ];
+        globals.extend(more_globals);
+        let (client, socket) = UnixStream::pair().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        std::thread::spawn({
+            let (socket, globals) = (socket.try_clone().unwrap(), globals.clone());
+            let requests = requests.clone();
+            move || serve(socket, &globals, &requests)
+        });
+
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let (common, main, power) = LinuxCommon::new(event_loop.get_signal());
+        let client = WaylandConnection::attach(
+            event_loop.handle(),
+            Rc::new(RefCell::new(common)),
+            &GraphicalEnvironment::default(),
+            Some(client),
+            None,
+        )
+        .unwrap();
+        Self {
+            event_loop,
+            client,
+            socket,
+            globals,
+            requests,
+            _receivers: Box::new((main, power)),
+            _only_session: only_session,
+        }
+    }
+
+    fn open_window(&self, id: u64, kind: WindowKind) -> Box<dyn PlatformWindow> {
+        let params = WindowParams {
+            window_bounds: WindowBounds::Windowed(Bounds::new(
+                Point::default(),
+                size(px(800.), px(600.)),
+            )),
+            titlebar: None,
+            kind,
+            is_movable: true,
+            app_owns_titlebar_drag: false,
+            is_resizable: true,
+            is_minimizable: true,
+            focus: true,
+            show: true,
+            icon: None,
+            display_id: None,
+            app_id: None,
+            window_min_size: None,
+        };
+        let handle = WindowHandle::<Empty>::new(id.into());
+        self.client.open_window(handle.into(), params).unwrap()
+    }
+
+    /// The arguments of every such request until now.
+    fn requests(&self, object: u32, opcode: u16) -> Vec<Vec<u32>> {
+        let backend = self.client.0.borrow().wl_seat.backend().upgrade();
+        Connection::from_backend(backend.unwrap())
+            .roundtrip()
+            .unwrap();
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|request| (request.object, request.opcode) == (object, opcode))
+            .map(|request| request.arguments.clone())
+            .collect()
+    }
+
+    fn last_request(&self, object: u32, opcode: u16) -> Vec<u32> {
+        self.requests(object, opcode).pop().unwrap()
+    }
+
+    /// The client's object for a global.
+    fn bound(&self, interface: &str) -> u32 {
+        let name = self.globals.iter().position(|global| global.0 == interface);
+        let name = name.unwrap() as u32;
+        let registry = self.requests(DISPLAY, wl_display::REQ_GET_REGISTRY_OPCODE)[0][0];
+        let binds = self.requests(registry, wl_registry::REQ_BIND_OPCODE);
+        let bind = binds.iter().find(|arguments| arguments[0] == name);
+        *bind.unwrap().last().unwrap()
+    }
+
+    /// Sends an event and lets the client handle it.
+    fn emit(&mut self, object: u32, opcode: u16, arguments: &[u32]) {
+        send(&mut self.socket, object, opcode, arguments).unwrap();
+        self.event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+    }
+
+    /// What another program gets when it asks a data source for this type.
+    fn paste(&mut self, source: u32, mime_type: &str) -> String {
+        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let send = wl_data_source::EVT_SEND_OPCODE;
+        let request = message(source, send, &string_arguments(mime_type));
+        send_with_file(&self.socket, &request, &writer);
+        drop(writer);
+        // The client writes when its event loop finds that the file is ready.
+        for _ in 0..2 {
+            self.event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        }
+        reader
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut contents = String::new();
+        reader.read_to_string(&mut contents).unwrap();
+        contents
+    }
+}
+
+fn serve(
+    mut socket: UnixStream,
+    globals: &[(&str, u32)],
+    requests: &Mutex<Vec<Request>>,
+) -> std::io::Result<()> {
+    let mut registries = Vec::new();
+    loop {
+        let mut header = [0; 8];
+        socket.read_exact(&mut header)?;
+        let [object, size_and_opcode] = [&header[..4], &header[4..]].map(word);
+        let mut arguments = vec![0; (size_and_opcode >> 16) as usize - header.len()];
+        socket.read_exact(&mut arguments)?;
+        let arguments: Vec<u32> = arguments.chunks_exact(4).map(word).collect();
+        let opcode = size_and_opcode as u16;
+        match (object, opcode) {
+            (DISPLAY, wl_display::REQ_SYNC_OPCODE) => send(&mut socket, arguments[0], 0, &[0])?,
+            (DISPLAY, wl_display::REQ_GET_REGISTRY_OPCODE) => {
+                registries.push(arguments[0]);
+                for (name, (interface, version)) in globals.iter().enumerate() {
+                    let mut global = vec![name as u32];
+                    global.extend(string_arguments(interface));
+                    global.push(*version);
+                    send(&mut socket, arguments[0], 0, &global)?;
+                }
+            }
+            (registry, wl_registry::REQ_BIND_OPCODE)
+                if registries.contains(&registry)
+                    && globals[arguments[0] as usize].0 == "wl_shm" =>
+            {
+                let shm = arguments[arguments.len() - 1];
+                for format in [wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888] {
+                    send(
+                        &mut socket,
+                        shm,
+                        wl_shm::EVT_FORMAT_OPCODE,
+                        &[format.into()],
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        requests.lock().unwrap().push(Request {
+            object,
+            opcode,
+            arguments,
+        });
+    }
+}
+
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// A string is its length, with a zero byte at the end, and its bytes.
+fn string(words: &[u32]) -> String {
+    let bytes = words[1..].iter().flat_map(|word| word.to_ne_bytes());
+    let bytes: Vec<u8> = bytes.take(words[0] as usize - 1).collect();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The opposite of `string`.
+fn string_arguments(text: &str) -> Vec<u32> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.resize((text.len() + 1).next_multiple_of(4), 0);
+    let mut arguments = vec![text.len() as u32 + 1];
+    arguments.extend(bytes.chunks_exact(4).map(word));
+    arguments
+}
+
+fn message(object: u32, opcode: u16, arguments: &[u32]) -> Vec<u8> {
+    let size = 8 + arguments.len() as u32 * 4;
+    let mut message = vec![object, size << 16 | u32::from(opcode)];
+    message.extend(arguments);
+    message.iter().flat_map(|word| word.to_ne_bytes()).collect()
+}
+
+fn send(
+    socket: &mut UnixStream,
+    object: u32,
+    opcode: u16,
+    arguments: &[u32],
+) -> std::io::Result<()> {
+    socket.write_all(&message(object, opcode, arguments))
+}
+
+/// The standard library can't send a file with a message yet.
+fn send_with_file(socket: &UnixStream, message: &[u8], file: &UnixStream) {
+    let file = file.as_raw_fd();
+    let mut data = libc::iovec {
+        iov_base: message.as_ptr().cast_mut().cast(),
+        iov_len: message.len(),
+    };
+    // Room for one file, aligned like a `cmsghdr`.
+    let mut control = [0_usize; 8];
+    // SAFETY: The pointers in `header` stay valid until `sendmsg` returns, and it only reads
+    // through them. `control` is larger than `CMSG_SPACE` of one file, so its first header exists.
+    let sent = unsafe {
+        let size = size_of_val(&file) as u32;
+        let mut header: libc::msghdr = std::mem::zeroed();
+        header.msg_iov = &mut data;
+        header.msg_iovlen = 1;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = libc::CMSG_SPACE(size) as _;
+        let files = libc::CMSG_FIRSTHDR(&header);
+        (*files).cmsg_level = libc::SOL_SOCKET;
+        (*files).cmsg_type = libc::SCM_RIGHTS;
+        (*files).cmsg_len = libc::CMSG_LEN(size) as _;
+        libc::CMSG_DATA(files).cast::<i32>().write_unaligned(file);
+        libc::sendmsg(socket.as_raw_fd(), &header, 0)
+    };
+    assert_eq!(sent, message.len() as isize);
+}
+
+// A file manager may choose a move within a disk, which takes the file away from the app.
+#[test]
+fn dragged_files_are_offered_for_copying_only() {
+    let session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let window = session.open_window(1, WindowKind::Normal);
+    let paths = FileDragPaths::new([(PathBuf::from("/tmp/photo"), false)]);
+    assert!(window.start_external_drag(&ExternalDragPayload::Files(paths)));
+
+    let manager = session.bound("wl_data_device_manager");
+    let new_source = wl_data_device_manager::REQ_CREATE_DATA_SOURCE_OPCODE;
+    let source = session.last_request(manager, new_source)[0];
+    let actions = session.requests(source, wl_data_source::REQ_SET_ACTIONS_OPCODE);
+    assert_eq!(actions, [[DndAction::Copy.bits()]]);
+}
+
+#[test]
+fn copied_files_can_be_pasted_in_file_managers() {
+    let mut session = Session::connect(&[("wl_data_device_manager", 3)]);
+    let _window = session.open_window(1, WindowKind::Normal);
+    // Only a window that was clicked may copy.
+    let wm_base = session.bound("xdg_wm_base");
+    let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1];
+    let seat = session.bound("wl_seat");
+    let capabilities = wl_seat::Capability::Pointer.bits();
+    session.emit(seat, wl_seat::EVT_CAPABILITIES_OPCODE, &[capabilities]);
+    let pointer = session.last_request(seat, wl_seat::REQ_GET_POINTER_OPCODE)[0];
+    let enter = [1, surface, 0, 0];
+    session.emit(pointer, wl_pointer::EVT_ENTER_OPCODE, &enter);
+    let press = [2, 0, 0x110, wl_pointer::ButtonState::Pressed.into()];
+    session.emit(pointer, wl_pointer::EVT_BUTTON_OPCODE, &press);
+
+    // Copies files and returns the data source and the types that it offers.
+    let copy = |session: &Session, item: &ClipboardItem| {
+        session.client.write_to_clipboard(item.clone());
+        let manager = session.bound("wl_data_device_manager");
+        let new_source = wl_data_device_manager::REQ_CREATE_DATA_SOURCE_OPCODE;
+        let source = session.last_request(manager, new_source)[0];
+        let offers = session.requests(source, wl_data_source::REQ_OFFER_OPCODE);
+        let offers: Vec<String> = offers.iter().map(|words| string(words)).collect();
+        (source, offers)
+    };
+    let files = |paths: [&str; 2]| {
+        let paths = paths.iter().map(PathBuf::from).collect();
+        ClipboardItem::from(ClipboardEntry::ExternalPaths(ExternalPaths(paths)))
+    };
+    let item = files(["/tmp/資料 100%.txt", "Cargo.toml"]);
+    let (source, offers) = copy(&session, &item);
+    let file_types = ["text/uri-list", "x-special/gnome-copied-files"];
+    assert_eq!(offers[..2], file_types);
+    assert_eq!(offers[2..5], TEXT_MIME_TYPES);
+
+    // Other programs have another current directory.
+    let directory = std::env::current_dir().unwrap();
+    let first = "file:///tmp/%E8%B3%87%E6%96%99%20100%25.txt";
+    let second = Url::from_file_path(directory.join("Cargo.toml")).unwrap();
+    let uri_list = format!("{first}\r\n{second}\r\n");
+    assert_eq!(session.paste(source, file_types[0]), uri_list);
+    let copied_files = format!("copy\n{first}\n{second}");
+    assert_eq!(session.paste(source, file_types[1]), copied_files);
+    let text = item.text().unwrap();
+    for mime_type in TEXT_MIME_TYPES {
+        assert_eq!(session.paste(source, mime_type), text);
+    }
+
+    // A path that isn't one of a file is only text.
+    let (_, offers) = copy(&session, &files(["/tmp/one.txt", ""]));
+    assert_eq!(offers[..3], TEXT_MIME_TYPES);
+}
+
+#[test]
+fn the_gpu_of_the_compositor_is_asked_for_on_the_connection_of_the_app() {
+    let session = Session::connect(&[("zwp_linux_dmabuf_v1", 4)]);
+    let dmabuf = session.bound("zwp_linux_dmabuf_v1");
+    let get_feedback = zwp_linux_dmabuf_v1::REQ_GET_DEFAULT_FEEDBACK_OPCODE;
+    assert_eq!(session.requests(dmabuf, get_feedback).len(), 1);
+}
+
+// A popup is drawn once before its first configure. That draw may resize it or give it a shadow.
+#[test]
+fn a_popup_opens_at_the_size_that_its_first_draw_asks_for() {
+    // The popup asks for 800 by 600 when it is created.
+    for (screen, inset, resize, expected, expected_repositions) in [
+        (1000, 0., None, (800., 600.), 0),
+        (1000, 0., Some((300., 250.)), (300., 250.), 1),
+        (1000, 10., None, (800., 600.), 1),
+        (1000, 10., Some((300., 250.)), (300., 250.), 1),
+        // The compositor has the last word.
+        (200, 0., Some((300., 250.)), (200., 200.), 1),
+    ] {
+        let mut session = Session::connect(&[]);
+        let _parent = session.open_window(1, WindowKind::Normal);
+        let mut popup = session.open_window(
+            2,
+            WindowKind::AnchoredPopup(PopupOptions {
+                parent: WindowHandle::<Empty>::new(1.into()).into(),
+                anchor_rect: Bounds::new(point(px(200.), px(140.)), size(px(1.), px(1.))),
+                anchor: Default::default(),
+                gravity: Default::default(),
+                constraint_adjustment: Default::default(),
+                offset: Default::default(),
+                grab: false,
+            }),
+        );
+        popup.set_client_inset(px(inset));
+        if let Some((width, height)) = resize {
+            popup.resize(size(px(width), px(height)));
+        }
+
+        let wm_base = session.bound("xdg_wm_base");
+        let surface = session.last_request(wm_base, xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[0];
+        let xdg_popup = session.last_request(surface, xdg_surface::REQ_GET_POPUP_OPCODE)[0];
+        let repositions = |session: &Session| {
+            let reposition = xdg_popup::REQ_REPOSITION_OPCODE;
+            session.requests(xdg_popup, reposition)
+        };
+        // Like a compositor, answers with the size of the last positioner.
+        let grant = |session: &mut Session, serial| {
+            let create = xdg_wm_base::REQ_CREATE_POSITIONER_OPCODE;
+            let positioner = session.last_request(wm_base, create)[0];
+            let size = session.last_request(positioner, xdg_positioner::REQ_SET_SIZE_OPCODE);
+            if let Some(reposition) = repositions(session).pop() {
+                let token = reposition[1];
+                session.emit(xdg_popup, xdg_popup::EVT_REPOSITIONED_OPCODE, &[token]);
+            }
+            let size = [0, 0, size[0].min(screen), size[1].min(screen)];
+            session.emit(xdg_popup, xdg_popup::EVT_CONFIGURE_OPCODE, &size);
+            session.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[serial]);
+        };
+        let shown =
+            |session: &Session| session.requests(surface, xdg_surface::REQ_ACK_CONFIGURE_OPCODE);
+
+        grant(&mut session, 1);
+        if expected_repositions > 0 {
+            // The old size again doesn't answer the request.
+            session.emit(
+                xdg_popup,
+                xdg_popup::EVT_CONFIGURE_OPCODE,
+                &[0, 0, 800, 600],
+            );
+            session.emit(surface, xdg_surface::EVT_CONFIGURE_OPCODE, &[2]);
+            assert!(shown(&session).is_empty(), "{inset} {resize:?}");
+        }
+        for serial in 3..6 {
+            grant(&mut session, serial);
+        }
+
+        assert!(!shown(&session).is_empty(), "{inset} {resize:?}");
+        let expected = size(px(expected.0), px(expected.1));
+        assert_eq!(popup.content_size(), expected, "{inset} {resize:?}");
+        let count = repositions(&session).len();
+        assert_eq!(count, expected_repositions, "{inset} {resize:?}");
+    }
+}

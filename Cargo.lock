@@ -2363,6 +2363,7 @@ dependencies = [
  "bytemuck",
  "calloop",
  "calloop-wayland-source",
+ "encoding_rs",
  "filedescriptor",
  "futures",
  "gpui",

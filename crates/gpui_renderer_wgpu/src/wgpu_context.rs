@@ -494,7 +494,7 @@ impl WgpuContext {
         let required_limits = required_limits(base_limits, &adapter.limits());
 
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
+            .request_device(&with_small_memory_blocks(wgpu::DeviceDescriptor {
                 label: Some("gpui_device"),
                 required_features,
                 required_limits,
@@ -502,7 +502,7 @@ impl WgpuContext {
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 default_queue: wgpu::QueueDescriptor::default(),
-            })
+            }))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
 
@@ -530,9 +530,17 @@ impl WgpuContext {
         display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
         backends: wgpu::Backends,
     ) -> wgpu::Instance {
+        let mut flags = wgpu::InstanceFlags::default();
+        // For every device, wgpu compiles compute pipelines that check the arguments of indirect
+        // draws and dispatches. GPUI makes none. With the GL backend the checks stay, because
+        // OpenGL 3.3 can't compile them: `create_device` then fails on an adapter that can't run
+        // GPUI's shaders either, and the next adapter is tried.
+        if !backends.contains(wgpu::Backends::GL) {
+            flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        }
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
@@ -941,6 +949,20 @@ fn gl_supports_instance_buffers(flags: wgpu::DownlevelFlags) -> bool {
     )
 }
 
+/// Limits the blocks of memory that wgpu puts textures into, which otherwise double up to 64 MiB.
+///
+/// A block is freed when its last texture goes, so one small texture that outlives a gallery keeps
+/// all of its block. Blocks under 16 MiB would leave less behind, but atlas pages and large pictures
+/// would then need a new block from the driver much more often.
+fn with_small_memory_blocks(descriptor: wgpu::DeviceDescriptor<'_>) -> wgpu::DeviceDescriptor<'_> {
+    wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: (4 * 1024 * 1024)..(16 * 1024 * 1024),
+        },
+        ..descriptor
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     let mut id = id.trim();
@@ -1138,6 +1160,72 @@ mod tests {
         assert_eq!(errors.observe_error(&mut first).as_deref(), Some("second"));
         assert_eq!(errors.observe_error(&mut first), None);
         assert_eq!(errors.observe_error(&mut second), None);
+    }
+
+    /// A device on every Vulkan adapter of this machine.
+    #[cfg(not(target_family = "wasm"))]
+    fn vulkan_devices() -> Vec<wgpu::Device> {
+        let instance = super::WgpuContext::instance_with_backends(None, wgpu::Backends::VULKAN);
+        gpui::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+            .iter()
+            .filter_map(|adapter| gpui::block_on(super::WgpuContext::create_device(adapter)).ok())
+            .map(|(device, ..)| device)
+            .collect()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vulkan_devices_are_created_without_checks_of_indirect_calls() {
+        for device in vulkan_devices() {
+            let Some(report) = device.generate_allocator_report() else {
+                continue;
+            };
+            let names: Vec<_> = report
+                .allocations
+                .iter()
+                .map(|allocation| allocation.name.as_str())
+                .collect();
+            assert!(
+                !names.iter().any(|name| name.contains("Indirect")),
+                "{names:?}"
+            );
+        }
+    }
+
+    // A window shows many pictures, needs a new texture for something else, and closes the pictures.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_small_texture_does_not_keep_the_memory_of_dropped_pages() {
+        for device in vulkan_devices() {
+            let texture = |side| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: side,
+                        height: side,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                })
+            };
+            let pages: Vec<_> = (0..24).map(|_| texture(1024)).collect();
+            let _small = texture(256);
+            drop(pages);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            if let Some(report) = device.generate_allocator_report() {
+                assert!(
+                    report.total_reserved_bytes <= 32 * 1024 * 1024,
+                    "{} bytes are still reserved",
+                    report.total_reserved_bytes
+                );
+            }
+        }
     }
 
     #[test]

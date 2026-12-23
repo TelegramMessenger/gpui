@@ -47,7 +47,7 @@ use super::{
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
-    pressed_button_from_mask, xcb_flush,
+    pressed_button_from_mask, rewrite_message, xcb_flush,
 };
 
 use crate::linux::{
@@ -247,6 +247,9 @@ pub(crate) struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
+    /// What the renderer draws through. Mesa waits for the end of a frame in a thread of its own,
+    /// which reads any other event of the connection as well, without waking the event loop.
+    pub(crate) renderer_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
@@ -343,7 +346,7 @@ impl X11ClientStatePtr {
         }
     }
 
-    pub(super) fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+    pub(super) fn update_ime_position(&self, bounds: Bounds<gpui::ScaledPixels>) {
         let Some(client) = self.get_client() else {
             return;
         };
@@ -361,7 +364,6 @@ impl X11ClientStatePtr {
             state.ximc = Some(ximc);
             return;
         };
-        let scaled_bounds = bounds.scale(state.scale_factor);
         let ic_attributes = ximc
             .build_ic_attributes()
             .push(
@@ -374,8 +376,8 @@ impl X11ClientStatePtr {
                 b.push(
                     xim::AttributeName::SpotLocation,
                     xim::Point {
-                        x: u32::from(scaled_bounds.origin.x + scaled_bounds.size.width) as i16,
-                        y: u32::from(scaled_bounds.origin.y + scaled_bounds.size.height) as i16,
+                        x: u32::from(bounds.origin.x + bounds.size.width) as i16,
+                        y: u32::from(bounds.origin.y + bounds.size.height) as i16,
                     },
                 );
             })
@@ -450,6 +452,8 @@ impl X11Connection {
             std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
         let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        let (renderer_connection, _) = XCBConnection::connect(Some(&display_name))
+            .with_context(|| format!("failed to connect the renderer to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
@@ -622,6 +626,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                renderer_connection: Rc::new(renderer_connection),
                 xkb_device_id,
                 client_side_decorations_supported,
                 net_moveresize_supported_by_screen,
@@ -872,7 +877,7 @@ impl X11Client {
                 break;
             }
 
-            for event in events.into_iter() {
+            for mut event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -884,8 +889,23 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
+                if let Event::ClientMessage(message) = &mut event
+                    && message.type_ == state.atoms._XIM_PROTOCOL
+                    && message.format == 32
+                {
+                    xim_handler
+                        .messages
+                        .separate(message, &state.xcb_connection)
+                        .log_err();
+                }
                 drop(state);
 
+                if let Event::ClientMessage(message) = &mut event {
+                    let state = self.0.borrow();
+                    if message.type_ == state.atoms._XIM_PROTOCOL {
+                        rewrite_message(message, &state.xcb_connection).log_err();
+                    }
+                }
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);
                 let xim_callback_event = xim_handler.last_callback_event.take();
 
@@ -903,6 +923,9 @@ impl X11Client {
                             continue;
                         }
                         if xim_connected {
+                            if let Event::KeyPress(key) = &event {
+                                self.send_ime_position(key.event);
+                            }
                             self.xim_handle_event(event);
                         } else {
                             self.handle_event(event);
@@ -978,6 +1001,29 @@ impl X11Client {
             .ok();
         let mut state = self.0.borrow_mut();
         state.restore_xim(ximc, xim_handler);
+    }
+
+    /// Tells the input method where the caret is, because the next key can open its window there.
+    fn send_ime_position(&self, window: xproto::Window) {
+        let mut state = self.0.borrow_mut();
+        let client = state.this.clone();
+        let X11ClientState {
+            ximc, xim_handler, ..
+        } = &mut *state;
+        if let (Some(ximc), Some(xim_handler)) = (ximc, xim_handler)
+            && xim_handler.focused_ic.replace(xim_handler.ic_id) != Some(xim_handler.ic_id)
+        {
+            // IBus ignores the place of the caret in a context without the focus.
+            ximc.set_focus(xim_handler.im_id, xim_handler.ic_id)
+                .log_err();
+        }
+        drop(state);
+        let area = self
+            .get_window(window)
+            .and_then(|window| window.get_ime_area());
+        if let Some(area) = area {
+            client.update_ime_position(area);
+        }
     }
 
     pub(crate) fn reset_ime(&self) {
@@ -1524,6 +1570,7 @@ impl X11Client {
                 window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
             }
             Event::XinputButtonPress(event) => {
+                self.commit_accent_of_other_window(&event);
                 let window = self.get_window(event.event)?;
                 let mut state = self.0.borrow_mut();
 
@@ -1818,6 +1865,26 @@ impl X11Client {
         };
     }
 
+    /// Commits an accent that is waiting for its letter in the window with the keyboard focus. A
+    /// popup gets a click, but not the focus.
+    fn commit_accent_of_other_window(&self, click: &xinput::ButtonPressEvent) {
+        let button = button_or_scroll_from_event_detail(click.detail);
+        let mut state = self.0.borrow_mut();
+        if let Some(focused_window) = state.keyboard_focused_window
+            && focused_window != click.event
+            && matches!(button, Some(ButtonOrScroll::Button(_)))
+            && let Some(text) = state.pre_edit_text.take()
+        {
+            if let Some(compose_state) = state.compose_state.as_mut() {
+                compose_state.reset();
+            }
+            drop(state);
+            if let Some(window) = self.get_window(focused_window) {
+                window.handle_ime(ImeInput::CommitOnPointerPress(text));
+            }
+        }
+    }
+
     fn xim_handle_event(&self, event: Event) -> Option<()> {
         match event {
             Event::KeyPress(event) | Event::KeyRelease(event) => {
@@ -2012,6 +2079,8 @@ impl X11Client {
             .context("X11: Failed to generate window ID")?;
 
         let xcb_connection = state.xcb_connection.clone();
+        // Late events of closed windows, which the GPU driver no longer reads.
+        while let Ok(Some(_)) = state.renderer_connection.poll_for_event() {}
         let client_side_decorations_supported = state.client_side_decorations_supported;
         let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
@@ -2032,6 +2101,7 @@ impl X11Client {
             compositor_gpu,
             params,
             &xcb_connection,
+            &state.renderer_connection,
             client_side_decorations_supported,
             &net_moveresize_supported_by_screen,
             x_root_index,

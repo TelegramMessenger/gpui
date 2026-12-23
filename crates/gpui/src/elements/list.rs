@@ -64,6 +64,8 @@ impl std::fmt::Debug for ListState {
 struct StateInner {
     last_layout_bounds: Option<Bounds<Pixels>>,
     last_padding: Option<Edges<Pixels>>,
+    /// The scale factor and rem size of the last layout.
+    last_units: Option<(f32, Pixels)>,
     items: SumTree<ListItem>,
     /// The text of rows that were measured in the overdraw, so that it isn't shaped again
     /// when they come into view.
@@ -356,6 +358,7 @@ impl ListState {
         Self(Rc::new(RefCell::new(StateInner {
             last_layout_bounds: None,
             last_padding: None,
+            last_units: None,
             items: Self::unmeasured_items(item_count, None),
             overdraw_text: RefCell::default(),
             focused_item: RefCell::default(),
@@ -2109,6 +2112,13 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) -> ListPrepaintState {
+        let units = (window.scale_factor(), window.rem_size());
+        let last_units = self.state.0.borrow_mut().last_units.replace(units);
+        if last_units.is_some_and(|last| last != units) {
+            // The rows have other heights now.
+            self.state.remeasure();
+        }
+
         let state = &mut *self.state.0.borrow_mut();
         state.reset = false;
 
@@ -2240,6 +2250,9 @@ impl Element for List {
         let visible = clip.top() - bounds.top()..clip.bottom() - bounds.top();
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if window.locked_scroll_axis == Some(crate::Axis::Horizontal) {
+                return;
+            }
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 let delta = event.delta.pixel_delta(px(20.)).y;
                 let Some((scroll_event, changed)) =
@@ -5607,6 +5620,27 @@ mod test {
             state.is_following_tail(),
             "follow_tail should re-engage after scrolling back to the bottom via the scrollbar"
         );
+    }
+
+    #[gpui::test]
+    fn test_scale_factor_and_rem_size_changes_remeasure_rows(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let state = ListState::new(100, crate::ListAlignment::Top, px(0.)).measure_all();
+        let row = |_| div().h(crate::rems(10.3 / 16.)).into_any();
+
+        for (scale_factor, rem_size, height) in [(1., 16., 10.), (2., 16., 10.5), (2., 32., 20.5)] {
+            cx.update(|window, _| {
+                window.set_scale_factor(scale_factor);
+                window.set_rem_size(px(rem_size));
+            });
+            draw_list(&state, 200., row, cx);
+            assert_eq!(state.max_offset_for_scrollbar().y, px(100. * height - 200.));
+
+            state.scroll_to_reveal_item(50);
+            draw_list(&state, 200., row, cx);
+            assert_eq!(state.bounds_for_item(50).unwrap().bottom(), px(200.));
+            state.scroll_to(ListOffset::default());
+        }
     }
 
     #[gpui::test]

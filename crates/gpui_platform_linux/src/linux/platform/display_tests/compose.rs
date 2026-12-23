@@ -3,14 +3,18 @@
 use super::{open_window, press_keys};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AsyncApp, Bounds, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
-    canvas, div, point, prelude::*, px,
+    App, AsyncApp, Bounds, Empty, FocusHandle, InputHandler, Pixels, Point, UTF16Selection, Window,
+    WindowKind, WindowOptions, canvas, div, point, prelude::*, px,
 };
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
-enum Edit {
+pub(super) enum Edit {
     Mark {
         replacement: Option<Range<usize>>,
         text: String,
@@ -24,6 +28,7 @@ enum Edit {
 struct Client {
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
+    commits: Rc<Cell<usize>>,
 }
 
 impl InputHandler for Client {
@@ -69,6 +74,7 @@ impl InputHandler for Client {
         _: &mut App,
     ) {
         self.marked.take();
+        self.commits.set(self.commits.get() + 1);
         let _ = self.edits.unbounded_send(Edit::Commit(range, text.into()));
     }
 
@@ -93,7 +99,8 @@ impl InputHandler for Client {
         _: &mut Window,
         _: &mut App,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let end = point(px(10.) * self.commits.get(), px(20.));
+        Some(Bounds::from_corners(Point::default(), end))
     }
 
     fn character_index_for_point(
@@ -106,7 +113,7 @@ impl InputHandler for Client {
     }
 }
 
-struct TextField {
+pub(super) struct TextField {
     focus: FocusHandle,
     client: Client,
 }
@@ -127,7 +134,7 @@ impl Render for TextField {
     }
 }
 
-async fn field(
+pub(super) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
@@ -136,6 +143,7 @@ async fn field(
         client: Client {
             edits,
             marked: Rc::default(),
+            commits: Rc::default(),
         },
     })
     .await;
@@ -209,5 +217,29 @@ pub(super) async fn check(cx: &mut AsyncApp) {
         assert!(status.success());
         assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
         assert!(cx.update(|cx| cx.is_cursor_visible()));
+
+        // A popup gets the click, but the accent is in the window with the keyboard focus.
+        let popup = WindowOptions {
+            kind: WindowKind::PopUp,
+            focus: false,
+            ..Default::default()
+        };
+        let popup = cx
+            .update(|cx| cx.open_window(popup, |_, cx| cx.new(|_| Empty)))
+            .await
+            .unwrap();
+        press_keys(handle, &["dead_acute"], cx).await;
+        assert!(matches!(edits.next().await, Some(Edit::Mark { .. })));
+        let id = super::x11_window(popup, cx);
+        let status = async_process::Command::new("xdotool")
+            .args(["mousemove", "--window", &id, "20", "20", "click", "1"])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(edits.next().await, Some(Edit::Commit(None, "´".into())));
+        popup
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }

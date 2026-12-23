@@ -1119,19 +1119,18 @@ fn dash_alpha(t: f32, period: f32, length: f32, dash_velocity: f32, antialias_th
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
-// that is sufficient for anti-aliasing when the ellipse is not very eccentric.
-// The components of `point` are expected to be positive.
+// that is sufficient for anti-aliasing. The components of `point` are expected
+// to be positive.
 //
 // Negative on the outside and positive on the inside.
 fn quarter_ellipse_sdf(point: vec2<f32>, radii: vec2<f32>) -> f32 {
     // Scale the space to treat the ellipse like a unit circle.
-    let circle_vec = point / radii;
-    let unit_circle_sdf = length(circle_vec) - 1.0;
-    // Approximate up-scaling of the length by using the average of the radii.
-    //
-    // TODO: A better solution would be to use the gradient of the implicit
-    // function for an ellipse to approximate a scaling factor.
-    return unit_circle_sdf * (radii.x + radii.y) * -0.5;
+    let safe_radii = max(radii, vec2<f32>(1e-3));
+    let circle_vec = point / safe_radii;
+    let unit_circle_length = length(circle_vec);
+    // Undo the scaling by dividing by the length's gradient at the point.
+    let gradient = length(circle_vec / safe_radii) / unit_circle_length;
+    return (1.0 - unit_circle_length) / gradient;
 }
 
 // Modulus that has the same sign as `a`.

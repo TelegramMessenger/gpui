@@ -122,6 +122,9 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 
+#[cfg(test)]
+mod protocol_tests;
+
 /// Used to convert evdev scancode to xkb scancode
 const MIN_KEYCODE: u32 = 8;
 
@@ -1037,7 +1040,8 @@ impl WaylandClientStatePtr {
             DataSourceKind::Drag(uri_list.into_bytes().into()),
         );
         source.offer(FILE_LIST_MIME_TYPE.to_string());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        // File managers can choose a move within a disk, which takes the file away from the app.
+        source.set_actions(DndAction::Copy);
         data_device.start_drag(Some(&source), surface, None, serial.as_raw());
 
         state.external_drag = Some(ExternalDrag { source, window });
@@ -1435,7 +1439,7 @@ impl WaylandConnection {
             Ok(())
         })?;
 
-        let compositor_gpu = detect_compositor_gpu();
+        let compositor_gpu = detect_compositor_gpu(&conn, &globals);
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
@@ -1892,6 +1896,9 @@ impl WaylandConnection {
             state.clipboard.set(item);
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
+            for (mime_type, _) in state.clipboard.files().into_iter().flatten() {
+                data_source.offer(mime_type.to_string());
+            }
             for mime_type in mime_types {
                 data_source.offer(mime_type);
             }
@@ -1964,18 +1971,6 @@ struct DmabufProbeState {
     device: Option<u64>,
 }
 
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DmabufProbeState {
-    fn event(
-        _: &mut Self,
-        _: &wl_registry::WlRegistry,
-        _: wl_registry::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for DmabufProbeState {
     fn event(
         _: &mut Self,
@@ -2005,9 +2000,11 @@ impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, ()> for Dm
     }
 }
 
-fn detect_compositor_gpu() -> Option<CompositorGpuHint> {
-    let connection = Connection::connect_to_env().ok()?;
-    let (globals, mut event_queue) = registry_queue_init::<DmabufProbeState>(&connection).ok()?;
+fn detect_compositor_gpu(
+    connection: &Connection,
+    globals: &GlobalList,
+) -> Option<CompositorGpuHint> {
+    let mut event_queue = connection.new_event_queue();
     let queue_handle = event_queue.handle();
 
     let dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 =

@@ -6,6 +6,9 @@ use gpui_util::canonical_float_bits;
 use smallvec::SmallVec;
 use std::cmp::{self, Ordering};
 
+mod order_history;
+use order_history::{OrderHistory, OrderedBounds};
+
 /// Maximum entries per page. Eight lanes of each coordinate fit in two 16-byte
 /// aligned vectors for 32-bit coordinates.
 const PAGE_CAPACITY: usize = 8;
@@ -105,6 +108,8 @@ pub(super) struct BoundsTree {
     /// The bounds and key of a stored bounds with the greatest key, which answers
     /// any query that intersects it without searching.
     max_leaf: Option<(NodeBounds, Key)>,
+    /// Every inserted bounds. Those in the pages and in `max_leaf` are the index for it.
+    history: OrderHistory,
     /// Reusable stack of the internal pages and slots visited while inserting.
     insert_path: Vec<PathStep>,
     /// Internal pages with intersecting children still to visit.
@@ -566,6 +571,9 @@ fn highest_slot(mask: u8) -> usize {
 /// Where the bounds with the greatest intersecting key is stored.
 #[derive(Clone, Copy, Debug)]
 enum WinnerLocation {
+    History {
+        index: usize,
+    },
     MaxLeaf,
     Backdrop,
     PaintOrder {
@@ -1026,6 +1034,7 @@ impl BoundsTree {
             tier.clear();
         }
         self.scene_bounds = None;
+        self.history.start_frame();
         self.max_leaf = None;
         let insert_path_used = self.frame_peak_insert_path.max(self.insert_path.len());
         let search_stack_used = self.frame_peak_search_stack.max(self.search_stack.len());
@@ -1165,6 +1174,13 @@ impl BoundsTree {
         max_shared_kind: PrimitiveKind,
     ) -> u32 {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let last = self.history.find(&new_bounds, kind, max_shared_kind);
+        if let Some(last) = last
+            && self.history.keeps_ordering(&new_bounds)
+        {
+            self.history.this_frame.push(last);
+            return last.ordering;
+        }
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
             None => 1,
@@ -1176,16 +1192,28 @@ impl BoundsTree {
         let key = Key::new(ordering, kind);
 
         // Any query intersecting the new bounds would also intersect the winner,
-        // whose key is at least as great, so storing the new bounds changes nothing.
+        // whose key is at least as great, so indexing the new bounds changes nothing.
         // This holds later too: the winner is only overwritten by bounds that
         // contain it with a key at least as great.
-        if let Some((max_key, winner)) = max_intersecting
-            && key <= max_key
-            && self.winner_contains(winner, &new_bounds)
-        {
+        let is_covered = max_intersecting.is_some_and(|(max_key, winner)| {
+            key <= max_key && self.winner_contains(winner, &new_bounds)
+        });
+        let inserted = OrderedBounds {
+            bounds: new_bounds,
+            ordering,
+            kind,
+            max_shared_kind,
+            is_covered,
+        };
+        if !self.history.push_searched(inserted, last) {
             return ordering;
         }
+        self.store(new_bounds, key)
+    }
 
+    /// Adds bounds to the index and returns their ordering.
+    fn store(&mut self, new_bounds: NodeBounds, key: Key) -> u32 {
+        let ordering = key.ordering();
         let is_new_max = match &self.max_leaf {
             None => true,
             Some((_, max_key)) => key >= *max_key,
@@ -1243,6 +1271,9 @@ impl BoundsTree {
 
     fn winner_contains(&self, winner: WinnerLocation, inner: &NodeBounds) -> bool {
         match winner {
+            WinnerLocation::History { index } => {
+                self.history.this_frame[index].bounds.contains(inner)
+            }
             WinnerLocation::MaxLeaf => self
                 .max_leaf
                 .as_ref()
@@ -1269,6 +1300,10 @@ impl BoundsTree {
     /// Finds the maximum key among all bounds that intersect with the query,
     /// along with where the bounds that has it is stored.
     fn find_max_key(&mut self, query: &NodeBounds) -> Option<(Key, WinnerLocation)> {
+        if self.history.is_scanned() {
+            return self.history.find_max_key(query);
+        }
+        self.index_history();
         let (global_max_bounds, global_max_key) = self.max_leaf.as_ref()?;
         if global_max_bounds.intersects(query) {
             return Some((*global_max_key, WinnerLocation::MaxLeaf));
@@ -1300,6 +1335,8 @@ impl BoundsTree {
 
 #[cfg(test)]
 mod tests {
+    mod order_history;
+
     use super::*;
     use crate::{Bounds, Point, ScaledPixels, Size};
     use rand::{Rng, SeedableRng};

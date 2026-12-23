@@ -154,6 +154,9 @@ pub struct Style {
     /// will not scroll a container that only has vertical overflow enabled. Mouse wheel platforms
     /// typically report ordinary wheel input on the Y axis and Shift-modified input on the X axis.
     ///
+    /// While this element scrolls along one axis, the scroll containers around it don't follow the
+    /// same input along the other one.
+    ///
     /// ## Motivation
     ///
     /// On the web when scrolling with the mouse wheel, scrolling up and down will always scroll the Y axis, even when

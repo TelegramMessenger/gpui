@@ -355,7 +355,9 @@ fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
           }
         } else {
           // Straight borders
-          bool is_horizontal = corner_center_to_point.x < corner_center_to_point.y;
+          // Choose the side the pixel is deeper in so a missing side cannot win.
+          bool is_horizontal =
+              straight_border_inner_corner_to_point.x < straight_border_inner_corner_to_point.y;
           if (is_horizontal) {
             if (from_start.y) {
               dash_velocity = dv_t;
@@ -443,19 +445,18 @@ float dash_alpha(
 }
 
 // This approximates distance to the nearest point to a quarter ellipse in a way
-// that is sufficient for anti-aliasing when the ellipse is not very eccentric.
-// The components of `point` are expected to be positive.
+// that is sufficient for anti-aliasing. The components of `point` are expected
+// to be positive.
 //
 // Negative on the outside and positive on the inside.
 float quarter_ellipse_sdf(float2 point, float2 radii) {
   // Scale the space to treat the ellipse like a unit circle
-  float2 circle_vec = point / radii;
-  float unit_circle_sdf = length(circle_vec) - 1.0;
-  // Approximate up-scaling of the length by using the average of the radii.
-  //
-  // TODO: A better solution would be to use the gradient of the implicit
-  // function for an ellipse to approximate a scaling factor.
-  return unit_circle_sdf * (radii.x + radii.y) * -0.5;
+  float2 safe_radii = max(radii, float2(1e-3));
+  float2 circle_vec = point / safe_radii;
+  float unit_circle_length = length(circle_vec);
+  // Undo the scaling by dividing by the length's gradient at the point.
+  float gradient = length(circle_vec / safe_radii) / unit_circle_length;
+  return (1.0 - unit_circle_length) / gradient;
 }
 
 struct OpaqueQuadFragmentInput {

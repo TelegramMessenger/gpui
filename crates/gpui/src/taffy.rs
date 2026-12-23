@@ -13,7 +13,7 @@ use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
-    ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
+    MaybeMath as _, ResolveOrZero as _, TaffyTree, TraversePartialTree as _,
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
@@ -605,6 +605,15 @@ impl TaffyLayoutEngine {
         if stretch_width != stretch_height && style.aspect_ratio.is_some() {
             return;
         }
+        // Layout moves an absolutely positioned root by its insets, so they take up space too.
+        let insets = if style.position == taffy::style::Position::Absolute {
+            let size = size.map(|side| Some(round_to_device_pixel(side.0, scale_factor)));
+            style
+                .inset
+                .resolve_or_zero(TaffySize::from(size), |_, _| 0.0)
+        } else {
+            TaffyRect::zero()
+        };
         let mut style = style.clone();
         let size = size.map(|length| round_to_device_pixel(length.0, scale_factor));
         let margin = style.margin.resolve_or_zero(Some(size.width), |_, _| 0.0);
@@ -614,6 +623,14 @@ impl TaffyLayoutEngine {
         }
         if stretch_height {
             let height = size.height - margin.top - margin.bottom;
+            style.size.height = taffy::style::Dimension::length(height.max(0.0));
+        }
+        if stretch_width {
+            let width = style.size.width.value() - insets.left - insets.right;
+            style.size.width = taffy::style::Dimension::length(width.max(0.0));
+        }
+        if stretch_height {
+            let height = style.size.height.value() - insets.top - insets.bottom;
             style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
@@ -711,7 +728,12 @@ impl TaffyLayoutEngine {
         };
         let available_space = size(
             transform(available_space.width),
-            transform(available_space.height),
+            // Both constraints mean the same height in CSS, but Taffy collapses rows of a grid
+            // under a min-content one: <https://github.com/DioxusLabs/taffy/issues/1403>
+            match transform(available_space.height) {
+                AvailableSpace::MinContent => AvailableSpace::MaxContent,
+                height @ (AvailableSpace::Definite(_) | AvailableSpace::MaxContent) => height,
+            },
         );
 
         let nodes = &self.cache.nodes;
@@ -787,6 +809,19 @@ impl TaffyLayoutEngine {
                             }
                         },
                     );
+                    // Taffy makes a flex container without a set size as large as the content of
+                    // its items. It limits an item with children to its maximum size, but not a
+                    // leaf such as a list: <https://github.com/DioxusLabs/taffy/issues/1424>
+                    if input.sizing_mode == taffy::SizingMode::ContentSize {
+                        let maximum =
+                            input
+                                .known_dimensions
+                                .zip_map(style.max_size, |known, maximum| match known {
+                                    Some(_) => None,
+                                    None => taffy::style::Dimension::from(maximum).into_option(),
+                                });
+                        output.size = output.size.maybe_min(maximum);
+                    }
                     // The measured content starts below the node's top padding and border.
                     let inset = |edge: taffy::style::LengthPercentage| {
                         edge.resolve_or_zero(input.parent_size.width, |_, _| 0.0)
@@ -797,6 +832,46 @@ impl TaffyLayoutEngine {
                 },
             )
             .expect(EXPECT_MESSAGE);
+
+        if let AvailableSpace::Definite(width) = available_space.width {
+            self.resolve_auto_margins_of_root(id, width.0, scale_factor);
+        }
+    }
+
+    /// Taffy counts the `auto` margins of a root as zero, so it always starts at the left.
+    /// Gives them the free width, as they get in any other block element.
+    fn resolve_auto_margins_of_root(
+        &mut self,
+        id: LayoutId,
+        available_width: f32,
+        scale_factor: f32,
+    ) {
+        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+        // Taffy does resolve the margins of absolute roots.
+        if !style.margin.left.is_auto() || style.position == taffy::style::Position::Absolute {
+            return;
+        }
+        let share = if style.margin.right.is_auto() {
+            0.5
+        } else {
+            1.
+        };
+        let layout = self.taffy.layout(id.0).expect(EXPECT_MESSAGE);
+        let free_width = available_width - layout.size.width - layout.margin.right;
+        let mut outer_origin = Point::<f32>::from(layout.location);
+        outer_origin.x += free_width.max(0.) * share;
+        let outer_far = outer_origin + Point::from(Size::from(layout.size));
+        let snapped_bounds = Bounds::from_corners(
+            outer_origin.map(round_half_toward_zero),
+            outer_far.map(round_half_toward_zero),
+        );
+        self.absolute_layouts.insert(
+            id,
+            AbsoluteLayout {
+                bounds: (snapped_bounds / scale_factor).map(Pixels),
+                outer_origin,
+            },
+        );
     }
 
     // Pixel snapping
@@ -869,6 +944,18 @@ impl TaffyLayoutEngine {
     // the resolved padding by a device pixel. For example, -0.5 and 1.5
     // snap to 0 and 1. Scroll containers and lists use these distances
     // so their content bounds agree with the snapped positions of children.
+
+    /// The size of a root's margin box, which Taffy puts at the origin in place of the
+    /// root itself.
+    pub(crate) fn snapped_root_size(&self, id: LayoutId, scale_factor: f32) -> Size<Pixels> {
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let style = self.taffy.style(id.into()).expect(EXPECT_MESSAGE);
+        let mut size = Size::from(layout.size);
+        if style.display != taffy::Display::None {
+            size = size + Size::from(layout.margin.sum_axes());
+        }
+        size.map(|length: f32| Pixels(round_half_toward_zero(length.max(0.)) / scale_factor))
+    }
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
@@ -991,8 +1078,23 @@ impl TaffyLayoutEngine {
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = Point::from(layout.location);
+        let mut layout_location = Point::from(layout.location);
         let layout_size = Size::from(layout.size);
+        let margin = layout.margin;
+        if margin.left < 0. || margin.top < 0. {
+            // Taffy gives `auto` margins the free space across a flex container even when it is
+            // negative, which moves an item that doesn't fit out of reach. In CSS, such an item
+            // starts at the edge: <https://github.com/DioxusLabs/taffy/pull/1467>
+            let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+            if style.position != taffy::style::Position::Absolute {
+                if style.margin.left.is_auto() {
+                    layout_location.x -= margin.left.min(0.);
+                }
+                if style.margin.top.is_auto() {
+                    layout_location.y -= margin.top.min(0.);
+                }
+            }
+        }
         let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
                 self.absolute_layout(parent_id.into(), scale_factor)
@@ -1235,16 +1337,18 @@ fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) ->
     })
 }
 
+#[inline]
 fn border_widths_to_taffy(
     widths: &Edges<AbsoluteLength>,
     rem_size: Pixels,
     scale_factor: f32,
 ) -> TaffyRect<taffy::style::LengthPercentage> {
     let snap = |w: &AbsoluteLength| {
-        taffy::style::LengthPercentage::length(round_stroke_to_device_pixel(
-            w.to_pixels(rem_size).0,
-            scale_factor,
-        ))
+        taffy::style::LengthPercentage::length(if w.is_zero() {
+            0.0
+        } else {
+            round_stroke_to_device_pixel(w.to_pixels(rem_size).0, scale_factor)
+        })
     };
     TaffyRect {
         top: snap(&widths.top),
@@ -1500,12 +1604,23 @@ fn main_axis(direction: crate::FlexDirection) -> Axis {
 }
 
 impl ToTaffy<f32> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> f32 {
-        round_to_device_pixel(self.to_pixels(rem_size).0, scale_factor)
+        // Every field of every style gets here, and most lengths are zero.
+        if self.is_zero() {
+            return 0.0;
+        }
+        snapped_length(*self, rem_size, scale_factor)
     }
 }
 
+#[inline(never)]
+fn snapped_length(length: AbsoluteLength, rem_size: Pixels, scale_factor: f32) -> f32 {
+    round_to_device_pixel(length.to_pixels(rem_size).0, scale_factor)
+}
+
 impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
+    #[inline]
     fn to_taffy(
         &self,
         rem_size: Pixels,
@@ -1519,6 +1634,7 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
 }
 
 impl ToTaffy<taffy::style::Dimension> for Length {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::prelude::Dimension {
         match self {
             Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
@@ -1528,6 +1644,7 @@ impl ToTaffy<taffy::style::Dimension> for Length {
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1539,6 +1656,7 @@ impl ToTaffy<taffy::style::LengthPercentage> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1550,6 +1668,7 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
         match self {
             DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
@@ -1559,18 +1678,21 @@ impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
 }
 
 impl ToTaffy<taffy::style::LengthPercentage> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
         taffy::style::LengthPercentage::length(self.to_taffy(rem_size, scale_factor))
     }
 }
 
 impl ToTaffy<taffy::style::LengthPercentageAuto> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
         taffy::style::LengthPercentageAuto::length(self.to_taffy(rem_size, scale_factor))
     }
 }
 
 impl ToTaffy<taffy::style::Dimension> for AbsoluteLength {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
         taffy::style::Dimension::length(self.to_taffy(rem_size, scale_factor))
     }
@@ -1605,6 +1727,7 @@ impl<T, U> ToTaffy<TaffySize<U>> for Size<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffySize<U> {
         TaffySize {
             width: self.width.to_taffy(rem_size, scale_factor),
@@ -1617,6 +1740,7 @@ impl<T, U> ToTaffy<TaffyRect<U>> for Edges<T>
 where
     T: ToTaffy<U> + Clone + Debug + Default + PartialEq,
 {
+    #[inline]
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> TaffyRect<U> {
         TaffyRect {
             top: self.top.to_taffy(rem_size, scale_factor),
@@ -2049,6 +2173,97 @@ mod tests {
     }
 
     #[crate::test]
+    fn stretched_absolute_root_leaves_room_for_its_insets(cx: &mut TestAppContext) {
+        fn inset_root() -> crate::Div {
+            div()
+                .top(px(40.))
+                .right(px(10.))
+                .bottom(crate::relative(0.05))
+                .left(crate::relative(0.05))
+        }
+
+        let root_bounds = |cx: &mut TestAppContext, root: fn() -> crate::Div| {
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    root().debug_selector(|| "root".into()).into_any_element()
+                })]),
+            });
+            window
+                .update(
+                    cx,
+                    |_, window, _| window.rendered_frame.debug_bounds["root"],
+                )
+                .unwrap()
+        };
+
+        assert_eq!(
+            root_bounds(cx, || inset_root().absolute()),
+            Bounds::new(crate::point(px(40.), px(40.)), size(px(750.), px(530.)))
+        );
+        // Insets move a relative element without changing its size.
+        assert_eq!(
+            root_bounds(cx, || inset_root().relative()),
+            Bounds::new(crate::point(px(40.), px(40.)), size(px(800.), px(600.)))
+        );
+    }
+
+    #[crate::test]
+    fn root_size_includes_margins(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+            crate::canvas(
+                |_, window, cx| {
+                    let root = || div().size(px(20.));
+                    for (root, width, height) in [
+                        (root(), 20., 20.),
+                        (root().mt(px(3.)).ml(px(4.)), 24., 23.),
+                        (root().mb(px(3.)).mr(px(4.)), 24., 23.),
+                        (root().mt(px(-5.)), 20., 15.),
+                        (root().mb(px(-30.)), 20., 0.),
+                        (root().m(px(3.)).hidden(), 0., 0.),
+                    ] {
+                        let measured = root.into_any_element().layout_as_root(
+                            AvailableSpace::min_size(),
+                            window,
+                            cx,
+                        );
+                        assert_eq!(measured, size(px(width), px(height)));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+        });
+    }
+
+    #[crate::test]
+    fn lists_make_room_for_the_margins_of_their_rows(cx: &mut TestAppContext) {
+        let row = || div().mt(px(8.)).mb(px(4.)).h(px(20.));
+        let state = crate::ListState::new(3, crate::ListAlignment::Top, px(0.)).measure_all();
+        let handle = crate::UniformListScrollHandle::new();
+        cx.open_window(size(px(400.), px(50.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame({
+                let (state, handle) = (state.clone(), handle.clone());
+                move |_| {
+                    let list = crate::list(state.clone(), move |_, _, _| row().into_any());
+                    let uniform = crate::uniform_list("rows", 3, move |range, _, _| {
+                        range.map(|_| row()).collect()
+                    });
+                    div()
+                        .size_full()
+                        .flex()
+                        .child(list.size_full())
+                        .child(uniform.track_scroll(&handle).size_full())
+                        .into_any()
+                }
+            })]),
+        });
+        assert_eq!(state.max_offset_for_scrollbar().y, px(46.));
+        assert_eq!(handle.0.borrow().base_handle.max_offset().y, px(46.));
+    }
+
+    #[crate::test]
     fn measured_leaf_is_measured_again_only_when_its_key_changes(cx: &mut TestAppContext) {
         let counter = Rc::new(Cell::new(0));
         let measured = |width: f32, height: f32| {
@@ -2404,6 +2619,79 @@ mod tests {
     }
 
     #[crate::test]
+    fn automatic_margins_keep_the_start_of_a_large_item_in_view(cx: &mut TestAppContext) {
+        use crate::StatefulInteractiveElement as _;
+
+        let empty = &mut cx.add_empty_window();
+        let cases: [(fn(crate::Div) -> crate::Div, f32, f32); 9] = [
+            (|item| item.m_auto(), 0., 0.),
+            (|item| item.mt_auto().ml_auto(), 0., 0.),
+            (|item| item.m(px(10.)).mt_auto().ml_auto(), 0., 0.),
+            (|item| item.m_auto().top(px(5.)).left(px(3.)), 3., 5.),
+            // An axis with free space keeps its share of it.
+            (|item| item.m_auto().w(px(50.)), 25., 0.),
+            (|item| item.m_auto().h(px(50.)), 0., 25.),
+            (|item| item.m_auto().size(px(50.)), 25., 25.),
+            (|item| item.m(px(-10.)), -10., -10.),
+            // CSS centers absolute elements even if they don't fit in height.
+            (|item| item.m_auto().absolute().inset_0(), 0., -50.),
+        ];
+        for (index, (style, x, y)) in cases.into_iter().enumerate() {
+            for container in [
+                div().flex(),
+                div().flex().flex_col(),
+                div().flex().flex_wrap(),
+            ] {
+                empty.draw(Point::default(), size(px(300.), px(300.)), |_, _| {
+                    let item = div().flex_none().size(px(200.));
+                    container
+                        .size(px(100.))
+                        .child(style(item).debug_selector(|| "item".into()))
+                });
+                assert_eq!(
+                    empty.debug_bounds("item").unwrap().origin,
+                    crate::point(px(x), px(y)),
+                    "case {index}"
+                );
+            }
+        }
+
+        // Without automatic margins, CSS centers items that don't fit.
+        empty.draw(Point::default(), size(px(300.), px(300.)), |_, _| {
+            let item = div().flex_none().size(px(200.));
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(100.))
+                .child(item.debug_selector(|| "item".into()))
+        });
+        assert_eq!(
+            empty.debug_bounds("item").unwrap().origin,
+            crate::point(px(-50.), px(-50.))
+        );
+
+        let handle = crate::ScrollHandle::new();
+        cx.open_window(size(px(300.), px(300.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame({
+                let handle = handle.clone();
+                move |_| {
+                    div()
+                        .id("container")
+                        .flex()
+                        .size(px(100.))
+                        .overflow_scroll()
+                        .track_scroll(&handle)
+                        .child(div().flex_none().size(px(200.)).m_auto())
+                        .into_any_element()
+                }
+            })]),
+        });
+        assert_eq!(handle.max_offset(), crate::point(px(100.), px(100.)));
+    }
+
+    #[crate::test]
     fn text_fits_its_measured_width_at_fractional_scale(cx: &mut TestAppContext) {
         // The test font advances each digit by 0.6 em. At 1.2x the two
         // digits need exactly 36 and 27 device pixels, respectively.
@@ -2626,6 +2914,181 @@ mod tests {
     }
 
     #[crate::test]
+    fn automatic_margins_place_a_root_like_a_child(cx: &mut TestAppContext) {
+        let cx = &mut cx.add_empty_window();
+        let cases: [(fn(crate::Div) -> crate::Div, f32); 7] = [
+            (|root| root.mx_auto(), 100.),
+            (|root| root.ml_auto(), 200.),
+            (|root| root.mr_auto(), 0.),
+            (|root| root.ml_auto().mr(px(20.)), 180.),
+            (|root| root.mx_auto().left(px(5.)), 105.),
+            (|root| root.mx_auto().min_w(px(400.)), 0.),
+            (|root| root.mx_auto().absolute().inset_0(), 100.),
+        ];
+        for (index, (style, left)) in cases.into_iter().enumerate() {
+            for is_root in [false, true] {
+                cx.draw(Point::default(), size(px(300.), px(100.)), |_, _| {
+                    let element = style(div().w_full().max_w(px(100.)).h(px(10.)))
+                        .debug_selector(|| "element".into());
+                    if is_root {
+                        element
+                    } else {
+                        div().size_full().child(element)
+                    }
+                });
+                assert_eq!(
+                    cx.debug_bounds("element").unwrap().origin,
+                    crate::point(px(left), px(0.)),
+                    "case {index}, root: {is_root}"
+                );
+            }
+        }
+    }
+
+    #[crate::test]
+    fn automatic_margins_center_list_rows(cx: &mut TestAppContext) {
+        let state = crate::ListState::new(1, crate::ListAlignment::Top, px(0.));
+        let window = cx.open_window(size(px(300.), px(100.)), move |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(move |_| {
+                let row = |name: &'static str| {
+                    div()
+                        .w(px(100.))
+                        .h(px(10.))
+                        .mx_auto()
+                        .debug_selector(move || name.into())
+                };
+                let list = crate::list(state.clone(), move |_, _, _| row("list").into_any());
+                let uniform = crate::uniform_list("rows", 1, move |_, _, _| vec![row("uniform")]);
+                div()
+                    .size_full()
+                    .child(list.h(px(50.)))
+                    .child(uniform.h(px(50.)))
+                    .into_any()
+            })]),
+        });
+        let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+        for (name, top) in [("list", 0.), ("uniform", 50.)] {
+            assert_eq!(
+                cx.debug_bounds(name).unwrap().origin,
+                crate::point(px(100.), px(top)),
+                "{name}"
+            );
+        }
+    }
+
+    #[crate::test]
+    fn list_rows_are_as_high_as_their_content(cx: &mut TestAppContext) {
+        fn clipped_cells() -> crate::Div {
+            let cell = || div().overflow_hidden().child(div().h(px(20.)));
+            div().grid().grid_cols(2).child(cell()).child(cell())
+        }
+        fn wrapping_column() -> crate::Div {
+            let item = || div().h(px(10.));
+            div()
+                .flex()
+                .flex_col()
+                .flex_wrap()
+                .child(item())
+                .child(item())
+        }
+        for row in [clipped_cells, wrapping_column] {
+            let state = crate::ListState::new(2, crate::ListAlignment::Top, px(0.));
+            let window = cx.open_window(size(px(100.), px(200.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    let list = crate::list(state.clone(), move |ix, _, _| {
+                        row()
+                            .debug_selector(move || format!("list-{ix}"))
+                            .into_any()
+                    });
+                    let uniform = crate::uniform_list("uniform", 2, move |range, _, _| {
+                        range
+                            .map(|ix| row().debug_selector(move || format!("uniform-{ix}")))
+                            .collect()
+                    });
+                    div()
+                        .size_full()
+                        .child(list.h(px(100.)))
+                        .child(uniform.h(px(100.)))
+                        .into_any()
+                })]),
+            });
+            let mut cx = crate::VisualTestContext::from_window(window.into(), cx);
+            for (second_row, top) in [("list-1", 20.), ("uniform-1", 120.)] {
+                let bounds = cx.debug_bounds(second_row).unwrap();
+                assert_eq!(
+                    (bounds.top(), bounds.size.height),
+                    (px(top), px(20.)),
+                    "{second_row}"
+                );
+            }
+        }
+    }
+
+    #[crate::test]
+    fn flex_container_fits_the_maximum_size_of_a_list(cx: &mut TestAppContext) {
+        use crate::{ListSizingBehavior, UniformList, uniform_list};
+
+        fn limited_list() -> UniformList {
+            uniform_list("rows", 50, |range, _, _| {
+                range
+                    .map(|_| div().w(px(40.)).h(px(10.)))
+                    .collect::<Vec<_>>()
+            })
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .max_w(px(30.))
+            .max_h(px(100.))
+        }
+
+        fn popovers(parent: &'static str) -> [crate::Div; 2] {
+            [("row", div().flex()), ("column", div().flex().flex_col())].map(|(name, popover)| {
+                popover
+                    .debug_selector(move || format!("{name} in {parent}"))
+                    .child(div().size(px(20.)))
+                    .child(limited_list())
+            })
+        }
+
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                let parent = || div().size(px(300.)).flex().items_start();
+                let minimum = |name: &'static str| {
+                    limited_list()
+                        .min_h(px(120.))
+                        .debug_selector(move || name.into())
+                };
+                div()
+                    .child(parent().children(popovers("row")))
+                    .child(parent().flex_col().children(popovers("column")))
+                    .child(parent().child(minimum("minimum in flex")))
+                    .child(div().child(minimum("minimum in block")))
+                    .into_any_element()
+            })]),
+        });
+        window
+            .update(cx, |_, window, _| {
+                let bounds = &window.rendered_frame.debug_bounds;
+                for parent in ["row", "column"] {
+                    assert_eq!(
+                        bounds[format!("row in {parent}").as_str()].size,
+                        size(px(50.), px(100.))
+                    );
+                    assert_eq!(
+                        bounds[format!("column in {parent}").as_str()].size,
+                        size(px(30.), px(120.))
+                    );
+                }
+                // A minimum wins over a smaller maximum.
+                for name in ["minimum in flex", "minimum in block"] {
+                    assert_eq!(bounds[name].size, size(px(30.), px(120.)));
+                }
+            })
+            .unwrap();
+    }
+
+    #[crate::test]
     fn baseline_aligned_items_align_the_first_line_of_their_text(cx: &mut TestAppContext) {
         struct Item {
             font_size: f32,
@@ -2708,6 +3171,31 @@ mod tests {
                     (*baseline - baselines[0]).abs() < px(1.),
                     "baselines: {baselines:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_lengths_convert_like_all_others() {
+        use taffy::style::LengthPercentage;
+
+        let lengths: [AbsoluteLength; 7] = [
+            px(0.).into(),
+            px(-0.).into(),
+            rems(0.).into(),
+            px(0.2).into(),
+            px(-1.7).into(),
+            px(3.).into(),
+            rems(1.1).into(),
+        ];
+        for length in lengths {
+            for scale_factor in [1., 1.5, 2.] {
+                let pixels = length.to_pixels(px(16.)).0;
+                let converted: f32 = length.to_taffy(px(16.), scale_factor);
+                assert_eq!(converted, round_to_device_pixel(pixels, scale_factor));
+                let border = border_widths_to_taffy(&Edges::all(length), px(16.), scale_factor);
+                let expected = round_stroke_to_device_pixel(pixels, scale_factor);
+                assert_eq!(border.top, LengthPercentage::length(expected), "{length:?}");
             }
         }
     }

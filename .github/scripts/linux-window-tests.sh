@@ -14,7 +14,7 @@ cargo test "${backend[@]}" --no-run
 
 run_tests() {
     cargo test "${platform[@]}" --test native --test lifecycle
-    cargo test "${backend[@]}" isolated_display_input_and_clipboard -- --ignored
+    cargo test "${backend[@]}" isolated_display -- --ignored --test-threads=1
 }
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
@@ -52,6 +52,8 @@ if [[ "$1" == x11 ]]; then
     export GPUI_TEST_ISOLATED_DISPLAY="$DISPLAY"
     # Give dead_acute a stable keycode before GPUI loads the XKB keymap.
     setxkbmap -layout us -variant intl
+    # The input method of candidate_window.rs, which only runs during that test.
+    export XMODIFIERS=@im=gpui-test
     # Keep exercising unmanaged X11 before testing EWMH requests.
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests

@@ -811,6 +811,11 @@ impl TextMeasure {
                     }
                     _ => width,
                 };
+                // Each row of text that doesn't wrap is a line of its own.
+                let width = match text_style.white_space {
+                    WhiteSpace::Normal => width,
+                    WhiteSpace::Nowrap => known_dimensions.width.or(available_width),
+                };
 
                 match text_overflow {
                     TextOverflow::Truncate(s) => (width, s.as_ref(), TruncateFrom::End),
@@ -2686,6 +2691,26 @@ mod tests {
                 Err(source.len())
             );
             assert_eq!(layout.position_for_index(source.len() + 1), None);
+        }
+    }
+
+    #[crate::test]
+    fn nowrap_text_with_a_middle_ellipsis_fits_its_element(cx: &mut TestAppContext) {
+        let window = &mut cx.add_empty_window();
+        for max_lines in 1..4 {
+            // At 20px a character is 12px wide.
+            let text = StyledText::new("abcdefghijkl\nm\nn\nopqr");
+            let layout = text.layout().clone();
+            window.draw(Point::default(), size(px(60.), px(100.)), |_, _| {
+                div()
+                    .w_full()
+                    .text_size(px(20.))
+                    .whitespace_nowrap()
+                    .text_ellipsis_middle()
+                    .line_clamp(max_lines)
+                    .child(text)
+            });
+            assert_eq!(layout.text(), "ab…r", "clamp {max_lines}");
         }
     }
 

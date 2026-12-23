@@ -248,6 +248,11 @@ impl Clipboard {
         self.current_primary_offer = data_offer;
     }
 
+    /// The files of the contents: the mime types to offer for them, each with its text.
+    pub(super) fn files(&self) -> Option<[(&'static str, String); 2]> {
+        crate::linux::platform::clipboard_files(self.contents.as_ref()?)
+    }
+
     pub(super) fn self_mime(&self) -> String {
         self.self_mime.clone()
     }
@@ -364,6 +369,13 @@ impl Clipboard {
             && let Some(text) = contents.text()
         {
             self.send_bytes(fd, text.into_bytes());
+        } else if let Some((_, files)) = self
+            .files()
+            .into_iter()
+            .flatten()
+            .find(|&(files_type, _)| files_type == mime_type)
+        {
+            self.send_bytes(fd, files.into_bytes());
         }
     }
 

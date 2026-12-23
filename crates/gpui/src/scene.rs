@@ -1707,7 +1707,9 @@ fn sort_in_place<T: Copy>(
     scratch: &mut SortScratch,
     key: impl Fn(&T) -> (u32, u32),
 ) {
-    if primitives.is_sorted_by_key(&key) {
+    // Most neighbors have the same key, which is cheaper to find out than their order.
+    let same_keys = primitives.chunk_by(|a, b| key(a) == key(b));
+    if same_keys.is_sorted_by_key(|run| key(&run[0])) {
         return;
     }
 
@@ -3720,6 +3722,20 @@ mod tests {
         scene.insert_primitive(quad(5.));
         scene.pop_layer();
         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+    }
+
+    #[test]
+    fn a_single_item_out_of_order_is_sorted() {
+        let sorted: Vec<(u32, u32)> = (0..40).map(|i| (i / 8, i / 4 % 2)).collect();
+        for from in 0..sorted.len() {
+            for to in 0..sorted.len() {
+                let mut items = sorted.clone();
+                let item = items.remove(from);
+                items.insert(to, item);
+                sort_in_place(&mut items, &mut Default::default(), |item| *item);
+                assert_eq!(items, sorted, "{from} moved to {to}");
+            }
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+mod choose_fallback;
+
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
     Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
@@ -1904,6 +1906,7 @@ impl CosmicTextSystemState {
             self.add_emoji_spans(text, offs, run, &properties, &mut attrs_list);
             offs = run_end;
         }
+        self.choose_fallback_fonts(text, font_runs, &mut attrs_list);
 
         // Even a single partial span can split a word from the default attributes.
         let has_partial_span = attrs_list
@@ -2781,7 +2784,11 @@ fn shaped_levels(bidi: &unicode_bidi::BidiInfo) -> Vec<unicode_bidi::Level> {
 
 #[inline(always)]
 fn is_paragraph_separator(character: char) -> bool {
-    unicode_bidi::bidi_class(character) == unicode_bidi::BidiClass::B
+    // Looking up the bidi class would take a binary search for each character.
+    matches!(
+        character,
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}'
+    )
 }
 
 fn contains_paragraph_separator(text: &str) -> bool {
@@ -4980,6 +4987,14 @@ mod tests {
         for separator in SEPARATORS {
             assert!(is_paragraph_separator(*separator), "{separator:?}");
             assert!(contains_paragraph_separator(&format!("a{separator}b")));
+        }
+
+        for character in '\0'..=char::MAX {
+            assert_eq!(
+                is_paragraph_separator(character),
+                unicode_bidi::bidi_class(character) == unicode_bidi::BidiClass::B,
+                "{character:?}"
+            );
         }
 
         for text in [

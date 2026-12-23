@@ -2879,10 +2879,15 @@ impl PlatformInputHandler {
         self.handler.accepts_text_input(window, cx)
     }
 
+    /// Whether the input method gets the next key. It doesn't while a multi-key binding such as
+    /// `ctrl-k m` waits, because it would compose the key that completes the binding.
     #[allow(dead_code)]
     pub fn query_accepts_text_input(&mut self) -> bool {
         self.cx
-            .update(|window, cx| self.handler.accepts_text_input(window, cx))
+            .update(|window, cx| {
+                !window.binding_waits_after_shortcut(cx)
+                    && self.handler.accepts_text_input(window, cx)
+            })
             .unwrap_or(true)
     }
 

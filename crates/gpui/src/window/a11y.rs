@@ -101,6 +101,8 @@
 //! [`NodeId`]: accesskit::NodeId
 
 pub(crate) mod debug;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod disconnect_tests;
 
 #[cfg(debug_assertions)]
 use crate::EntityId;
@@ -596,6 +598,14 @@ impl A11y {
             );
         }
         self.nodes.begin_frame(root_bounds);
+    }
+
+    /// Drop what the last active frame collected, so that its listeners don't outlive the
+    /// connection to assistive technology.
+    pub(crate) fn clear_frame(&mut self) {
+        self.focus_ids = FxHashMap::default();
+        self.node_bounds = FxHashMap::default();
+        self.action_listeners = FxHashMap::default();
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.

@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "x11")]
+mod candidate_window;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
@@ -197,6 +199,11 @@ async fn exercise_display(cx: &mut AsyncApp) {
         std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
         std::env::var(display).unwrap()
     );
+
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        check_input_method_text();
+    }
 
     let (events, mut received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| Probe {
@@ -799,6 +806,72 @@ enum Event {
     Release(Point<i32>, bool, usize),
     Scroll(Point<i32>, ScrollSource, Point<f32>),
     PreciseScroll,
+}
+
+// The text of an input method comes in the event itself, or in a property if it is long.
+#[cfg(feature = "x11")]
+fn check_input_method_text() {
+    use crate::linux::x11::rewrite_message;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{
+            AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, PropMode,
+            WindowClass,
+        },
+        wrapper::ConnectionExt as _,
+        xcb_ffi::XCBConnection,
+    };
+    use xim::{CommitData, Request, XimWrite as _};
+
+    let (connection, screen) = XCBConnection::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let window = connection.generate_id().unwrap();
+    let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+    connection
+        .create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &aux)
+        .unwrap();
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let (protocol, property) = (atom(b"_XIM_PROTOCOL"), atom(b"GPUI_TEST"));
+    let commit = |text: &[u8]| {
+        let request = Request::Commit {
+            input_method_id: 1,
+            input_context_id: 1,
+            data: CommitData::Chars {
+                commited: text.to_vec(),
+                syncronous: false,
+            },
+        };
+        let mut message = vec![0; request.size()];
+        xim::write(&request, &mut message);
+        message
+    };
+    // `xim` reads a message like this.
+    let read = |event: &ClientMessageEvent| {
+        let [length, property, ..] = event.data.as_data32();
+        let cookie = connection.get_property(true, window, property, AtomEnum::ANY, 0, length);
+        cookie.unwrap().reply().unwrap().value
+    };
+
+    let mut short = commit(b"\xe9");
+    short.resize(20, 0);
+    let short: [u8; 20] = short.try_into().unwrap();
+    let mut event = ClientMessageEvent::new(8, window, protocol, short);
+    rewrite_message(&mut event, &connection).unwrap();
+    assert_eq!(read(&event), commit("\x1b%Gé\x1b%@".as_bytes()));
+
+    let long = commit(b"vi\x1b%G\xe1\xbb\x87\x1b%@t");
+    connection
+        .change_property8(PropMode::APPEND, window, property, AtomEnum::STRING, &long)
+        .unwrap();
+    let data = [long.len() as u32, property, 0, 0, 0];
+    let sent = ClientMessageEvent::new(32, window, protocol, data);
+    let mut event = sent;
+    rewrite_message(&mut event, &connection).unwrap();
+    assert_eq!(read(&event), commit("\x1b%Gviệt\x1b%@".as_bytes()));
+    assert!(read(&sent).is_empty());
 }
 
 // XInput reports fractional coordinates for xdotool's integer device pixels.
