@@ -125,6 +125,7 @@ impl Style {
         let far = point(far.x.max(near.x), far.y.max(near.y));
         let scale_factor = window.scale_factor();
         let unscale = |point: Point<ScaledPixels>| point.map(|edge| px(edge.0 / scale_factor));
+        let border = widths.map(|edge| px(edge.0 / scale_factor));
         let inside = Bounds::from_corners(unscale(near), unscale(far));
 
         let inner_radius = |radius: Pixels, x: Pixels, y: Pixels| (radius - x.max(y)).max(px(0.));
@@ -154,26 +155,31 @@ mod tests {
     #[gpui::test]
     fn inset_shadow_lies_inside_the_border(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
-        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
-            let ring = BoxShadow::new(px(0.), px(0.), red())
-                .spread_radius(px(2.))
-                .inset();
-            div()
-                .size(px(50.))
-                .border(px(4.))
-                .border_color(red())
-                .rounded(px(10.))
-                .shadow(vec![ring])
-        });
-        cx.update(|window, _| {
-            let scale = window.scale_factor();
-            let [shadow] = window.rendered_frame.scene.shadows.as_slice() else {
-                panic!("expected one shadow");
-            };
-            let inside = Bounds::new(point(px(4.), px(4.)), size(px(42.), px(42.)));
-            assert_eq!(shadow.bounds, inside.scale(scale));
-            assert_eq!(shadow.corner_radii, Corners::all(px(6.)).scale(scale));
-        });
+        for (width, inset) in [(4., 4.), (0.25, 0.5)] {
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let ring = BoxShadow::new(px(0.), px(0.), red())
+                    .spread_radius(px(2.))
+                    .inset();
+                div()
+                    .size(px(50.))
+                    .border(px(width))
+                    .border_color(red())
+                    .rounded(px(10.))
+                    .shadow(vec![ring])
+            });
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                let [shadow] = window.rendered_frame.scene.shadows.as_slice() else {
+                    panic!("expected one shadow");
+                };
+                let outer = Bounds::new(point(px(0.), px(0.)), size(px(50.), px(50.)));
+                assert_eq!(shadow.bounds, outer.inset(px(inset)).scale(scale));
+                assert_eq!(
+                    shadow.corner_radii,
+                    Corners::all(px(10. - inset)).scale(scale)
+                );
+            });
+        }
     }
 
     #[gpui::test]
