@@ -772,11 +772,79 @@ fn rtl_caret(case: &&str, cx: &mut BenchAppContext) {
     });
 }
 
+#[gpui::bench(inputs = ["latin", "hebrew", "arabic"], input_name = "wrapped_rows", group = "LineLayout")]
+fn wrapped_rows(case: &&str, cx: &mut BenchAppContext) {
+    use std::borrow::Cow;
+
+    let system = cx.read(|app| app.text_system().clone());
+    system
+        .add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf"
+            )),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+        ])
+        .unwrap();
+    let font = gpui::Font {
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            "Noto Sans Hebrew".into(),
+            "Noto Sans Arabic".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    };
+    let window = WindowTextSystem::new(system);
+    let lines = (0..128)
+        .map(|i| {
+            let text = match *case {
+                "latin" => format!("The price is {i} until the end of the month"),
+                "hebrew" => format!("מחיר המוצר הוא {i} שקלים בלבד עד סוף החודש"),
+                "arabic" => format!("سعر المنتج هو {i} حتى نهاية هذا الشهر"),
+                _ => unreachable!(),
+            };
+            let run = TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            (SharedString::from(text), [run])
+        })
+        .collect::<Vec<_>>();
+    let shape = |(text, runs): &(SharedString, [TextRun; 1])| {
+        window
+            .shape_text(text.clone(), px(16.), runs, Some(px(120.)), None)
+            .unwrap()
+    };
+    for line in &lines {
+        assert!(shape(line)[0].row_count() > 1);
+    }
+    let paragraph = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    for i in 0..1024 {
+        let text = format!("{i} {paragraph}");
+        let runs = [TextRun {
+            len: text.len(),
+            font: gpui::font("IBM Plex Sans"),
+            ..Default::default()
+        }];
+        window.layout_line(text.as_str(), px(16.), &runs, None);
+    }
+    cx.bench_iter(|_| {
+        for line in &lines {
+            black_box(shape(line));
+        }
+    });
+}
+
 gpui::bench_group!(
     benches,
     cache_hits,
     reflow,
     mixed_scripts,
+    wrapped_rows,
     paint,
     selection,
     query,
