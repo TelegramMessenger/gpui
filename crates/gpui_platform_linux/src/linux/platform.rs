@@ -905,7 +905,8 @@ impl Platform for LinuxPlatform {
                             .identifier(identifier.await)
                             .modal(true)
                             .title("Save File")
-                            .current_folder(directory)
+                            // The portal is another process, with its own working directory.
+                            .current_folder::<PathBuf>(std::path::absolute(directory).ok())
                             .expect("pathbuf should not be nul terminated");
 
                     if let Some(suggested_name) = suggested_name {
