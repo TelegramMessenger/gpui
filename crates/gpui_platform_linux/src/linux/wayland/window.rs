@@ -1099,6 +1099,12 @@ impl WaylandWindowStatePtr {
         if let Some((serial, configure)) = deferred_configure {
             self.apply_configure(serial, Some(configure), true);
         }
+        let client = self.state.borrow().client.clone();
+        client.coast(self);
+        // A listener can close the window.
+        if self.frame_loop.get() == FrameLoop::Parked {
+            return;
+        }
         let (force_render, require_presentation) = {
             let state = self.state.borrow();
             // GPUI may throttle this tick without calling draw, so leave the request
