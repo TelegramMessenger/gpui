@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui_util::collections::FxHashMap;
 use parking_lot::Mutex;
-use resvg::tiny_skia::Pixmap;
+use resvg::tiny_skia::{Pixmap, Transform};
 use smallvec::SmallVec;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -349,7 +349,7 @@ impl ParsedSvg {
         let (width, height) =
             raster_sides(&self.tree, SvgSize::ScaleFactor(raster_scale), MAX_SIZE);
         let size = size(DevicePixels(width as i32), DevicePixels(height as i32));
-        if size.is_zero() {
+        if size.is_zero() || !pattern_tiles_fit(&self.tree, width as u32, height as u32) {
             return Err(usvg::Error::InvalidSize);
         }
         Ok(Arc::new(RenderImage::from_svg(
@@ -595,23 +595,114 @@ fn rasterize_tree(
     size: SvgSize,
     max_dimension: DevicePixels,
 ) -> Result<Pixmap, usvg::Error> {
-    let svg_size = tree.size();
     let (width, height) = raster_sides(tree, size, max_dimension);
+    let (width, height) = (width as u32, height as u32);
+    if !pattern_tiles_fit(tree, width, height) {
+        return Err(usvg::Error::InvalidSize);
+    }
 
     // Render the SVG to a pixmap with the specified width and height.
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width as u32, height as u32)
-        .ok_or(usvg::Error::InvalidSize)?;
+    let mut pixmap = Pixmap::new(width, height).ok_or(usvg::Error::InvalidSize)?;
 
-    // A fractional scale can leave the requested size just beyond the last pixel.
-    // Fit the entire document into the raster we actually allocated.
-    let transform = resvg::tiny_skia::Transform::from_scale(
-        pixmap.width() as f32 / svg_size.width(),
-        pixmap.height() as f32 / svg_size.height(),
+    resvg::render(
+        tree,
+        fit_transform(tree, pixmap.width(), pixmap.height()),
+        &mut pixmap.as_mut(),
     );
 
-    resvg::render(tree, transform, &mut pixmap.as_mut());
-
     Ok(pixmap)
+}
+
+// A fractional scale can leave the requested size just beyond the last pixel.
+// Fit the entire document into the raster we actually allocated.
+fn fit_transform(tree: &usvg::Tree, width: u32, height: u32) -> Transform {
+    let svg_size = tree.size();
+    Transform::from_scale(
+        width as f32 / svg_size.width(),
+        height as f32 / svg_size.height(),
+    )
+}
+
+fn pattern_tiles_fit(tree: &usvg::Tree, width: u32, height: u32) -> bool {
+    let budget = crate::ImageDecodeLimits::default().max_image_bytes;
+    children_pattern_tiles_fit(tree.root(), fit_transform(tree, width, height), budget)
+}
+
+fn children_pattern_tiles_fit(parent: &usvg::Group, transform: Transform, budget: u64) -> bool {
+    parent.children().iter().all(|node| match node {
+        usvg::Node::Group(group) => group_pattern_tiles_fit(group, transform, budget),
+        usvg::Node::Text(text) => group_pattern_tiles_fit(text.flattened(), transform, budget),
+        usvg::Node::Path(path) => {
+            let fill = path.fill().map(usvg::Fill::paint);
+            let stroke = path.stroke().map(usvg::Stroke::paint);
+            !path.is_visible()
+                || fill
+                    .into_iter()
+                    .chain(stroke)
+                    .all(|paint| paint_pattern_tile_fits(paint, transform, budget))
+        }
+        usvg::Node::Image(image) => match image.kind() {
+            usvg::ImageKind::SVG(tree) => {
+                !image.is_visible() || children_pattern_tiles_fit(tree.root(), transform, budget)
+            }
+            usvg::ImageKind::JPEG(_)
+            | usvg::ImageKind::PNG(_)
+            | usvg::ImageKind::GIF(_)
+            | usvg::ImageKind::WEBP(_) => true,
+        },
+    })
+}
+
+fn group_pattern_tiles_fit(group: &usvg::Group, transform: Transform, budget: u64) -> bool {
+    let mut transform = transform.pre_concat(group.transform());
+    if !group.filters().is_empty() {
+        transform = Transform::from_scale(
+            transform.sx.hypot(transform.ky),
+            transform.kx.hypot(transform.sy),
+        );
+    }
+
+    let filter_images_fit = group
+        .filters()
+        .iter()
+        .flat_map(|filter| filter.nodes())
+        .all(|node| {
+            let usvg::filtra_types::Primitive::Image(root) = &node.primitive else {
+                return true;
+            };
+            let (sx, sy) = transform.get_scale();
+            children_pattern_tiles_fit(root, Transform::from_scale(sx, sy), budget)
+        });
+
+    filter_images_fit
+        && std::iter::successors(group.mask(), |mask| mask.mask())
+            .all(|mask| children_pattern_tiles_fit(mask.root(), transform, budget))
+        && children_pattern_tiles_fit(group, transform, budget)
+}
+
+fn paint_pattern_tile_fits(paint: &usvg::Paint, transform: Transform, budget: u64) -> bool {
+    let pattern = match paint {
+        usvg::Paint::Pattern(pattern) => pattern,
+        usvg::Paint::Color(_) | usvg::Paint::LinearGradient(_) | usvg::Paint::RadialGradient(_) => {
+            return true;
+        }
+    };
+    let (sx, sy) = transform.pre_concat(pattern.transform()).get_scale();
+    let rect = pattern.rect();
+    let width = (rect.width() * sx).round() as u32;
+    let height = (rect.height() * sy).round() as u32;
+    if width == 0 || height == 0 {
+        return true;
+    }
+
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    budget.checked_sub(bytes).is_some_and(|budget| {
+        let transform =
+            Transform::from_scale(width as f32 / rect.width(), height as f32 / rect.height());
+        children_pattern_tiles_fit(pattern.root(), transform, budget)
+    })
 }
 
 /// usvg parses an SVG inside an SVG recursively without a depth limit, and overflowing the
@@ -1404,6 +1495,100 @@ mod tests {
         let siblings = svg(&image(&svg("")).repeat(9));
         let ParsedSvg { tree, .. } = renderer.parse_svg(siblings.as_bytes())?;
         assert_eq!(tree.root().children().len(), 9);
+        Ok(())
+    }
+
+    #[test]
+    fn svg_pattern_tiles_over_the_limit_are_refused() -> Result<()> {
+        use anyhow::Context as _;
+
+        let renderer = test_renderer();
+        let svg = |content: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{content}</svg>"#
+            )
+        };
+        let pattern = |attributes: &str, content: &str| {
+            format!(r#"<pattern id="p" {attributes}>{content}</pattern>"#)
+        };
+        let huge = pattern(
+            r#"width="1000000" height="1000000" patternUnits="userSpaceOnUse""#,
+            r#"<rect width="1" height="1"/>"#,
+        );
+        let filled = r#"<rect width="10" height="10" fill="url(#p)"/>"#;
+        let nested = svg(&format!("{huge}{filled}"))
+            .replace('%', "%25")
+            .replace('#', "%23")
+            .replace('<', "%3C")
+            .replace('"', "%22");
+        let large = r#"width="5000" height="5000" patternUnits="userSpaceOnUse""#;
+        let documents = [
+            format!("{huge}{filled}"),
+            format!(r##"{huge}<path d="M0 5H10" stroke="url(#p)"/>"##),
+            format!(
+                r#"{}<rect width="1000000" height="1000000" fill="url(#p)"/>"#,
+                pattern(r#"width="1" height="1""#, r#"<rect width="1" height="1"/>"#)
+            ),
+            format!(
+                "{}{filled}",
+                pattern(
+                    r#"width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="scale(100000)""#,
+                    r#"<rect width="1" height="1"/>"#,
+                )
+            ),
+            format!(r#"{huge}<g transform="scale(2)">{filled}</g>"#),
+            format!(r#"{huge}<text y="8" font-family="IBM Plex Sans" fill="url(#p)">A</text>"#),
+            format!(
+                r#"{huge}<mask id="m">{filled}</mask><rect width="10" height="10" mask="url(#m)"/>"#
+            ),
+            format!(
+                r##"{huge}<defs><rect id="r" width="10" height="10" fill="url(#p)"/></defs>
+                <filter id="f"><feImage href="#r"/></filter><rect width="10" height="10" filter="url(#f)"/>"##
+            ),
+            format!(r#"<image width="10" height="10" href="data:image/svg+xml,{nested}"/>"#),
+            format!(
+                r#"<pattern id="inner" {large}><rect width="1" height="1"/></pattern>{}{filled}"#,
+                pattern(
+                    large,
+                    r#"<rect width="10" height="10" fill="url(#inner)"/>"#
+                )
+            ),
+        ];
+        for document in documents {
+            let document = svg(&document);
+            let parsed = renderer.parse_svg(document.as_bytes())?;
+            assert!(
+                parsed
+                    .render_alpha_mask(size(DevicePixels(20), DevicePixels(20)), MAX_SIZE)
+                    .is_err(),
+                "{document}"
+            );
+            assert!(
+                matches!(
+                    renderer.render_single_frame(document.as_bytes(), 1.0),
+                    Err(usvg::Error::InvalidSize)
+                ),
+                "{document}"
+            );
+        }
+
+        let image = renderer.render_single_frame(
+            svg(&format!(
+                r#"{}{filled}"#,
+                pattern(
+                    r#"width="1000" height="1000" patternUnits="userSpaceOnUse""#,
+                    r#"<rect width="1000" height="1000"/>"#,
+                )
+            ))
+            .as_bytes(),
+            1.0,
+        )?;
+        assert_eq!(image.as_bytes(0).map(|bytes| bytes[3]), Some(255));
+        let svg = image.svg.as_ref().context("a vector image")?;
+        assert!(matches!(
+            svg.rasterize_for_paint(size(DevicePixels(4096), DevicePixels(4096))),
+            Err(usvg::Error::InvalidSize)
+        ));
         Ok(())
     }
 
