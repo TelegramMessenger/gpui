@@ -2538,7 +2538,7 @@ impl<'a> VisualRow<'a> {
     /// Returns where the row's words start and end within its width. The spaces a row wraps at
     /// come last in reading order: on the left in a right-to-left paragraph, on the right in
     /// any other.
-    fn word_extent(self) -> Range<Pixels> {
+    fn word_extent(self, mixed_starts_from_right: impl FnOnce() -> bool) -> Range<Pixels> {
         let mut extent = Pixels::ZERO..self.width();
         let mut glyphs = self.run_fragments().flat_map(|(run, glyphs)| {
             glyphs.iter().map(move |glyph| {
@@ -2554,9 +2554,7 @@ impl<'a> VisualRow<'a> {
         if is_last {
             return extent;
         }
-        if self.wrapped_rtl
-            || (self.layout.has_mixed_order() && self.layout.starts_from_the_right())
-        {
+        if self.wrapped_rtl || mixed_starts_from_right() {
             let word = glyphs.find(|&(_, is_space)| !is_space);
             extent.start = word.map_or(extent.end, |(x, _)| x);
         } else {
@@ -3212,6 +3210,13 @@ pub struct PlacedLine<'a> {
     available_width: Pixels,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AccessibilityCluster {
+    pub(crate) index: usize,
+    pub(crate) bounds: Bounds<Pixels>,
+    pub(crate) direction: WritingDirection,
+}
+
 impl<'a> PlacedLine<'a> {
     pub(super) fn new(
         layout: &'a LineLayout,
@@ -3246,18 +3251,24 @@ impl<'a> PlacedLine<'a> {
     }
 
     pub(super) fn rows(self) -> impl ExactSizeIterator<Item = PlacedRow<'a>> {
+        let mut mixed_starts_from_right = None;
         VisualRow::rows(self.layout, self.boundaries, self.wrapped_rtl)
             .enumerate()
             .map(move |(ix, row)| {
+                let mut word_extent = || {
+                    row.word_extent(|| {
+                        *mixed_starts_from_right.get_or_insert_with(|| {
+                            self.layout.has_mixed_order() && self.layout.starts_from_the_right()
+                        })
+                    })
+                };
                 let x = match self.align {
                     TextAlign::Left => self.origin.x,
                     TextAlign::Center => {
-                        let words = row.word_extent();
+                        let words = word_extent();
                         self.origin.x + (self.available_width - (words.start + words.end)) / 2.
                     }
-                    TextAlign::Right => {
-                        self.origin.x + (self.available_width - row.word_extent().end)
-                    }
+                    TextAlign::Right => self.origin.x + (self.available_width - word_extent().end),
                 };
                 PlacedRow {
                     row,
@@ -3265,6 +3276,45 @@ impl<'a> PlacedLine<'a> {
                     start_x: row.start_x(),
                 }
             })
+    }
+
+    /// Bounds of the placed glyph clusters in source order. The row traversal
+    /// applies alignment and soft wrapping once for every cluster.
+    pub(crate) fn accessibility_clusters(self) -> Vec<AccessibilityCluster> {
+        let (direction, mixed_clusters) = if self.layout.is_byte_ordered() {
+            (WritingDirection::LeftToRight, None)
+        } else if self.layout.is_rtl() {
+            (WritingDirection::RightToLeft, None)
+        } else {
+            (
+                WritingDirection::LeftToRight,
+                Some(line_clusters(self.layout)),
+            )
+        };
+        let mut clusters = Vec::new();
+        for row in self.rows() {
+            for cluster in row.paint_clusters() {
+                if cluster.index >= self.layout.len {
+                    continue;
+                }
+                let direction = mixed_clusters
+                    .as_ref()
+                    .and_then(|clusters| cluster_writing_direction(clusters, cluster.index))
+                    .unwrap_or(direction);
+                let top = row.origin.y;
+                let bounds = Bounds::from_corners(
+                    point(cluster.left.min(cluster.right), top),
+                    point(cluster.left.max(cluster.right), top + self.line_height),
+                );
+                clusters.push(AccessibilityCluster {
+                    index: cluster.index,
+                    bounds,
+                    direction,
+                });
+            }
+        }
+        clusters.sort_by_key(|cluster| cluster.index);
+        clusters
     }
 
     /// Returns the byte index under the point, or the row edge outside the text.
@@ -10126,6 +10176,10 @@ mod tests {
             }],
             len: 10,
         };
+        let mixed_wraps = [WrapBoundary {
+            run_ix: 0,
+            glyph_ix: 5,
+        }];
 
         // Large mixed line (> 8192 bytes) to exercise SeenClusterIndices::Heap promotion.
         let large_mixed_layout = LineLayout {
@@ -10152,10 +10206,30 @@ mod tests {
             (&rtl_layout, &[][..]),
             (&rtl_layout, &rtl_wraps[..]),
             (&mixed_layout, &[][..]),
+            (&mixed_layout, &mixed_wraps[..]),
         ] {
             for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
                 let placed = PlacedLine::new(layout, boundaries, px(20.), align, px(200.))
                     .at(point(px(12.5), px(4.)));
+                let clusters = placed.accessibility_clusters();
+                assert!(clusters.is_sorted_by_key(|cluster| cluster.index));
+                for group in clusters.chunk_by(|a, b| a.index == b.index) {
+                    let index = group[0].index;
+                    let bounds = group
+                        .iter()
+                        .map(|cluster| cluster.bounds)
+                        .reduce(|bounds, next| bounds.union(&next));
+                    let selection = placed
+                        .selection_bounds(index..index + 1)
+                        .into_iter()
+                        .reduce(|bounds, next| bounds.union(&next));
+                    assert_eq!(bounds, selection, "cluster {index}, align={align:?}");
+                    assert_eq!(
+                        Some(group[0].direction),
+                        layout.run_direction_for_index(index),
+                        "cluster {index}, align={align:?}"
+                    );
+                }
                 for start in 0..=layout.len + 1 {
                     for end in 0..=layout.len + 1 {
                         assert_eq!(
@@ -10175,6 +10249,54 @@ mod tests {
                 large_placed.selection_bounds(range.clone()),
                 reference_selection_bounds(large_placed, range),
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_alignment_ignores_wrap_spaces_until_the_final_row() {
+        for (text, rtl, centered, right) in [
+            ("a b c ", false, [55., 55., 50.], [100., 100., 90.]),
+            ("א ב ג ", true, [45., 45., 50.], [90., 90., 90.]),
+        ] {
+            let mut offsets = text.char_indices().collect::<Vec<_>>();
+            if rtl {
+                offsets.reverse();
+            }
+            let glyphs = offsets
+                .into_iter()
+                .enumerate()
+                .map(|(i, (index, ch))| ShapedGlyph {
+                    id: GlyphId(if ch == ' ' { 2 } else { 1 }),
+                    ..glyph_at(i as f32 * 10., index)
+                })
+                .collect();
+            let mut layout = make_layout(glyphs);
+            layout.width = px(60.);
+            layout.len = text.len();
+            layout.runs[0].glyphs.find_space(text);
+            let boundaries = [
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 2,
+                },
+                WrapBoundary {
+                    run_ix: 0,
+                    glyph_ix: 4,
+                },
+            ];
+            for (align, expected) in [
+                (TextAlign::Left, [10.; 3]),
+                (TextAlign::Center, centered),
+                (TextAlign::Right, right),
+            ] {
+                let placed = PlacedLine::new(&layout, &boundaries, px(20.), align, px(100.))
+                    .at(point(px(10.), px(4.)));
+                assert_eq!(
+                    placed.rows().map(|row| row.origin.x).collect::<Vec<_>>(),
+                    expected.map(px),
+                    "{text:?}, align={align:?}"
+                );
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     A11ySubtreeBuilder, Bounds, Pixels, WrapAffinity, WritingDirection, element::a11y_device_rect,
-    size,
+    point, size,
 };
 
 use super::{TextLayout, TextPlacement};
@@ -50,6 +50,8 @@ impl TextLayout {
                 .unicode_word_indices()
                 .map(|(index, _)| index)
                 .peekable();
+            let mut clusters = placed.accessibility_clusters().into_iter().peekable();
+            let mut previous = None;
             characters.clear();
             for bytes in character_ranges(&text) {
                 let mut starts_word = false;
@@ -57,20 +59,52 @@ impl TextLayout {
                     starts_word = true;
                 }
 
-                let direction = match line.run_direction_for_index(bytes.start.min(line.len())) {
-                    Some(WritingDirection::RightToLeft) => TextDirection::RightToLeft,
+                let first = clusters.next_if(|cluster| cluster.index < bytes.end);
+                let direction_cluster = first
+                    .filter(|cluster| cluster.index == bytes.start)
+                    .or(previous)
+                    .or(first)
+                    .or_else(|| clusters.peek().copied());
+                let direction = match direction_cluster {
+                    Some(cluster) if cluster.direction == WritingDirection::RightToLeft => {
+                        TextDirection::RightToLeft
+                    }
                     _ => TextDirection::LeftToRight,
                 };
-                let bounds = placed
-                    .selection_bounds(bytes.clone())
-                    .into_iter()
-                    .reduce(|bounds, next| bounds.union(&next))
-                    .or_else(|| {
-                        placed.caret_bounds(bytes.start.min(line.len()), WrapAffinity::Upstream)
-                    })
-                    .unwrap_or_else(|| {
-                        Bounds::new(first_row_origin, size(Pixels::ZERO, state.line_height))
-                    });
+                let bounds = if let Some(first) = first {
+                    let mut bounds = first.bounds;
+                    previous = Some(first);
+                    while let Some(cluster) = clusters.next_if(|cluster| cluster.index < bytes.end)
+                    {
+                        bounds = bounds.union(&cluster.bounds);
+                        previous = Some(cluster);
+                    }
+                    bounds
+                } else if bytes.end > line.len()
+                    && let Some(caret) = placed.caret_bounds(line.len(), WrapAffinity::Upstream)
+                {
+                    // The appended hard break uses the existing trailing caret for this line.
+                    caret
+                } else {
+                    // A character without its own glyph has a caret edge on
+                    // its neighboring cluster, but no width of its own.
+                    let origin = if let Some(cluster) = previous {
+                        let x = match cluster.direction {
+                            WritingDirection::RightToLeft => cluster.bounds.left(),
+                            WritingDirection::LeftToRight => cluster.bounds.right(),
+                        };
+                        point(x, cluster.bounds.top())
+                    } else if let Some(cluster) = clusters.peek() {
+                        let x = match cluster.direction {
+                            WritingDirection::RightToLeft => cluster.bounds.right(),
+                            WritingDirection::LeftToRight => cluster.bounds.left(),
+                        };
+                        point(x, cluster.bounds.top())
+                    } else {
+                        first_row_origin
+                    };
+                    Bounds::new(origin, size(Pixels::ZERO, state.line_height))
+                };
                 characters.push(Character {
                     bytes,
                     bounds,
