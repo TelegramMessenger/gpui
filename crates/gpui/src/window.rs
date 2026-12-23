@@ -8521,7 +8521,10 @@ impl Window {
             return;
         };
         self.long_press_timer = Some(self.spawn(cx, async move |cx| {
-            cx.background_executor.timer(duration).await;
+            let elapsed = cx.background_executor.now().saturating_duration_since(now);
+            cx.background_executor
+                .timer(duration.saturating_sub(elapsed))
+                .await;
             cx.update(move |window, cx| {
                 window.long_press_timer.take();
                 if let Some(gesture) = window.touch_gestures.offer_long_press(touch_id) {
@@ -9042,7 +9045,14 @@ impl Window {
     fn start_pending_input_timeout(&self, remaining: Duration, cx: &App) -> (Instant, Task<()>) {
         let started_at = cx.background_executor().now();
         let task = self.spawn(cx, async move |cx| {
-            cx.background_executor.timer(remaining).await;
+            // Срок ожидания можно проверить или приостановить до первого опроса задачи.
+            let elapsed = cx
+                .background_executor
+                .now()
+                .saturating_duration_since(started_at);
+            cx.background_executor
+                .timer(remaining.saturating_sub(elapsed))
+                .await;
             cx.update(move |window, cx| window.flush_pending_input(cx))
                 .with_context(|| {
                     format!(
@@ -15665,6 +15675,29 @@ mod tests {
 
             assert!(phases.borrow().is_empty(), "{phase:?} allowed long press");
         }
+    }
+
+    #[gpui::test]
+    fn long_press_deadline_does_not_wait_for_the_first_task_poll(cx: &mut TestAppContext) {
+        let phases = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let phases = phases.clone();
+            move |_, _| LongPressListener {
+                phases,
+                response: LongPressResponse::PreventDefault,
+            }
+        });
+        cx.run_until_parked();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.0);
+
+        let clock = cx.dispatcher.scheduler().clock();
+        clock.advance(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(phases.borrow().is_empty());
+
+        clock.advance(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
     }
 
     #[gpui::test]

@@ -3175,6 +3175,26 @@ mod tests {
     }
 
     #[crate::test]
+    fn pending_input_deadline_does_not_wait_for_the_first_task_poll(cx: &mut TestAppContext) {
+        let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
+        cx.update(|window, cx| {
+            window.dispatch_keystroke(Keystroke::parse("ctrl-b").unwrap(), cx);
+            assert!(window.has_pending_keystrokes());
+        });
+
+        let clock = cx.dispatcher.scheduler().clock();
+        clock.advance(PENDING_INPUT_TIMEOUT / 2);
+        cx.run_until_parked();
+        assert_eq!(action_count.get(), 0);
+
+        clock.advance(PENDING_INPUT_TIMEOUT / 2);
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+        assert_eq!(action_count.get(), 1);
+        assert_eq!(secondary_action_count.get(), 0);
+    }
+
+    #[crate::test]
     fn test_running_pending_input_timeout_resets_when_binding_advances(cx: &mut TestAppContext) {
         let (cx, action_count, secondary_action_count) = setup_pending_input_timeout_test(cx);
         simulate_pending_binding(cx);
