@@ -5,8 +5,8 @@ use std::env;
 ///
 /// With `$SEED` set, runs `iterations` consecutive seeds starting there, wrapping
 /// after `u64::MAX`, and ignores `explicit_seeds`.
-/// Otherwise runs `0..iterations` followed by `explicit_seeds`, except that the
-/// default single iteration is dropped when explicit seeds are given.
+/// Otherwise runs `0..iterations` followed by explicit seeds outside that range,
+/// dropping the default single iteration when explicit seeds are given.
 /// `$ITERATIONS` overrides `iterations`.
 /// Tests and benchmarks share this so that one `SEED` reproduces either.
 ///
@@ -41,9 +41,13 @@ fn seeds(
         None if iterations == 1 && !explicit_seeds.is_empty() => (0, 0, explicit_seeds),
         None => (0, iterations, explicit_seeds),
     };
+    let extra = explicit_seeds
+        .iter()
+        .copied()
+        .filter(move |&seed| seed >= count);
     (0..count)
         .map(move |offset| start.wrapping_add(offset))
-        .chain(explicit_seeds.iter().copied())
+        .chain(extra)
 }
 
 #[cfg(test)]
@@ -70,6 +74,7 @@ mod tests {
         assert_eq!(collect(3, &[], None), [0, 1, 2]);
         assert_eq!(collect(1, &[10, 20], None), [10, 20]);
         assert_eq!(collect(2, &[10], None), [0, 1, 10]);
+        assert_eq!(collect(3, &[2, 7, 16], None), [0, 1, 2, 7, 16]);
         assert_eq!(collect(1, &[10], Some(7)), [7]);
         assert_eq!(
             collect(2, &[10], Some(7)),
