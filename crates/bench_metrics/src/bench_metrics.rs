@@ -2025,6 +2025,10 @@ impl MetricReport {
 
     /// Prints one line per metric, each prefixed with `indent`, to stderr.
     pub fn print(&self, indent: &str) {
+        self.for_each_summary_line(indent, |line| eprintln!("{line}"));
+    }
+
+    fn for_each_summary_line(&self, indent: &str, mut emit: impl FnMut(std::fmt::Arguments<'_>)) {
         for samples in self.samples.borrow().iter() {
             let Some((min, median, max)) = samples.summary() else {
                 continue;
@@ -2037,20 +2041,33 @@ impl MetricReport {
                         .formatter()
                         .scale_values(median, &mut scaled);
                     let [median, min, max] = scaled;
-                    eprintln!(
-                        "{indent}{} per iteration: median {median:.3} {unit} (min {min:.3}, max \
-                         {max:.3}, samples {})",
+                    emit(format_args!(
+                        "{indent}{} per iteration: median {} {unit} (min {}, max {}, samples {})",
                         samples.name,
+                        format_report_value(median),
+                        format_report_value(min),
+                        format_report_value(max),
                         samples.values.len()
-                    );
+                    ));
                 }
-                None => eprintln!(
-                    "{indent}{}: median {median:.3} (min {min:.3}, max {max:.3}, samples {})",
+                None => emit(format_args!(
+                    "{indent}{}: median {} (min {}, max {}, samples {})",
                     samples.name,
+                    format_report_value(median),
+                    format_report_value(min),
+                    format_report_value(max),
                     samples.values.len()
-                ),
+                )),
             }
         }
+    }
+}
+
+fn format_report_value(value: f64) -> String {
+    if value != 0.0 && value.abs() < 0.0005 {
+        value.to_string()
+    } else {
+        format!("{value:.3}")
     }
 }
 
@@ -2131,6 +2148,42 @@ mod tests {
         assert_eq!(
             samples(&[f64::MAX, f64::MAX]).summary(),
             Some((f64::MAX, f64::MAX, f64::MAX)),
+        );
+    }
+
+    #[test]
+    fn report_distinguishes_small_positive_values_from_zero() {
+        use std::fmt::Write as _;
+
+        let primary = Arc::new(AtomicU64::new(0));
+        let ticks = Arc::new(AtomicU64::new(0));
+        let measurement = BenchMeasurement::new(FakeCounter::new(primary.clone()))
+            .with_secondary("work", FakeCounter::new(ticks.clone()))
+            .with_secondary("idle", FakeCounter::new(Arc::default()))
+            .with_ratio("work per primary", "work", PRIMARY_METRIC_NAME);
+        let report = MetricReport::new();
+        for (iterations, total) in [(8, 1), (1, 1000), (2, 3002)] {
+            measurement.start();
+            primary.fetch_add(iterations * 1000, Ordering::Relaxed);
+            ticks.fetch_add(total, Ordering::Relaxed);
+            measurement.end(());
+            report.record_sample(iterations);
+        }
+
+        assert_eq!(report.values("work"), Some(vec![0.125, 1000.0, 1501.0]));
+        assert_eq!(
+            report.values("work per primary"),
+            Some(vec![0.000125, 1.0, 1.501])
+        );
+        let mut output = String::new();
+        report.for_each_summary_line("  ", |line| writeln!(output, "{line}").unwrap());
+        assert_eq!(
+            output,
+            concat!(
+                "  work per iteration: median 1.000 K ticks (min 0.000125, max 1.501, samples 3)\n",
+                "  idle per iteration: median 0.000 ticks (min 0.000, max 0.000, samples 3)\n",
+                "  work per primary: median 1.000 (min 0.000125, max 1.501, samples 3)\n",
+            )
         );
     }
 
