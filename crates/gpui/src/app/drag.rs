@@ -55,10 +55,10 @@ enum DragOwner {
 }
 
 impl DragOwner {
-    fn window(self) -> Option<WindowId> {
+    fn window(self, platform: Option<&PlatformDrag>) -> Option<WindowId> {
         match self {
             Self::Source(window) | Self::ExternalTarget(window) => Some(window),
-            Self::PlatformSession => None,
+            Self::PlatformSession => platform.map(|drag| drag.source_window),
         }
     }
 }
@@ -148,30 +148,19 @@ impl App {
     }
 
     pub(super) fn close_drag_window(&mut self, window_id: WindowId) {
+        let platform = self.drag.platform.as_ref();
         if self
             .drag
             .active
             .as_ref()
-            .is_some_and(|drag| drag.owner.window() == Some(window_id))
+            .is_some_and(|drag| drag.owner.window(platform) == Some(window_id))
         {
             self.drag.active = None;
             self.refresh_windows();
         }
-        // The platform's session can outlive its source, so a drag that is over another
-        // window stays.
-        if self
-            .drag
+        self.drag
             .platform
-            .take_if(|drag| drag.source_window == window_id)
-            .is_some()
-            && self
-                .drag
-                .active
-                .take_if(|drag| matches!(drag.owner, DragOwner::PlatformSession))
-                .is_some()
-        {
-            self.refresh_windows();
-        }
+            .take_if(|drag| drag.source_window == window_id);
     }
 
     pub(crate) fn move_drag_pointer(&mut self, window_id: WindowId) {
@@ -214,11 +203,11 @@ impl App {
     ) -> Option<R> {
         let drag = self.drag.active.take()?;
         let result = callback(&drag.item, self);
-        // Closing the window during the callback cannot cancel a drag hidden from the app.
+        // The window can close or the platform session can end while the drag is hidden.
         if drag
             .owner
-            .window()
-            .is_some_and(|id| !self.windows.contains_key(id))
+            .window(self.drag.platform.as_ref())
+            .is_none_or(|id| !self.windows.contains_key(id))
         {
             self.refresh_windows();
             return None;
@@ -373,6 +362,33 @@ mod tests {
         FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
     };
     use std::path::PathBuf;
+
+    #[gpui::test]
+    fn closing_source_during_drag_over_discards_restored_drag(cx: &mut TestAppContext) {
+        let source = cx.add_window(|_, _| Empty);
+        cx.update(|cx| {
+            let source_window = source.window_id();
+            cx.drag.platform = Some(PlatformDrag {
+                source_window,
+                state: PlatformDragState::Suspended(AnyDrag {
+                    view: cx.new(|_| Empty).into(),
+                    value: Arc::new(()),
+                    cursor_offset: Point::default(),
+                    cursor_style: None,
+                    external_payload_source: None,
+                }),
+            });
+            cx.enter_platform_file_drag(source_window, Point::default(), ExternalPaths::default());
+            assert!(cx.has_active_drag());
+
+            cx.style_drag_over(|_, cx| {
+                source
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+            });
+            assert!(!cx.has_active_drag());
+        });
+    }
 
     #[gpui::test]
     fn promoted_drag_enters_target_before_source_exit(cx: &mut TestAppContext) {
