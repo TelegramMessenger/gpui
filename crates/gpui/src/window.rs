@@ -8423,6 +8423,17 @@ impl Window {
         }
         let had_momentum = self.touch_gestures.has_momentum();
         let now = cx.background_executor().now();
+        // A move or release can reach the window before an expired timer runs.
+        if matches!(
+            event.phase,
+            crate::TouchPhase::Moved | crate::TouchPhase::Ended
+        ) && let Some((_, Duration::ZERO)) = self
+            .touch_gestures
+            .pending_long_press(event.timestamp.unwrap_or(now).min(now))
+            && let Some(press) = self.touch_gestures.offer_long_press(event.id)
+        {
+            self.dispatch_recognized_touch_gesture(press, cx);
+        }
         let recognized_gestures = self.touch_gestures.handle_event_at(&event, now);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -15641,6 +15652,30 @@ mod tests {
         dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 2.);
 
         assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started]);
+    }
+
+    #[gpui::test]
+    fn long_press_precedes_input_delivered_before_its_timer_runs(cx: &mut TestAppContext) {
+        for (phase, x) in [(TouchPhase::Ended, 0.), (TouchPhase::Moved, 20.)] {
+            let phases = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.add_window({
+                let phases = phases.clone();
+                move |_, _| LongPressListener {
+                    phases,
+                    response: LongPressResponse::PreventDefault,
+                }
+            });
+            dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
+            cx.executor().run_until_parked();
+            cx.dispatcher
+                .scheduler()
+                .clock()
+                .advance(Duration::from_millis(501));
+            dispatch_touch(window, cx, TouchId(1), phase, x);
+            cx.executor().run_until_parked();
+
+            assert_eq!(phases.borrow().as_slice(), [TouchPhase::Started, phase]);
+        }
     }
 
     #[gpui::test]
