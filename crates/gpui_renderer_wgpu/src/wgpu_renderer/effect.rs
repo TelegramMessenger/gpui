@@ -32,6 +32,48 @@ struct Upload {
     buffer: wgpu::Buffer,
     data: Vec<u8>,
     flushed: usize,
+    low_usage_frames: u32,
+    peak_low_bytes: u64,
+}
+
+impl Upload {
+    fn new(device: &wgpu::Device, size: u64) -> Self {
+        Self {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("effect_buffer"),
+                size: INITIAL_INSTANCE_DATA_CAPACITY.max(size),
+                usage: wgpu::BufferUsages::UNIFORM
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            data: Vec::new(),
+            flushed: 0,
+            low_usage_frames: 0,
+            peak_low_bytes: 0,
+        }
+    }
+
+    fn begin_frame(&mut self, device: &wgpu::Device) -> bool {
+        let used = self.data.len() as u64;
+        self.data.clear();
+        self.flushed = 0;
+        let capacity = self.buffer.size();
+        if capacity <= INITIAL_INSTANCE_DATA_CAPACITY
+            || used > capacity / INSTANCE_DATA_SHRINK_DIVISOR
+        {
+            self.low_usage_frames = 0;
+            self.peak_low_bytes = 0;
+            return false;
+        }
+        self.low_usage_frames += 1;
+        self.peak_low_bytes = self.peak_low_bytes.max(used);
+        if self.low_usage_frames < INSTANCE_DATA_SHRINK_FRAMES {
+            return false;
+        }
+        *self = Self::new(device, (self.peak_low_bytes * 2).next_power_of_two());
+        true
+    }
 }
 
 // The same buffer range can have different contents on the next frame.
@@ -299,14 +341,16 @@ impl Effects {
         has_effects: bool,
         frame_to_read: Option<&wgpu::Texture>,
     ) {
-        self.groups
-            .retain(|_, (_, used)| has_effects && *used == self.frame);
+        let mut replaced_buffer = false;
         self.uploads.retain_mut(|upload| {
-            let used = !upload.data.is_empty();
-            upload.data.clear();
-            upload.flushed = 0;
-            has_effects && used
+            if !has_effects || upload.data.is_empty() {
+                return false;
+            }
+            replaced_buffer |= upload.begin_frame(device);
+            true
         });
+        self.groups
+            .retain(|_, (_, used)| !replaced_buffer && has_effects && *used == self.frame);
         self.page = 0;
         let counts = (self.pool.len(), self.images.len());
         self.frame += 1;
@@ -1056,18 +1100,7 @@ impl Effects {
                 self.groups.clear();
                 self.uploads.truncate(self.page);
             }
-            self.uploads.push(Upload {
-                buffer: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("effect_buffer"),
-                    size: (64 * 1024).max(size as u64),
-                    usage: wgpu::BufferUsages::UNIFORM
-                        | wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                data: Vec::new(),
-                flushed: 0,
-            });
+            self.uploads.push(Upload::new(device, size as u64));
         }
         let upload = &mut self.uploads[self.page];
         upload.data.resize(offset, 0);
@@ -1532,6 +1565,88 @@ mod tests {
         assert_eq!(pixel(&image, 32, 32), GREEN);
         assert_eq!(pixel(&image, 47, 12), CYAN);
         assert_eq!(pixel(&image, 48, 12), RED);
+        Ok(())
+    }
+
+    #[test]
+    fn effect_uploads_shrink_only_after_sustained_low_usage() -> anyhow::Result<()> {
+        fn storage_scene(count: usize, red: f32) -> Scene {
+            let mut values = vec![0.; count];
+            values[0] = red;
+            values[count - 1] = 1. - red;
+            let mut scene = Scene::default();
+            let bounds = quad(0., 0., 64., 64., gpui::red()).bounds;
+            paint(
+                &mut scene,
+                BackdropEffect {
+                    bounds,
+                    textures: vec![],
+                    steps: vec![EffectStep::Draw {
+                        shader: EffectShader {
+                            label: "effect_upload_size",
+                            half_source: None,
+                            source: "
+                                @group(0) @binding(0) var<storage, read> s: array<f32>;
+                                @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                                    return vec4f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1., 0., 1.);
+                                }
+                                @fragment fn fragment() -> @location(0) vec4f {
+                                    return vec4f(s[0], s[arrayLength(&s) - 1u], 0., 1.);
+                                }
+                            ",
+                        },
+                        vertex: "vertex",
+                        fragment: "fragment",
+                        bindings: vec![EffectBinding::Storage(values.into())],
+                        target: EffectTarget::Frame,
+                        blend: EffectBlend::Replace,
+                        vertices: 0..3,
+                        area: Some(bounds),
+                    }],
+                },
+                64.,
+            );
+            scene.finish();
+            scene
+        }
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let capacity = |renderer: &WgpuHeadlessRenderer| {
+            let uploads = &renderer.core.effects.uploads;
+            assert_eq!(uploads.len(), 1);
+            (uploads[0].buffer.size(), uploads[0].data.capacity())
+        };
+        let large = storage_scene(1 << 20, 1.);
+        let medium = storage_scene(24 * 1024, 0.);
+        let small = storage_scene(4, 0.);
+        let image = renderer.render_scene_to_image(&large, size())?;
+        assert_eq!(pixel(&image, 32, 32), RED);
+        let peak = capacity(&renderer);
+        assert_eq!(peak.0, 4 << 20);
+        assert!(peak.1 >= 4 << 20);
+
+        let original = renderer.core.effects.uploads[0].buffer.clone();
+        for _ in 1..INSTANCE_DATA_SHRINK_FRAMES {
+            renderer.render_scene(&medium, size())?;
+        }
+        renderer.render_scene(&large, size())?;
+        assert_eq!(renderer.core.effects.uploads[0].buffer, original);
+        for _ in 0..INSTANCE_DATA_SHRINK_FRAMES {
+            renderer.render_scene(&small, size())?;
+        }
+        assert_eq!(capacity(&renderer), peak);
+        assert_eq!(renderer.core.effects.uploads[0].buffer, original);
+        drop(original);
+
+        let image = renderer.render_scene_to_image(&small, size())?;
+        assert_eq!(pixel(&image, 32, 32), GREEN);
+        let reduced = capacity(&renderer);
+        assert_eq!(reduced.0, INITIAL_INSTANCE_DATA_CAPACITY);
+        assert!(reduced.1 <= MAX_IDLE_SCRATCH_BYTES);
+        assert_eq!(renderer.core.effects.groups.len(), 1);
+        let image = renderer.render_scene_to_image(&large, size())?;
+        assert_eq!(pixel(&image, 32, 32), RED);
+        assert_eq!(capacity(&renderer), peak);
         Ok(())
     }
 
