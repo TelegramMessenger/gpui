@@ -24,6 +24,10 @@ use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
 use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
+use smallvec::SmallVec;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+use url::Url;
+#[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
@@ -1381,6 +1385,25 @@ pub(super) fn read_fd_with_timeout(
     }
 }
 
+/// The paths of the local files that a `text/uri-list` names.
+#[cfg(any(feature = "wayland", feature = "x11"))]
+pub(super) fn paths_from_uri_list(uri_list: &str) -> SmallVec<[PathBuf; 2]> {
+    uri_list
+        .lines()
+        .filter_map(|uri| Url::parse(uri).log_err())
+        .filter_map(|url| {
+            // `Url::to_file_path` ignores the scheme and would turn `trash:///a.txt` into `/a.txt`.
+            let path = (url.scheme() == "file")
+                .then(|| url.to_file_path().ok())
+                .flatten();
+            if path.is_none() {
+                log::error!("Failed to turn {url:?} into a file path");
+            }
+            path
+        })
+        .collect()
+}
+
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(super) const DEFAULT_CURSOR_ICON_NAME: &str = "left_ptr";
 
@@ -2069,6 +2092,21 @@ mod tests {
                 "{reported}, exists: {exists}"
             );
         }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn uri_lists_only_yield_the_paths_of_local_files() {
+        let uri_list = "file:///tmp/a%20b.txt\r\n\
+                        trash:///deleted.txt\r\n\
+                        trash:/0-deleted.txt\r\n\
+                        recent:///1234\r\n\
+                        https://example.invalid/page\r\n\
+                        file:///tmp/c.txt\r\n";
+        assert_eq!(
+            paths_from_uri_list(uri_list).as_slice(),
+            [PathBuf::from("/tmp/a b.txt"), PathBuf::from("/tmp/c.txt")]
+        );
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

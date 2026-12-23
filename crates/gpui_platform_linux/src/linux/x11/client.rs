@@ -11,7 +11,6 @@ use gpui_util::{
     ResultExt as _,
     collections::{FxHashMap, FxHashSet},
 };
-use http_client::Url;
 use log::Level;
 use smallvec::SmallVec;
 use std::{
@@ -55,7 +54,7 @@ use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, apply_composed_text, capslock_from_xkb, cursor_style_to_icon_names,
     get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal,
+    open_uri_internal, paths_from_uri_list,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -1063,20 +1062,7 @@ impl X11Client {
             .ok()
             .as_deref()
             .and_then(|bytes| str::from_utf8(bytes).ok())
-            .map(|file_list| {
-                let paths: SmallVec<[_; 2]> = file_list
-                    .lines()
-                    .filter_map(|path| Url::parse(path).log_err())
-                    .filter_map(|url| match url.to_file_path() {
-                        Ok(path) => Some(path),
-                        Err(()) => {
-                            log::error!("Failed to turn {url:?} into a file path");
-                            None
-                        }
-                    })
-                    .collect();
-                gpui::ExternalPaths(paths)
-            })
+            .map(|file_list| gpui::ExternalPaths(paths_from_uri_list(file_list)))
             .filter(|paths| !paths.paths().is_empty());
         let mut state = self.0.borrow_mut();
         let drag = state.xdnd_state.as_mut()?;
