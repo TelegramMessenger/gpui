@@ -12,7 +12,7 @@ use wasm_bindgen::prelude::*;
 use crate::event_translation::{
     clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
     keystroke_inserts_text, keystroke_modifiers, modifiers_allow_key_char,
-    should_defer_keydown_to_ime_mirror, wheel_delta,
+    should_defer_keydown_to_ime_mirror, touch_tap_candidate_on_down, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
@@ -222,16 +222,21 @@ impl WebWindowInner {
                 if this.keyboard_likely_dismissed() {
                     this.set_virtual_keyboard_enabled(false);
                 }
-                let Some(touch_id) = this.touch_ids.borrow_mut().start(event.pointer_id()) else {
-                    log::error!("exhausted touch identifiers");
-                    return;
+                let (touch_id, active_touch_count) = {
+                    let mut touch_ids = this.touch_ids.borrow_mut();
+                    let Some(touch_id) = touch_ids.start(event.pointer_id()) else {
+                        log::error!("exhausted touch identifiers");
+                        return;
+                    };
+                    (touch_id, touch_ids.active_count())
                 };
                 this.state.borrow_mut().mouse_position = position;
                 this.report_pointer_modifiers(modifiers_from_mouse_event(&event, this.is_mac));
-                if this.touch_tap_candidate.get().is_none() {
-                    this.touch_tap_candidate
-                        .set(Some((event.pointer_id(), position)));
-                }
+                this.touch_tap_candidate.set(touch_tap_candidate_on_down(
+                    active_touch_count,
+                    event.pointer_id(),
+                    position,
+                ));
                 this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
                     phase: TouchPhase::Started,

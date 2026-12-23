@@ -28,6 +28,23 @@ impl TouchIds {
     pub(crate) fn end(&mut self, pointer_id: i32) -> Option<TouchId> {
         self.active.remove(&pointer_id)
     }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.active.len()
+    }
+}
+
+/// The pending single-touch tap candidate after a touch starts.
+///
+/// Only a lone active touch starts a candidate; any concurrent touch clears
+/// it so `gpui_platform_web`'s automatic virtual-keyboard check on
+/// `pointerup` does not fire during multi-touch gestures.
+pub(crate) fn touch_tap_candidate_on_down(
+    active_touch_count: usize,
+    pointer_id: i32,
+    position: Point<Pixels>,
+) -> Option<(i32, Point<Pixels>)> {
+    (active_touch_count == 1).then_some((pointer_id, position))
 }
 
 /// `keyCode` of a key press that an input method is handling.
@@ -444,6 +461,53 @@ mod tests {
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);
         assert_ne!(reused, concurrent);
+    }
+
+    #[test]
+    fn touch_tap_candidate_only_tracks_a_lone_active_touch() {
+        let mut touch_ids = TouchIds::default();
+        let first = point(px(10.), px(20.));
+
+        // 0 -> 1 active touch sets the candidate.
+        assert!(touch_ids.start(1).is_some());
+        assert_eq!(touch_ids.active_count(), 1);
+        assert_eq!(
+            touch_tap_candidate_on_down(touch_ids.active_count(), 1, first),
+            Some((1, first))
+        );
+
+        // 1 -> 2 concurrent touches clears the candidate.
+        assert!(touch_ids.start(2).is_some());
+        assert_eq!(touch_ids.active_count(), 2);
+        assert_eq!(
+            touch_tap_candidate_on_down(touch_ids.active_count(), 2, point(px(50.), px(50.))),
+            None
+        );
+
+        // Releasing one finger while another remains held and adding a third (2 -> 1 -> 2)
+        // keeps the candidate cleared.
+        assert!(touch_ids.end(1).is_some());
+        assert_eq!(touch_ids.active_count(), 1);
+        assert!(touch_ids.start(3).is_some());
+        assert_eq!(touch_ids.active_count(), 2);
+        assert_eq!(
+            touch_tap_candidate_on_down(touch_ids.active_count(), 3, point(px(80.), px(80.))),
+            None
+        );
+
+        // Ending all remaining touches (2 -> 1 -> 0) lets the next lone touch (0 -> 1)
+        // become a tap candidate again.
+        assert!(touch_ids.end(2).is_some());
+        assert!(touch_ids.end(3).is_some());
+        assert_eq!(touch_ids.active_count(), 0);
+
+        let next = point(px(20.), px(30.));
+        assert!(touch_ids.start(1).is_some());
+        assert_eq!(touch_ids.active_count(), 1);
+        assert_eq!(
+            touch_tap_candidate_on_down(touch_ids.active_count(), 1, next),
+            Some((1, next))
+        );
     }
 
     #[test]
