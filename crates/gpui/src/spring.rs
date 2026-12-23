@@ -231,15 +231,29 @@ impl SpringConfig {
             let position_linear = linear_coefficient.abs();
             let velocity_constant = (linear_coefficient - natural_frequency * displacement).abs();
             let velocity_linear = natural_frequency * linear_coefficient.abs();
-            let position_decay_start =
+            let position_peak_time =
                 envelope_decay_start(position_constant, position_linear, natural_frequency);
-            let velocity_decay_start =
+            let velocity_peak_time =
                 envelope_decay_start(velocity_constant, velocity_linear, natural_frequency);
+            let position_peak = (position_constant + position_linear * position_peak_time)
+                * (-natural_frequency * position_peak_time).exp();
+            let velocity_peak = (velocity_constant + velocity_linear * velocity_peak_time)
+                * (-natural_frequency * velocity_peak_time).exp();
+            let decay_start = if position_peak > epsilon {
+                position_peak_time
+            } else {
+                0.0
+            }
+            .max(if velocity_peak > velocity_threshold {
+                velocity_peak_time
+            } else {
+                0.0
+            });
 
             find_settle_time(
                 epsilon,
                 velocity_threshold,
-                position_decay_start.max(velocity_decay_start),
+                decay_start,
                 natural_frequency,
                 move |time| {
                     let exponential = (-natural_frequency * time).exp();
@@ -845,6 +859,54 @@ mod tests {
         let duration = config.settle_time(state, 1.0, 0.125);
         assert!(duration > Duration::ZERO);
         assert!(config.is_settled(config.step(state, 1.0, duration.as_secs_f32()), 1.0, 0.125,));
+    }
+
+    #[test]
+    fn critically_damped_subthreshold_motion_is_already_settled() {
+        let config = SpringConfig::new(100.0, 20.0, 1.0);
+        assert_eq!(
+            config.settle_time(
+                SpringState {
+                    position: 0.0,
+                    velocity: 0.001,
+                },
+                0.0,
+                0.001,
+            ),
+            Duration::ZERO
+        );
+
+        let slow_config = SpringConfig::new(0.01, 0.2, 1.0);
+        assert_eq!(
+            slow_config.settle_time(
+                SpringState {
+                    position: 0.0,
+                    velocity: 1e-5,
+                },
+                0.0,
+                0.001,
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn critically_damped_settle_time_ignores_a_subthreshold_position_peak() {
+        let config = SpringConfig::new(100.0, 20.0, 1.0);
+        let state = SpringState {
+            position: 0.0,
+            velocity: 0.11,
+        };
+        let epsilon = 0.01;
+        let duration = config.settle_time(state, 0.0, epsilon);
+
+        assert!(duration > Duration::ZERO);
+        assert!(duration < Duration::from_millis(100));
+        assert!(config.is_settled(
+            config.step(state, 0.0, duration.as_secs_f32()),
+            0.0,
+            epsilon
+        ));
     }
 
     #[test]
