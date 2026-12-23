@@ -346,8 +346,8 @@ impl IncrTransfers {
 
 impl ClipboardData {
     /// Decodes the text and turns its Windows line endings into Unix ones, as other backends do.
-    fn into_text(self, latin1: Atom) -> Result<String> {
-        let text: String = if self.format == latin1 {
+    fn into_text(self) -> Result<String> {
+        let text: String = if self.format == Atom::from(AtomEnum::STRING) {
             // ISO Latin-1
             // See: https://stackoverflow.com/questions/28169745/what-are-the-options-to-convert-iso-8859-1-latin-1-to-a-string-utf-8
             self.bytes.into_iter().map(|c| c as char).collect()
@@ -360,7 +360,7 @@ impl ClipboardData {
 
 enum ReadData {
     Image(Image),
-    Text(ClipboardData),
+    Text(String),
 }
 
 enum ReadSelNotifyResult {
@@ -501,16 +501,19 @@ impl Inner {
         text_formats: &TextFormats<'_>,
     ) -> Result<ReadData> {
         if self.is_owner(selection)? {
-            let data = self.selection_of(selection).data.read();
-            let ClipboardData { bytes, format } = data
+            let data = self
+                .selection_of(selection)
+                .data
+                .read()
                 .as_ref()
                 .and_then(|entries| entries.first())
                 .map(Arc::as_ref)
                 .cloned()
                 .ok_or(Error::ContentNotAvailable)?;
-            if text_formats.contains(&format) {
-                return Ok(ReadData::Text(ClipboardData { bytes, format }));
+            if text_formats.contains(&data.format) {
+                return data.into_text().map(ReadData::Text);
             }
+            let ClipboardData { bytes, format } = data;
             if bytes.is_empty() {
                 return Err(Error::ContentNotAvailable);
             }
@@ -1226,23 +1229,21 @@ fn read_representations(
         if bytes.is_empty() && (image.is_some() || format == NONE) {
             continue;
         }
-        // Непригодный ответ на новый вариант MIME не должен мешать вставке через STRING.
-        let requested_alias = image.is_none() && !text_formats.contains(&target);
-        if requested_alias
-            && format != Atom::from(AtomEnum::STRING)
-            && std::str::from_utf8(&bytes).is_err()
-        {
-            continue;
-        }
         if text_formats.contains(&format) || utf8_aliases.contains(&format) {
+            // The owner can reply with a different type, such as STRING for a
+            // UTF8_STRING request. Decode it while we can still try another target.
             let data = ClipboardData { bytes, format };
+            let Ok(text) = data.into_text() else {
+                continue;
+            };
             if image.is_none() {
-                return Ok(ReadData::Text(data));
+                return Ok(ReadData::Text(text));
             }
-            deferred_text.get_or_insert(data);
+            deferred_text.get_or_insert(text);
             continue;
         }
 
+        let requested_alias = image.is_none() && !text_formats.contains(&target);
         let image = if format == target {
             image
         } else if advertised.is_none() {
@@ -1453,13 +1454,10 @@ impl Clipboard {
             fallback: &[atoms.STRING, atoms.TEXT, atoms.TEXT_MIME_UNKNOWN],
         };
 
-        let result = match self.inner.read(selection, preferences, &text_formats)? {
-            ReadData::Image(image) => return Ok(image.into()),
-            ReadData::Text(data) => data,
-        };
-
-        let text = result.into_text(self.inner.atoms.STRING)?;
-        Ok(ClipboardItem::new_string(text))
+        match self.inner.read(selection, preferences, &text_formats)? {
+            ReadData::Image(image) => Ok(image.into()),
+            ReadData::Text(text) => Ok(ClipboardItem::new_string(text)),
+        }
     }
 
     pub(crate) fn is_owner(&self, selection: ClipboardKind) -> bool {
@@ -2092,11 +2090,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(attempts, [1, 2]);
-            let ReadData::Text(data) = result else {
+            let ReadData::Text(text) = result else {
                 panic!("expected text");
             };
-            assert!(data.bytes.is_empty());
-            assert_eq!(data.format, 2);
+            assert!(text.is_empty());
         }
     }
 
@@ -2145,24 +2142,60 @@ mod tests {
                 },
             )
             .expect("владелец предлагает текст в UTF-8");
-            let ReadData::Text(data) = data else {
+            let ReadData::Text(text) = data else {
                 panic!("ожидался текст");
             };
-            assert_eq!(data.into_text(latin1).unwrap(), expected);
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back_to_string_with_or_without_targets() {
+        let utf8 = 1;
+        let latin1 = Atom::from(AtomEnum::STRING);
+        let targets = [utf8, latin1];
+        for advertised in [Some(targets.as_slice()), None] {
+            let mut attempts = Vec::new();
+            let deadline = Instant::now() + LONG_TIMEOUT_DUR;
+            let result = read_representations(
+                &[],
+                &TextFormats {
+                    utf8: &[utf8],
+                    fallback: &[latin1],
+                },
+                &[],
+                advertised,
+                deadline,
+                |target, attempt_deadline| {
+                    assert_eq!(attempt_deadline, deadline);
+                    attempts.push(target);
+                    Ok(ClipboardData {
+                        format: target,
+                        bytes: b"caf\xe9".to_vec(),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(attempts, [utf8, latin1]);
+            let ReadData::Text(text) = result else {
+                panic!("expected text");
+            };
+            assert_eq!(text, "café");
         }
     }
 
     #[test]
     fn unusable_utf8_targets_fall_back_to_string_in_order() {
+        let latin1 = Atom::from(AtomEnum::STRING);
         let mut attempts = Vec::new();
         let result = read_representations(
             &[],
             &TextFormats {
                 utf8: &[1, 2, 3],
-                fallback: &[4, 5, 6],
+                fallback: &[latin1, 5, 6],
             },
             &[9, 10, 11],
-            Some(&[4, 9, 10, 11, 1]),
+            Some(&[latin1, 9, 10, 11, 1]),
             Instant::now() + LONG_TIMEOUT_DUR,
             |target, _| {
                 attempts.push(target);
@@ -2170,7 +2203,7 @@ mod tests {
                     1 | 9 => return Err(Error::ContentNotAvailable),
                     10 => (10, 0xe9), // Невалидный UTF-8.
                     11 => (12, 42),   // Неизвестный тип ответа.
-                    4 => (4, 0xe9),   // STRING в Latin-1.
+                    atom if atom == latin1 => (latin1, 0xe9),
                     _ => panic!("неожиданный формат {target}"),
                 };
                 Ok(ClipboardData {
@@ -2180,16 +2213,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(attempts, [1, 9, 10, 11, 4]);
-        let ReadData::Text(data) = result else {
+        assert_eq!(attempts, [1, 9, 10, 11, latin1]);
+        let ReadData::Text(text) = result else {
             panic!("ожидался текст");
         };
-        assert_eq!(data.into_text(4).unwrap(), "é");
+        assert_eq!(text, "é");
     }
 
     #[test]
     fn pasted_text_has_unix_line_endings() {
-        let (latin1, utf8) = (1, 2);
+        let (latin1, utf8) = (Atom::from(AtomEnum::STRING), 2);
         for (format, bytes) in [
             (utf8, "é\r\nb\n\r\nc\r".as_bytes()),
             (latin1, b"\xe9\r\nb\n\r\nc\r"),
@@ -2198,7 +2231,7 @@ mod tests {
                 bytes: bytes.to_vec(),
                 format,
             };
-            assert_eq!(data.into_text(latin1).unwrap(), "é\nb\n\nc\r");
+            assert_eq!(data.into_text().unwrap(), "é\nb\n\nc\r");
         }
     }
 
