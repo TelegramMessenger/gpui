@@ -628,8 +628,12 @@ impl ListState {
             (None, ListAlignment::Top) | (Some(_), _) => state.logical_scroll_top(),
         };
 
+        let at_end = current_offset.item_ix == state.items.summary().count
+            && current_offset.offset_in_item == px(0.);
         if distance < px(0.) {
             state.follow_state.stop_following();
+        } else if distance > px(0.) && at_end && state.scroll_anchor.is_some() {
+            return;
         }
 
         let mut cursor = state.items.cursor::<ListItemSummary>(());
@@ -641,6 +645,8 @@ impl ListState {
             // Another scroll can come before the item this one stopped at is measured.
             cursor.next();
             cursor.start().height - pending
+        } else if distance < px(0.) && at_end {
+            state.scroll_top_at_end()
         } else {
             cursor.start().height + current_offset.offset_in_item
         };
@@ -668,6 +674,7 @@ impl ListState {
                 state.scroll_anchor = Some(ScrollAnchor {
                     position,
                     pending: Some(pending),
+                    scrolled_up: distance < px(0.),
                     ..Default::default()
                 });
                 return;
@@ -1287,17 +1294,17 @@ impl StateInner {
             })
     }
 
+    fn scroll_top_at_end(&self) -> Pixels {
+        let bounds = self.last_layout_bounds.unwrap_or_default();
+        let padding = self.last_padding.unwrap_or_default();
+        self.items.summary().height + padding.top + padding.bottom - bounds.size.height
+    }
+
     /// The item at the top of the viewport. A bottom-aligned list resting at its end has no
     /// scroll anchor, so its logical scroll top is past the last item.
     fn viewport_scroll_top(&self) -> ListOffset {
         match (self.scroll_anchor, self.alignment) {
-            (None, ListAlignment::Bottom) => {
-                let bounds = self.last_layout_bounds.unwrap_or_default();
-                let padding = self.last_padding.unwrap_or_default();
-                self.list_offset_at_y(
-                    self.items.summary().height + padding.top + padding.bottom - bounds.size.height,
-                )
-            }
+            (None, ListAlignment::Bottom) => self.list_offset_at_y(self.scroll_top_at_end()),
             (None, ListAlignment::Top) | (Some(_), _) => self.logical_scroll_top(),
         }
     }
@@ -1764,7 +1771,8 @@ impl StateInner {
             .borrow_mut()
             .retain(|ix, _| measured_range.contains(ix) && !drawn_range.contains(ix));
         let scrolled_up = scroll_anchor.is_some_and(|anchor| anchor.scrolled_up);
-        if !preserve_anchor || (!provisional && at_bottom && !scrolled_up) {
+        let fits = scroll_top == ListOffset::default() && content_end <= available_height;
+        if !preserve_anchor || (!provisional && at_bottom && (!scrolled_up || fits)) {
             follow_state.start_following();
         }
         let items = if measurements_changed {
@@ -3099,6 +3107,83 @@ mod test {
         state.splice(0..0, 2);
         scroll(5., cx);
         assert_eq!(state.logical_scroll_top(), list_offset(6, 15.));
+    }
+
+    #[gpui::test]
+    fn scroll_by_up_after_scroll_to_end_before_redraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            for overdraw in [0., 200.] {
+                let state = ListState::new(10, alignment, px(overdraw));
+                let draw =
+                    |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+                draw(cx);
+
+                state.scroll_to_end();
+                state.scroll_by(px(-30.));
+
+                assert_eq!(draw(cx)[0], (3, px(-10.), px(10.)));
+                assert_eq!(state.logical_scroll_top(), list_offset(3, 10.));
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_steps_after_scroll_to_end_before_redraw(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for alignment in [crate::ListAlignment::Top, crate::ListAlignment::Bottom] {
+            for overdraw in [0., 500.] {
+                for (steps, first_row, position) in [
+                    (
+                        &[-16., -10., -13.][..],
+                        (17, -17., 8.),
+                        list_offset(17, 23.),
+                    ),
+                    (&[-50., -12., 10.], (17, -4., 21.), list_offset(17, 10.)),
+                    (&[1., 20., -12.], (19, -4., 21.), list_offset(19, 10.)),
+                ] {
+                    let state = ListState::new(24, alignment, px(overdraw));
+                    let draw = |cx: &mut VisualTestContext| {
+                        draw_painted_list(
+                            &state,
+                            [6., 11.],
+                            |ix| if ix % 2 == 0 { 15. } else { 25. },
+                            cx,
+                        )
+                    };
+                    draw(cx);
+                    state.scroll_to_end();
+                    for step in steps {
+                        state.scroll_by(px(*step));
+                    }
+                    assert_eq!(
+                        draw(cx)[0],
+                        (first_row.0, px(first_row.1), px(first_row.2)),
+                        "{alignment:?}, overdraw={overdraw}, steps={steps:?}",
+                    );
+                    assert_eq!(state.logical_scroll_top(), position);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scrolling_up_from_a_pending_tail_pauses_following_only_if_it_moves(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (count, expected_first, following) in [
+            (5, (0, px(0.), px(20.)), true),
+            (10, (4, px(-19.), px(1.)), false),
+        ] {
+            let state = ListState::new(0, crate::ListAlignment::Top, px(0.));
+            let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 20., cx);
+            draw(cx);
+            state.splice(0..0, count);
+            state.set_follow_mode(FollowMode::Tail);
+            state.scroll_by(px(-1.));
+
+            assert_eq!(draw(cx)[0], expected_first);
+            assert_eq!(state.is_following_tail(), following);
+        }
     }
 
     #[gpui::test]
