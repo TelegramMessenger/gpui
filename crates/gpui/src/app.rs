@@ -3877,7 +3877,7 @@ impl AppContext for App {
             .get(window.id)
             .context("window not found")?
             .as_deref()
-            .expect("attempted to read a window that is already on the stack");
+            .context("window is already being updated")?;
 
         let root_view = window.root.clone().unwrap();
         let view = root_view
@@ -5187,6 +5187,23 @@ mod test {
                 window.activate_window();
                 let display = cx.active_display().expect("active window has a display");
                 assert_eq!(Some(display.id()), window.display_id());
+            })
+            .expect("window exists");
+    }
+
+    #[gpui::test]
+    fn reading_a_window_during_its_update_returns_an_error(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| Empty);
+        window
+            .update(cx, |_, _, cx| {
+                assert!(window.entity(cx).is_err());
+                assert!(window.read_with(cx, |_, _| ()).is_err());
+                assert!(
+                    window
+                        .any_handle
+                        .read::<Empty, _, _>(cx, |_, _| ())
+                        .is_err()
+                );
             })
             .expect("window exists");
     }

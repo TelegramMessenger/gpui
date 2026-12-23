@@ -10474,7 +10474,8 @@ impl<V: 'static + Render> WindowHandle<V> {
 
     /// Read the root view out of this window.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// This will fail if the window is closed or being updated, or if the root view's type does
+    /// not match `V`.
     pub fn read<'a>(&self, cx: &'a App) -> Result<&'a V> {
         let x = cx
             .windows
@@ -10493,7 +10494,8 @@ impl<V: 'static + Render> WindowHandle<V> {
 
     /// Read the root view out of this window, with a callback
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// This will fail if the window is closed or being updated, or if the root view's type does
+    /// not match `V`.
     pub fn read_with<C, R>(&self, cx: &C, read_with: impl FnOnce(&V, &App) -> R) -> Result<R>
     where
         C: AppContext,
@@ -10503,7 +10505,8 @@ impl<V: 'static + Render> WindowHandle<V> {
 
     /// Read the root view pointer off of this window.
     ///
-    /// This will fail if the window is closed or if the root view's type does not match `V`.
+    /// This will fail if the window is closed or being updated, or if the root view's type does
+    /// not match `V`.
     pub fn entity<C>(&self, cx: &C) -> Result<Entity<V>>
     where
         C: AppContext,
@@ -10598,7 +10601,7 @@ impl AnyWindowHandle {
 
     /// Read the state of the root view of this window.
     ///
-    /// This will fail if the window has been closed.
+    /// This will fail if the window has been closed or is being updated.
     pub fn read<T, C, R>(self, cx: &C, read: impl FnOnce(Entity<T>, &App) -> R) -> Result<R>
     where
         C: AppContext,
