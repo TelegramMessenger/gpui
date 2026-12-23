@@ -41,6 +41,8 @@ pub struct TestPlatform {
     pub(crate) will_open_app_menu: RefCell<Option<Box<dyn FnMut()>>>,
     pub(crate) app_menu_action: RefCell<Option<Box<dyn FnMut(&dyn crate::Action)>>>,
     displays: RefCell<Vec<TestDisplay>>,
+    #[cfg(any(test, feature = "test-support"))]
+    display_change_pending: Cell<bool>,
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     cursor_visible: Cell<bool>,
@@ -190,8 +192,12 @@ impl TestPlatform {
 
     #[cfg(any(test, feature = "test-support"))]
     fn report_displays_changed(&self) {
-        let callback = self.displays_changed_callback.borrow_mut().take();
-        if let Some(mut callback) = callback {
+        self.display_change_pending.set(true);
+        while self.display_change_pending.get() {
+            let Some(mut callback) = self.displays_changed_callback.take() else {
+                break;
+            };
+            self.display_change_pending.set(false);
             callback();
             self.displays_changed_callback
                 .borrow_mut()
@@ -238,6 +244,8 @@ impl TestPlatform {
             active_cursor: Default::default(),
             cursor_visible: Cell::new(true),
             displays: RefCell::new(vec![TestDisplay::new()]),
+            #[cfg(any(test, feature = "test-support"))]
+            display_change_pending: Cell::new(false),
             displays_changed_callback: Default::default(),
             windows: Default::default(),
             active_window: Default::default(),

@@ -51,3 +51,31 @@ impl PlatformDisplay for TestDisplay {
         self.refresh_interval
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{DisplayEvent, DisplayId, TestAppContext};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[gpui::test]
+    fn display_observers_receive_nested_disconnect(cx: &mut TestAppContext) {
+        let id = DisplayId::new(2);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.read(|app| {
+            let events = events.clone();
+            let cx = cx.clone();
+            app.observe_displays(move |event, _| {
+                events.borrow_mut().push(event);
+                if event == DisplayEvent::Added(id) {
+                    cx.simulate_display_removed(id);
+                }
+            })
+        });
+
+        cx.simulate_display_added(id, None);
+        assert_eq!(
+            events.take(),
+            [DisplayEvent::Added(id), DisplayEvent::Removed(id)]
+        );
+    }
+}
