@@ -153,9 +153,28 @@ impl TransformationMatrix {
             )
         });
         let [first, rest @ ..] = corners;
-        let top_left = rest.iter().fold(first, |min, corner| min.min(corner));
-        let bottom_right = rest.iter().fold(first, |max, corner| max.max(corner));
-        Bounds::from_corners(top_left, bottom_right)
+        if corners.iter().any(|p| p.x.0.is_nan() || p.y.0.is_nan()) {
+            let top_left = rest.iter().fold(first, |min, corner| min.min(corner));
+            let bottom_right = rest.iter().fold(first, |max, corner| max.max(corner));
+            return Bounds::from_corners(top_left, bottom_right);
+        }
+        let mut min = first;
+        let mut max = first;
+        for p in rest {
+            if p.x.0 < min.x.0 {
+                min.x = p.x;
+            }
+            if p.y.0 < min.y.0 {
+                min.y = p.y;
+            }
+            if p.x.0 >= max.x.0 {
+                max.x = p.x;
+            }
+            if p.y.0 >= max.y.0 {
+                max.y = p.y;
+            }
+        }
+        Bounds::from_corners(min, max)
     }
 
     /// Apply transformation to a point, mainly useful for debugging
@@ -505,5 +524,53 @@ impl From<Transformation> for TimedTransformation {
         Self::new(Duration::ZERO)
             .from(transformation)
             .to(transformation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transformed_edges_match_ordered_corners_including_ties() {
+        let edges = |b: Bounds<ScaledPixels>| {
+            [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0].map(|v| {
+                if v.is_nan() {
+                    f32::NAN.to_bits()
+                } else {
+                    v.to_bits()
+                }
+            })
+        };
+        let values = [-3.75, -0.0, 0., 0.25, 1., f32::MAX, f32::INFINITY, f32::NAN];
+        for x in values {
+            for y in values {
+                let b = Bounds::new(
+                    point(ScaledPixels(x), ScaledPixels(y)),
+                    size(ScaledPixels(6.125), ScaledPixels(12.5)),
+                );
+                for sx in values {
+                    for sy in values {
+                        let m = TransformationMatrix {
+                            rotation_scale: [[sx, -0.25], [0.5, sy]],
+                            translation: [-0., 1.25],
+                        };
+                        let corners = [b.origin, b.top_right(), b.bottom_left(), b.bottom_right()]
+                            .map(|p| {
+                                point(
+                                    ScaledPixels(sx * p.x.0 + -0.25 * p.y.0 + -0.),
+                                    ScaledPixels(0.5 * p.x.0 + sy * p.y.0 + 1.25),
+                                )
+                            });
+                        let min = corners.into_iter().reduce(|a, b| a.min(&b)).unwrap();
+                        let max = corners.into_iter().reduce(|a, b| a.max(&b)).unwrap();
+                        assert_eq!(
+                            edges(m.transform_bounds(b)),
+                            edges(Bounds::from_corners(min, max))
+                        );
+                    }
+                }
+            }
+        }
     }
 }
