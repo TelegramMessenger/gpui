@@ -1616,11 +1616,10 @@ impl WgpuAtlasTexture {
 }
 
 fn rgba_pixels(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[b, g, r, a]| [r, g, b, a])
+    bytes.as_chunks::<4>().0.iter().map(|&pixel| {
+        let pixel = u32::from_le_bytes(pixel);
+        ((pixel & 0xFF00_FF00) | (pixel.rotate_left(16) & 0x00FF_00FF)).to_le_bytes()
+    })
 }
 
 fn upload_bands(
