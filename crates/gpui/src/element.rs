@@ -279,6 +279,11 @@ impl GlobalElementId {
         }
     }
 
+    fn push_id(&self, id: ElementId, window: &mut Window) {
+        window.element_id_stack.push_with_hash(id, self.hash);
+        debug_assert_eq!(&**self, &*window.element_id_stack);
+    }
+
     pub(crate) fn accesskit_node_id(&self) -> accesskit::NodeId {
         accesskit::NodeId(self.hash.0)
     }
@@ -453,8 +458,7 @@ impl<E: Element> Drawable<E> {
                 ..
             } => {
                 if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
+                    global_id.as_ref().unwrap().push_id(element_id, window);
                 }
 
                 let bounds = window.layout_bounds(layout_id);
@@ -564,8 +568,7 @@ impl<E: Element> Drawable<E> {
                 ..
             } => {
                 if let Some(element_id) = self.element.id() {
-                    window.element_id_stack.push(element_id);
-                    debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
+                    global_id.as_ref().unwrap().push_id(element_id, window);
                 }
 
                 window.paint_dispatch_node(node_id, |window| {

@@ -927,7 +927,12 @@ pub(crate) struct ElementIdStack {
 
 impl ElementIdStack {
     pub(crate) fn push(&mut self, id: ElementId) {
-        self.hashes.push(self.hash().extend(&id));
+        let hash = self.hash().extend(&id);
+        self.push_with_hash(id, hash);
+    }
+
+    pub(crate) fn push_with_hash(&mut self, id: ElementId, hash: PathHash) {
+        self.hashes.push(hash);
         self.ids.push(id);
     }
 
