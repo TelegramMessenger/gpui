@@ -34,12 +34,12 @@ fn main() {
     });
     println!("adapter: {adapter_name}");
 
-    if std::env::args().any(|arg| arg == "--large-image") {
-        let atlas = WgpuAtlas::new(
-            device.clone(),
-            queue.clone(),
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+    if let Some(format) = std::env::args().find_map(|arg| match arg.as_str() {
+        "--large-image" => Some(wgpu::TextureFormat::Rgba8Unorm),
+        "--large-bgra" => Some(wgpu::TextureFormat::Bgra8Unorm),
+        _ => None,
+    }) {
+        let atlas = WgpuAtlas::new(device.clone(), queue.clone(), format);
         let size = Size {
             width: DevicePixels(4096),
             height: DevicePixels(4096),
@@ -59,7 +59,7 @@ fn main() {
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("device poll");
-        println!("4096x4096 RGBA upload: {:?}", start.elapsed());
+        println!("4096x4096 {format:?} upload: {:?}", start.elapsed());
         return;
     }
 

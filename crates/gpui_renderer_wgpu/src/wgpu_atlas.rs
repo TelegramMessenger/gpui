@@ -460,7 +460,10 @@ impl AtlasBackend for WgpuAtlasTextures {
             .allocate(size, kind, is_image)
             .context("failed to allocate")?;
         let pixels = &bytes[..required];
-        if required <= MAX_UPLOAD_BAND_BYTES {
+        if required <= MAX_UPLOAD_BAND_BYTES
+            || self.color_texture_format != wgpu::TextureFormat::Rgba8Unorm
+            || kind == AtlasTextureKind::Monochrome
+        {
             self.upload_texture(tile.texture_id, tile.bounds, pixels);
         } else {
             for (bounds, band) in upload_bands(tile.bounds, bytes_per_pixel, pixels) {
@@ -1697,9 +1700,8 @@ mod tests {
     }
 
     #[test]
-    fn large_image_submits_full_bands_before_queuing_the_tail() -> anyhow::Result<()> {
+    fn only_large_images_requiring_conversion_are_split_into_bands() -> anyhow::Result<()> {
         let (device, queue) = test_device_and_queue()?;
-        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
         let size = Size {
             width: DevicePixels(4096),
             height: DevicePixels(2049),
@@ -1709,8 +1711,16 @@ mod tests {
             frame_index: 0,
         });
         let pixels = vec![0x31; 4096 * 2049 * 4];
-        atlas.get_or_insert_with(key, &mut || Ok(Some((size, Cow::Borrowed(&pixels)))))?;
-        assert_eq!(atlas.memory_stats().pending_upload_bytes, 4096 * 4);
+        for (format, pending) in [
+            (wgpu::TextureFormat::Rgba8Unorm, 4096 * 4),
+            (wgpu::TextureFormat::Bgra8Unorm, 0),
+        ] {
+            let atlas = WgpuAtlas::new(device.clone(), queue.clone(), format);
+            atlas.get_or_insert_with(key.clone(), &mut || {
+                Ok(Some((size, Cow::Borrowed(&pixels))))
+            })?;
+            assert_eq!(atlas.memory_stats().pending_upload_bytes, pending);
+        }
         Ok(())
     }
 
