@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, X11ClientStatePtr};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, FocusId, ForegroundExecutor,
+    GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -1397,6 +1397,19 @@ impl X11WindowStatePtr {
             |state| &mut state.input_handler,
             |input_handler| ime.dispatch(input_handler),
         );
+    }
+
+    /// The focused element if it takes composed text. A list or a password field does not.
+    pub(crate) fn ime_focus(&self) -> Option<FocusId> {
+        with_input_handler(
+            &self.state,
+            |state| &mut state.input_handler,
+            |input_handler| {
+                let accepts_text_input = input_handler.query_accepts_text_input();
+                input_handler.focus_id().filter(|_| accepts_text_input)
+            },
+        )
+        .flatten()
     }
 
     /// The window's area in device pixels of the root window.

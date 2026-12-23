@@ -7,10 +7,14 @@ use gpui::{
     canvas, div, point, prelude::*, px,
 };
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 #[derive(Debug, PartialEq)]
-enum Edit {
+pub(super) enum Edit {
     Mark {
         replacement: Option<Range<usize>>,
         text: String,
@@ -22,11 +26,16 @@ enum Edit {
 
 #[derive(Clone)]
 struct Client {
+    accepts_input: Rc<Cell<bool>>,
     edits: mpsc::UnboundedSender<Edit>,
     marked: Rc<RefCell<Option<Range<usize>>>>,
 }
 
 impl InputHandler for Client {
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        self.accepts_input.get()
+    }
+
     fn selected_text_range(
         &mut self,
         _: bool,
@@ -106,9 +115,26 @@ impl InputHandler for Client {
     }
 }
 
-struct TextField {
+pub(super) struct TextField {
     focus: FocusHandle,
     client: Client,
+}
+
+#[cfg(feature = "x11")]
+impl TextField {
+    pub(super) fn take_focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus, cx);
+    }
+
+    /// Shows another field in the window and moves the focus to it.
+    pub(super) fn become_next_field(&mut self, window: &mut Window, cx: &mut App) {
+        self.focus = cx.focus_handle();
+        self.take_focus(window, cx);
+    }
+
+    pub(super) fn set_accepts_input(&self, accepts_input: bool) {
+        self.client.accepts_input.set(accepts_input);
+    }
 }
 
 impl Render for TextField {
@@ -127,13 +153,14 @@ impl Render for TextField {
     }
 }
 
-async fn field(
+pub(super) async fn field(
     cx: &mut AsyncApp,
 ) -> (gpui::WindowHandle<TextField>, mpsc::UnboundedReceiver<Edit>) {
     let (edits, received) = mpsc::unbounded();
     let handle = open_window(cx, point(px(40.), px(40.)), move |focus| TextField {
         focus,
         client: Client {
+            accepts_input: Rc::new(Cell::new(true)),
             edits,
             marked: Rc::default(),
         },

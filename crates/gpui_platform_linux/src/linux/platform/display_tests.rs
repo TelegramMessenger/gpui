@@ -20,6 +20,8 @@ use std::{
 
 mod compose;
 #[cfg(feature = "x11")]
+mod composition_focus;
+#[cfg(feature = "x11")]
 mod file_drop;
 
 thread_local! {
@@ -33,6 +35,7 @@ fn isolated_display_input_and_clipboard() {
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         // Take cursors from the X server's font, in case no cursor theme is installed.
         super::change_environment("XCURSOR_THEME", Some("core"));
+        super::change_environment("XMODIFIERS", Some("@im=gpui-test"));
     }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
@@ -49,6 +52,7 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+        composition_focus::check();
     }
 }
 
