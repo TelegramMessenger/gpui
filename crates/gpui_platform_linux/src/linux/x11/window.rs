@@ -384,6 +384,7 @@ pub(crate) struct X11WindowState {
     bounds: Bounds<Pixels>,
     /// The last bounds the window had while neither maximized nor fullscreen.
     restore_bounds: Bounds<Pixels>,
+    is_resizable: bool,
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
@@ -930,6 +931,12 @@ impl X11WindowState {
                 size_hints.min_size = Some(min_size_hint(size, scale_factor));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
+            // Window managers may refuse to maximize a window that has a fixed size.
+            if !params.is_resizable && matches!(params.window_bounds, WindowBounds::Windowed(_)) {
+                let size = Some((bounds.size.width.0, bounds.size.height.0));
+                size_hints.min_size = size;
+                size_hints.max_size = size;
+            }
             check_reply(
                 || {
                     format!(
@@ -980,6 +987,7 @@ impl X11WindowState {
                 colormap: owned_colormap,
                 bounds: bounds.to_pixels(scale_factor),
                 restore_bounds: bounds.to_pixels(scale_factor),
+                is_resizable: params.is_resizable,
                 scale_factor,
                 renderer: Some(renderer),
                 atoms: *atoms,
@@ -1293,7 +1301,12 @@ impl X11WindowStatePtr {
     ) -> anyhow::Result<()> {
         let wm_state = Self::read_wm_state(self.request_wm_state(&state.atoms), &state.atoms)?;
         let was_maximized = state.wm_state.is_maximized();
+        let was_windowed = !was_maximized && !state.wm_state.fullscreen;
         state.wm_state = wm_state;
+        if !was_windowed && !state.wm_state.is_maximized() && !state.wm_state.fullscreen {
+            let size = state.restore_bounds.size;
+            self.limit_size(&state, Some(size.to_device_pixels(state.scale_factor)));
+        }
 
         // Maximized changes without a geometry change get no ConfigureNotify, so report them as a move.
         let maximized_changed = state.wm_state.is_maximized() != was_maximized;
@@ -1397,6 +1410,22 @@ impl X11WindowStatePtr {
             |state| &mut state.input_handler,
             |input_handler| ime.dispatch(input_handler),
         );
+    }
+
+    /// Keeps a window that the user can't resize at `size`, or lifts its limits.
+    fn limit_size(&self, state: &X11WindowState, size: Option<Size<DevicePixels>>) {
+        if state.is_resizable {
+            return;
+        }
+        let size = size.map(|size| (size.width.0.max(1), size.height.0.max(1)));
+        let mut size_hints = WmSizeHints::new();
+        size_hints.min_size = size;
+        size_hints.max_size = size;
+        check_reply(
+            || format!("X11 change of WM_NORMAL_HINTS failed. size: {size:?}"),
+            size_hints.set_normal_hints(&self.xcb, self.x_window),
+        )
+        .log_err();
     }
 
     /// The window's area in device pixels of the root window.
@@ -1626,6 +1655,7 @@ impl PlatformWindow for X11Window {
         let size = size.to_device_pixels(state.scale_factor);
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
+        self.0.limit_size(&state, Some(size));
 
         check_reply(
             || {
@@ -1652,6 +1682,7 @@ impl PlatformWindow for X11Window {
                 return;
             }
             let bounds = bounds.to_device_pixels(state.scale_factor);
+            self.0.limit_size(&state, Some(bounds.size));
             (
                 bounds.origin.x.0,
                 bounds.origin.y.0,
@@ -1959,6 +1990,9 @@ impl PlatformWindow for X11Window {
 
     fn toggle_fullscreen(&self) {
         let state = self.0.state.borrow();
+        if !state.wm_state.fullscreen {
+            self.0.limit_size(&state, None);
+        }
         self.set_wm_hints(
             || "X11 SendEvent to fullscreen a window failed.",
             WmHintPropertyState::Toggle,
@@ -2418,6 +2452,10 @@ mod tests {
     use gpui::{point, size};
 
     fn x11_window() -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
+        open_x11_window(true)
+    }
+
+    fn open_x11_window(is_resizable: bool) -> (Rc<dyn PlatformWindow>, X11WindowStatePtr) {
         use crate::linux::{LinuxCommon, X11Connection};
         use gpui::{Empty, GraphicalEnvironment, WindowHandle};
 
@@ -2438,7 +2476,7 @@ mod tests {
             kind: WindowKind::Normal,
             is_movable: true,
             app_owns_titlebar_drag: false,
-            is_resizable: true,
+            is_resizable,
             is_minimizable: true,
             focus: false,
             show: false,
@@ -2546,6 +2584,52 @@ mod tests {
             assert_eq!(window.is_hovered(), hovered);
         }
         assert_eq!(*notifications.borrow(), [true, false]);
+    }
+
+    #[test]
+    #[ignore = "requires an X11 display"]
+    fn windows_that_cannot_be_resized_limit_their_size() -> anyhow::Result<()> {
+        let (mut window, state) = open_x11_window(false);
+        let window = Rc::get_mut(&mut window).unwrap();
+        let limits = || -> anyhow::Result<_> {
+            let hints = WmSizeHints::get_normal_hints(&*state.xcb, state.x_window)?
+                .reply()?
+                .unwrap();
+            Ok((hints.min_size, hints.max_size))
+        };
+        let atoms = state.state.borrow().atoms;
+        let set_wm_state = |values: &[xproto::Atom]| -> anyhow::Result<()> {
+            state
+                .xcb
+                .change_property32(
+                    xproto::PropMode::REPLACE,
+                    state.x_window,
+                    atoms._NET_WM_STATE,
+                    xproto::AtomEnum::ATOM,
+                    values,
+                )?
+                .check()?;
+            state.set_wm_properties(state.state.borrow_mut())
+        };
+
+        assert_eq!(limits()?, (Some((100, 100)), Some((100, 100))));
+        window.resize(size(px(200.), px(150.)));
+        assert_eq!(limits()?, (Some((200, 150)), Some((200, 150))));
+        window.set_bounds(
+            Bounds::new(Point::default(), size(px(300.), px(250.))),
+            None,
+        );
+        assert_eq!(limits()?, (Some((300, 250)), Some((300, 250))));
+        state.set_bounds(Bounds::new(Point::default(), size(300, 250)), true)?;
+
+        window.toggle_fullscreen();
+        assert_eq!(limits()?, (None, None));
+        set_wm_state(&[atoms._NET_WM_STATE_FULLSCREEN])?;
+        assert_eq!(limits()?, (None, None));
+
+        set_wm_state(&[])?;
+        assert_eq!(limits()?, (Some((300, 250)), Some((300, 250))));
+        Ok(())
     }
 
     #[test]
