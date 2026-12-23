@@ -130,6 +130,8 @@ struct DirectLayer {
 }
 
 impl DirectLayer {
+    const INITIAL_ORDER: DrawOrder = 1;
+
     #[inline]
     fn start(scene: &Scene) -> Self {
         Self {
@@ -686,6 +688,9 @@ impl Scene {
             layer.max_kind,
             layer.max_shared_kind,
         );
+        if order == DirectLayer::INITIAL_ORDER {
+            return;
+        }
         if lanes == (1u16 << (PrimitiveKind::MonochromeSprite as u32)) {
             for sprite in &mut self.monochrome_sprites[layer.monochrome_sprites_start as usize..] {
                 sprite.order = order;
@@ -919,7 +924,7 @@ impl Scene {
                 );
             } else {
                 layer.record_edges(kind, left, top, right, bottom);
-                self.push_primitive_owned(primitive, 0);
+                self.push_primitive_owned(primitive, DirectLayer::INITIAL_ORDER);
             }
         } else if !self.layer_stack.is_empty() {
             self.stage_primitive(primitive, bounds_from_edges(left, top, right, bottom), kind);
@@ -961,7 +966,7 @@ impl Scene {
                 );
             } else {
                 layer.record_edges(kind, left, top, right, bottom);
-                self.push_primitive(primitive, 0);
+                self.push_primitive(primitive, DirectLayer::INITIAL_ORDER);
             }
         } else if !self.layer_stack.is_empty() {
             self.stage_primitive(
@@ -5599,6 +5604,28 @@ mod tests {
         assert_eq!(replayed.shadows.len(), 2);
         assert_eq!(replayed.monochrome_sprites.len(), 3);
         assert_eq!(replayed.polychrome_sprites.len(), 1);
+    }
+
+    #[test]
+    fn direct_layers_start_at_the_first_order_and_restamp_overlaps() {
+        let mut scene = Scene::default();
+        for (i, (x, order)) in [(0., 1), (0., 2), (20., 1)].into_iter().enumerate() {
+            let mut sprite = make_mono_at(x, 0., 0);
+            sprite.order = 9;
+            let mut quad = test_quad(x, 0., 8., 8., 0.5);
+            quad.order = 7;
+            let mut recorded = PaintOperations::<()>::default();
+            recorded.push_primitive(quad.into());
+
+            scene.push_layer();
+            scene.insert_primitive(sprite);
+            scene.replay_operations(&recorded, &mut |_, _| unreachable!());
+            assert_eq!(scene.monochrome_sprites[i].order, 1);
+            assert_eq!(scene.quads[i].order, 1);
+            scene.pop_layer();
+            assert_eq!(scene.monochrome_sprites[i].order, order);
+            assert_eq!(scene.quads[i].order, order);
+        }
     }
 
     #[test]
