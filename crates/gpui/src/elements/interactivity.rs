@@ -3225,14 +3225,27 @@ impl Interactivity {
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
                     let hitbox = hitbox.clone();
-                    move |_: &MouseMoveEvent, phase, window, cx| {
-                        let is_hovered = has_mouse_down.borrow().is_none()
+                    let is_hovered = move |window: &Window, cx: &App| {
+                        has_mouse_down.borrow().is_none()
                             && !cx.has_active_drag()
-                            && hover_listener_mode.is_hovered(&hitbox, window);
+                            && hover_listener_mode.is_hovered(&hitbox, window)
+                    };
+                    move |_: &MouseMoveEvent, phase, window, cx| {
+                        let is_hovered_now = is_hovered(window, cx);
                         // Hover ends in the capture phase, because the element that is hovered now
                         // can stop the propagation of the event.
-                        if phase == DispatchPhase::Bubble || !is_hovered {
-                            update_hover(is_hovered, window, cx);
+                        if phase == DispatchPhase::Bubble || !is_hovered_now {
+                            update_hover(is_hovered_now, window, cx);
+                        } else if !*was_hovered.borrow() {
+                            // A child can stop the event too, so start hover after the dispatch
+                            // unless the bubble phase gets here first.
+                            let update_hover = update_hover.clone();
+                            let is_hovered = is_hovered.clone();
+                            window.defer(cx, move |window, cx| {
+                                if is_hovered(window, cx) {
+                                    update_hover(true, window, cx);
+                                }
+                            });
                         }
                     }
                 });
@@ -6413,6 +6426,43 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
         cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_starts_when_a_child_stops_propagation(cx: &mut TestAppContext) {
+        struct View(Rc<RefCell<Vec<(&'static str, bool)>>>);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let transitions = self.0.clone();
+                    move |is_hovered: &bool, _: &mut Window, _: &mut App| {
+                        transitions.borrow_mut().push((name, *is_hovered))
+                    }
+                };
+                div()
+                    .flex()
+                    .child(
+                        div().id("card").on_hover(record("card")).child(
+                            div()
+                                .size(px(20.))
+                                .on_mouse_move(|_, _, cx| cx.stop_propagation()),
+                        ),
+                    )
+                    .child(div().id("next").size(px(20.)).on_hover(record("next")))
+            }
+        }
+
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| View(transitions.clone()));
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("card", true)]);
+        cx.simulate_mouse_move(point(px(11.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), []);
+        cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("card", false), ("next", true)]);
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+        assert_eq!(transitions.take(), [("next", false), ("card", true)]);
     }
 
     #[gpui::test]
