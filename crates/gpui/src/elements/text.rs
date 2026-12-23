@@ -1745,9 +1745,10 @@ impl Element for InteractiveText {
                     }
                 });
 
-                // The pointer can leave the window without a final MouseMove.
+                // The pointer can leave without a final MouseMove. Clear hover before
+                // another element can stop the exit event from bubbling.
                 window.on_mouse_event(move |event: &MouseExitEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble {
+                    if phase == DispatchPhase::Capture {
                         let MouseExitEvent {
                             position,
                             pressed_button,
@@ -3241,6 +3242,49 @@ mod tests {
         assert_eq!(*links.hovers.borrow(), [Some(3)]);
         cx.simulate_mouse_move(next, None, Default::default());
         assert_eq!(*links.hovers.borrow(), [Some(3), None]);
+    }
+
+    #[crate::test]
+    fn interactive_text_clears_hover_when_another_element_consumes_window_exit(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::AppContext as _;
+
+        struct Page(crate::Entity<LinkView>);
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                div().child(self.0.clone()).child(
+                    crate::canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            window.on_mouse_event(|_: &MouseExitEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble {
+                                    cx.stop_propagation();
+                                }
+                            });
+                        },
+                    )
+                    .size(px(20.)),
+                )
+            }
+        }
+
+        let links = cx.new(|_| LinkView {
+            source: "first and second",
+            ranges: vec![0..5, 10..16],
+            ..Default::default()
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Page(links.clone()));
+        let links = links.read_with(cx, |links, _| links.clone());
+        let inside = links.at(3);
+        cx.simulate_mouse_move(inside, None, Default::default());
+        cx.simulate_event(MouseExitEvent {
+            position: point(px(-1.), inside.y),
+            ..Default::default()
+        });
+        cx.simulate_mouse_move(inside, None, Default::default());
+        assert_eq!(*links.hovers.borrow(), [Some(3), None, Some(3)]);
     }
 
     #[crate::test]
