@@ -2702,7 +2702,7 @@ fn color_glyphs_keep_their_color_at_antialiased_edges() -> Result<()> {
             .glyph_for_char(font_id, 'A')
             .context("no glyph for 'A'")?,
         font_size: px(16.),
-        subpixel_variant: Default::default(),
+        subpixel_variant: point(2, 0),
         scale_factor: 1.,
         is_emoji: true,
         subpixel_rendering: false,
@@ -2711,7 +2711,7 @@ fn color_glyphs_keep_their_color_at_antialiased_edges() -> Result<()> {
     let bounds = text_system.glyph_raster_bounds(&params)?;
     let (_, pixels) = text_system.rasterize_glyph(&params, bounds)?;
 
-    // The glyph is one red square whose sides fall between pixels.
+    // The glyph is one red square. Half a pixel to the right, its sides fall between pixels.
     let edges = pixels
         .chunks_exact(4)
         .filter(|pixel| (1..=230).contains(&pixel[3]))
