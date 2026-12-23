@@ -55,6 +55,7 @@ if [[ "$1" == x11 ]]; then
     # Keep exercising unmanaged X11 before testing EWMH requests.
     unset GPUI_TEST_WINDOW_MANAGER
     run_tests
+    cargo test "${backend[@]}" isolated_x11_window_title -- --ignored
     # Openbox runs its startup command after it takes over the display.
     openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
     wm_pid=$!

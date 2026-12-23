@@ -26,6 +26,72 @@ thread_local! {
     static NEEDLESS_LIBRARIES: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
+#[cfg(feature = "x11")]
+#[test]
+#[ignore = "requires an isolated X11 display"]
+fn isolated_x11_window_title() {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    assert_eq!(std::env::var("GPUI_TEST_COMPOSITOR").as_deref(), Ok("X11"));
+    assert_eq!(
+        std::env::var("GPUI_TEST_ISOLATED_DISPLAY").unwrap(),
+        std::env::var("DISPLAY").unwrap()
+    );
+    run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
+        Box::pin(async move {
+            assert_eq!(cx.update(|cx| cx.compositor_name()), "X11");
+            let options = WindowOptions {
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Initial".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let handle = cx
+                .open_window(options, |_, cx| cx.new(|_| gpui::Empty))
+                .await
+                .unwrap();
+            let id = x11_window(handle, cx).parse().unwrap();
+            let (observer, _) = x11rb::connect(None).unwrap();
+            let atom = |name: &[u8]| {
+                observer
+                    .intern_atom(false, name)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .atom
+            };
+            let net_name = atom(b"_NET_WM_NAME");
+            let utf8 = atom(b"UTF8_STRING");
+            let wm_name = AtomEnum::WM_NAME;
+            let string = AtomEnum::STRING;
+            for (title, legacy) in [
+                ("Café", &b"Caf\xe9"[..]),
+                ("Café 東京", &b"Caf\xe9 ??"[..]),
+                ("", &b""[..]),
+            ] {
+                handle
+                    .update(cx, |_, window, _| window.set_window_title(title))
+                    .unwrap();
+                let modern = observer
+                    .get_property(false, id, net_name, utf8, 0, 64)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                let fallback = observer
+                    .get_property(false, id, wm_name, string, 0, 64)
+                    .unwrap()
+                    .reply()
+                    .unwrap();
+                assert_eq!((modern.type_, modern.format), (utf8, 8));
+                assert_eq!(modern.value, title.as_bytes(), "_NET_WM_NAME");
+                assert_eq!((fallback.type_, fallback.format), (string.into(), 8));
+                assert_eq!(fallback.value, legacy, "WM_NAME for {title:?}");
+            }
+        })
+    });
+}
+
 #[test]
 #[ignore = "requires a private display and input devices"]
 fn isolated_display_input_and_clipboard() {

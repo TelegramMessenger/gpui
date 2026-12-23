@@ -87,6 +87,13 @@ x11rb::atom_manager! {
     }
 }
 
+fn latin1_window_title(title: &str) -> Vec<u8> {
+    title
+        .chars()
+        .map(|character| u8::try_from(character).unwrap_or(b'?'))
+        .collect()
+}
+
 fn render_extent(
     geometry: Result<Cookie<'_, Rc<XCBConnection>, xproto::GetGeometryReply>, ConnectionError>,
 ) -> anyhow::Result<Size<DevicePixels>> {
@@ -727,7 +734,7 @@ impl X11WindowState {
                         x_window,
                         xproto::AtomEnum::WM_NAME,
                         xproto::AtomEnum::STRING,
-                        title.as_bytes(),
+                        &latin1_window_title(title),
                     ),
                 )?;
                 check_reply(
@@ -1840,7 +1847,7 @@ impl PlatformWindow for X11Window {
                 self.0.x_window,
                 xproto::AtomEnum::WM_NAME,
                 xproto::AtomEnum::STRING,
-                title.as_bytes(),
+                &latin1_window_title(title),
             ),
         )
         .log_err();
