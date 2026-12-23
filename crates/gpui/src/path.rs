@@ -365,7 +365,10 @@ impl PathBuilder {
             return Ok(Vec::new());
         };
 
-        let mut output = Outline::default();
+        let mut output = Outline {
+            curves: Vec::with_capacity(outline.len().saturating_sub(2)),
+            ..Outline::default()
+        };
         let at = |p: tiny_skia_path::Point| point(p.x, p.y);
         for segment in outline.segments() {
             match segment {
