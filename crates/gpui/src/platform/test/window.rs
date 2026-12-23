@@ -171,7 +171,7 @@ impl TestWindow {
         let callbacks = self.0.lock().a11y_callbacks.take();
         if let Some(callbacks) = callbacks {
             (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
+            self.0.lock().a11y_callbacks.get_or_insert(callbacks);
         }
     }
 
@@ -266,7 +266,7 @@ impl TestWindow {
             return true;
         };
         let should_close = handler();
-        self.on_should_close(handler);
+        self.0.lock().should_close_handler.get_or_insert(handler);
         should_close
     }
 
@@ -294,7 +294,7 @@ impl TestWindow {
         };
 
         callback(RequestFrameOptions::default());
-        self.0.lock().request_frame_callback = Some(callback);
+        self.0.lock().request_frame_callback.get_or_insert(callback);
         true
     }
 
@@ -313,7 +313,7 @@ impl TestWindow {
         };
         if let Some(mut callback) = callback {
             callback(visibility);
-            self.0.lock().visibility_callback = Some(callback);
+            self.0.lock().visibility_callback.get_or_insert(callback);
         }
     }
 
@@ -327,7 +327,10 @@ impl TestWindow {
         };
         if let Some(mut callback) = callback {
             callback();
-            self.0.lock().display_changed_callback = Some(callback);
+            self.0
+                .lock()
+                .display_changed_callback
+                .get_or_insert(callback);
         }
     }
 
@@ -341,7 +344,10 @@ impl TestWindow {
         };
         if let Some(mut callback) = callback {
             callback();
-            self.0.lock().visual_viewport_callback = Some(callback);
+            self.0
+                .lock()
+                .visual_viewport_callback
+                .get_or_insert(callback);
         }
     }
 
@@ -354,7 +360,7 @@ impl TestWindow {
         };
         if let Some(mut callback) = callback {
             callback(insets);
-            self.0.lock().insets_callback = Some(callback);
+            self.0.lock().insets_callback.get_or_insert(callback);
         }
     }
 
@@ -390,7 +396,7 @@ impl TestWindow {
         };
         drop(lock);
         callback(size, scale_factor);
-        self.0.lock().resize_callback = Some(callback);
+        self.0.lock().resize_callback.get_or_insert(callback);
     }
 
     fn notify_resize_later(&self) {
@@ -435,7 +441,10 @@ impl TestWindow {
     pub(crate) fn hit_test_native_view(&self, position: Point<Pixels>) -> Option<NativeViewId> {
         let mut callback = self.0.lock().hit_test_native_view_callback.take()?;
         let id = callback(position);
-        self.0.lock().hit_test_native_view_callback = Some(callback);
+        self.0
+            .lock()
+            .hit_test_native_view_callback
+            .get_or_insert(callback);
         id
     }
 
@@ -447,7 +456,10 @@ impl TestWindow {
             return false;
         };
         let handled = callback(event);
-        self.0.lock().key_down_before_native_view_callback = Some(callback);
+        self.0
+            .lock()
+            .key_down_before_native_view_callback
+            .get_or_insert(callback);
         handled
     }
 
@@ -461,7 +473,10 @@ impl TestWindow {
         };
         drop(lock);
         callback(id);
-        self.0.lock().native_view_focused_callback = Some(callback);
+        self.0
+            .lock()
+            .native_view_focused_callback
+            .get_or_insert(callback);
     }
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
@@ -471,7 +486,10 @@ impl TestWindow {
         };
         drop(lock);
         callback(active);
-        self.0.lock().active_status_change_callback = Some(callback);
+        self.0
+            .lock()
+            .active_status_change_callback
+            .get_or_insert(callback);
     }
 
     #[cfg(test)]
@@ -488,7 +506,10 @@ impl TestWindow {
         };
         drop(lock);
         callback();
-        self.0.lock().appearance_change_callback = Some(callback);
+        self.0
+            .lock()
+            .appearance_change_callback
+            .get_or_insert(callback);
     }
 
     /// Changes the window decorations and notifies the application.
@@ -501,7 +522,10 @@ impl TestWindow {
         };
         drop(lock);
         callback();
-        self.0.lock().appearance_change_callback = Some(callback);
+        self.0
+            .lock()
+            .appearance_change_callback
+            .get_or_insert(callback);
     }
 
     /// Returns how many times this window's frame waker has been invoked.
@@ -538,7 +562,7 @@ impl TestWindow {
         };
         drop(lock);
         callback(options);
-        self.0.lock().request_frame_callback = Some(callback);
+        self.0.lock().request_frame_callback.get_or_insert(callback);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -564,7 +588,7 @@ impl TestWindow {
         };
         drop(lock);
         let result = callback(event);
-        self.0.lock().input_callback = Some(callback);
+        self.0.lock().input_callback.get_or_insert(callback);
         !result.propagate
     }
 
@@ -579,7 +603,10 @@ impl TestWindow {
     pub(crate) fn simulate_window_control_hit_test(&self) -> Option<WindowControlArea> {
         let mut callback = self.0.lock().hit_test_window_control_callback.take()?;
         let area = callback();
-        self.0.lock().hit_test_window_control_callback = Some(callback);
+        self.0
+            .lock()
+            .hit_test_window_control_callback
+            .get_or_insert(callback);
         area
     }
 
@@ -1174,10 +1201,236 @@ fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        AppContext as _, Bounds, EmptyView, TestAppContext, WindowBounds, WindowOptions, point, px,
+        A11yCallbacks, AppContext as _, Bounds, Decorations, DispatchEventResult, DisplayId,
+        EmptyView, KeyDownEvent, Keystroke, ModifiersChangedEvent, NativeViewId, PlatformInput,
+        PlatformWindow as _, RequestFrameOptions, TestAppContext, TestWindow, WindowAppearance,
+        WindowBounds, WindowControlArea, WindowInsets, WindowOptions, WindowVisibility, point, px,
         size,
     };
-    use std::{cell::Cell, rc::Rc};
+    use parking_lot::Mutex;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Arc,
+    };
+
+    #[gpui::test]
+    fn reregistered_window_should_close_handler_survives_simulate_close(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update({
+            let calls = calls.clone();
+            move |window, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
+                    calls.borrow_mut().push(1);
+                    let calls = calls.clone();
+                    window.on_window_should_close(cx, move |_, _| {
+                        calls.borrow_mut().push(2);
+                        true
+                    });
+                    false
+                });
+            }
+        });
+
+        assert!(!cx.simulate_close());
+        assert!(cx.simulate_close());
+        assert!(cx.simulate_close());
+        assert_eq!(*calls.borrow(), vec![1, 2, 2]);
+    }
+
+    #[gpui::test]
+    fn simulate_methods_preserve_reregistered_callbacks(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut window = cx.platform_window();
+
+        thread_local! {
+            static A11Y_WINDOW: RefCell<Option<TestWindow>> = const { RefCell::new(None) };
+        }
+        let a11y_calls = Arc::new(Mutex::new(Vec::new()));
+        A11Y_WINDOW.with(|slot| *slot.borrow_mut() = Some(window.clone()));
+        window.a11y_init(A11yCallbacks {
+            activation: Box::new({
+                let calls = a11y_calls.clone();
+                move || {
+                    calls.lock().push(1u8);
+                    let calls = calls.clone();
+                    A11Y_WINDOW.with(|slot| {
+                        if let Some(window) = slot.borrow().as_ref() {
+                            window.a11y_init(A11yCallbacks {
+                                activation: Box::new(move || {
+                                    calls.lock().push(2u8);
+                                    None
+                                }),
+                                action: Box::new(|_| {}),
+                                deactivation: Box::new(|| {}),
+                            });
+                        }
+                    });
+                    None
+                }
+            }),
+            action: Box::new(|_| {}),
+            deactivation: Box::new(|| {}),
+        });
+        for _ in 0..3 {
+            window.simulate_accessibility_activation();
+        }
+        A11Y_WINDOW.with(|slot| slot.borrow_mut().take());
+        assert_eq!(*a11y_calls.lock(), vec![1, 2, 2]);
+
+        macro_rules! check_reregister {
+            ($register:ident, [$($arg:tt)*], $trigger:expr) => {
+                check_reregister!(@run $register, [$($arg)*], {}, {}, {
+                    for _ in 0..3 {
+                        $trigger;
+                    }
+                });
+            };
+            (
+                $register:ident,
+                [$($arg:tt)*],
+                ($first:expr, $second:expr) => ($exp_first:expr, $exp_second:expr),
+                $trigger:expr
+            ) => {
+                check_reregister!(@run $register, [$($arg)*], { $first }, { $second }, {
+                    assert_eq!($trigger, $exp_first, stringify!($register));
+                    assert_eq!($trigger, $exp_second, stringify!($register));
+                    assert_eq!($trigger, $exp_second, stringify!($register));
+                });
+            };
+            (
+                @run $register:ident,
+                [$($arg:tt)*],
+                { $($first:expr)? },
+                { $($second:expr)? },
+                $run:block
+            ) => {{
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                window.$register(Box::new({
+                    let window = window.clone();
+                    let calls = calls.clone();
+                    move |$($arg)*| {
+                        calls.borrow_mut().push(1u8);
+                        let calls = calls.clone();
+                        window.$register(Box::new(move |$($arg)*| {
+                            calls.borrow_mut().push(2u8);
+                            $($second)?
+                        }));
+                        $($first)?
+                    }
+                }));
+                $run
+                assert_eq!(*calls.borrow(), vec![1, 2, 2], stringify!($register));
+            }};
+        }
+
+        let first_view = NativeViewId::FIRST;
+        let second_view = first_view.next();
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+
+        check_reregister!(
+            on_should_close,
+            [],
+            (false, true) => (false, true),
+            window.simulate_should_close()
+        );
+        check_reregister!(on_request_frame, [_], {
+            window.schedule_frame();
+            assert!(window.simulate_scheduled_frame());
+        });
+        check_reregister!(
+            on_request_frame,
+            [_],
+            window.simulate_frame_request(RequestFrameOptions::default())
+        );
+        check_reregister!(
+            on_visibility_change,
+            [_],
+            window.simulate_visibility_change(WindowVisibility::Hidden)
+        );
+        check_reregister!(
+            on_display_changed,
+            [],
+            window.simulate_move_to_display(DisplayId::new(2))
+        );
+        check_reregister!(
+            on_visual_viewport_changed,
+            [],
+            window.simulate_visual_viewport_change(viewport)
+        );
+        check_reregister!(
+            on_insets_changed,
+            [_],
+            window.simulate_insets_change(WindowInsets::default())
+        );
+        check_reregister!(
+            on_resize,
+            [_, _],
+            window.simulate_resize(size(px(320.), px(240.)))
+        );
+        check_reregister!(
+            on_hit_test_native_view,
+            [_],
+            (Some(first_view), Some(second_view)) => (Some(first_view), Some(second_view)),
+            window.hit_test_native_view(point(px(1.), px(1.)))
+        );
+        check_reregister!(
+            on_key_down_before_native_view,
+            [_],
+            (false, true) => (false, true),
+            window.simulate_key_down_before_native_view(KeyDownEvent {
+                keystroke: Keystroke::default(),
+                is_held: false,
+                prefer_character_input: false,
+            })
+        );
+        check_reregister!(
+            on_native_view_focused,
+            [_],
+            window.simulate_native_view_focused(first_view)
+        );
+        check_reregister!(
+            on_active_status_change,
+            [_],
+            window.simulate_active_status_change(true)
+        );
+        check_reregister!(
+            on_appearance_changed,
+            [],
+            window.simulate_appearance_change(WindowAppearance::Dark)
+        );
+        check_reregister!(
+            on_appearance_changed,
+            [],
+            window.simulate_decorations_change(Decorations::Server)
+        );
+        check_reregister!(
+            on_input,
+            [_],
+            (
+                DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                },
+                DispatchEventResult {
+                    propagate: false,
+                    default_prevented: true,
+                }
+            ) => (false, true),
+            window.simulate_input(PlatformInput::ModifiersChanged(
+                ModifiersChangedEvent::default(),
+            ))
+        );
+        check_reregister!(
+            on_hit_test_window_control,
+            [],
+            (Some(WindowControlArea::Drag), Some(WindowControlArea::Close))
+                => (Some(WindowControlArea::Drag), Some(WindowControlArea::Close)),
+            window.simulate_window_control_hit_test()
+        );
+    }
 
     #[gpui::test]
     fn window_management_requests_do_not_panic(cx: &mut TestAppContext) {
