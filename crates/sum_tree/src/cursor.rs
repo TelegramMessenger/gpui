@@ -229,61 +229,70 @@ where
         if self.at_end {
             self.position = D::zero(self.cx);
             self.at_end = self.tree.is_empty();
-            if !self.tree.is_empty() {
+            if self.tree.is_empty() {
+                return;
+            }
+            self.stack
+                .push(StackEntry {
+                    tree: self.tree,
+                    index: self.tree.0.child_summaries().len() as u32,
+                    position: D::zero(self.cx),
+                })
+                .unwrap_oob();
+        }
+
+        while let Some((entry, parents)) = self.stack.split_last_mut() {
+            let search_end = entry.index();
+            if search_end == 0 {
+                self.stack.pop();
+                continue;
+            }
+
+            let tree = entry.tree;
+            let (child_summaries, child_trees) = match tree.0.as_ref() {
+                Node::Internal {
+                    child_summaries,
+                    child_trees,
+                    ..
+                } => (child_summaries.as_slice(), Some(child_trees.as_slice())),
+                Node::Leaf { item_summaries, .. } => (item_summaries.as_slice(), None),
+            };
+
+            let Some(matched_index) = child_summaries[..search_end]
+                .iter()
+                .rposition(&mut filter_node)
+            else {
+                self.stack.pop();
+                continue;
+            };
+
+            let mut position = match parents.last() {
+                Some(parent) => parent.position.clone(),
+                None => D::zero(self.cx),
+            };
+            for summary in &child_summaries[..matched_index] {
+                position.add_summary(summary, self.cx);
+            }
+
+            entry.index = matched_index as u32;
+            entry.position = position.clone();
+            self.position = position;
+
+            if let Some(child_trees) = child_trees {
+                let child = &child_trees[matched_index];
                 self.stack
                     .push(StackEntry {
-                        tree: self.tree,
-                        index: self.tree.0.child_summaries().len() as u32,
-                        position: D::from_summary(self.tree.summary(), self.cx),
+                        position: D::zero(self.cx),
+                        tree: child,
+                        index: child.0.child_summaries().len() as u32,
                     })
                     .unwrap_oob();
-            }
-        }
-
-        let mut descending = false;
-        while !self.stack.is_empty() {
-            if let Some(StackEntry { position, .. }) = self.stack.iter().rev().nth(1) {
-                self.position = position.clone();
             } else {
-                self.position = D::zero(self.cx);
-            }
-
-            let entry = self.stack.last_mut().unwrap();
-            if !descending {
-                if entry.index() == 0 {
-                    self.stack.pop();
-                    continue;
-                } else {
-                    entry.index -= 1;
-                }
-            }
-
-            for summary in &entry.tree.0.child_summaries()[..entry.index()] {
-                self.position.add_summary(summary, self.cx);
-            }
-            entry.position = self.position.clone();
-
-            descending = filter_node(&entry.tree.0.child_summaries()[entry.index()]);
-            match entry.tree.0.as_ref() {
-                Node::Internal { child_trees, .. } => {
-                    if descending {
-                        let tree = &child_trees[entry.index()];
-                        self.stack
-                            .push(StackEntry {
-                                position: D::zero(self.cx),
-                                tree,
-                                index: tree.0.child_summaries().len() as u32 - 1,
-                            })
-                            .unwrap_oob();
-                    }
-                }
-                Node::Leaf { .. } => {
-                    if descending {
-                        break;
-                    }
-                }
+                return;
             }
         }
+
+        self.position = D::zero(self.cx);
     }
 
     #[track_caller]
@@ -843,5 +852,231 @@ impl<'a, S: Summary, D: Dimension<'a, S>> SeekTarget<'a, S, D> for End<D> {
 impl<D> fmt::Debug for End<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("End").finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct WeightedItem {
+        id: usize,
+        weight: f32,
+        marked: bool,
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct WeightedSummary {
+        count: usize,
+        weight: f32,
+        has_marked: bool,
+    }
+
+    impl Item for WeightedItem {
+        type Summary = WeightedSummary;
+
+        fn summary(&self, _cx: ()) -> Self::Summary {
+            WeightedSummary {
+                count: 1,
+                weight: self.weight,
+                has_marked: self.marked,
+            }
+        }
+    }
+
+    impl ContextLessSummary for WeightedSummary {
+        fn zero() -> Self {
+            Self::default()
+        }
+
+        fn add_summary(&mut self, summary: &Self) {
+            self.count += summary.count;
+            self.weight += summary.weight;
+            self.has_marked |= summary.has_marked;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+    struct ItemIndex(usize);
+
+    impl SeekTarget<'_, WeightedSummary, WeightedSummary> for ItemIndex {
+        fn cmp(&self, other: &WeightedSummary, _cx: ()) -> Ordering {
+            Ord::cmp(&self.0, &other.count)
+        }
+    }
+
+    fn expected_tree_prefix_weight(tree: &SumTree<WeightedItem>, target_ix: usize) -> f32 {
+        let mut cursor = tree.cursor::<WeightedSummary>(());
+        cursor.seek(&ItemIndex(target_ix), Bias::Right);
+        cursor.start().weight
+    }
+
+    fn reference_backward_trace(
+        node: &SumTree<WeightedItem>,
+        end_exclusive: usize,
+        filter: &mut impl FnMut(&WeightedSummary) -> bool,
+    ) -> Option<usize> {
+        let child_summaries = node.0.child_summaries();
+        let mut offset = 0usize;
+        let mut ranges = Vec::with_capacity(child_summaries.len());
+        for summary in child_summaries {
+            ranges.push(offset..(offset + summary.count));
+            offset += summary.count;
+        }
+        for (ix, (summary, range)) in child_summaries.iter().zip(ranges).enumerate().rev() {
+            if range.start >= end_exclusive {
+                continue;
+            }
+            match node.0.as_ref() {
+                Node::Internal { child_trees, .. } => {
+                    if end_exclusive < range.end {
+                        if let Some(found) = reference_backward_trace(
+                            &child_trees[ix],
+                            end_exclusive - range.start,
+                            filter,
+                        ) {
+                            return Some(range.start + found);
+                        }
+                    } else if filter(summary)
+                        && let Some(found) =
+                            reference_backward_trace(&child_trees[ix], summary.count, filter)
+                    {
+                        return Some(range.start + found);
+                    }
+                }
+                Node::Leaf { .. } => {
+                    if filter(summary) {
+                        return Some(range.start);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn test_search_backward_filter_order_prefix_bits_and_post_miss_state() {
+        let empty = SumTree::<WeightedItem>::default();
+        let mut empty_cursor = empty.cursor::<WeightedSummary>(());
+        let mut empty_calls = 0usize;
+        empty_cursor.search_backward(|summary| {
+            empty_calls += 1;
+            summary.has_marked
+        });
+        assert_eq!(empty_calls, 0);
+        assert_eq!(empty_cursor.item(), None);
+        assert_eq!(empty_cursor.start(), &WeightedSummary::default());
+
+        let items: Vec<WeightedItem> = (0..40)
+            .map(|id| WeightedItem {
+                id,
+                weight: 11.13 + ((id * 19 + 7) % 37) as f32 * 0.29,
+                marked: matches!(id, 5 | 23 | 39),
+            })
+            .collect();
+        let tree = SumTree::from_iter(items.iter().cloned(), ());
+        assert!(tree.0.height() >= 2);
+
+        // Fresh (at_end) start and explicit seek-to-end start.
+        let mut from_end = tree.cursor::<WeightedSummary>(());
+        from_end.seek(&ItemIndex(items.len()), Bias::Right);
+        from_end.search_backward(|summary| summary.has_marked);
+        assert_eq!(from_end.item().map(|item| item.id), Some(39));
+        assert_eq!(
+            from_end.start().weight.to_bits(),
+            expected_tree_prefix_weight(&tree, 39).to_bits()
+        );
+
+        let mut cursor = tree.cursor::<WeightedSummary>(());
+        for expected_id in [39usize, 23, 5] {
+            cursor.search_backward(|summary| summary.has_marked);
+            assert_eq!(cursor.item().map(|item| item.id), Some(expected_id));
+            assert_eq!(cursor.start().count, expected_id);
+            assert_eq!(
+                cursor.start().weight.to_bits(),
+                expected_tree_prefix_weight(&tree, expected_id).to_bits()
+            );
+        }
+
+        // Miss past start resets position to zero and leaves cursor usable for forward ops.
+        cursor.search_backward(|summary| summary.has_marked);
+        assert_eq!(cursor.item(), None);
+        assert_eq!(cursor.start(), &WeightedSummary::default());
+        assert_eq!(cursor.next_item().map(|item| item.id), Some(0));
+
+        let mut repeat_miss_calls = 0usize;
+        cursor.search_backward(|summary| {
+            repeat_miss_calls += 1;
+            summary.has_marked
+        });
+        assert_eq!(repeat_miss_calls, 0);
+        assert_eq!(cursor.start(), &WeightedSummary::default());
+
+        let mut after_miss_next = cursor.clone();
+        after_miss_next.next();
+        assert_eq!(after_miss_next.item().map(|item| item.id), Some(0));
+        assert_eq!(after_miss_next.start().count, 0);
+
+        let mut after_miss_seek = cursor.clone();
+        assert!(after_miss_seek.seek_forward(&ItemIndex(10), Bias::Right));
+        assert_eq!(after_miss_seek.item().map(|item| item.id), Some(10));
+        assert_eq!(
+            after_miss_seek.start().weight.to_bits(),
+            expected_tree_prefix_weight(&tree, 10).to_bits()
+        );
+
+        let mut after_miss_slice = cursor.clone();
+        let prefix = after_miss_slice.slice(&ItemIndex(4), Bias::Right);
+        assert_eq!(
+            prefix
+                .items(())
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(after_miss_slice.item().map(|item| item.id), Some(4));
+
+        // Non-monotonic stateful predicate: accept one unmarked internal subtree to force
+        // descent through all of its children and backtracking to earlier siblings.
+        let run_non_monotonic = |trace: &mut Vec<(usize, u32, bool)>,
+                                 accepted_unmarked: &mut bool,
+                                 summary: &WeightedSummary| {
+            trace.push((summary.count, summary.weight.to_bits(), summary.has_marked));
+            if summary.has_marked {
+                true
+            } else if summary.count > 1 && !*accepted_unmarked {
+                *accepted_unmarked = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        let mut expected_trace = Vec::new();
+        let mut expected_accepted = false;
+        let expected_found = reference_backward_trace(&tree, 35, &mut |summary| {
+            run_non_monotonic(&mut expected_trace, &mut expected_accepted, summary)
+        });
+        assert!(expected_accepted);
+        assert_eq!(expected_found, Some(23));
+
+        let mut actual_trace = Vec::new();
+        let mut actual_accepted = false;
+        let mut cursor = tree.cursor::<WeightedSummary>(());
+        cursor.seek(&ItemIndex(35), Bias::Right);
+        cursor.search_backward(|summary| {
+            run_non_monotonic(&mut actual_trace, &mut actual_accepted, summary)
+        });
+
+        assert!(actual_accepted);
+        assert_eq!(actual_trace, expected_trace);
+        assert_eq!(cursor.item().map(|item| item.id), expected_found);
+        assert_eq!(cursor.start().count, 23);
+        assert_eq!(
+            cursor.start().weight.to_bits(),
+            expected_tree_prefix_weight(&tree, 23).to_bits()
+        );
     }
 }
