@@ -22,7 +22,73 @@ fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 workspace="$(cd "$1" && pwd -P)"
 
-cp "$root/Cargo.lock" "$workspace/Cargo.lock"
+lockfile="$workspace/Cargo.lock"
+if [[ "$workspace" == "$root" ]]; then
+  echo "expected a standalone workspace: $workspace" >&2
+  exit 2
+fi
+
+transaction="$workspace/.sync-lockfile"
+previous="$transaction/Cargo.lock"
+restore=0
+target="$lockfile"
+
+for ((attempt = 0; ; attempt++)); do
+  if mkdir "$transaction" 2>/dev/null; then
+    break
+  fi
+  if (( attempt == 60 )); then
+    echo "Could not acquire lockfile sync directory: $transaction" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
+restore_lockfile() {
+  if [[ -f "$previous" ]]; then
+    cmp -s "$previous" "$lockfile" || cat "$previous" > "$lockfile"
+  else
+    [[ ! -e "$target" && ! -L "$target" ]] || rm -f "$target"
+  fi
+}
+
+finish() {
+  local status=$?
+  trap '' INT TERM
+  if (( status != 0 && restore )) && ! restore_lockfile; then
+    echo "Could not restore $lockfile. Recovery files remain in $transaction." >&2
+    exit "$status"
+  fi
+  rm -f "$previous" && rmdir "$transaction" || exit 1
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ "$lockfile" -ef "$root/Cargo.lock" || ( -e "$lockfile" && ! -f "$lockfile" ) ]]; then
+  echo "expected a standalone workspace with a writable Cargo.lock path: $workspace" >&2
+  exit 2
+fi
+
+if [[ -f "$lockfile" ]]; then
+  cp "$lockfile" "$previous"
+else
+  for ((links = 0; links < 40; links++)); do
+    [[ -L "$target" ]] || break
+    link="$(readlink "$target")"
+    case "$link" in
+      /*) target="$link" ;;
+      *) target="${target%/*}/$link" ;;
+    esac
+  done
+  if [[ -L "$target" ]]; then
+    echo "Could not resolve lockfile symlink: $lockfile" >&2
+    exit 2
+  fi
+fi
+
+restore=1
+cp "$root/Cargo.lock" "$lockfile"
 # Run from the workspace so rustup picks its toolchain. Resolving rewrites the
 # lockfile without the packages the workspace doesn't use.
 (cd "$workspace" && cargo metadata --format-version 1 > /dev/null)
@@ -40,7 +106,7 @@ packages() {
 
 # Packages without a source are the workspace's own, so they can't be in the
 # root lockfile.
-unpinned="$(comm -13 <(packages "$root/Cargo.lock") <(packages "$workspace/Cargo.lock") |
+unpinned="$(comm -13 <(packages "$root/Cargo.lock") <(packages "$lockfile") |
   awk 'NF > 2' || true)"
 if [[ -n "$unpinned" ]]; then
   echo "$workspace needs packages that the root Cargo.lock doesn't pin:" >&2
