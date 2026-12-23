@@ -325,12 +325,14 @@ fn proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Url> {
 
     ENV_VARS
         .iter()
-        .find_map(|name| var(name).filter(|value| !value.is_empty()))
-        .as_deref()
-        .and_then(parse_proxy_url)
+        .find_map(|name| var(name).as_deref().and_then(parse_proxy_url))
 }
 
 fn parse_proxy_url(value: &str) -> Option<Url> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
     if value.contains("://") {
         value.parse().ok()
     } else {
@@ -339,9 +341,23 @@ fn parse_proxy_url(value: &str) -> Option<Url> {
 }
 
 pub fn read_no_proxy_from_env() -> Option<String> {
+    no_proxy_from_vars(|name| std::env::var(name).ok())
+}
+
+fn no_proxy_from_vars(var: impl Fn(&str) -> Option<String>) -> Option<String> {
     const ENV_VARS: &[&str] = &["NO_PROXY", "no_proxy"];
 
-    ENV_VARS.iter().find_map(|var| std::env::var(var).ok())
+    ENV_VARS.iter().find_map(|name| {
+        let value = var(name)?;
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == value.len() {
+            Some(value)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 pub struct BlockedHttpClient;
@@ -565,6 +581,152 @@ mod tests {
                     .map(|(_, value)| value.to_string())
             });
             assert_eq!(proxy.as_ref().map(Url::as_str), expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn parse_proxy_url_trims_whitespace_and_rejects_blank_or_invalid_values() {
+        for (value, expected) in [
+            ("", None),
+            ("   ", None),
+            ("\t\n ", None),
+            ("://bad", None),
+            ("  ://bad  ", None),
+            ("http://", None),
+            ("http://proxy.test:notaport", None),
+            ("  proxy.test:3128  ", Some("http://proxy.test:3128/")),
+            (
+                "\thttps://proxy.test:8443\n",
+                Some("https://proxy.test:8443/"),
+            ),
+            (
+                "  socks5://proxy.test:1080  ",
+                Some("socks5://proxy.test:1080"),
+            ),
+        ] {
+            assert_eq!(
+                parse_proxy_url(value).as_ref().map(Url::as_str),
+                expected,
+                "{value:?}"
+            );
+        }
+
+        let transport = Arc::new(BlockedHttpClient);
+        for (address, expected) in [
+            ("  proxy.test:3128  ", "http://proxy.test:3128/"),
+            ("\tsocks5://proxy.test:1080\n", "socks5://proxy.test:1080"),
+        ] {
+            let client = HttpClientWithProxy::new(transport.clone(), Some(address.into()));
+            assert_eq!(
+                client.proxy().map(Url::as_str),
+                Some(expected),
+                "{address:?}"
+            );
+            let client =
+                HttpClientWithUrl::new(transport.clone(), "https://api.test", Some(address.into()));
+            assert_eq!(
+                client.proxy().map(Url::as_str),
+                Some(expected),
+                "{address:?}"
+            );
+        }
+
+        let env_proxy = read_proxy_from_env();
+        let client = HttpClientWithProxy::new(transport.clone(), Some("   ".into()));
+        assert_eq!(client.proxy(), env_proxy.as_ref());
+        let client = HttpClientWithUrl::new(transport, "https://api.test", Some("   ".into()));
+        assert_eq!(client.proxy(), env_proxy.as_ref());
+    }
+
+    #[test]
+    fn proxy_from_vars_skips_whitespace_and_invalid_values() {
+        let cases: [(&[(&str, &str)], Option<&str>); 8] = [
+            (&[("ALL_PROXY", "   ")], None),
+            (&[("ALL_PROXY", "://bad")], None),
+            (
+                &[
+                    ("ALL_PROXY", "   "),
+                    ("HTTPS_PROXY", "http://proxy.test:3128"),
+                ],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "://bad"),
+                    ("HTTPS_PROXY", "https://proxy.test:8443"),
+                ],
+                Some("https://proxy.test:8443/"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "\t\n"),
+                    ("all_proxy", "http://"),
+                    ("HTTPS_PROXY", "://bad"),
+                    ("HTTP_PROXY", "  proxy.test:3128  "),
+                ],
+                Some("http://proxy.test:3128/"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "   "),
+                    ("all_proxy", "://bad"),
+                    ("HTTPS_PROXY", "http://proxy.test:notaport"),
+                ],
+                None,
+            ),
+            (
+                &[("HTTPS_PROXY", "  socks5://proxy.test:1080  ")],
+                Some("socks5://proxy.test:1080"),
+            ),
+            (
+                &[
+                    ("ALL_PROXY", "  http://first.test:3128  "),
+                    ("HTTPS_PROXY", "http://second.test:3128"),
+                ],
+                Some("http://first.test:3128/"),
+            ),
+        ];
+        for (vars, expected) in cases {
+            let proxy = proxy_from_vars(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value.to_string())
+            });
+            assert_eq!(proxy.as_ref().map(Url::as_str), expected, "{vars:?}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_from_vars_skips_empty_and_whitespace_values() {
+        let cases: [(&[(&str, &str)], Option<&str>); 8] = [
+            (&[], None),
+            (&[("NO_PROXY", "")], None),
+            (&[("NO_PROXY", "   \t\n")], None),
+            (&[("NO_PROXY", "   "), ("no_proxy", "\t")], None),
+            (
+                &[("NO_PROXY", ""), ("no_proxy", "localhost,127.0.0.1")],
+                Some("localhost,127.0.0.1"),
+            ),
+            (
+                &[("NO_PROXY", "   "), ("no_proxy", "  .internal,localhost  ")],
+                Some(".internal,localhost"),
+            ),
+            (
+                &[("NO_PROXY", "  localhost,127.0.0.1  ")],
+                Some("localhost,127.0.0.1"),
+            ),
+            (
+                &[("NO_PROXY", "localhost,127.0.0.1"), ("no_proxy", ".other")],
+                Some("localhost,127.0.0.1"),
+            ),
+        ];
+        for (vars, expected) in cases {
+            let no_proxy = no_proxy_from_vars(|name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value.to_string())
+            });
+            assert_eq!(no_proxy.as_deref(), expected, "{vars:?}");
         }
     }
 }
