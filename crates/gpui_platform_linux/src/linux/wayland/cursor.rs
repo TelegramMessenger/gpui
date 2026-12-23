@@ -11,6 +11,7 @@ use wayland_cursor::{CursorImageBuffer, CursorTheme};
 
 pub(crate) struct Cursor {
     loaded_theme: Option<LoadedTheme>,
+    env_theme: Option<String>,
     /// The other themes and sizes loaded so far. Dropping a `CursorTheme` doesn't destroy its
     /// pool and buffers, so each one is kept to be used again.
     unused_themes: Vec<LoadedTheme>,
@@ -43,6 +44,7 @@ impl Cursor {
             .unwrap_or(size);
         let mut this = Self {
             loaded_theme: None,
+            env_theme: env::var("XCURSOR_THEME").ok(),
             unused_themes: Vec::new(),
             size,
             scale: 1,
@@ -50,7 +52,7 @@ impl Cursor {
             shm: globals.shm.clone(),
             connection: connection.clone(),
         };
-        this.set_theme_internal(None);
+        this.set_theme_internal(this.env_theme.clone());
         this
     }
 
@@ -72,10 +74,7 @@ impl Cursor {
         let result = CursorTheme::load_from_name(
             &self.connection,
             self.shm.clone(),
-            &theme_name
-                .clone()
-                .or_else(|| env::var("XCURSOR_THEME").ok())
-                .unwrap_or_else(|| "default".to_owned()),
+            theme_name.as_deref().unwrap_or("default"),
             scaled_size,
         );
         if let Some(theme) = result
@@ -122,17 +121,23 @@ impl Cursor {
         self.update_theme_size();
 
         // The desktop can name a theme that isn't installed, or that a sandbox hides.
-        if let Some(LoadedTheme {
-            theme,
-            name: Some(_),
-            ..
-        }) = &mut self.loaded_theme
-            && !cursor_icon_names
-                .iter()
-                .chain([&DEFAULT_CURSOR_ICON_NAME])
-                .any(|name| theme.get_cursor(name).is_some())
+        let missing = |loaded: &mut LoadedTheme| {
+            loaded.name.is_some()
+                && !cursor_icon_names
+                    .iter()
+                    .chain([&DEFAULT_CURSOR_ICON_NAME])
+                    .any(|name| loaded.theme.get_cursor(name).is_some())
+        };
+        if let Some(loaded) = &mut self.loaded_theme
+            && missing(loaded)
         {
-            self.set_theme_internal(None);
+            let try_env = self.env_theme.is_some() && self.env_theme != loaded.name;
+            if try_env {
+                self.set_theme_internal(self.env_theme.clone());
+            }
+            if !try_env || self.loaded_theme.as_mut().is_some_and(missing) {
+                self.set_theme_internal(None);
+            }
         }
 
         let Some(loaded_theme) = &mut self.loaded_theme else {
@@ -270,6 +275,7 @@ mod tests {
                     .unwrap();
             theme.set_fallback(move |_, _| Some(cursor_file(side).into()));
             let mut cursor = Cursor {
+                env_theme: None,
                 loaded_theme: Some(LoadedTheme {
                     theme,
                     name: None,
@@ -319,6 +325,7 @@ mod tests {
         let pointer = seat.get_pointer(&handle, ());
         let cursor = Cursor {
             loaded_theme: None,
+            env_theme: None,
             unused_themes: Vec::new(),
             size: 24,
             scale: 1,
@@ -393,6 +400,7 @@ mod tests {
         let default_theme = &mut cursor.loaded_theme.as_mut().unwrap().theme;
         default_theme.set_fallback(|_, _| Some(cursor_file(24).into()));
 
+        cursor.env_theme = Some("gpui-missing-env-theme".into());
         cursor.set_theme("gpui-missing-theme".into());
         cursor.set_icon(&pointer, 1, &["gpui-test"], 1);
         cursor.connection.flush().unwrap();
