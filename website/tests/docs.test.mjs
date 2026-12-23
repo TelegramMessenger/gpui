@@ -96,6 +96,27 @@ test("builds the GPUI book with working chapter links, anchors, snippets and ima
   }
 });
 
+test("serves the tutorial screenshot referenced by the Markdown introduction", async () => {
+  const dist = new URL("../dist/", import.meta.url);
+  const markdown = await readFile(new URL("docs.md", dist), "utf8");
+  const [, image] =
+    markdown.match(/!\[The example window[^\]]*\]\(([^)]+)\)/) ?? [];
+  assert.ok(
+    image,
+    "The Markdown introduction links to the tutorial screenshot",
+  );
+
+  const page = new URL("http://localhost/docs.md");
+  const screenshot = new URL(image, page);
+  assert.equal(screenshot.origin, page.origin);
+  assert.deepEqual(
+    await readFile(new URL(`.${screenshot.pathname}`, dist)),
+    await readFile(
+      new URL("../../docs/src/assets/quick-start.png", import.meta.url),
+    ),
+  );
+});
+
 test("publishes release entries without contributor instructions", async () => {
   const { notes: entries, guide } = releaseEntries();
   const base = new URL("../dist/docs/reference/", import.meta.url);
