@@ -94,7 +94,7 @@ mod tests {
     use crate::{
         AvailableSpace, Bounds, ContentMask, Context, Entity, ExternalPaths, FileDropEvent,
         Modifiers, MouseButton, StyleRefinement, TestAppContext, Window, anchored, canvas,
-        deferred, div, point, prelude::*, px, size,
+        container_query, deferred, div, point, prelude::*, px, size,
     };
     use crate::{ImageSource, RetainAllImageCache, img};
     use http_client::FakeHttpClient;
@@ -691,6 +691,94 @@ mod tests {
         assert!(renders.get() > before_release);
         assert_eq!(replayed, fresh);
         assert_eq!([initial, fresh], [expected; 2]);
+    }
+
+    #[gpui::test]
+    fn deferred_children_of_an_invisible_element_are_not_drawn(cx: &mut TestAppContext) {
+        struct CachedPopup;
+
+        impl Render for CachedPopup {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                deferred(div().size(px(20.)).occlude().bg(crate::red()))
+            }
+        }
+
+        struct Panel {
+            visible: bool,
+            popup: Entity<CachedPopup>,
+            clicks: Rc<Cell<usize>>,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let popup = |color| deferred(div().size(px(20.)).occlude().bg(color));
+                let content = |panel: crate::Div| {
+                    panel
+                        .child(popup(crate::red()))
+                        .child(container_query(move |_, _, _| popup(crate::red())).size(px(20.)))
+                        .child(
+                            self.popup
+                                .clone()
+                                .cached(StyleRefinement::default().size(px(20.))),
+                        )
+                };
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        clicks.set(clicks.get() + 1)
+                    })
+                    .child(content(div()).when(!self.visible, |panel| panel.invisible()))
+                    .child(
+                        container_query(move |_, _, _| popup(crate::red()))
+                            .size(px(20.))
+                            .when(!self.visible, |panel| panel.invisible()),
+                    )
+                    .child(
+                        div().group("row").size(px(20.)).child(
+                            div()
+                                .invisible()
+                                .group_hover("row", |style| style.visible())
+                                .child(popup(crate::blue())),
+                        ),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (panel, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            |_, cx| Panel {
+                visible: false,
+                popup: cx.new(|_| CachedPopup),
+                clicks,
+            }
+        });
+        let popups = [10., 30., 50., 70.].map(|y| point(px(10.), px(y)));
+        // A hidden toolbar that the pointer can show keeps the menu it opened.
+        let hover_popup = point(px(10.), px(90.));
+
+        for visible in [false, true, false, true] {
+            panel.update(cx, |panel, cx| {
+                panel.visible = visible;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            for popup in popups {
+                let expected = if visible {
+                    vec![crate::red()]
+                } else {
+                    Vec::new()
+                };
+                cx.update(|window, _| assert_eq!(painted_colors_at(window, popup), expected));
+                clicks.set(0);
+                cx.simulate_click(popup, Modifiers::none());
+                assert_eq!(clicks.get(), usize::from(!visible), "click at {popup:?}");
+            }
+            cx.update(|window, _| {
+                assert_eq!(painted_colors_at(window, hover_popup), [crate::blue()])
+            });
+        }
     }
 
     #[gpui::test]

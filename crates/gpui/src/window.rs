@@ -1446,6 +1446,8 @@ pub struct Window {
     deferred_drag_opacity: Option<DeferredOpacity>,
     pending_drag_over_updates: FxHashSet<EntityId>,
     element_opacity: f32,
+    /// Whether an element around the one being prepainted won't be painted.
+    in_invisible_element: bool,
     pub(crate) prepaint_group_hover: SmallVec<[EnclosingGroup; 2]>,
     content_mask_stack: Vec<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
@@ -2699,6 +2701,7 @@ impl Window {
             deferred_drag_opacity: None,
             pending_drag_over_updates: FxHashSet::default(),
             element_opacity: 1.0,
+            in_invisible_element: false,
             prepaint_group_hover: SmallVec::new(),
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -5421,6 +5424,21 @@ impl Window {
         result
     }
 
+    /// Prepaints the contents of an element that won't be painted if `invisible` is set. What they
+    /// defer is dropped, because nothing else keeps it from being painted.
+    pub(crate) fn with_invisible_contents<R>(
+        &mut self,
+        invisible: bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_prepaint();
+        let previous = self.in_invisible_element;
+        self.in_invisible_element |= invisible;
+        let result = f(self);
+        self.in_invisible_element = previous;
+        result
+    }
+
     /// Perform prepaint on child elements in a "retryable" manner, so that any side effects
     /// of prepaints can be discarded before prepainting again. This is used to support autoscroll
     /// where we need to prepaint children to detect the autoscroll bounds, then adjust the
@@ -5713,6 +5731,8 @@ impl Window {
     /// When `content_mask` is provided, the deferred element will be clipped to that region during
     /// both prepaint and paint. When `None`, no additional clipping is applied.
     ///
+    /// Nothing is drawn for an element inside an [invisible](crate::Styled::invisible) one.
+    ///
     /// This method should only be called as part of the prepaint phase of element drawing.
     pub fn defer_draw(
         &mut self,
@@ -5722,6 +5742,9 @@ impl Window {
         content_mask: Option<ContentMask<Pixels>>,
     ) {
         self.invalidator.debug_assert_prepaint();
+        if self.in_invisible_element {
+            return;
+        }
         let parent_node = self.rendered_frame.dispatch_tree.active_node_id().unwrap();
         let draw_id = self.rendered_frame.deferred_draws.insert(DeferredDraw {
             current_view: self.current_view(),

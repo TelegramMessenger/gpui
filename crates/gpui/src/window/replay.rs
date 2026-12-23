@@ -65,6 +65,8 @@ impl Window {
                     && recording.cache_key.as_ref() == Some(&cache_key)
                     && window.outer_groups_match(recording.record)
                     && !window.refreshing
+                    // What the recording deferred must not be drawn.
+                    && !window.in_invisible_element
                     && !window.is_a11y_active()
                     && !window.is_view_dirty(entity_id)
                 {

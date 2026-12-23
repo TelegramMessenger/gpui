@@ -93,13 +93,16 @@ impl Element for ContainerQuery {
         }
         let render = self.render.take()?;
         let mask = style.overflow_mask(bounds, window.rem_size());
-        window.with_element_opacity(style.opacity, |window| {
-            window.with_text_style(style.text_style().cloned(), |window| {
-                window.with_content_mask(mask, |window| {
-                    let mut child = render(bounds.size, window, cx);
-                    child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
-                    child.prepaint_at(bounds.origin, window, cx);
-                    Some(child)
+        let invisible = style.visibility == Visibility::Hidden;
+        window.with_invisible_contents(invisible, |window| {
+            window.with_element_opacity(style.opacity, |window| {
+                window.with_text_style(style.text_style().cloned(), |window| {
+                    window.with_content_mask(mask, |window| {
+                        let mut child = render(bounds.size, window, cx);
+                        child.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
+                        child.prepaint_at(bounds.origin, window, cx);
+                        Some(child)
+                    })
                 })
             })
         })

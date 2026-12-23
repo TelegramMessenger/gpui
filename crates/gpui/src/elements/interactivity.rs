@@ -2357,13 +2357,18 @@ impl Interactivity {
                                 } else {
                                     false
                                 };
+                            let invisible = style.visibility == Visibility::Hidden
+                                && !self.pointer_decides_visibility();
                             let drag = self.drag_drop.as_mut().filter(|drag| {
                                 cx.has_active_drag()
                                     && (!drag.drag_over_styles.is_empty()
                                         || !drag.group_drag_over_styles.is_empty())
                             });
-                            let prepaint =
-                                |window: &mut Window| f(style, scroll_offset, hitbox, window, cx);
+                            let prepaint = |window: &mut Window| {
+                                window.with_invisible_contents(invisible, |window| {
+                                    f(style, scroll_offset, hitbox, window, cx)
+                                })
+                            };
                             let result = if let Some(drag) = drag {
                                 let (result, scope) =
                                     window.with_drag_opacity_scope(style.opacity, prepaint);
@@ -2383,6 +2388,19 @@ impl Interactivity {
                 result
             },
         )
+    }
+
+    /// Whether the visibility depends on what the pointer is over, which is only known in paint.
+    fn pointer_decides_visibility(&self) -> bool {
+        let sets_visibility = |style: &StyleRefinement| style.visibility.is_some();
+        self.hover_style.as_deref().is_some_and(sets_visibility)
+            || self
+                .group_hover_style
+                .as_ref()
+                .is_some_and(|group| sets_visibility(&group.style))
+            || self.drag_drop.as_ref().is_some_and(|drag| {
+                !drag.drag_over_styles.is_empty() || !drag.group_drag_over_styles.is_empty()
+            })
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
