@@ -1106,11 +1106,17 @@ impl X11Client {
             .map(|file_list| gpui::ExternalPaths(paths_from_uri_list(file_list)))
             .filter(|paths| !paths.paths().is_empty());
         let mut state = self.0.borrow_mut();
+        let target = state.xdnd_state.as_ref()?.target;
+        let blocked = state
+            .windows
+            .get(&target)
+            .is_none_or(|window| window.is_blocked());
+        let paths = paths.filter(|_| !blocked);
         let drag = state.xdnd_state.as_mut()?;
         let success = paths.is_some();
         let new_data = if success {
             XdndData::Received
-        } else if timed_out && !drag.drop_received {
+        } else if !blocked && timed_out && !drag.drop_received {
             XdndData::RetryOnDrop
         } else {
             XdndData::Failed
@@ -1163,8 +1169,10 @@ impl X11Client {
         let atoms = state.atoms;
         drop(state);
 
-        if entered && let Some(window) = self.get_window(target) {
-            if success {
+        let window = self.get_window(target);
+        let accepted = success && window.as_ref().is_some_and(|window| !window.is_blocked());
+        if entered && let Some(window) = window {
+            if accepted {
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
             } else {
                 window.handle_input(PlatformInput::FileDrop(FileDropEvent::Pending { position }));
@@ -1172,7 +1180,7 @@ impl X11Client {
             }
         }
         if drop_received {
-            xdnd_send_finished(&connection, &atoms, target, source, success);
+            xdnd_send_finished(&connection, &atoms, target, source, accepted);
         }
         Some(())
     }
@@ -1275,6 +1283,10 @@ impl X11Client {
                     drop(state);
                     self.end_xdnd(false);
                 } else if event.type_ == atoms.XdndPosition && !drag.drop_received {
+                    if window.is_blocked() {
+                        state.answer_xdnd_position();
+                        return Some(());
+                    }
                     // The pointer may be elsewhere by now, so use the position in the message.
                     let root = state.xcb_connection.setup().roots[state.x_root_index].root;
                     let (root_x, root_y) = ((arg2 >> 16) as i16, arg2 as i16);
@@ -1307,6 +1319,11 @@ impl X11Client {
                     }
                 } else if event.type_ == atoms.XdndDrop {
                     state.xdnd_state.as_mut()?.drop_received = true;
+                    if window.is_blocked() {
+                        drop(state);
+                        self.end_xdnd(false);
+                        return Some(());
+                    }
                     state.start_xdnd_request(arg2);
                     let accepted = match state.xdnd_state.as_ref()?.data {
                         XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
@@ -2284,14 +2301,18 @@ impl X11ClientState {
         let Some(drag) = &self.xdnd_state else {
             return;
         };
-        let accepted = match drag.data {
-            // Don't wait for the data. GTK and Qt cancel a drop made before the first answer.
-            XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
-                drag.drag_type == self.atoms.TextUriList
-            }
-            XdndData::Received => true,
-            XdndData::Failed => false,
-        };
+        let accepted = self
+            .windows
+            .get(&drag.target)
+            .is_some_and(|window| !window.is_blocked())
+            && match drag.data {
+                // Don't wait for the data. GTK and Qt cancel a drop made before the first answer.
+                XdndData::Unrequested | XdndData::Requested(_) | XdndData::RetryOnDrop => {
+                    drag.drag_type == self.atoms.TextUriList
+                }
+                XdndData::Received => true,
+                XdndData::Failed => false,
+            };
         xdnd_send_status(
             &self.xcb_connection,
             &self.atoms,

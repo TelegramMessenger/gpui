@@ -3,12 +3,12 @@ use x11rb::connection::RequestConnection;
 
 use crate::linux::{ImeInput, X11ClientStatePtr};
 use gpui::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, ForegroundExecutor, GpuSpecs,
-    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
-    ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowParams, WindowVisibility, popup::PopupNotSupportedError,
-    px,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DisplayId, FileDropEvent,
+    ForegroundExecutor, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    ResizeEdge, ScaledPixels, Scene, Size, Tiling, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
+    popup::PopupNotSupportedError, px,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig};
 
@@ -1362,8 +1362,14 @@ impl X11WindowStatePtr {
     }
 
     pub(crate) fn handle_input(&self, input: PlatformInput) {
-        // The pointer can still leave a blocked window, which has to end its hover.
-        if self.is_blocked() && !matches!(input, PlatformInput::MouseExited(_)) {
+        // The pointer or a file drag can still leave a blocked window, which has to end its
+        // hover or active drag.
+        if self.is_blocked()
+            && !matches!(
+                input,
+                PlatformInput::MouseExited(_) | PlatformInput::FileDrop(FileDropEvent::Exited)
+            )
+        {
             return;
         }
         let callback = self.callbacks.borrow_mut().input.take();
