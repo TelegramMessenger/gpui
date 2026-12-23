@@ -9,7 +9,7 @@ use windows::{
         Graphics::Gdi::*,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            WindowsAndMessaging::USER_DEFAULT_SCREEN_DPI,
+            WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, USER_DEFAULT_SCREEN_DPI},
         },
     },
     core::*,
@@ -41,7 +41,9 @@ impl WindowsDisplay {
         let info = get_monitor_info(handle).log_err()?;
         let monitor_size = info.monitorInfo.rcMonitor;
         let work_area = info.monitorInfo.rcWork;
-        let uuid = generate_uuid(&info.szDevice);
+        let path = monitor_device_path(&info.szDevice);
+        // Fall back to the name for displays without a monitor device.
+        let uuid = generate_uuid(path.as_deref().unwrap_or(&info.szDevice));
         let scale_factor = get_scale_factor_for_monitor(handle).log_err()?;
         let physical_size = size(
             (monitor_size.right - monitor_size.left).into(),
@@ -235,11 +237,41 @@ pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> anyhow::Result<MONITORINFO
     }
 }
 
-fn generate_uuid(device_name: &[u16]) -> Uuid {
-    let name = device_name
-        .iter()
-        .flat_map(|&a| a.to_be_bytes())
-        .collect_vec();
+/// The device interface path of the monitor that shows a display.
+///
+/// A name such as `\\.\DISPLAY1` belongs to an output of a graphics adapter and can
+/// move to another monitor. This path identifies a monitor on a connector and stays
+/// the same across restarts.
+fn monitor_device_path(device_name: &[u16; 32]) -> Option<Vec<u16>> {
+    (0..)
+        .map_while(|index| {
+            let mut monitor = DISPLAY_DEVICEW {
+                cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `device_name` is the null-terminated `szDevice` from
+            // `GetMonitorInfoW`, and `monitor.cb` is initialized.
+            unsafe {
+                EnumDisplayDevicesW(
+                    PCWSTR(device_name.as_ptr()),
+                    index,
+                    &mut monitor,
+                    EDD_GET_DEVICE_INTERFACE_NAME,
+                )
+            }
+            .as_bool()
+            .then_some(monitor)
+        })
+        .filter(|monitor| monitor.StateFlags.contains(DISPLAY_DEVICE_ACTIVE))
+        .map(|monitor| {
+            let path = monitor.DeviceID.into_iter();
+            path.take_while(|&unit| unit != 0).collect_vec()
+        })
+        .find(|path| !path.is_empty())
+}
+
+fn generate_uuid(name: &[u16]) -> Uuid {
+    let name = name.iter().flat_map(|&a| a.to_be_bytes()).collect_vec();
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
@@ -249,4 +281,31 @@ pub(crate) fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
     assert_eq!(dpi_x, dpi_y);
     Ok(dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_uuids_identify_the_monitor() -> anyhow::Result<()> {
+        let mut uuids = Vec::new();
+        for display in WindowsDisplay::displays() {
+            let uuid = display.uuid()?;
+            uuids.push(uuid);
+
+            let monitor = HMONITOR(u64::from(display.id()) as _);
+            let device_name = get_monitor_info(monitor)?.szDevice;
+            if let Some(path) = monitor_device_path(&device_name) {
+                let path = String::from_utf16_lossy(&path);
+                assert!(path.starts_with(r"\\?\DISPLAY#"), "{path}");
+                assert_ne!(uuid, generate_uuid(&device_name));
+            }
+        }
+        let count = uuids.len();
+        uuids.sort();
+        uuids.dedup();
+        assert_eq!(uuids.len(), count);
+        Ok(())
+    }
 }
