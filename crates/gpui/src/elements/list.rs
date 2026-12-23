@@ -337,6 +337,7 @@ struct ListItemSummary {
     has_focus_handles: bool,
     has_unknown_height: bool,
     has_unmeasured: bool,
+    has_measured: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1038,6 +1039,33 @@ fn replace_item_range(
     result
 }
 
+fn replace_items_where(
+    items: &SumTree<ListItem>,
+    matches: impl FnMut(&ListItemSummary) -> bool,
+    mut replace: impl FnMut(usize, &ListItem) -> ListItem,
+) -> SumTree<ListItem> {
+    let mut matching = items.filter::<_, Count>((), matches);
+    let mut cursor = items.cursor::<Count>(());
+    let mut result = SumTree::new(());
+    matching.next();
+    while matching.item().is_some() {
+        let start = matching.start().0;
+        result.append(cursor.slice(matching.start(), Bias::Right), ());
+        let mut end = start;
+        while matching.item().is_some() && matching.start().0 == end {
+            end += 1;
+            matching.next();
+        }
+
+        let replacements = (start..end)
+            .zip(cursor.by_ref())
+            .map(|(ix, item)| replace(ix, item));
+        result.extend(replacements, ());
+    }
+    result.append(cursor.suffix(), ());
+    result
+}
+
 impl StateInner {
     fn max_scroll_offset(&self) -> Pixels {
         let bounds = self.last_layout_bounds.unwrap_or_default();
@@ -1395,32 +1423,15 @@ impl StateInner {
 
         // Reuse measured subtrees between runs of new or invalidated rows.
         // A height hint is enough for scrolling, but isn't a measurement.
-        self.items = {
-            let mut pending = self
-                .items
-                .filter::<_, Count>((), |summary| summary.has_unmeasured);
-            let mut cursor = self.items.cursor::<Count>(());
-            let mut items = SumTree::new(());
-            pending.next();
-            while pending.item().is_some() {
-                let start = pending.start().0;
-                items.append(cursor.slice(pending.start(), Bias::Right), ());
-                let mut end = start;
-                while pending.item().is_some() && pending.start().0 == end {
-                    end += 1;
-                    pending.next();
-                }
-
-                let measured = (start..end).zip(cursor.by_ref()).map(|(ix, item)| {
-                    let mut element = render_item(ix, window, cx);
-                    let size = element.layout_as_root(available_item_space, window, cx);
-                    item.with_measurement(size, self.is_item_ready(ix, cx))
-                });
-                items.extend(measured, ());
-            }
-            items.append(cursor.suffix(), ());
-            items
-        };
+        self.items = replace_items_where(
+            &self.items,
+            |summary| summary.has_unmeasured,
+            |ix, item| {
+                let mut element = render_item(ix, window, cx);
+                let size = element.layout_as_root(available_item_space, window, cx);
+                item.with_measurement(size, self.is_item_ready(ix, cx))
+            },
+        );
         self.measuring_behavior =
             ListMeasuringBehavior::Measure(!self.items.summary().has_unmeasured);
     }
@@ -2162,14 +2173,17 @@ impl Element for List {
                 anchor.pending = proportional_scroll(&state.items, &anchor.position);
             }
 
-            let new_items = SumTree::from_iter(
-                state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: item
-                        .size_hint()
-                        .or_else(|| state.item_height_hint.map(|height| size(px(0.), height))),
+            let default_size_hint = state.item_height_hint.map(|height| size(px(0.), height));
+            let new_items = replace_items_where(
+                &state.items,
+                |summary| {
+                    summary.has_measured
+                        || (summary.has_unknown_height && default_size_hint.is_some())
+                },
+                |_, item| ListItem::Unmeasured {
+                    size_hint: item.size_hint().or(default_size_hint),
                     focus_handle: item.shared_focus_handle(),
-                }),
-                (),
+                },
             );
 
             state.items = new_items;
@@ -2313,6 +2327,7 @@ impl sum_tree::Item for ListItem {
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: size_hint.is_none(),
                 has_unmeasured: true,
+                has_measured: false,
             },
             ListItem::Measured {
                 size, focus_handle, ..
@@ -2322,6 +2337,7 @@ impl sum_tree::Item for ListItem {
                 has_focus_handles: focus_handle.is_some(),
                 has_unknown_height: false,
                 has_unmeasured: false,
+                has_measured: true,
             },
         }
     }
@@ -2338,6 +2354,7 @@ impl sum_tree::ContextLessSummary for ListItemSummary {
         self.has_focus_handles |= summary.has_focus_handles;
         self.has_unknown_height |= summary.has_unknown_height;
         self.has_unmeasured |= summary.has_unmeasured;
+        self.has_measured |= summary.has_measured;
     }
 }
 
@@ -2368,10 +2385,13 @@ mod test {
 
     use accesskit::Role;
     use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
+    use rand::{Rng as _, rngs::StdRng};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::{Arc, atomic::Ordering};
+    use sum_tree::{Item as _, SumTree};
 
+    use super::{ListItem, replace_items_where};
     use crate::text_system::font_resolution_tests::CountingTextSystem;
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, BoxShadow, Context, Element, FollowMode,
@@ -3610,6 +3630,91 @@ mod test {
             assert_eq!(state.max_offset_for_scrollbar().y, px(4800.));
             assert_eq!(state.is_scrolled_to_end(), Some(false));
         }
+    }
+
+    #[gpui::test]
+    fn test_width_change_shares_rows_that_were_not_drawn(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(10_000, crate::ListAlignment::Top, px(40.))
+            .with_uniform_item_height(px(20.));
+        let draw = |width, cx: &mut VisualTestContext| {
+            let before = state.0.borrow().items.clone();
+            cx.draw(point(px(0.), px(0.)), size(px(width), px(200.)), |_, cx| {
+                cx.new(|_| TestListView(state.clone())).into_any_element()
+            });
+            let after = state.0.borrow().items.clone();
+            before
+                .iter()
+                .zip(after.iter())
+                .filter(|(before, after)| !std::ptr::eq(*before, *after))
+                .count()
+        };
+
+        draw(100., cx);
+        state.scroll_to(list_offset(5_000, 0.));
+        draw(100., cx);
+        for width in [101., 102., 103.] {
+            let replaced = draw(width, cx);
+            assert!(replaced < 200, "{replaced} rows were replaced");
+            assert_eq!(state.logical_scroll_top(), list_offset(5_000, 0.));
+        }
+    }
+
+    #[gpui::test(iterations = 100)]
+    fn test_replace_items_where_matches_a_full_rebuild(mut rng: StdRng) {
+        let mut items = Vec::new();
+        for _ in 0..rng.random_range(0..12) {
+            let kind = rng.random_range(0..3);
+            for _ in 0..rng.random_range(1..40) {
+                let size = size(px(10.), px(rng.random_range(1..100) as f32));
+                items.push(match kind {
+                    0 => ListItem::Measured {
+                        size,
+                        focus_handle: None,
+                    },
+                    1 => ListItem::Unmeasured {
+                        size_hint: Some(size),
+                        focus_handle: None,
+                    },
+                    _ => ListItem::Unmeasured {
+                        size_hint: None,
+                        focus_handle: None,
+                    },
+                });
+            }
+        }
+        let tree = SumTree::from_iter(items.iter().cloned(), ());
+
+        let mut replaced = Vec::new();
+        let result = replace_items_where(
+            &tree,
+            |summary| summary.has_measured,
+            |ix, item| {
+                replaced.push(ix);
+                ListItem::Unmeasured {
+                    size_hint: item.size_hint(),
+                    focus_handle: None,
+                }
+            },
+        );
+
+        let expected = SumTree::from_iter(
+            items.iter().map(|item| ListItem::Unmeasured {
+                size_hint: item.size_hint(),
+                focus_handle: None,
+            }),
+            (),
+        );
+        let summaries =
+            |tree: &SumTree<ListItem>| tree.iter().map(|item| item.summary(())).collect::<Vec<_>>();
+        assert_eq!(summaries(&result), summaries(&expected));
+        assert_eq!(result.summary(), expected.summary());
+        assert_eq!(
+            replaced,
+            (0..items.len())
+                .filter(|&ix| items[ix].size().is_some())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[gpui::test]
