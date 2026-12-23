@@ -707,6 +707,64 @@ fn wrapping_and_truncation_measure_combined_characters_as_shaped() -> Result<()>
     Ok(())
 }
 
+/// Joined letters are much narrower than the same letters alone, so a sum of single letters would
+/// cut Arabic text long before it fills its width.
+#[test]
+fn truncation_measures_joined_letters_as_shaped() -> Result<()> {
+    use gpui::TruncateFrom;
+
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let text_system = Arc::new(TextSystem::new(platform));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "السلام عليكم ورحمة الله وبركاته".into();
+    let font = Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+        ..font("IBM Plex Sans")
+    };
+    let size = px(16.);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let mut wrapper = text_system.line_wrapper(font, size);
+    for width in [px(100.), px(140.), px(180.)] {
+        for (truncate_from, cuts) in [
+            (TruncateFrom::Start, 1),
+            (TruncateFrom::End, 1),
+            (TruncateFrom::Middle, 2),
+        ] {
+            let (truncated, truncated_runs) =
+                wrapper.truncate_line(text.clone(), width, "…", &runs, truncate_from);
+            let shaped = window_text_system.shape_line(truncated, size, &truncated_runs, None);
+            // The widest letter of the text needs about an em, and a cut can leave out a space.
+            assert!(
+                shaped.width() <= width && shaped.width() > width - size * 1.3 * cuts,
+                "{truncate_from:?}: {:?} is {} wide in {width}",
+                shaped.text,
+                shaped.width(),
+            );
+        }
+    }
+
+    let width = px(100.);
+    let (truncated, truncated_runs) =
+        wrapper.truncate_wrapped_line(text, width, 2, "…", &runs, TruncateFrom::End);
+    let shaped =
+        window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
+    let rows = shaped[0].rows().map(|row| row.width()).collect::<Vec<_>>();
+    assert!(
+        rows.len() == 2
+            && rows
+                .iter()
+                .all(|&row| row <= width && row > width - size * 1.5),
+        "{:?} has rows of {rows:?} in {width}",
+        shaped[0].text,
+    );
+    Ok(())
+}
+
 #[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
