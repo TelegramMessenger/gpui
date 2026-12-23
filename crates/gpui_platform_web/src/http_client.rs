@@ -192,9 +192,7 @@ async fn fetch(
         match header_pairs.get(index).dyn_into::<js_sys::Array>() {
             Ok(pair) => match (
                 pair.get(0).as_string(),
-                pair.get(1)
-                    .as_string()
-                    .and_then(|value| byte_string::to_bytes(&value)),
+                pair.get(1).as_string().and_then(byte_string::to_bytes),
             ) {
                 (Some(name), Some(value)) => {
                     builder = builder.header(name, value);
