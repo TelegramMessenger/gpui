@@ -74,6 +74,7 @@ pub(crate) fn render(
     let scale = pixels_per_em / f32::from(units_per_em);
     // Fonts measure up from the baseline, images measure down.
     let to_pixels = Transform::from_scale(scale, -scale);
+    let clip_box = glyph.bounding_box(location, Size::unscaled());
     let mut painter = Painter {
         outlines,
         location,
@@ -85,11 +86,12 @@ pub(crate) fn render(
         bounds: None,
         image: None,
         layers: Vec::new(),
+        has_root_clip: clip_box.is_some(),
         max_layers: 0,
         work_left: Some(MAX_WORK),
     };
 
-    let bounds = match glyph.bounding_box(location, Size::unscaled()) {
+    let bounds = match clip_box {
         Some(clip_box) => painter.clip_box(clip_box).map(|clip| clip.bounds()),
         // Without a clip box, the outlines tell the size.
         None => {
@@ -134,6 +136,7 @@ struct Painter<'a> {
     image: Option<Pixmap>,
     /// The layers above the image, the top one last. A layer that can't be seen is `None`.
     layers: Vec<Option<Layer>>,
+    has_root_clip: bool,
     max_layers: u64,
     /// `None` once the glyph turned out to be too complex.
     work_left: Option<u64>,
@@ -353,6 +356,12 @@ impl Painter<'_> {
     fn pop(&mut self, blend_mode: BlendMode) -> Option<()> {
         let Layer { pixmap, clip } = self.layers.pop()??;
         self.spend_on_fill(&clip, 1)?;
+        // Skrifa wraps the whole glyph in its clip box. If it covers the canvas exactly,
+        // source-over on the still transparent image would only copy the layer.
+        if self.has_root_clip && self.layers.is_empty() && clip.bounds() == self.canvas()? {
+            self.image = Some(pixmap);
+            return Some(());
+        }
         let pattern = Pattern::new(
             pixmap.as_ref(),
             SpreadMode::Pad,
