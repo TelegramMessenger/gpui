@@ -4862,6 +4862,9 @@ fn is_simple_ltr(text: &str) -> bool {
 /// The length of the start that `text` and `runs` have in common with `key`. Zero if a font of
 /// the old line is gone, since the height of the line can depend on it.
 fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
+    if key.text.as_bytes().first() != text.as_bytes().first() {
+        return 0;
+    }
     if !key
         .runs
         .as_slice()
@@ -4880,11 +4883,23 @@ fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
             break;
         }
     }
-    let same_text = key.text.bytes().zip(text.bytes());
-    same_text
-        .take(runs_len)
-        .take_while(|(old, new)| old == new)
-        .count()
+    let len = runs_len.min(key.text.len()).min(text.len());
+    let old = &key.text.as_bytes()[..len];
+    let new = &text.as_bytes()[..len];
+    let (old_words, old_tail) = old.as_chunks::<8>();
+    let (new_words, new_tail) = new.as_chunks::<8>();
+    for (i, (&a, &b)) in old_words.iter().zip(new_words).enumerate() {
+        let diff = u64::from_le_bytes(a) ^ u64::from_le_bytes(b);
+        if diff != 0 {
+            return i * 8 + diff.trailing_zeros() as usize / 8;
+        }
+    }
+    old_words.len() * 8
+        + old_tail
+            .iter()
+            .zip(new_tail)
+            .take_while(|(a, b)| a == b)
+            .count()
 }
 
 // Combining marks (e.g. Thai vowel signs, Arabic diacritics) are shaped by
