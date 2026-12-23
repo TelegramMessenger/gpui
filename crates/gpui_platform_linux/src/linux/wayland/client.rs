@@ -1245,7 +1245,12 @@ impl WaylandClientState {
         if self.cursor_hidden_window.take().is_none() {
             return;
         }
-        let Some(style) = self.cursor_style else {
+        let style = self.cursor_style.unwrap_or(CursorStyle::Arrow);
+        let Some(focused_window) = self.mouse_focused_window.as_ref() else {
+            log::warn!(
+                "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
+                style
+            );
             return;
         };
         let serial = self.serial_tracker.get(SerialKind::MouseEnter);
@@ -1253,13 +1258,6 @@ impl WaylandClientState {
             cursor_shape_device.set_shape(serial.as_raw(), to_shape(style));
             return;
         }
-        let Some(focused_window) = self.mouse_focused_window.clone() else {
-            log::warn!(
-                "wayland: no focused surface to restore cursor style {:?} after hide; cursor may stay invisible",
-                style
-            );
-            return;
-        };
         let Some(wl_pointer) = self.wl_pointer.clone() else {
             log::warn!(
                 "wayland: no wl_pointer to restore cursor style {:?} after hide; cursor may stay invisible",
@@ -6546,5 +6544,227 @@ mod tests {
         std::fs::remove_file(&path).expect("remove keymap file");
         file.write_all(contents).expect("write keymap file");
         OwnedFd::from(file)
+    }
+
+    #[test]
+    fn restoring_hidden_cursor_defaults_to_arrow_when_style_was_never_set() {
+        const SHAPE: RegistryEvent = RegistryEvent::Global(6, "wp_cursor_shape_manager_v1", 1);
+
+        let client = TestClient::connect_with(&[SHAPE], &[]);
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(
+                    wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard,
+                ),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("pointer");
+        let keyboard = client.state().wl_keyboard.clone().expect("keyboard");
+        let shape_device_id = client
+            .state()
+            .cursor_shape_device
+            .as_ref()
+            .expect("cursor shape device")
+            .id()
+            .protocol_id();
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 7,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 20.0,
+            },
+        );
+        assert_eq!(client.state().cursor_style, None);
+        assert!(client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            None
+        );
+
+        client.wayland.hide_cursor_until_mouse_moves();
+        assert!(!client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                pointer.id().protocol_id(),
+                wl_pointer::REQ_SET_CURSOR_OPCODE
+            ),
+            Some(vec![7, 0, 0, 0])
+        );
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Motion {
+                time: 1,
+                surface_x: 12.0,
+                surface_y: 20.0,
+            },
+        );
+        assert!(client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            Some(vec![7, wp_cursor_shape_device_v1::Shape::Default as u32])
+        );
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Enter {
+                serial: 8,
+                surface: window.0.surface(),
+                keys: Vec::new(),
+            },
+        );
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 9,
+                surface: window.0.surface(),
+                surface_x: 12.0,
+                surface_y: 20.0,
+            },
+        );
+        client.wayland.hide_cursor_until_mouse_moves();
+        assert!(!client.wayland.is_cursor_visible());
+
+        client.send(
+            &keyboard,
+            wl_keyboard::Event::Leave {
+                serial: 10,
+                surface: window.0.surface(),
+            },
+        );
+        assert!(client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            Some(vec![9, wp_cursor_shape_device_v1::Shape::Default as u32])
+        );
+    }
+
+    #[test]
+    fn restoring_hidden_cursor_uses_style_set_while_hidden() {
+        const SHAPE: RegistryEvent = RegistryEvent::Global(6, "wp_cursor_shape_manager_v1", 1);
+
+        let client = TestClient::connect_with(&[SHAPE], &[]);
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("pointer");
+        let shape_device_id = client
+            .state()
+            .cursor_shape_device
+            .as_ref()
+            .expect("cursor shape device")
+            .id()
+            .protocol_id();
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 7,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 20.0,
+            },
+        );
+        client.wayland.hide_cursor_until_mouse_moves();
+        client.wayland.set_cursor_style(CursorStyle::IBeam);
+        assert!(!client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            None
+        );
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Motion {
+                time: 1,
+                surface_x: 14.0,
+                surface_y: 20.0,
+            },
+        );
+        assert!(client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            Some(vec![7, wp_cursor_shape_device_v1::Shape::Text as u32])
+        );
+    }
+
+    #[test]
+    fn restoring_hidden_cursor_skips_shape_request_without_mouse_focus() {
+        const SHAPE: RegistryEvent = RegistryEvent::Global(6, "wp_cursor_shape_manager_v1", 1);
+
+        let client = TestClient::connect_with(&[SHAPE], &[]);
+        let window = client.open_window();
+        let seat = client.state().wl_seat.clone();
+        client.send(
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+        );
+        let pointer = client.state().wl_pointer.clone().expect("pointer");
+        let shape_device_id = client
+            .state()
+            .cursor_shape_device
+            .as_ref()
+            .expect("cursor shape device")
+            .id()
+            .protocol_id();
+
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 7,
+                surface: window.0.surface(),
+                surface_x: 10.0,
+                surface_y: 20.0,
+            },
+        );
+        client.wayland.hide_cursor_until_mouse_moves();
+        client.wayland.set_cursor_style(CursorStyle::IBeam);
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            None
+        );
+
+        client.wayland.0.borrow_mut().mouse_focused_window = None;
+        client.wayland.0.borrow_mut().restore_cursor_after_hide();
+
+        assert!(client.wayland.is_cursor_visible());
+        assert_eq!(
+            client.last_request(
+                shape_device_id,
+                wp_cursor_shape_device_v1::REQ_SET_SHAPE_OPCODE
+            ),
+            None
+        );
     }
 }
