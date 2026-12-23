@@ -893,6 +893,14 @@ impl TextMeasure {
                 })
             });
 
+        // Middle truncation leaves one row of a wrapped paragraph. Hard lines that all
+        // fit under the clamp keep their own rows, as without a clamp.
+        let cuts_each_hard_line = truncate_from == TruncateFrom::Middle
+            && text.contains('\n')
+            && text_style
+                .line_clamp
+                .is_some_and(|max_lines| text.split('\n').nth(max_lines).is_none());
+
         let mut first_affix_len = truncation_affix.len();
         let (text, runs, cuts) = if text_style.line_clamp == Some(0) {
             (
@@ -1041,6 +1049,7 @@ impl TextMeasure {
             let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
             if let Some(max_lines) = text_style.line_clamp
                 && let Some(wrap_width) = wrap_width
+                && !cuts_each_hard_line
             {
                 line_wrapper.truncate_wrapped_line_with_cuts(
                     text.clone(),
@@ -2175,6 +2184,30 @@ mod tests {
                 row.child(text)
             });
             assert_eq!(layout.text(), expected, "{white_space:?}, width {width}");
+        }
+    }
+
+    #[crate::test]
+    fn text_layout_middle_ellipsis_keeps_hard_lines_within_the_clamp(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        // At 20px a character is 12px wide.
+        for (text, expected) in [
+            ("abcd\nefgh", "abcd\nefgh"),
+            ("abcdefghijkl\nxy", "abc…l\nxy"),
+        ] {
+            for max_lines in [2, 3] {
+                let text = StyledText::new(text);
+                let layout = text.layout().clone();
+                window.draw(point(px(0.), px(0.)), size(px(80.), px(100.)), |_, _| {
+                    div()
+                        .w_full()
+                        .text_size(px(20.))
+                        .text_ellipsis_middle()
+                        .line_clamp(max_lines)
+                        .child(text)
+                });
+                assert_eq!(layout.text(), expected, "clamp {max_lines}");
+            }
         }
     }
 
