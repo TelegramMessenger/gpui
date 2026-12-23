@@ -3770,7 +3770,7 @@ impl Window {
         self.rem_size = rem_size;
         // Views set it while rendering too, which needs no further frame. Cached views have
         // the rem size in their reuse keys, so a frame is enough and a refresh isn't needed.
-        if self.invalidator.not_drawing() {
+        if self.invalidator.can_schedule_frame() {
             self.invalidator.set_dirty(
                 true,
                 #[cfg(feature = "profiler")]
