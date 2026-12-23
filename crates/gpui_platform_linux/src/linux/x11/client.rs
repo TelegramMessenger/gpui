@@ -872,7 +872,7 @@ impl X11Client {
                 break;
             }
 
-            for event in events.into_iter() {
+            for mut event in events.into_iter() {
                 let mut state = self.0.borrow_mut();
                 if !state.has_xim() {
                     drop(state);
@@ -884,6 +884,14 @@ impl X11Client {
                     continue;
                 };
                 let xim_connected = xim_handler.connected;
+                if let Event::ClientMessage(message) = &mut event
+                    && message.type_ == state.atoms._XIM_PROTOCOL
+                    && message.format == 32
+                {
+                    xim_handler
+                        .separate_message(message, &state.xcb_connection)
+                        .log_err();
+                }
                 drop(state);
 
                 let xim_filtered = ximc.filter_event(&event, &mut xim_handler);

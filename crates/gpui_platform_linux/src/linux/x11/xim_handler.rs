@@ -1,6 +1,14 @@
 use std::{default::Default, ops::Range};
 
-use x11rb::protocol::{Event, xproto};
+use super::get_reply;
+use x11rb::{
+    protocol::{
+        Event,
+        xproto::{self, AtomEnum, ConnectionExt as _, PropMode},
+    },
+    wrapper::ConnectionExt as _,
+    xcb_ffi::XCBConnection,
+};
 use xim::{AHashMap, AttributeName, Client, ClientError, ClientHandler, InputStyle};
 
 pub(crate) enum XimCallbackEvent {
@@ -17,6 +25,8 @@ pub(crate) struct XimHandler {
     pub(super) last_callback_event: Option<XimCallbackEvent>,
     preedit: String,
     preedit_context: Option<(xproto::Window, u16)>,
+    /// Messages that the app has taken out of a property, but whose events are still to come.
+    unread_messages: AHashMap<xproto::Atom, Vec<u8>>,
 }
 
 impl XimHandler {
@@ -29,7 +39,40 @@ impl XimHandler {
             last_callback_event: None,
             preedit: String::new(),
             preedit_context: None,
+            unread_messages: AHashMap::default(),
         }
+    }
+
+    /// Hands `xim` one message at a time.
+    ///
+    /// fcitx 4 goes through 21 properties in turn and writes to the first one twice in a row. If
+    /// the first message is still there, `xim` would remove both and read only one.
+    pub(crate) fn separate_message(
+        &mut self,
+        event: &mut xproto::ClientMessageEvent,
+        xcb_connection: &XCBConnection,
+    ) -> anyhow::Result<()> {
+        let (window, [length, property, ..]) = (event.window, event.data.as_data32());
+        let mut message = match self.unread_messages.remove(&property) {
+            Some(messages) => messages,
+            None => {
+                let any = AtomEnum::ANY;
+                get_reply(
+                    || "Failed to read a message of the X11 input method",
+                    xcb_connection.get_property(true, window, property, any, 0, u32::MAX),
+                )?
+                .value
+            }
+        };
+        let unread = message.split_off(message.len().min(length as usize));
+        if !unread.is_empty() {
+            self.unread_messages.insert(property, unread);
+        }
+        // The input method doesn't write to a property with this name.
+        let (property, kind) = (event.type_, AtomEnum::STRING);
+        xcb_connection.change_property8(PropMode::REPLACE, window, property, kind, &message)?;
+        event.data = [length, property, 0, 0, 0].into();
+        Ok(())
     }
 
     /// Switches to a new input context and returns the one the server can destroy.

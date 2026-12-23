@@ -264,6 +264,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         #[cfg(feature = "x11")]
         check_arrow_cursor(cx).await;
         #[cfg(feature = "x11")]
+        check_input_method_messages();
+        #[cfg(feature = "x11")]
         file_drop::check(cx).await;
     }
     handle
@@ -914,6 +916,60 @@ async fn open_window<V: Render + 'static>(
         .unwrap();
     ready.await.unwrap();
     handle
+}
+
+// An input method puts a message into a property that still holds an earlier one.
+#[cfg(feature = "x11")]
+fn check_input_method_messages() {
+    use crate::linux::x11::XimHandler;
+    use x11rb::{
+        connection::Connection as _,
+        protocol::xproto::{
+            AtomEnum, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, PropMode,
+            WindowClass,
+        },
+        wrapper::ConnectionExt as _,
+        xcb_ffi::XCBConnection,
+    };
+
+    let (connection, screen) = XCBConnection::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let window = connection.generate_id().unwrap();
+    let (class, aux) = (WindowClass::INPUT_ONLY, CreateWindowAux::new());
+    connection
+        .create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &aux)
+        .unwrap();
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let protocol = atom(b"_XIM_PROTOCOL");
+    let properties = [atom(b"GPUI_TEST_0"), atom(b"GPUI_TEST_1")];
+    let send = |property, message: &[u8]| {
+        let (mode, kind) = (PropMode::APPEND, AtomEnum::STRING);
+        connection
+            .change_property8(mode, window, property, kind, message)
+            .unwrap();
+        let length = message.len() as u32;
+        ClientMessageEvent::new(32, window, protocol, [length, property, 0, 0, 0])
+    };
+    let mut handler = XimHandler::new();
+    let mut receive = |mut event| {
+        handler.separate_message(&mut event, &connection).unwrap();
+        // `xim` reads a message like this.
+        let [length, property, ..] = event.data.as_data32();
+        let cookie = connection.get_property(true, window, property, AtomEnum::ANY, 0, length);
+        cookie.unwrap().reply().unwrap().value
+    };
+
+    let messages = [b"first", b"twice", b"other", b"again"];
+    for order in [[0, 0, 1, 0], [0, 1, 0, 1]] {
+        let events: [_; 4] = std::array::from_fn(|i| send(properties[order[i]], messages[i]));
+        for (event, message) in events.into_iter().zip(messages) {
+            assert_eq!(receive(event), message);
+        }
+    }
+    assert_eq!(receive(send(properties[0], b"alone")), b"alone");
 }
 
 // A window without a cursor of its own shows the one of the root window.
