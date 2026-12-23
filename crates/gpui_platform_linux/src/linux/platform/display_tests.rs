@@ -31,8 +31,14 @@ thread_local! {
 fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
-        // Take cursors from the X server's font, in case no cursor theme is installed.
-        super::change_environment("XCURSOR_THEME", Some("core"));
+        // Don't depend on the cursor themes that are installed.
+        let themes = std::env::temp_dir().join(format!("gpui-cursors-{}", std::process::id()));
+        for (theme, sizes) in [("default", &[24, 48][..]), ("other", &[32])] {
+            let cursors = themes.join(theme).join("cursors");
+            std::fs::create_dir_all(&cursors).unwrap();
+            std::fs::write(cursors.join("left_ptr"), cursor_file(sizes)).unwrap();
+        }
+        super::change_environment("XCURSOR_PATH", themes.to_str());
     }
     run_app(Rc::new(LinuxPlatform::new(WindowingModes::all())), |cx| {
         Box::pin(async move {
@@ -49,7 +55,26 @@ fn isolated_display_input_and_clipboard() {
     #[cfg(feature = "x11")]
     if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
         check_refresh_rate_after_mode_change();
+        std::fs::remove_dir_all(std::env::var("XCURSOR_PATH").unwrap()).unwrap();
     }
+}
+
+/// A cursor in the Xcursor format, with a white square for each size.
+#[cfg(feature = "x11")]
+fn cursor_file(sizes: &[u32]) -> Vec<u8> {
+    const IMAGE: u32 = 0xfffd_0002;
+    let count = sizes.len() as u32;
+    let mut words = vec![u32::from_le_bytes(*b"Xcur"), 16, 0x1_0000, count];
+    let mut position = 16 + 12 * count;
+    for &size in sizes {
+        words.extend([IMAGE, size, position]);
+        position += 36 + 4 * size * size;
+    }
+    for &size in sizes {
+        words.extend([36, IMAGE, size, 1, size, size, 0, 0, 0]);
+        words.extend(std::iter::repeat_n(u32::MAX, (size * size) as usize));
+    }
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
 // The monitor's refresh rate changes in its settings, or a laptop is docked.
@@ -1083,8 +1108,9 @@ async fn check_arrow_cursor(cx: &mut AsyncApp) {
         connection::Connection as _,
         protocol::{
             xfixes::ConnectionExt as _,
-            xproto::{ChangeWindowAttributesAux, ConnectionExt as _},
+            xproto::{AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, PropMode},
         },
+        wrapper::ConnectionExt as _,
     };
 
     let (connection, screen) = x11rb::connect(None).unwrap();
@@ -1095,7 +1121,8 @@ async fn check_arrow_cursor(cx: &mut AsyncApp) {
         .unwrap();
     let shown_cursor = || {
         let reply = connection.xfixes_get_cursor_image().unwrap().reply();
-        reply.unwrap().cursor_image
+        let reply = reply.unwrap();
+        (reply.width, reply.cursor_image)
     };
     let root = connection.setup().roots[screen].root;
     let (font, cursor) = (
@@ -1126,22 +1153,60 @@ async fn check_arrow_cursor(cx: &mut AsyncApp) {
     let root_cursor = shown_cursor();
 
     let handle = open_window(cx, point(px(440.), px(320.)), |_| gpui::EmptyView).await;
+    let next_frame = async |cx: &mut AsyncApp| {
+        let (send, frame) = oneshot::channel();
+        let hovered = handle.update(cx, |_, window, _| {
+            window.on_next_frame(move |_, _| {
+                let _ = send.send(());
+            });
+            window.is_window_hovered()
+        });
+        frame.await.unwrap();
+        hovered.unwrap()
+    };
     let mut frames = 0;
     // The cursor is set with a frame that is drawn after the pointer entered the window.
     while frames < 3 {
-        let (send, frame) = oneshot::channel();
-        handle
-            .update(cx, |_, window, _| {
-                frames += usize::from(window.is_window_hovered());
-                window.on_next_frame(move |_, _| {
-                    let _ = send.send(());
-                });
-            })
-            .unwrap();
-        frame.await.unwrap();
+        frames += usize::from(next_frame(cx).await);
     }
     assert!(shown_cursor() != root_cursor, "shows the root cursor");
     set_root_cursor(x11rb::NONE);
+
+    // The desktop's settings change the size or the theme of the cursor while the app runs.
+    let mut step = 1;
+    for (resources, width) in [
+        ("Xcursor.size:\t48\n", 48),
+        ("Xcursor.size:\t48\nXcursor.theme:\tother\n", 32),
+        ("Xcursor.size:\t24\n", 24),
+    ] {
+        connection
+            .change_property8(
+                PropMode::REPLACE,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                resources.as_bytes(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        // The pointer takes the new cursor when it moves.
+        let mut frames = 0;
+        while shown_cursor().0 != width {
+            let shown = shown_cursor().0;
+            assert!(
+                frames < 120,
+                "a cursor of {shown} pixels with {resources:?}"
+            );
+            frames += 1;
+            connection
+                .warp_pointer(x11rb::NONE, x11rb::NONE, 0, 0, 0, 0, step, 0)
+                .unwrap();
+            connection.flush().unwrap();
+            step = -step;
+            next_frame(cx).await;
+        }
+    }
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();

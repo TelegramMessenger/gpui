@@ -751,7 +751,7 @@ impl X11Client {
                             }
                         }
                         XDPEvent::CursorTheme(_) | XDPEvent::CursorSize(_) => {
-                            // noop, X11 manages this for us.
+                            // We follow these through the resource database.
                         }
                         XDPEvent::TextRenderingMode(mode) => {
                             if client.with_common(|common| {
@@ -1929,24 +1929,31 @@ impl X11Client {
         }
     }
 
-    /// Follows the scale factor when the desktop's settings change it. They rewrite the whole
-    /// database for any change, so mostly it stays the same.
+    /// Follows the scale factor and the mouse cursors when the desktop's settings change them.
+    /// They rewrite the whole database for any change, so mostly both stay the same.
     fn reload_resource_database(&self) -> anyhow::Result<()> {
         let mut state = self.0.borrow_mut();
-        state.resource_database = x11rb::resource_manager::new_from_default(&state.xcb_connection)?;
+        let database = x11rb::resource_manager::new_from_default(&state.xcb_connection)?;
+        let cursors_changed = ["Xcursor.theme", "Xcursor.size"].iter().any(|name| {
+            database.get_string(name, "") != state.resource_database.get_string(name, "")
+        });
+        state.resource_database = database;
         let scale_factor = get_scale_factor(
             &state.xcb_connection,
             &state.resource_database,
             state.x_root_index,
         );
-        if scale_factor == state.scale_factor {
+        let scale_changed = scale_factor != state.scale_factor;
+        if scale_changed || cursors_changed {
+            state
+                .reload_cursors()
+                .context("Failed to load the changed cursors")
+                .log_err();
+        }
+        if !scale_changed {
             return Ok(());
         }
         state.scale_factor = scale_factor;
-        state
-            .reload_cursors()
-            .context("Failed to load cursors for the new scale factor")
-            .log_err();
         let windows: Vec<_> = state.windows.values().map(|w| w.window.clone()).collect();
         drop(state);
 
