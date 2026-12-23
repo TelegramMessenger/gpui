@@ -2219,7 +2219,6 @@ dependencies = [
  "waker-fn",
  "wasm-bindgen",
  "web-sys",
- "web-time",
  "windows",
 ]
 

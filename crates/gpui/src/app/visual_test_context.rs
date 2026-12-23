@@ -344,15 +344,34 @@ impl VisualTestAppContext {
         self.platform.read_from_clipboard()
     }
 
-    /// Waits for a condition to become true, with a timeout.
+    /// Waits for a condition to become true before `timeout` elapses on the test clock.
     pub async fn wait_for<T: 'static>(
         &mut self,
         entity: &Entity<T>,
         predicate: impl Fn(&T) -> bool,
         timeout: Duration,
     ) -> Result<()> {
-        let start = web_time::Instant::now();
+        const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+        {
+            let app = self.app.borrow();
+            if predicate(entity.read(&app)) {
+                return Ok(());
+            }
+        }
+
+        let start = self.background_executor.now();
         loop {
+            self.run_until_parked();
+
+            let elapsed = self
+                .background_executor
+                .now()
+                .saturating_duration_since(start);
+            let Some(remaining) = timeout.checked_sub(elapsed) else {
+                return Err(anyhow!("Timed out waiting for condition"));
+            };
+
             {
                 let app = self.app.borrow();
                 if predicate(entity.read(&app)) {
@@ -360,13 +379,12 @@ impl VisualTestAppContext {
                 }
             }
 
-            if start.elapsed() > timeout {
+            if remaining.is_zero() {
                 return Err(anyhow!("Timed out waiting for condition"));
             }
 
-            self.run_until_parked();
             self.background_executor
-                .timer(Duration::from_millis(10))
+                .timer(remaining.min(POLL_INTERVAL))
                 .await;
         }
     }
@@ -511,5 +529,155 @@ mod tests {
 
         cx.set_global(Setting);
         assert_eq!(notifications.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_times_out_on_test_clock_without_overshooting() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let mut cx = VisualTestAppContext::new(platform);
+        let ready = cx.new(|_| false);
+
+        let executor = cx.background_executor.clone();
+        let ready_for_task = ready.clone();
+        let _delayed = cx.update(|app| {
+            app.spawn(async move |cx| {
+                executor.timer(Duration::from_millis(50)).await;
+                let _ = ready_for_task.update(cx, |state, _| *state = true);
+            })
+        });
+
+        let start = cx.background_executor.now();
+        let foreground = cx.foreground_executor();
+        let result =
+            foreground.block_test(cx.wait_for(&ready, |state| *state, Duration::from_millis(25)));
+
+        assert!(result.is_err());
+        assert_eq!(
+            cx.background_executor
+                .now()
+                .saturating_duration_since(start),
+            Duration::from_millis(25),
+        );
+        assert!(!cx.read(|app| *ready.read(app)));
+
+        drop(_delayed);
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn wait_for_handles_zero_and_exact_boundary_timeouts() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let mut cx = VisualTestAppContext::new(platform);
+        let foreground = cx.foreground_executor();
+
+        let immediate = cx.new(|_| false);
+        let immediate_for_task = immediate.clone();
+        let _queued = cx.update(|app| {
+            app.spawn(async move |cx| {
+                let _ = immediate_for_task.update(cx, |state, _| *state = true);
+            })
+        });
+        let start = cx.background_executor.now();
+        foreground
+            .block_test(cx.wait_for(&immediate, |state| *state, Duration::ZERO))
+            .expect("queued task should satisfy zero-timeout wait_for");
+        assert_eq!(cx.background_executor.now(), start);
+
+        let unmet = cx.new(|_| false);
+        let result = foreground.block_test(cx.wait_for(&unmet, |state| *state, Duration::ZERO));
+        assert!(result.is_err());
+        assert_eq!(cx.background_executor.now(), start);
+
+        let boundary = cx.new(|_| false);
+        let executor = cx.background_executor.clone();
+        let boundary_for_task = boundary.clone();
+        let _at_boundary = cx.update(|app| {
+            app.spawn(async move |cx| {
+                executor.timer(Duration::from_millis(25)).await;
+                let _ = boundary_for_task.update(cx, |state, _| *state = true);
+            })
+        });
+        foreground
+            .block_test(cx.wait_for(&boundary, |state| *state, Duration::from_millis(25)))
+            .expect("task completing at timeout boundary should succeed");
+        assert_eq!(
+            cx.background_executor
+                .now()
+                .saturating_duration_since(start),
+            Duration::from_millis(25),
+        );
+    }
+
+    #[test]
+    fn wait_for_times_out_when_driven_by_advance_clock() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let mut cx = VisualTestAppContext::new(platform);
+        let ready = cx.new(|_| false);
+
+        let mut wait_cx = cx.clone();
+        let task = cx.spawn(async move {
+            wait_cx
+                .wait_for(&ready, |state| *state, Duration::from_millis(25))
+                .await
+        });
+
+        cx.run_until_parked();
+        assert!(!task.is_ready());
+
+        cx.advance_clock(Duration::from_millis(24));
+        assert!(!task.is_ready());
+
+        cx.advance_clock(Duration::from_millis(1));
+        assert!(task.is_ready());
+        assert!(cx.foreground_executor().block_test(task).is_err());
+    }
+
+    #[test]
+    fn wait_for_works_when_parking_is_allowed() {
+        let platform = TestPlatform::new(TestDispatcher::new(0).foreground_executor());
+        let mut cx = VisualTestAppContext::new(platform);
+        cx.background_executor.allow_parking();
+        let foreground = cx.foreground_executor();
+
+        let ready = cx.new(|_| false);
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let ready_for_task = ready.clone();
+        let _external = cx.update(|app| {
+            app.spawn(async move |cx| {
+                if rx.await.is_ok() {
+                    let _ = ready_for_task.update(cx, |state, _| *state = true);
+                }
+            })
+        });
+
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = tx.send(());
+        });
+
+        foreground
+            .block_test(cx.wait_for(&ready, |state| *state, Duration::from_secs(2)))
+            .expect("external wakeup should satisfy wait_for when parking is allowed");
+        sender.join().expect("sender thread should finish");
+
+        let late = cx.new(|_| false);
+        let executor = cx.background_executor.clone();
+        let late_for_task = late.clone();
+        let _late_task = cx.update(|app| {
+            app.spawn(async move |cx| {
+                executor.timer(Duration::from_millis(50)).await;
+                let _ = late_for_task.update(cx, |state, _| *state = true);
+            })
+        });
+        let result =
+            foreground.block_test(cx.wait_for(&late, |state| *state, Duration::from_millis(25)));
+        assert!(result.is_err());
+        drop(_late_task);
+        cx.run_until_parked();
+
+        let unmet = cx.new(|_| false);
+        let result =
+            foreground.block_test(cx.wait_for(&unmet, |state| *state, Duration::from_millis(50)));
+        assert!(result.is_err());
     }
 }
