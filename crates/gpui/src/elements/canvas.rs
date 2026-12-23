@@ -83,10 +83,15 @@ impl<T: 'static> Element for Canvas<T> {
         }
 
         let invisible = style.visibility == Visibility::Hidden;
+        let clip = if invisible {
+            Some(Bounds::new(bounds.origin, crate::Size::default()).into())
+        } else {
+            window.overflow_clip(bounds, style)
+        };
         Some(window.with_invisible_contents(invisible, |window| {
             window.with_element_opacity(style.opacity, |window| {
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_clip(window.overflow_clip(bounds, style), |window| {
+                    window.with_content_clip(clip, |window| {
                         self.callbacks.prepaint(bounds, window, cx)
                     })
                 })
@@ -155,6 +160,57 @@ mod tests {
         assert_eq!(prepaint_size.get(), Some(size(px(10.), px(10.))));
         assert!(!painted.get());
         window.update(|window, _| assert!(window.rendered_frame.scene.quads.is_empty()));
+    }
+
+    #[gpui::test]
+    fn invisible_canvas_does_not_block_hitboxes_behind_it(cx: &mut TestAppContext) {
+        use crate::{HitboxBehavior, ParentElement as _, div};
+
+        let window = cx.add_empty_window();
+        for invisible in [false, true] {
+            let behind = Rc::new(Cell::new(None));
+            let prepainted = Rc::new(Cell::new(false));
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                let behind = behind.clone();
+                let prepainted = prepainted.clone();
+                let overlay = canvas(
+                    move |bounds, window, _| {
+                        prepainted.set(true);
+                        window.insert_hitbox(bounds, HitboxBehavior::BlockMouse);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size(px(10.));
+                div()
+                    .relative()
+                    .size(px(10.))
+                    .child(
+                        canvas(
+                            move |bounds, window, _| {
+                                behind.set(Some(
+                                    window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+                                ));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .size_full(),
+                    )
+                    .child(if invisible {
+                        overlay.invisible()
+                    } else {
+                        overlay
+                    })
+            });
+
+            assert!(prepainted.get());
+            window.update(|window, _| {
+                let hit_test = window.rendered_frame.hit_test(point(px(5.), px(5.)));
+                assert_eq!(hit_test.ids.contains(&behind.get().unwrap()), invisible);
+            });
+        }
     }
 
     #[gpui::test]
