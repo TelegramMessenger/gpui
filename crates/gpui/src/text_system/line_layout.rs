@@ -3676,12 +3676,11 @@ const fn arc_bytes<T>() -> usize {
 impl CacheKey {
     /// Bytes retained by this key and its map entry with a value of type `V`.
     fn entry_bytes<V>(&self) -> usize {
-        let runs = if self.runs.spilled() {
-            self.runs.capacity() * size_of::<FontRun>()
-        } else {
-            0
+        let inputs = match self.constraint {
+            LineConstraint::Unwrapped { .. } => self.text.len() + self.runs.heap_bytes(),
+            LineConstraint::Wrapped { .. } => 0,
         };
-        arc_bytes::<Self>() + size_of::<(Arc<Self>, V)>() + self.text.len() + runs
+        arc_bytes::<Self>() + size_of::<(Arc<Self>, V)>() + inputs
     }
 }
 
@@ -4499,7 +4498,7 @@ impl LineLayoutCache {
         let key = CacheKey {
             text,
             font_size,
-            runs: SmallVec::from(runs),
+            runs: CachedFontRuns::new(runs),
             constraint: LineConstraint::Unwrapped { force_width },
             used: AtomicBool::new(false),
         };
@@ -4620,13 +4619,14 @@ fn is_simple_ltr(text: &str) -> bool {
 fn unchanged_len(key: &CacheKey, text: &str, runs: &[FontRun]) -> usize {
     if !key
         .runs
+        .as_slice()
         .iter()
         .all(|old| runs.iter().any(|run| run.font_id == old.font_id))
     {
         return 0;
     }
     let mut runs_len = 0;
-    for (old, new) in key.runs.iter().zip(runs) {
+    for (old, new) in key.runs.as_slice().iter().zip(runs) {
         if old.font_id != new.font_id {
             break;
         }
@@ -4698,11 +4698,43 @@ enum LineConstraint {
     },
 }
 
+#[derive(Clone, Debug)]
+enum CachedFontRuns {
+    Empty,
+    Single(FontRun),
+    Shared(Arc<[FontRun]>),
+}
+
+impl CachedFontRuns {
+    fn new(runs: &[FontRun]) -> Self {
+        match runs {
+            [] => Self::Empty,
+            [run] => Self::Single(*run),
+            _ => Self::Shared(Arc::from(runs)),
+        }
+    }
+
+    fn as_slice(&self) -> &[FontRun] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(run) => std::slice::from_ref(run),
+            Self::Shared(runs) => runs,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::Single(_) => 0,
+            Self::Shared(runs) => 2 * size_of::<usize>() + std::mem::size_of_val(runs.as_ref()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CacheKey {
     text: SharedString,
     font_size: Pixels,
-    runs: SmallVec<[FontRun; 1]>,
+    runs: CachedFontRuns,
     constraint: LineConstraint,
     used: AtomicBool,
 }
@@ -4827,7 +4859,7 @@ mod tests {
         let key = || CacheKey {
             text: SharedString::new("line"),
             font_size: px(14.),
-            runs: SmallVec::new(),
+            runs: CachedFontRuns::Empty,
             constraint: LineConstraint::Unwrapped { force_width: None },
             used: AtomicBool::new(false),
         };
@@ -7706,6 +7738,85 @@ mod tests {
     }
 
     #[test]
+    fn styled_widths_share_text_and_runs_with_the_shaped_line() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let text = "one two three four ".repeat(4);
+        let mut runs = std::array::from_fn::<_, 4, _>(|i| FontRun {
+            len: text.len() / 4,
+            font_id: FontId(i % 2),
+        });
+        let wrap = |runs: &[FontRun], width| {
+            cache.layout_wrapped_line(text.as_str(), px(14.), runs, Some(px(width)), None)
+        };
+        let narrow = wrap(&runs, 50.);
+        let wide = wrap(&runs, 150.);
+        assert!(Arc::ptr_eq(
+            &narrow.unwrapped_layout,
+            &wide.unwrapped_layout
+        ));
+        {
+            let state = cache.state.borrow();
+            let source = state.lines.entries.keys().next().unwrap();
+            assert_eq!(state.wrapped_lines.entries.len(), 2);
+            for key in state.wrapped_lines.entries.keys() {
+                assert_eq!(key.text.as_ptr(), source.text.as_ptr());
+                assert_eq!(
+                    key.as_cache_key_ref().runs.as_ptr(),
+                    source.as_cache_key_ref().runs.as_ptr()
+                );
+            }
+        }
+        let same = runs;
+        assert!(Arc::ptr_eq(&wide, &wrap(&same, 150.)));
+        runs[3].font_id = FontId(2);
+        let other = wrap(&runs, 150.);
+        assert!(!Arc::ptr_eq(
+            &wide.unwrapped_layout,
+            &other.unwrapped_layout
+        ));
+    }
+
+    #[test]
+    fn styled_widths_pay_for_the_input_once_until_the_last_wrap_leaves() {
+        let cache = cache_with_budget(CACHE_BYTE_BUDGET, Arc::default());
+        let text = "text ".repeat(24);
+        let runs = std::array::from_fn::<_, 24, _>(|i| FontRun {
+            len: 5,
+            font_id: FontId(i % 2),
+        });
+        let line = cache.layout_line(text.as_str(), px(14.), &runs, None);
+        let source = cache.state.borrow().retained_bytes;
+        let glyph_count = line.runs.iter().map(|run| run.glyphs.len()).sum();
+        let entry = arc_bytes::<CacheKey>() + size_of::<(Arc<CacheKey>, CachedLine)>();
+        assert_eq!(
+            source,
+            entry
+                + text.len()
+                + 2 * size_of::<usize>()
+                + std::mem::size_of_val(&runs)
+                + layout_bytes(&line)
+                + WrapPlan::max_heap_bytes(glyph_count)
+        );
+        drop(line);
+        let wrap =
+            |width| cache.layout_wrapped_line(text.as_str(), px(14.), &runs, Some(px(width)), None);
+        let per_width = arc_bytes::<CacheKey>()
+            + size_of::<(Arc<CacheKey>, CachedWrap)>()
+            + arc_bytes::<WrappedLineLayout>();
+        let first = wrap(5000.);
+        let second = wrap(6000.);
+        assert!(first.wrap_boundaries.is_empty() && second.wrap_boundaries.is_empty());
+        assert_eq!(cache.state.borrow().retained_bytes, source + 2 * per_width);
+        cache.finish_frame();
+        drop(first);
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, source + per_width);
+        drop(second);
+        cache.finish_frame();
+        assert_eq!(cache.state.borrow().retained_bytes, 0);
+    }
+
+    #[test]
     fn wrap_plan_is_lazy_and_shared_across_widths_and_frames() {
         let short_text = "one café two three four";
         let long_text = short_text.repeat(4);
@@ -7965,7 +8076,7 @@ mod tests {
         let key = CacheKey {
             text: text.into(),
             font_size: layout.font_size,
-            runs: SmallVec::from_slice(&runs),
+            runs: CachedFontRuns::new(&runs),
             constraint: LineConstraint::Unwrapped { force_width: None },
             used: AtomicBool::new(false),
         };

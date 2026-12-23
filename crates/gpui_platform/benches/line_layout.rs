@@ -597,18 +597,19 @@ fn styled_fonts(system: &dyn gpui::PlatformTextSystem) -> [gpui::FontId; 2] {
     ]
 }
 
-#[gpui::bench(inputs = ["tiny", "short", "long", "wide", "narrow"], input_name = "styled_reflow", group = "LineLayout")]
+#[gpui::bench(inputs = ["tiny", "short", "long", "wide", "narrow", "many_runs"], input_name = "styled_reflow", group = "LineLayout")]
 fn styled_reflow(case: &&str, cx: &mut BenchAppContext) {
     let platform = gpui_platform::current_text_system();
     let [regular, italic] = styled_fonts(platform.as_ref());
     assert_ne!(regular, italic);
     let system = Arc::new(gpui::TextSystem::new(platform));
-    let span = "some words with different lengths ".repeat(if matches!(*case, "tiny" | "short") {
-        1
-    } else {
-        8
-    });
-    let count = if *case == "tiny" { 3 } else { 12 };
+    let words = "some words with different lengths ";
+    let (span, count) = match *case {
+        "tiny" => (words.to_owned(), 3),
+        "short" => (words.to_owned(), 12),
+        "many_runs" => ("word ".to_owned(), 256),
+        _ => (words.repeat(8), 12),
+    };
     let text = SharedString::from(span.repeat(count));
     let runs = (0..count)
         .map(|i| TextRun {
