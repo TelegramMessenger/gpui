@@ -416,6 +416,84 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_stays_inside_a_custom_prompt(cx: &mut TestAppContext) {
+        use crate::{KeyBinding, ParentElement as _};
+
+        crate::actions!(prompt_tab_test, [Tab, TabPrev]);
+
+        struct View(FocusHandle);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(div().track_focus(&self.0))
+            }
+        }
+
+        struct TabbingPrompt {
+            focus_handle: FocusHandle,
+            buttons: [FocusHandle; 2],
+        }
+
+        impl EventEmitter<PromptResponse> for TabbingPrompt {}
+
+        impl Focusable for TabbingPrompt {
+            fn focus_handle(&self, _: &App) -> FocusHandle {
+                self.focus_handle.clone()
+            }
+        }
+
+        impl Render for TabbingPrompt {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .occlude()
+                    .track_focus(&self.focus_handle)
+                    .on_action(|_: &Tab, window, cx| window.focus_next(cx))
+                    .on_action(|_: &TabPrev, window, cx| window.focus_prev(cx))
+                    .children(self.buttons.iter().map(|button| div().track_focus(button)))
+            }
+        }
+
+        let (beneath, buttons) = cx.update(|cx| {
+            let tab_stop = |cx: &mut App| cx.focus_handle().tab_stop(true);
+            (tab_stop(cx), [tab_stop(cx), tab_stop(cx)])
+        });
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("tab", Tab, None),
+                KeyBinding::new("shift-tab", TabPrev, None),
+            ]);
+            let buttons = buttons.clone();
+            cx.set_prompt_builder(move |_, _, _, _, handle, window, cx| {
+                let prompt = cx.new(|cx| TabbingPrompt {
+                    focus_handle: cx.focus_handle(),
+                    buttons: buttons.clone(),
+                });
+                handle.with_view(prompt, window, cx)
+            });
+        });
+        let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        let _answer =
+            cx.update(|window, cx| window.prompt(PromptLevel::Info, "message", None, &["Ok"], cx));
+        cx.run_until_parked();
+
+        for (keystroke, button) in [
+            ("tab", 0),
+            ("tab", 1),
+            ("tab", 0),
+            ("shift-tab", 1),
+            ("shift-tab", 0),
+            ("shift-tab", 1),
+        ] {
+            cx.simulate_keystrokes(keystroke);
+            cx.update(|window, _| {
+                assert!(!beneath.is_focused(window), "{keystroke} left the prompt");
+                assert!(buttons[button].is_focused(window), "{keystroke}: {button}");
+            });
+        }
+    }
+
+    #[gpui::test]
     fn answering_a_prompt_removes_it_when_nothing_was_focused(cx: &mut TestAppContext) {
         struct KeyboardPrompt(FocusHandle);
 

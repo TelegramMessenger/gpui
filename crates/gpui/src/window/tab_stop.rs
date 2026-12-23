@@ -36,6 +36,8 @@ pub(super) enum TabStopOperation {
     InsertContainer(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    /// What follows is drawn over everything before it, which Tab can no longer reach.
+    Cover,
 }
 
 impl TabStopOperation {
@@ -43,7 +45,9 @@ impl TabStopOperation {
         match self {
             TabStopOperation::Insert(focus_handle)
             | TabStopOperation::InsertContainer(focus_handle) => Some(focus_handle),
-            TabStopOperation::Group(_) | TabStopOperation::GroupEnd => None,
+            TabStopOperation::Group(_) | TabStopOperation::GroupEnd | TabStopOperation::Cover => {
+                None
+            }
         }
     }
 }
@@ -124,6 +128,11 @@ impl TabStopMap {
         self.insertion_history.push(TabStopOperation::GroupEnd);
     }
 
+    fn cover(&mut self) {
+        self.sorted = false;
+        self.insertion_history.push(TabStopOperation::Cover);
+    }
+
     pub(super) fn clear(&mut self) {
         let used_history = self.insertion_history.len();
         let used_by_id = self.by_id.len();
@@ -185,6 +194,11 @@ impl TabStopMap {
                 TabStopOperation::GroupEnd => {
                     group.pop();
                 }
+                TabStopOperation::Cover => {
+                    for node in &mut self.nodes {
+                        node.tab_stop = false;
+                    }
+                }
                 TabStopOperation::Insert(handle) | TabStopOperation::InsertContainer(handle) => {
                     let tab_index = match op {
                         TabStopOperation::InsertContainer(_) => TabIndex::MIN,
@@ -243,6 +257,7 @@ impl TabStopMap {
             }
             TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
             TabStopOperation::GroupEnd => self.end_group(),
+            TabStopOperation::Cover => self.cover(),
         }
     }
 
@@ -251,6 +266,9 @@ impl TabStopMap {
             self.by_id.clear();
             let mut count = 0;
             for (index, op) in self.insertion_history.iter().enumerate().rev() {
+                if matches!(op, TabStopOperation::Cover) {
+                    break;
+                }
                 if let Some(handle) = op.focus_handle()
                     && self.by_id.insert(handle.id, index).is_none()
                     && handle.tab_stop
@@ -292,6 +310,7 @@ impl TabStopMap {
                 }
                 TabStopOperation::Group(index) => TabStopSnapshot::Group(*index),
                 TabStopOperation::GroupEnd => TabStopSnapshot::End,
+                TabStopOperation::Cover => TabStopSnapshot::Cover,
             })
             .collect()
     }
@@ -302,6 +321,7 @@ impl TabStopMap {
 pub(crate) enum TabStopSnapshot {
     Group(isize),
     End,
+    Cover,
     Insert(Option<usize>, isize, bool),
 }
 

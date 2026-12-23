@@ -4704,6 +4704,9 @@ impl Window {
         self.paint_deferred_draws(0..overlay_deferred_start, cx);
 
         if let Some(mut prompt_element) = prompt_element {
+            self.rendered_frame
+                .records
+                .push_tab_stop(tab_stop::TabStopOperation::Cover);
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
