@@ -3721,7 +3721,7 @@ fn selection_bounds_rtl_row(
         ));
     }
 
-    let mut left_glyph = None;
+    let mut left_glyph = (first_glyph.index < range_end).then_some(first_glyph);
     let mut right_x = None;
     for (_, glyphs) in placed.row.runs() {
         let run_last = glyphs.last().unwrap().index;
@@ -3736,6 +3736,9 @@ fn selection_bounds_rtl_row(
                 return None;
             }
             left_glyph = Some(candidate);
+            if last_glyph.index >= range_start {
+                break;
+            }
         }
         if left_glyph.is_some() && run_last < range_start {
             let pos = if glyphs.len() >= BINARY_SEARCH_THRESHOLD {
