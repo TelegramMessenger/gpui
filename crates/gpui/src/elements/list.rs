@@ -801,7 +801,7 @@ impl ListState {
             cursor.seek(&Count(check_start), Bias::Right);
             let span_summary = cursor.summary::<Count, ListItemSummary>(&Count(ix), Bias::Right);
 
-            if !span_summary.has_unknown_height && item_size.is_some() {
+            if !span_summary.has_unmeasured && item_size.is_some() {
                 let goal_offset = goal_top - start_item_top;
                 position = scroll_top;
                 if (start_ix, goal_offset) > (scroll_top.item_ix, scroll_top.offset_in_item) {
@@ -6019,6 +6019,21 @@ mod test {
             painted.borrow().iter().find(|(ix, ..)| *ix == 3),
             Some(&(3, px(40.), px(100.))),
         );
+    }
+
+    #[gpui::test]
+    fn test_reveal_past_a_remeasured_item(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        for page in [0, 5, 0] {
+            state.scroll_to(list_offset(page, 0.));
+            draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        }
+        // Row 8 grows out of view. Its new height isn't known before the next layout.
+        state.remeasure_items(8..9);
+        state.scroll_to_reveal_item(9);
+        let painted = draw_painted_list(&state, [0.; 2], |ix| if ix == 8 { 70. } else { 20. }, cx);
+        assert!(painted.contains(&(9, px(80.), px(100.))), "{painted:?}");
     }
 
     #[gpui::test]
