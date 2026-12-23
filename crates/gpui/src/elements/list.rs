@@ -239,6 +239,15 @@ struct ListLayout {
     item_layouts: VecDeque<ItemLayout>,
 }
 
+impl ListLayout {
+    fn rows_height(&self) -> Pixels {
+        self.item_layouts
+            .iter()
+            .filter(|item| !item.offscreen_focused)
+            .fold(px(0.), |height, item| height + item.size.height)
+    }
+}
+
 struct ListViewport {
     bounds: Bounds<Pixels>,
     padding: Edges<Pixels>,
@@ -1826,20 +1835,40 @@ impl StateInner {
                 ListMeasuringBehavior::Measure(true) | ListMeasuringBehavior::Visible => {}
             }
 
+            let mut layout_items = |state: &Self, window: &mut Window, cx: &mut App| {
+                state.layout_items(
+                    Some(item_width),
+                    bounds.size.height,
+                    &padding,
+                    render_item,
+                    window,
+                    cx,
+                )
+            };
+            let waits_for_reveal = |anchor: Option<ScrollAnchor>| {
+                matches!(
+                    anchor.and_then(|anchor| anchor.pending),
+                    Some(PendingScroll::Reveal { .. })
+                )
+            };
+            let mut response = layout_items(self, window, cx);
+            if waits_for_reveal(self.scroll_anchor)
+                && !waits_for_reveal(response.scroll_anchor)
+                && response.layout.scroll_top == ListOffset::default()
+                && response.layout.rows_height() < bounds.size.height - padding.top - padding.bottom
+            {
+                // The rows above the revealed one shrank since it was requested, so all of them
+                // fit and leave space below.
+                self.scroll_to(ListOffset::default());
+                response = layout_items(self, window, cx);
+            }
             let LayoutItemsResponse {
                 max_item_width: _,
                 items,
                 scroll_anchor,
                 follow_state,
                 mut layout,
-            } = self.layout_items(
-                Some(item_width),
-                bounds.size.height,
-                &padding,
-                render_item,
-                window,
-                cx,
-            );
+            } = response;
 
             self.scroll_anchor = scroll_anchor;
 
@@ -6835,6 +6864,28 @@ mod test {
             painted.borrow().iter().find(|(ix, ..)| *ix == 3),
             Some(&(3, px(40.), px(100.))),
         );
+    }
+
+    #[gpui::test]
+    fn test_reveal_fills_the_viewport_after_rows_shrink(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for (alignment, count, expected) in [
+            (crate::ListAlignment::Top, 20, (0..10, px(0.))),
+            (crate::ListAlignment::Bottom, 9, (0..9, px(10.))),
+        ] {
+            let state = ListState::new(count, alignment, px(0.));
+            state.scroll_to(list_offset(0, 0.));
+            draw_painted_list(&state, [0.; 2], |_| 30., cx);
+            state.remeasure();
+            state.scroll_to_reveal_item(2);
+            let painted = draw_painted_list(&state, [0.; 2], |_| 10., cx);
+            let (rows, top) = expected;
+            assert_eq!(
+                painted,
+                rows.map(|ix| (ix, top + px(10.) * ix, top + px(10.) * (ix + 1)))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[gpui::test]
