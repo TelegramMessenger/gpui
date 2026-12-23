@@ -26,7 +26,7 @@ use crate::{
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
     WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
-    app::Effect,
+    app::{AccessRecording, Effect},
     arena::Arena,
     element::PathHash,
     elements::{EnclosingGroup, GroupHitboxes},
@@ -938,7 +938,7 @@ pub(crate) struct DeferredDraw {
     record: Option<FrameRecordId>,
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
-    accessed_entities: FxHashSet<EntityId>,
+    accessed_entities: AccessRecording,
 }
 
 #[derive(Clone)]
@@ -5016,8 +5016,11 @@ impl Window {
                 self.rendered_frame
                     .dispatch_tree
                     .set_active_node(parent_node);
-                let accessed_entities = self.record_paint(record_id, |window| {
-                    let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
+                let accessed_entities = self.rendered_frame.deferred_draws[draw_id]
+                    .accessed_entities
+                    .clone();
+                self.record_paint(record_id, |window| {
+                    cx.extend_accessed_entities(&accessed_entities, |cx| {
                         window.with_rendered_view(current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
@@ -5028,10 +5031,7 @@ impl Window {
                             });
                         });
                     });
-                    accessed_entities
                 });
-                let deferred_draw = &mut self.rendered_frame.deferred_draws[draw_id];
-                deferred_draw.accessed_entities.extend(accessed_entities);
                 self.element_id_stack.clear();
                 self.text_style_stack.clear();
                 self.image_cache_stack.clear();
@@ -5781,7 +5781,7 @@ impl Window {
             element: Some(element),
             absolute_offset,
             record: None,
-            accessed_entities: FxHashSet::default(),
+            accessed_entities: AccessRecording::default(),
         });
         self.rendered_frame.records.push_deferred_draw(draw_id);
         self.rendered_frame.active_deferred_draws.push(draw_id);
