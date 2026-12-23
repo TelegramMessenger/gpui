@@ -1709,6 +1709,19 @@ impl Element for InteractiveText {
                     });
                 }
 
+                // Text can move under a still pointer, which no mouse move reports.
+                let moved_index = (self.hover_listener.is_some()
+                    && interactive_state.hovered_index.get().is_some()
+                    && !window.last_input_was_touch())
+                .then(|| {
+                    hitbox
+                        .id
+                        .is_hovered_ignoring_last_input(window)
+                        .then(|| text_layout.source_index_for_position(window.mouse_position()))
+                        .flatten()
+                })
+                .filter(|index| *index != interactive_state.hovered_index.get());
+
                 let update_hover = Rc::new({
                     let hover_listener = self.hover_listener.take();
                     let hovered_index = interactive_state.hovered_index.clone();
@@ -1724,6 +1737,18 @@ impl Element for InteractiveText {
                         }
                     }
                 });
+
+                if let Some(index) = moved_index {
+                    let update_hover = update_hover.clone();
+                    let event = MouseMoveEvent {
+                        position: window.mouse_position(),
+                        pressed_button: window
+                            .is_mouse_button_pressed(MouseButton::Left)
+                            .then_some(MouseButton::Left),
+                        modifiers: window.modifiers(),
+                    };
+                    window.defer(cx, move |window, cx| update_hover(index, event, window, cx));
+                }
 
                 window.on_mouse_event({
                     let update_hover = update_hover.clone();
@@ -1838,6 +1863,21 @@ impl Element for InteractiveText {
                             }
                         }
                     });
+
+                    // The next mouse move compares against the new index.
+                    if moved_index.is_some() {
+                        let active_tooltip = active_tooltip.clone();
+                        let build_tooltip = build_tooltip.clone();
+                        window.defer(cx, move |window, cx| {
+                            rebuild_visible_tooltip(
+                                &active_tooltip,
+                                &*build_tooltip,
+                                current_view,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
 
                     register_tooltip_mouse_handlers(
                         &active_tooltip,
@@ -2620,6 +2660,31 @@ mod tests {
             }
             .to_platform_input(),
             cx,
+        );
+    }
+
+    #[crate::test]
+    fn interactive_text_hover_ends_when_the_text_moves_away(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| LinkView {
+            source: "first and second",
+            ..Default::default()
+        });
+        let position = view.read_with(cx, |view, _| view.at(1));
+        cx.simulate_mouse_move(position, None, Default::default());
+        assert_eq!(
+            *view.read_with(cx, |view, _| view.hovers.clone()).borrow(),
+            [Some(1)]
+        );
+
+        // Nothing moves the pointer, as when streamed content pushes the text away.
+        view.update(cx, |view, cx| {
+            view.source = "";
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *view.read_with(cx, |view, _| view.hovers.clone()).borrow(),
+            [Some(1), None]
         );
     }
 
