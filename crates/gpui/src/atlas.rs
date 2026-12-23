@@ -176,6 +176,11 @@ impl AtlasChanges {
         }
         if tiles.len() < MAX_TRACKED_TILES {
             tiles.push((texture, bounds));
+        } else if let Some((_, previous)) = tiles
+            .iter_mut()
+            .find(|(id, written)| *id == texture && (written.is_none() || bounds.is_none()))
+        {
+            *previous = None;
         } else {
             *self = Self::Everything;
         }
@@ -218,6 +223,43 @@ mod tests {
         assert!(!changes.touches(&tile(0, 0, 8)));
         assert!(!changes.touches(&tile(0, 8, 16)));
         assert!(!changes.touches(&tile(1, 0, 0)));
+    }
+
+    #[test]
+    fn replacements_of_released_textures_stay_local_at_the_limit() {
+        let mut changes = AtlasChanges::default();
+        for index in (0..MAX_TRACKED_TILES as u32).rev() {
+            changes.add_texture(tile(index, 0, 0).texture_id);
+        }
+        for index in 0..MAX_TRACKED_TILES as u32 {
+            let replaced = tile(index, 0, 8);
+            changes.add(replaced.texture_id, replaced.bounds);
+            assert!(changes.touches(&tile(index, 120, 32)));
+        }
+        let mut glyph = tile(0, 0, 8);
+        glyph.texture_id.kind = AtlasTextureKind::Monochrome;
+        assert!(!changes.touches(&glyph));
+        let next = tile(MAX_TRACKED_TILES as u32, 0, 0);
+        assert!(!changes.touches(&next));
+        changes.add(glyph.texture_id, glyph.bounds);
+        assert!(matches!(changes, AtlasChanges::Everything));
+    }
+
+    #[test]
+    fn releasing_an_earlier_tile_invalidates_its_whole_page() {
+        let mut changes = AtlasChanges::default();
+        for index in 0..MAX_TRACKED_TILES as u32 {
+            let item = tile(index, 0, 0);
+            changes.add(item.texture_id, item.bounds);
+        }
+        let removed = tile(2, 0, 0);
+        changes.add_texture(removed.texture_id);
+        assert!(changes.touches(&tile(2, 180, 90)));
+        assert!(!changes.touches(&tile(3, 180, 90)));
+        assert!(changes.touches(&tile(3, 0, 0)));
+        let extra = tile(3, 180, 90);
+        changes.add(extra.texture_id, extra.bounds);
+        assert!(matches!(changes, AtlasChanges::Everything));
     }
 
     #[test]
