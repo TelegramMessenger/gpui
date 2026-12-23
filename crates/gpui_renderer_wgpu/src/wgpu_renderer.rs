@@ -2291,8 +2291,11 @@ impl WgpuRendererCore {
                     .iter()
                     .any(gpui::EffectStep::reads_frame)
             });
-        self.effects
-            .begin_frame(&self.resources.device, reads_frame.then_some(frame_texture));
+        self.effects.begin_frame(
+            &self.resources.device,
+            effects_on,
+            reads_frame.then_some(frame_texture),
+        );
         for scissor in scissors {
             self.encode_scene(
                 &mut encoder,
