@@ -40,6 +40,8 @@ struct TaggedPosts {
 struct PostedNotifications {
     posts: u64,
     by_tag: FxHashMap<SharedString, TaggedPosts>,
+    /// The posting lock allows only one Notify call at a time.
+    in_flight: Option<(SharedString, oneshot::Receiver<()>)>,
 }
 
 impl PostedNotifications {
@@ -160,29 +162,39 @@ impl SystemNotificationState {
                 let capabilities = notify_rust::get_capabilities().unwrap_or_default();
                 built.body = plain_body(&built.body, &capabilities);
                 let posting = posting.lock();
-                {
-                    let posted = posted.lock();
+                let closed_sender = {
+                    let mut posted = posted.lock();
                     if !posted.is_latest(&tag, post) {
                         return;
                     }
                     if let Some(id) = posted.shown_id(&tag) {
                         built.id(id);
                     }
-                }
-                let handle = match built.show() {
+                    let (sender, closed) = oneshot::channel();
+                    posted.in_flight = Some((tag.clone(), closed));
+                    sender
+                };
+                let result = built.show();
+                let mut state = posted.lock();
+                state.in_flight = None;
+                let handle = match result {
                     Ok(handle) => handle,
                     Err(error) => {
-                        posted.lock().finish(&tag, post);
+                        state.finish(&tag, post);
+                        drop(state);
                         log::warn!("failed to show system notification: {error}");
                         return;
                     }
                 };
-                let is_wanted = posted.lock().record(&tag, post, handle.id());
+                let is_wanted = state.record(&tag, post, handle.id());
+                drop(state);
                 drop(posting);
                 if !is_wanted {
                     handle.close();
+                    closed_sender.send(()).ok();
                     return;
                 }
+                drop(closed_sender);
                 handle.wait_for_action(|action| {
                     // A replaced notification keeps its waiter, which hears the same id.
                     if !posted.lock().finish(&tag, post) {
@@ -212,20 +224,32 @@ impl SystemNotificationState {
     }
 
     pub(crate) fn dismiss(&self, executor: &BackgroundExecutor, tag: &str) -> Task<()> {
-        let Some(id) = self.posted.lock().dismiss(tag) else {
+        let mut posted = self.posted.lock();
+        let in_flight = posted
+            .in_flight
+            .take_if(|(posting, _)| posting == tag)
+            .map(|(_, closed)| closed);
+        let id = posted.dismiss(tag);
+        drop(posted);
+        if id.is_none() && in_flight.is_none() {
             return Task::ready(());
-        };
-        let (closed_sender, closed) = oneshot::channel();
-        executor
-            .spawn(async move {
-                if let Err(error) = close_notification(id).await {
-                    log::warn!("failed to dismiss system notification: {error:#}");
-                }
-                closed_sender.send(()).ok();
-            })
-            .detach();
+        }
+        let closed = id.map(|id| {
+            let (closed_sender, closed) = oneshot::channel();
+            executor
+                .spawn(async move {
+                    if let Err(error) = close_notification(id).await {
+                        log::warn!("failed to dismiss system notification: {error:#}");
+                    }
+                    closed_sender.send(()).ok();
+                })
+                .detach();
+            closed
+        });
         executor.spawn(async move {
-            closed.await.ok();
+            for completion in closed.into_iter().chain(in_flight) {
+                completion.await.ok();
+            }
         })
     }
 
@@ -567,6 +591,7 @@ mod tests {
     #[cfg(any(feature = "wayland", feature = "x11"))]
     struct Server {
         calls: mpsc::UnboundedSender<ServerCall>,
+        replies: mpsc::UnboundedReceiver<()>,
         last_id: u32,
     }
 
@@ -578,7 +603,7 @@ mod tests {
         }
 
         #[expect(clippy::too_many_arguments, reason = "the protocol defines them")]
-        fn notify(
+        async fn notify(
             &mut self,
             _app_name: String,
             replaces: u32,
@@ -591,6 +616,7 @@ mod tests {
         ) -> u32 {
             let call = ServerCall::Notify { title, replaces };
             self.calls.unbounded_send(call).ok();
+            self.replies.next().await;
             if replaces != 0 {
                 return replaces;
             }
@@ -598,8 +624,9 @@ mod tests {
             self.last_id
         }
 
-        fn close_notification(&self, id: u32) {
+        async fn close_notification(&mut self, id: u32) {
             self.calls.unbounded_send(ServerCall::Close(id)).ok();
+            self.replies.next().await;
         }
     }
 
@@ -617,7 +644,12 @@ mod tests {
         let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
         let (calls, mut received) = mpsc::unbounded();
         let scenario = pin!(async {
-            let server = Server { calls, last_id: 0 };
+            let (reply, replies) = mpsc::unbounded();
+            let server = Server {
+                calls,
+                replies,
+                last_id: 0,
+            };
             let _connection = ashpd::zbus::connection::Builder::session()
                 .serve_at("/org/freedesktop/Notifications", server)
                 .name("org.freedesktop.Notifications")
@@ -639,11 +671,16 @@ mod tests {
                 })
             };
 
-            // The server may not have answered the post yet.
+            // Hold both replies so dismissal must wait for the id and then for the close.
             show("Alice");
             assert_eq!(received.next().await, notify("Alice", 0));
-            platform.dismiss_system_notification("chat").await;
+            let dismissal = platform.dismiss_system_notification("chat");
+            assert!(!dismissal.is_ready());
+            reply.unbounded_send(()).expect("answer Notify");
             assert_eq!(received.next().await, Some(ServerCall::Close(1)));
+            assert!(!dismissal.is_ready());
+            drop(reply);
+            dismissal.await;
 
             // The second post waits for the id of the first one.
             show("Bob");
