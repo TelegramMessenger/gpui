@@ -3416,12 +3416,10 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
         }
 
         normalize_control_click(&mut event, &mut lock.left_mouse_down_control);
-        if let PlatformInput::MouseDown(event) = &mut event
-            && event.button == MouseButton::Left
-            && lock.first_mouse
-        {
-            event.first_mouse = true;
-            lock.first_mouse = false;
+        if let PlatformInput::MouseDown(event) = &mut event {
+            // AppKit also asks about a Control-click, which is a right press by now.
+            let first_mouse = mem::take(&mut lock.first_mouse);
+            event.first_mouse = first_mouse && event.button == MouseButton::Left;
         }
 
         match &event {
