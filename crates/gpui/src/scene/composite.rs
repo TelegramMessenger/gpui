@@ -282,6 +282,9 @@ impl Scene {
     /// Recording is off by default, so a normal frame inserts and culls primitives the same way
     /// it did before nested groups were tracked. Tests and later renderer work turn it on.
     pub fn set_composite_recording(&mut self, recording: bool) {
+        if recording && self.direct_layer.is_some() {
+            self.spill_direct_layer_to_staged();
+        }
         self.composite.recording = recording;
     }
 

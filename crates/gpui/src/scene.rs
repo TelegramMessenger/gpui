@@ -102,6 +102,77 @@ struct Layer {
     has_barrier: bool,
 }
 
+/// An open root layer writing directly into the scene's typed primitive lanes
+/// instead of staging through `layer_primitives`.
+///
+/// Spills to the staged `layers` / `layer_primitives` representation if a
+/// nested layer starts, a barrier primitive arrives, or composite recording
+/// turns on before the layer closes.
+#[derive(Clone, Copy)]
+struct DirectLayer {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    shadows_start: u32,
+    quads_start: u32,
+    paths_start: u32,
+    underlines_start: u32,
+    monochrome_sprites_start: u32,
+    subpixel_sprites_start: u32,
+    polychrome_sprites_start: u32,
+    customs_start: u32,
+    surfaces_start: u32,
+    /// Bitmask of `1u16 << (kind as u32)` for lanes written while open.
+    lanes: u16,
+    max_kind: PrimitiveKind,
+    max_shared_kind: PrimitiveKind,
+}
+
+impl DirectLayer {
+    #[inline]
+    fn start(scene: &Scene) -> Self {
+        Self {
+            min_x: f32::INFINITY,
+            min_y: f32::INFINITY,
+            max_x: f32::NEG_INFINITY,
+            max_y: f32::NEG_INFINITY,
+            shadows_start: scene.shadows.len() as u32,
+            quads_start: scene.quads.len() as u32,
+            paths_start: scene.paths.len() as u32,
+            underlines_start: scene.underlines.len() as u32,
+            monochrome_sprites_start: scene.monochrome_sprites.len() as u32,
+            subpixel_sprites_start: scene.subpixel_sprites.len() as u32,
+            polychrome_sprites_start: scene.polychrome_sprites.len() as u32,
+            customs_start: scene.customs.len() as u32,
+            surfaces_start: scene.surfaces.len() as u32,
+            lanes: 0,
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+        }
+    }
+
+    #[inline(always)]
+    fn record_edges(&mut self, kind: PrimitiveKind, left: f32, top: f32, right: f32, bottom: f32) {
+        self.min_x = self.min_x.min(left);
+        self.min_y = self.min_y.min(top);
+        self.max_x = self.max_x.max(right);
+        self.max_y = self.max_y.max(bottom);
+        self.max_kind = self.max_kind.max(kind);
+        self.max_shared_kind = self.max_shared_kind.min(kind.max_shared_kind());
+        self.lanes |= 1u16 << (kind as u32);
+    }
+
+    #[inline(always)]
+    fn bounds(&self) -> Bounds<ScaledPixels> {
+        if self.lanes == 0 {
+            Bounds::default()
+        } else {
+            bounds_from_edges(self.min_x, self.min_y, self.max_x, self.max_y)
+        }
+    }
+}
+
 const SCENE_BUFFER_SHRINK_DIVISOR: usize = 4;
 const SCENE_BUFFER_SHRINK_FRAMES: u32 = 64;
 const MAX_IDLE_SCENE_BUFFER_BYTES: usize = 16 * 1024;
@@ -235,6 +306,7 @@ pub struct Scene {
     has_activity: bool,
     frame_peaks: FramePeaks,
     retention: SceneRetention,
+    direct_layer: Option<DirectLayer>,
 }
 
 #[derive(Default)]
@@ -305,9 +377,11 @@ impl Scene {
             || !self.animations.is_empty()
             || !self.layer_primitives.is_empty()
             || !self.layers.is_empty()
-            || !self.layer_stack.is_empty();
+            || !self.layer_stack.is_empty()
+            || self.direct_layer.is_some();
 
         self.has_activity = false;
+        self.direct_layer = None;
         self.culled_primitives = 0;
         self.culled_layers = 0;
         self.composite.reset_frame();
@@ -489,8 +563,20 @@ impl Scene {
             + self.native_views.len()
     }
 
+    #[inline]
     pub fn push_layer(&mut self) {
         self.has_activity = true;
+        if self.direct_layer.is_none() && self.layer_stack.is_empty() && !self.composite.recording {
+            self.direct_layer = Some(DirectLayer::start(self));
+            return;
+        }
+        self.push_staged_layer();
+    }
+
+    fn push_staged_layer(&mut self) {
+        if self.direct_layer.is_some() {
+            self.spill_direct_layer_to_staged();
+        }
         self.layer_stack.push(self.layers.len());
         let start = self.layer_primitives.len();
         self.layers.push_back(Layer {
@@ -506,6 +592,73 @@ impl Scene {
         }
     }
 
+    #[cold]
+    pub(super) fn spill_direct_layer_to_staged(&mut self) {
+        let Some(layer) = self.direct_layer.take() else {
+            return;
+        };
+        debug_assert!(self.layer_stack.is_empty());
+        debug_assert!(self.layers.is_empty());
+        debug_assert!(self.layer_primitives.is_empty());
+
+        let lanes = layer.lanes;
+        if lanes != 0 {
+            macro_rules! drain_lane {
+                ($kind:expr, $vec:ident, $start:expr, $variant:ident) => {
+                    if lanes & (1u16 << ($kind as u32)) != 0 {
+                        self.layer_primitives
+                            .extend(self.$vec.drain($start as usize..).map(Primitive::$variant));
+                    }
+                };
+            }
+            drain_lane!(PrimitiveKind::Shadow, shadows, layer.shadows_start, Shadow);
+            drain_lane!(PrimitiveKind::Quad, quads, layer.quads_start, Quad);
+            drain_lane!(PrimitiveKind::Path, paths, layer.paths_start, Path);
+            drain_lane!(
+                PrimitiveKind::Underline,
+                underlines,
+                layer.underlines_start,
+                Underline
+            );
+            drain_lane!(
+                PrimitiveKind::MonochromeSprite,
+                monochrome_sprites,
+                layer.monochrome_sprites_start,
+                MonochromeSprite
+            );
+            drain_lane!(
+                PrimitiveKind::SubpixelSprite,
+                subpixel_sprites,
+                layer.subpixel_sprites_start,
+                SubpixelSprite
+            );
+            drain_lane!(
+                PrimitiveKind::PolychromeSprite,
+                polychrome_sprites,
+                layer.polychrome_sprites_start,
+                PolychromeSprite
+            );
+            drain_lane!(PrimitiveKind::Custom, customs, layer.customs_start, Custom);
+            drain_lane!(
+                PrimitiveKind::Surface,
+                surfaces,
+                layer.surfaces_start,
+                Surface
+            );
+        }
+
+        let end = self.layer_primitives.len();
+        self.layer_stack.push(0);
+        self.layers.push_back(Layer {
+            primitives: 0..end,
+            subtree_end: 1,
+            bounds: layer.bounds(),
+            max_kind: layer.max_kind,
+            max_shared_kind: layer.max_shared_kind,
+            has_barrier: false,
+        });
+    }
+
     /// Opens a nested clip or opacity group without starting a new scene layer.
     pub fn push_composite_group(&mut self) {
         if self.composite.recording {
@@ -513,7 +666,71 @@ impl Scene {
         }
     }
 
+    #[inline]
     pub fn pop_layer(&mut self) {
+        if let Some(layer) = self.direct_layer.take() {
+            self.finish_direct_layer(layer);
+            return;
+        }
+        self.pop_staged_layer();
+    }
+
+    fn finish_direct_layer(&mut self, layer: DirectLayer) {
+        let lanes = layer.lanes;
+        if lanes == 0 {
+            self.culled_layers = self.culled_layers.saturating_add(1);
+            return;
+        }
+        let order = self.primitive_bounds.insert(
+            bounds_from_edges(layer.min_x, layer.min_y, layer.max_x, layer.max_y),
+            layer.max_kind,
+            layer.max_shared_kind,
+        );
+        if lanes == (1u16 << (PrimitiveKind::MonochromeSprite as u32)) {
+            for sprite in &mut self.monochrome_sprites[layer.monochrome_sprites_start as usize..] {
+                sprite.order = order;
+            }
+            return;
+        }
+        if lanes == (1u16 << (PrimitiveKind::Quad as u32)) {
+            for quad in &mut self.quads[layer.quads_start as usize..] {
+                quad.order = order;
+            }
+            return;
+        }
+        macro_rules! stamp_lane {
+            ($kind:expr, $vec:ident, $start:expr) => {
+                if lanes & (1u16 << ($kind as u32)) != 0 {
+                    for primitive in &mut self.$vec[$start as usize..] {
+                        primitive.order = order;
+                    }
+                }
+            };
+        }
+        stamp_lane!(PrimitiveKind::Shadow, shadows, layer.shadows_start);
+        stamp_lane!(PrimitiveKind::Quad, quads, layer.quads_start);
+        stamp_lane!(PrimitiveKind::Path, paths, layer.paths_start);
+        stamp_lane!(PrimitiveKind::Underline, underlines, layer.underlines_start);
+        stamp_lane!(
+            PrimitiveKind::MonochromeSprite,
+            monochrome_sprites,
+            layer.monochrome_sprites_start
+        );
+        stamp_lane!(
+            PrimitiveKind::SubpixelSprite,
+            subpixel_sprites,
+            layer.subpixel_sprites_start
+        );
+        stamp_lane!(
+            PrimitiveKind::PolychromeSprite,
+            polychrome_sprites,
+            layer.polychrome_sprites_start
+        );
+        stamp_lane!(PrimitiveKind::Custom, customs, layer.customs_start);
+        stamp_lane!(PrimitiveKind::Surface, surfaces, layer.surfaces_start);
+    }
+
+    fn pop_staged_layer(&mut self) {
         self.frame_peaks.layer_stack = self.frame_peaks.layer_stack.max(self.layer_stack.len());
         self.layer_stack.pop();
         if self.composite.recording {
@@ -642,8 +859,9 @@ impl Scene {
         }
     }
 
+    #[inline]
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(Cow::Owned(primitive.into()), None);
+        self.try_insert_primitive_owned(primitive.into(), None);
     }
 
     pub(crate) fn record_culled_primitive(&mut self) {
@@ -655,50 +873,134 @@ impl Scene {
     ///
     /// `animated_bounds` is the area an animated primitive moves through, which
     /// decides its visibility and draw order in place of its current bounds.
-    fn try_insert_primitive(
+    #[inline]
+    fn try_insert_primitive_owned(
         &mut self,
-        primitive: Cow<'_, Primitive>,
+        primitive: Primitive,
         animated_bounds: Option<Bounds<ScaledPixels>>,
     ) -> bool {
         self.has_activity = true;
         if self.composite.recording {
-            return self.try_insert_recorded_primitive(primitive, animated_bounds);
+            return self.try_insert_recorded_primitive(Cow::Owned(primitive), animated_bounds);
         }
 
-        let clipped_bounds = match animated_bounds {
-            Some(bounds) => bounds.intersect(&primitive.content_mask().bounds),
-            None => primitive.clipped_bounds(),
+        let (left, top, right, bottom) = match animated_bounds {
+            Some(bounds) => clip_edges(&bounds, &primitive.content_mask().bounds),
+            None => primitive.clipped_edges(),
         };
-        if clipped_bounds.is_empty() {
+        if !(right > left && bottom > top) {
             self.record_culled_primitive();
             return false;
         }
 
-        if let Primitive::NativeView(view) = primitive.as_ref()
+        if let Primitive::NativeView(view) = &primitive
             && !self.painted_native_views.insert(view.id)
         {
             return false;
         }
         let kind = primitive.kind();
-        if let Some(&layer) = self.layer_stack.last() {
-            let layer = &mut self.layers[layer];
-            layer.bounds = if layer.bounds.is_empty() {
-                clipped_bounds
+        if let Some(layer) = &mut self.direct_layer {
+            if primitive.is_barrier() {
+                self.spill_and_stage_primitive(
+                    primitive,
+                    bounds_from_edges(left, top, right, bottom),
+                    kind,
+                );
             } else {
-                union_bounds(&layer.bounds, &clipped_bounds)
-            };
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_barrier |= primitive.is_barrier();
-            self.layer_primitives.push(primitive.into_owned());
-            layer.primitives.end = self.layer_primitives.len();
+                layer.record_edges(kind, left, top, right, bottom);
+                self.push_primitive_owned(primitive, 0);
+            }
+        } else if !self.layer_stack.is_empty() {
+            self.stage_primitive(primitive, bounds_from_edges(left, top, right, bottom), kind);
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(&primitive, order);
+            let order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                kind,
+                kind.max_shared_kind(),
+            );
+            self.push_primitive_owned(primitive, order);
         }
         true
+    }
+
+    fn try_insert_borrowed_primitive(&mut self, primitive: &Primitive) -> bool {
+        self.has_activity = true;
+        if self.composite.recording {
+            return self.try_insert_recorded_primitive(Cow::Borrowed(primitive), None);
+        }
+
+        let (left, top, right, bottom) = primitive.clipped_edges();
+        if !(right > left && bottom > top) {
+            self.record_culled_primitive();
+            return false;
+        }
+
+        if let Primitive::NativeView(view) = primitive
+            && !self.painted_native_views.insert(view.id)
+        {
+            return false;
+        }
+        let kind = primitive.kind();
+        if let Some(layer) = &mut self.direct_layer {
+            if primitive.is_barrier() {
+                self.spill_and_stage_primitive(
+                    primitive.clone(),
+                    bounds_from_edges(left, top, right, bottom),
+                    kind,
+                );
+            } else {
+                layer.record_edges(kind, left, top, right, bottom);
+                self.push_primitive(primitive, 0);
+            }
+        } else if !self.layer_stack.is_empty() {
+            self.stage_primitive(
+                primitive.clone(),
+                bounds_from_edges(left, top, right, bottom),
+                kind,
+            );
+        } else {
+            let order = self.primitive_bounds.insert(
+                bounds_from_edges(left, top, right, bottom),
+                kind,
+                kind.max_shared_kind(),
+            );
+            self.push_primitive(primitive, order);
+        }
+        true
+    }
+
+    #[cold]
+    fn spill_and_stage_primitive(
+        &mut self,
+        primitive: Primitive,
+        clipped_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+    ) {
+        self.spill_direct_layer_to_staged();
+        self.stage_primitive(primitive, clipped_bounds, kind);
+    }
+
+    fn stage_primitive(
+        &mut self,
+        primitive: Primitive,
+        clipped_bounds: Bounds<ScaledPixels>,
+        kind: PrimitiveKind,
+    ) {
+        let &layer = self
+            .layer_stack
+            .last()
+            .expect("stage_primitive requires an open staged layer");
+        let layer = &mut self.layers[layer];
+        layer.bounds = if layer.bounds.is_empty() {
+            clipped_bounds
+        } else {
+            union_bounds(&layer.bounds, &clipped_bounds)
+        };
+        layer.max_kind = layer.max_kind.max(kind);
+        layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+        layer.has_barrier |= primitive.is_barrier();
+        self.layer_primitives.push(primitive);
+        layer.primitives.end = self.layer_primitives.len();
     }
 
     fn try_insert_recorded_primitive(
@@ -756,6 +1058,52 @@ impl Scene {
     }
 
     #[inline]
+    fn push_primitive_owned(&mut self, primitive: Primitive, order: DrawOrder) {
+        match primitive {
+            Primitive::Shadow(mut shadow) => {
+                shadow.order = order;
+                self.shadows.push(shadow);
+            }
+            Primitive::Quad(mut quad) => {
+                quad.order = order;
+                self.quads.push(quad);
+            }
+            Primitive::Path(mut path) => {
+                path.order = order;
+                self.paths.push(path);
+            }
+            Primitive::Underline(mut underline) => {
+                underline.order = order;
+                self.underlines.push(underline);
+            }
+            Primitive::MonochromeSprite(mut sprite) => {
+                sprite.order = order;
+                self.monochrome_sprites.push(sprite);
+            }
+            Primitive::SubpixelSprite(mut sprite) => {
+                sprite.order = order;
+                self.subpixel_sprites.push(sprite);
+            }
+            Primitive::PolychromeSprite(mut sprite) => {
+                sprite.order = order;
+                self.polychrome_sprites.push(sprite);
+            }
+            Primitive::Custom(mut custom) => {
+                custom.order = order;
+                self.customs.push(custom);
+            }
+            Primitive::Surface(mut surface) => {
+                surface.order = order;
+                self.surfaces.push(surface);
+            }
+            Primitive::NativeView(mut native_view) => {
+                native_view.order = order;
+                self.native_views.push(native_view);
+            }
+        }
+    }
+
+    #[inline]
     fn push_primitive(&mut self, primitive: &Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
@@ -806,19 +1154,19 @@ impl Scene {
             match operation {
                 PaintOperation::Primitives(range) => {
                     for primitive in &recorded.primitives[range.as_range()] {
-                        self.try_insert_primitive(Cow::Borrowed(primitive), None);
+                        self.try_insert_borrowed_primitive(primitive);
                     }
                     operations = rest;
                 }
                 PaintOperation::MonochromeSprites(range) => {
                     for sprite in &recorded.monochrome_sprites[range.as_range()] {
-                        self.try_insert_primitive(Cow::Owned((*sprite).into()), None);
+                        self.try_insert_primitive_owned((*sprite).into(), None);
                     }
                     operations = rest;
                 }
                 PaintOperation::SubpixelSprites(range) => {
                     for sprite in &recorded.subpixel_sprites[range.as_range()] {
-                        self.try_insert_primitive(Cow::Owned((*sprite).into()), None);
+                        self.try_insert_primitive_owned((*sprite).into(), None);
                     }
                     operations = rest;
                 }
@@ -829,7 +1177,10 @@ impl Scene {
                 }
                 PaintOperation::FlatLayer(header) => {
                     let body_len = header.len as usize;
-                    if self.layer_stack.is_empty() && !self.composite.recording {
+                    if self.direct_layer.is_none()
+                        && self.layer_stack.is_empty()
+                        && !self.composite.recording
+                    {
                         if body_len > 0 {
                             let order = self.primitive_bounds.insert(
                                 header.bounds,
@@ -950,14 +1301,17 @@ impl Scene {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
         let animated_bounds = animation.swept_bounds(sprite.bounds);
-        if self.try_insert_primitive(Cow::Owned(sprite.into()), Some(animated_bounds)) {
+        if self.try_insert_primitive_owned(sprite.into(), Some(animated_bounds)) {
             self.animations.push(animation);
         }
     }
 
     pub fn finish(&mut self) {
         self.has_activity = true;
-        debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert!(
+            self.layer_stack.is_empty() && self.direct_layer.is_none(),
+            "unbalanced scene layers"
+        );
         let scratch = &mut self.sort_scratch;
         sort_in_place(&mut self.shadows, scratch, |shadow| (shadow.order, 0));
         sort_in_place(&mut self.quads, scratch, |quad| (quad.order, 0));
@@ -1743,14 +2097,20 @@ pub(crate) enum PaintOperation<C> {
     Child(C),
 }
 
+#[inline(always)]
+fn clip_edges(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> (f32, f32, f32, f32) {
+    let left = bounds.origin.x.0.max(clip.origin.x.0);
+    let top = bounds.origin.y.0.max(clip.origin.y.0);
+    let right = bounds.right().0.min(clip.right().0);
+    let bottom = bounds.bottom().0.min(clip.bottom().0);
+    (left, top, right, bottom)
+}
+
 /// [`Bounds::intersect`] without its branches, which add up over every glyph.
 #[inline(always)]
 fn clip_bounds(bounds: &Bounds<ScaledPixels>, clip: &Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
-    let left = bounds.origin.x.0.max(clip.origin.x.0);
-    let top = bounds.origin.y.0.max(clip.origin.y.0);
-    let right = bounds.right().0.min(clip.right().0).max(left);
-    let bottom = bounds.bottom().0.min(clip.bottom().0).max(top);
-    bounds_from_edges(left, top, right, bottom)
+    let (left, top, right, bottom) = clip_edges(bounds, clip);
+    bounds_from_edges(left, top, right.max(left), bottom.max(top))
 }
 
 /// [`Bounds::union`] without its branches.
@@ -1925,7 +2285,7 @@ impl Primitive {
 
     // Folds to a few instructions where the kind of primitive is known, as for each glyph.
     #[inline(always)]
-    pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+    fn clipped_edges(&self) -> (f32, f32, f32, f32) {
         let bounds = match self {
             Primitive::MonochromeSprite(sprite) if !sprite.transformation.is_unit() => {
                 sprite.transformation.transform_bounds(sprite.bounds)
@@ -1935,7 +2295,14 @@ impl Primitive {
             }
             _ => *self.bounds(),
         };
-        clip_bounds(&bounds, &self.content_mask().bounds)
+        clip_edges(&bounds, &self.content_mask().bounds)
+    }
+
+    // Folds to a few instructions where the kind of primitive is known, as for each glyph.
+    #[inline(always)]
+    pub(crate) fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
+        let (left, top, right, bottom) = self.clipped_edges();
+        bounds_from_edges(left, top, right.max(left), bottom.max(top))
     }
 
     #[inline(always)]
@@ -4494,11 +4861,13 @@ mod tests {
             scene.insert_primitive(test_quad(x, y, 10.0, 10.0, 0.5));
         }
         scene.push_layer();
+        scene.push_layer();
         for i in 0..1_000 {
             let x = (i % 50) as f32 * 15.0;
             let y = 500.0 + (i / 50) as f32 * 15.0;
             scene.insert_primitive(test_quad(x, y, 10.0, 10.0, 0.5));
         }
+        scene.pop_layer();
         scene.pop_layer();
         // Alternating texture indices in the same order trigger counting sort (`perm` > 16 KiB).
         for i in 0..5_000u32 {
@@ -4530,9 +4899,11 @@ mod tests {
                 scene.insert_primitive(test_quad(i as f32 * 20.0, 0.0, 10.0, 10.0, 0.5));
             }
             scene.push_layer();
+            scene.push_layer();
             for i in 0..4 {
                 scene.insert_primitive(test_quad(i as f32 * 20.0, 40.0, 10.0, 10.0, 0.5));
             }
+            scene.pop_layer();
             scene.pop_layer();
             for i in 0..4u32 {
                 scene.insert_primitive(make_mono_at(i as f32 * 10.0, 80.0, i % 2));
@@ -5077,5 +5448,156 @@ mod tests {
         assert_eq!(replayed.shadows.len(), 2);
         assert_eq!(replayed.monochrome_sprites.len(), 3);
         assert_eq!(replayed.polychrome_sprites.len(), 1);
+    }
+
+    #[test]
+    fn direct_flat_layers_skip_staging_buffer_and_match_orders() {
+        let mut scene = Scene::default();
+        let mut staged = Scene::default();
+
+        // Empty flat layer is culled on pop without touching staging buffers.
+        scene.push_layer();
+        scene.pop_layer();
+        staged.push_staged_layer();
+        staged.pop_layer();
+        assert_eq!(scene.culled_layers(), 1);
+        assert_eq!(scene.culled_layers(), staged.culled_layers());
+
+        // Single-lane monochrome sprite layers (text lines).
+        for row in 0..4 {
+            scene.push_layer();
+            staged.push_staged_layer();
+            for col in 0..8u32 {
+                let mut sprite = make_mono_at(col as f32 * 10.0, row as f32 * 20.0, 0);
+                sprite.tile.tile_id = crate::TileId(row as u32 * 8 + col);
+                scene.insert_primitive(sprite);
+                staged.insert_primitive(sprite);
+            }
+            scene.pop_layer();
+            staged.pop_layer();
+        }
+
+        // Single-lane quad layer overlapping row 0.
+        scene.push_layer();
+        staged.push_staged_layer();
+        let overlap_quad = test_quad(0.0, 0.0, 40.0, 20.0, 0.5);
+        scene.insert_primitive(overlap_quad);
+        staged.insert_primitive(overlap_quad);
+        scene.pop_layer();
+        staged.pop_layer();
+
+        // Multi-lane layer with quad, underline, and monochrome sprite.
+        scene.push_layer();
+        staged.push_staged_layer();
+        let multi_quad = test_quad(10.0, 10.0, 30.0, 30.0, 0.5);
+        let multi_underline = underline(10.0);
+        let multi_sprite = make_mono_at(15.0, 15.0, 1);
+        scene.insert_primitive(multi_quad);
+        scene.insert_primitive(multi_underline);
+        scene.insert_primitive(multi_sprite);
+        staged.insert_primitive(multi_quad);
+        staged.insert_primitive(multi_underline);
+        staged.insert_primitive(multi_sprite);
+        scene.pop_layer();
+        staged.pop_layer();
+
+        // Flat layers must never allocate staging buffers.
+        assert_eq!(scene.layer_primitives.capacity(), 0);
+        assert_eq!(scene.layers.capacity(), 0);
+        assert_eq!(scene.layer_stack.capacity(), 0);
+
+        scene.finish();
+        staged.finish();
+        assert_eq!(scene.quads, staged.quads);
+        assert_eq!(scene.underlines, staged.underlines);
+        assert_eq!(scene.monochrome_sprites, staged.monochrome_sprites);
+    }
+
+    #[test]
+    fn direct_layer_spills_cleanly_on_nested_layers_barriers_and_replay() {
+        let native_view = PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(7),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        };
+        let backdrop = PaintCustom::backdrop_effect(
+            Rc::new(BackdropEffect {
+                bounds: square(0.),
+                textures: Vec::new(),
+                steps: Vec::new(),
+            }),
+            ContentMask { bounds: square(0.) },
+        );
+
+        let build = |use_staged: bool| {
+            let mut scene = Scene::default();
+            let open_root = |scene: &mut Scene| {
+                if use_staged {
+                    scene.push_staged_layer();
+                } else {
+                    scene.push_layer();
+                }
+            };
+
+            // 1. Spill on nested push_layer with primitives before, inside, and after child.
+            open_root(&mut scene);
+            scene.insert_primitive(test_quad(0.0, 0.0, 20.0, 20.0, 0.5));
+            scene.insert_primitive(make_mono_at(5.0, 5.0, 0));
+            scene.push_layer();
+            scene.insert_primitive(test_quad(2.0, 2.0, 15.0, 15.0, 0.5));
+            scene.pop_layer();
+            scene.insert_primitive(test_quad(4.0, 4.0, 10.0, 10.0, 0.5));
+            scene.pop_layer();
+
+            // 2. Spill on NativeView barrier (plus duplicate ID ignored) and animated sprite.
+            open_root(&mut scene);
+            scene.insert_primitive(test_quad(0.0, 0.0, 12.0, 12.0, 0.5));
+            let timed = TimedTransformation::new(Duration::from_secs(1)).to(
+                crate::Transformation::translate(point(crate::px(10.), crate::px(0.))),
+            );
+            scene.insert_animated_sprite(
+                make_mono_at(0.0, 0.0, 0),
+                SpriteAnimation::new(timed, point(crate::px(4.), crate::px(4.)), 1.),
+            );
+            scene.insert_primitive(native_view);
+            scene.insert_primitive(native_view);
+            scene.insert_primitive(test_quad(0.0, 0.0, 12.0, 12.0, 0.5));
+            scene.pop_layer();
+
+            // 3. Spill on backdrop PaintCustom barrier.
+            open_root(&mut scene);
+            scene.insert_primitive(test_quad(0.0, 0.0, 12.0, 12.0, 0.5));
+            scene.insert_primitive(backdrop.clone());
+            scene.insert_primitive(test_quad(0.0, 0.0, 12.0, 12.0, 0.5));
+            scene.pop_layer();
+
+            // 4. Spill when replaying a FlatLayer inside an open DirectLayer.
+            let mut ops: PaintOperations = PaintOperations::default();
+            let mut flat = ops.push_layer();
+            let inner_quad = test_quad(0.0, 0.0, 8.0, 8.0, 0.5);
+            flat.record_primitive(&inner_quad.into(), inner_quad.bounds);
+            ops.push_primitive(inner_quad.into());
+            ops.pop_layer(Some(flat));
+
+            open_root(&mut scene);
+            scene.insert_primitive(test_quad(0.0, 0.0, 12.0, 12.0, 0.5));
+            scene.replay_operations(&ops, &mut |_, _| {});
+            scene.pop_layer();
+
+            scene.finish();
+            scene
+        };
+
+        let direct = build(false);
+        let staged = build(true);
+        assert_eq!(direct.quads, staged.quads);
+        assert_eq!(direct.monochrome_sprites, staged.monochrome_sprites);
+        assert_eq!(direct.native_views.len(), 1);
+        assert_eq!(direct.native_views[0].order, staged.native_views[0].order);
+        assert_eq!(direct.customs.len(), 1);
+        assert_eq!(direct.customs[0].order, staged.customs[0].order);
     }
 }
