@@ -10,8 +10,8 @@ use gpui::{
 use wasm_bindgen::prelude::*;
 
 use crate::event_translation::{
-    input_element_repeats_key, input_method_handles_key, is_modifier_only_key, keystroke_modifiers,
-    wheel_delta,
+    clipboard_text, input_element_repeats_key, input_method_handles_key, is_modifier_only_key,
+    keystroke_modifiers, wheel_delta,
 };
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
@@ -1089,7 +1089,8 @@ impl WebWindowInner {
             let text = clipboard_data
                 .get_data("text/plain")
                 .ok()
-                .filter(|text| !text.is_empty());
+                .filter(|text| !text.is_empty())
+                .map(clipboard_text);
 
             // File handles must be collected synchronously: the browser
             // clears `clipboardData`'s item list once this handler returns,
