@@ -58,6 +58,7 @@ const INITIAL_INSTANCE_BUFFER_SIZE: usize = 64 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 const INSTANCE_BUFFER_SHRINK_DIVISOR: usize = 4;
 const INSTANCE_BUFFER_SHRINK_FRAMES: u32 = 64;
+const FRAMEBUFFER_ONLY_RESTORE_FRAMES: u32 = 64;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -247,6 +248,9 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    /// Frames drawn to the layer since one last read its drawable. `None` while
+    /// this renderer has not turned `framebufferOnly` off.
+    frames_since_target_read: Option<u32>,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Holds the offscreen passes encoded since the last frame, for the next one to continue.
     offscreen: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
@@ -399,6 +403,7 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            frames_since_target_read: None,
             command_queue,
             offscreen: None,
             pipelines,
@@ -679,6 +684,28 @@ impl MetalRenderer {
         effective.and_then(|rect| clamp_scissor_bounds(rect, viewport_size))
     }
 
+    /// Core Animation can optimize only framebuffer-only drawables for display. The
+    /// layer replaces its drawables on a change, so it changes back only after a run
+    /// of frames that don't read theirs.
+    fn update_framebuffer_only(&mut self, layer: &CAMetalLayer, reads_target: bool) {
+        if reads_target {
+            if layer.framebufferOnly() {
+                layer.setFramebufferOnly(false);
+                self.invalidate_drawable_damage();
+                self.frames_since_target_read = Some(0);
+            } else if let Some(frames) = &mut self.frames_since_target_read {
+                *frames = 0;
+            }
+        } else if let Some(frames) = &mut self.frames_since_target_read {
+            *frames += 1;
+            if *frames >= FRAMEBUFFER_ONLY_RESTORE_FRAMES {
+                layer.setFramebufferOnly(true);
+                self.invalidate_drawable_damage();
+                self.frames_since_target_read = None;
+            }
+        }
+    }
+
     fn draw_with_drawable_and_damage(
         &mut self,
         scene: &Scene,
@@ -717,9 +744,7 @@ impl MetalRenderer {
             "drawable must come from this renderer's layer"
         );
         let reads_target = scene.customs.iter().any(|custom| custom.reads_target);
-        if reads_target && layer.framebufferOnly() {
-            layer.setFramebufferOnly(false);
-        }
+        self.update_framebuffer_only(&layer, reads_target);
         // A drawable acquired before the layer changed can't be sampled.
         let acquired =
             acquired.filter(|drawable| !reads_target || !drawable.texture().isFramebufferOnly());
@@ -3705,6 +3730,59 @@ fragment float4 backdrop_test_invert(Out in [[stage_in]], constant float4 &area 
             !renderer.custom.blur_targets.is_empty(),
             "the backdrop did not sample the drawable"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_layer_is_framebuffer_only_again_after_the_last_backdrop() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        let layer = renderer.layer().context("renderer has no layer")?.retain();
+        let mut plain = Scene::default();
+        plain.insert_primitive(solid(0., 0., 64., 64., gpui::red()));
+        plain.finish();
+        let mut backdrop = Scene::default();
+        backdrop.insert_primitive(solid(0., 0., 64., 64., gpui::red()));
+        insert_backdrop(&mut renderer, &mut backdrop, [16., 16., 32., 32.], 2.)?;
+        backdrop.finish();
+
+        // Another backdrop starts the count again.
+        for plain_frames in [40, FRAMEBUFFER_ONLY_RESTORE_FRAMES - 1] {
+            renderer.draw(&backdrop);
+            for _ in 0..plain_frames {
+                renderer.draw(&plain);
+                assert!(!layer.framebufferOnly());
+            }
+        }
+        let acquired = layer.nextDrawable().context("acquiring a drawable")?;
+        assert!(!acquired.texture().isFramebufferOnly());
+        renderer.draw_with_drawable(&plain, Some(acquired));
+        assert!(layer.framebufferOnly());
+
+        let acquired = layer.nextDrawable().context("acquiring a drawable")?;
+        assert!(acquired.texture().isFramebufferOnly());
+        assert!(renderer.custom.blur_targets.is_empty());
+        renderer.draw_with_drawable(&backdrop, Some(acquired));
+        assert!(
+            !renderer.custom.blur_targets.is_empty(),
+            "the backdrop did not sample the drawable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_layer_the_app_made_readable_stays_readable() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        renderer.update_drawable_size(size(DevicePixels(64), DevicePixels(64)));
+        let layer = renderer.layer().context("renderer has no layer")?.retain();
+        layer.setFramebufferOnly(false);
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid(0., 0., 64., 64., gpui::red()));
+        scene.finish();
+        for _ in 0..=FRAMEBUFFER_ONLY_RESTORE_FRAMES {
+            renderer.draw(&scene);
+        }
+        assert!(!layer.framebufferOnly());
         Ok(())
     }
 
