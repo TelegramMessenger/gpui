@@ -735,9 +735,9 @@ impl Interactivity {
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
     ///
-    /// By default, keyboard input suppresses hover until the next mouse move, mouse down, or touch. Set
+    /// By default, keyboard input suppresses hover until the next mouse move or mouse down. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to
-    /// continue hit-testing hover after keyboard input.
+    /// continue hit-testing hover after keyboard input. Touch input ends hover and never starts it.
     /// The imperative API equivalent to [`StatefulInteractiveElement::on_hover`].
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
@@ -1759,9 +1759,9 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
     ///
-    /// By default, keyboard input suppresses hover until the next mouse move, mouse down, or touch. Set
+    /// By default, keyboard input suppresses hover until the next mouse move or mouse down. Set
     /// [`HoverListenerMode::InputModalityIndependent`] with [`Self::hover_listener_mode`] to
-    /// continue hit-testing hover after keyboard input.
+    /// continue hit-testing hover after keyboard input. Touch input ends hover and never starts it.
     /// The fluent API equivalent to [`Interactivity::on_hover`].
     ///
     /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
@@ -1839,6 +1839,10 @@ pub enum HoverListenerMode {
 
 impl HoverListenerMode {
     fn is_hovered(self, hitbox: &Hitbox, window: &Window) -> bool {
+        // The mouse position stays where the last touch was after the finger lifts.
+        if window.last_input_was_touch() {
+            return false;
+        }
         match self {
             Self::InputModalityAware => hitbox.is_hovered(window),
             Self::InputModalityIndependent => hitbox.id.is_hovered_ignoring_last_input(window),
@@ -5188,6 +5192,64 @@ mod tests {
         assert_eq!(*hover_transitions.borrow(), [true]);
         cx.simulate_mouse_move(point(px(30.), px(10.)), None, Modifiers::none());
         assert_eq!(*hover_transitions.borrow(), [true, false]);
+    }
+
+    #[gpui::test]
+    fn hover_listener_is_not_hovered_by_a_tap(cx: &mut TestAppContext) {
+        struct View {
+            mode: HoverListenerMode,
+            hover_transitions: Rc<RefCell<Vec<bool>>>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let hover_transitions = self.hover_transitions.clone();
+                div().size_full().child(
+                    div()
+                        .id("target")
+                        .ml(px(20.))
+                        .size(px(20.))
+                        .on_click(|_, _, _| {})
+                        .hover_listener_mode(self.mode)
+                        .on_hover(move |hovered, _, _| {
+                            hover_transitions.borrow_mut().push(*hovered)
+                        }),
+                )
+            }
+        }
+
+        for mode in [
+            HoverListenerMode::InputModalityAware,
+            HoverListenerMode::InputModalityIndependent,
+        ] {
+            let hover_transitions = Rc::new(RefCell::new(Vec::new()));
+            let (_, cx) = cx.add_window_view(|_, _| View {
+                mode,
+                hover_transitions: hover_transitions.clone(),
+            });
+            let position = point(px(30.), px(10.));
+            let tap = |cx: &mut VisualTestContext| {
+                for phase in [TouchPhase::Started, TouchPhase::Ended] {
+                    cx.simulate_event(TouchEvent {
+                        id: TouchId(1),
+                        phase,
+                        position,
+                        predicted_position: None,
+                        force: None,
+                        timestamp: None,
+                    });
+                }
+            };
+
+            tap(cx);
+            assert_eq!(*hover_transitions.borrow(), [false; 0], "{mode:?}");
+
+            cx.simulate_mouse_move(position, None, Modifiers::none());
+            assert_eq!(*hover_transitions.borrow(), [true], "{mode:?}");
+
+            tap(cx);
+            assert_eq!(*hover_transitions.borrow(), [true, false], "{mode:?}");
+        }
     }
 
     struct HoverListenerModeLayoutTestView {
