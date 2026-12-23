@@ -870,31 +870,30 @@ impl ListState {
     pub fn bounds_for_item(&self, ix: usize) -> Option<Bounds<Pixels>> {
         let state = &*self.0.borrow();
 
+        let (start, _, item) =
+            state
+                .items
+                .find_exact::<ListItemSummary, _>((), &Count(ix), Bias::Right);
+        let ListItem::Measured { size, .. } = item? else {
+            return None;
+        };
+
         let bounds = state.last_layout_bounds.unwrap_or_default();
         let padding = state.last_padding.unwrap_or_default();
         let scroll_top = state.viewport_scroll_top();
-        let is_before_scroll_top = ix < scroll_top.item_ix;
-
         let mut cursor = state.items.cursor::<ListItemSummary>(());
         cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+        let scroll_y = cursor.start().height + scroll_top.offset_in_item;
 
-        let scroll_top = cursor.start().height + scroll_top.offset_in_item;
-
-        cursor.seek(&Count(ix), Bias::Right);
-        if let Some(&ListItem::Measured { size, .. }) = cursor.item()
-            && cursor.start().count == ix
-        {
-            let top = bounds.top() + padding.top + cursor.start().height - scroll_top;
-            // Rows before the scroll top are rendered only while the top padding shows them.
-            if is_before_scroll_top && top + size.height <= bounds.top() {
-                return None;
-            }
-            return Some(Bounds::from_corners(
-                point(bounds.left() + padding.left, top),
-                point(bounds.right() - padding.right, top + size.height),
-            ));
+        let top = bounds.top() + padding.top + start.height - scroll_y;
+        // Rows before the scroll top are rendered only while the top padding shows them.
+        if ix < scroll_top.item_ix && top + size.height <= bounds.top() {
+            return None;
         }
-        None
+        Some(Bounds::from_corners(
+            point(bounds.left() + padding.left, top),
+            point(bounds.right() - padding.right, top + size.height),
+        ))
     }
 
     /// Call this method when the user starts dragging the scrollbar.
