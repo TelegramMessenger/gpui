@@ -2167,18 +2167,31 @@ impl App {
         let current = read_displays(self.platform.as_ref());
         let events = display_events(&self.displays, &current);
         self.displays = current;
-        for event in &events {
-            let DisplayEvent::Changed { id, .. } = *event else {
-                continue;
-            };
-            for handle in self.windows() {
-                self.update_window(handle, |_, window, cx| {
-                    if window.display_id == Some(id) {
-                        window.notify_display_observers(cx);
+        if events.is_empty() {
+            return;
+        }
+        let affected_windows = self
+            .windows
+            .values_mut()
+            .flatten()
+            .filter_map(|window| {
+                let display_id = window.display_id?;
+                let event = events.iter().find(|event| match **event {
+                    DisplayEvent::Removed(id) | DisplayEvent::Changed { id, .. } => {
+                        id == display_id
                     }
-                })
+                    DisplayEvent::Added(_) => false,
+                })?;
+                if matches!(event, DisplayEvent::Removed(_)) {
+                    window.display_id =
+                        window.platform_window.display().map(|display| display.id());
+                }
+                Some(window.handle)
+            })
+            .collect::<Vec<_>>();
+        for handle in affected_windows {
+            self.update_window(handle, |_, window, cx| window.notify_display_observers(cx))
                 .log_err();
-            }
         }
         for event in events {
             self.display_observers
@@ -5422,6 +5435,84 @@ mod test {
         cx.platform()
             .simulate_display_visible_bounds_change(id, display.bounds());
         assert!(observed.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn disconnecting_a_windows_display_notifies_its_observers(cx: &mut TestAppContext) {
+        let removed = cx.read(|cx| cx.primary_display().unwrap().id());
+        let remaining = DisplayId::new(2);
+        cx.simulate_display_added(remaining, None);
+
+        let window = cx.add_window(|_, _| Empty);
+        let other_window = cx.add_window(|_, _| Empty);
+        other_window
+            .update(cx, |_, window, _| {
+                window.set_bounds(window.bounds(), Some(remaining))
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let window_events = Rc::new(RefCell::new(Vec::new()));
+        let _subscriptions = [window, other_window].map(|handle| {
+            handle
+                .update(cx, {
+                    let window_events = window_events.clone();
+                    move |_, window, _| {
+                        window.observe_window_display(move |window, cx| {
+                            window_events.borrow_mut().push((
+                                handle.window_id(),
+                                window.display(cx).map(|display| display.id()),
+                            ));
+                        })
+                    }
+                })
+                .unwrap()
+        });
+
+        cx.simulate_display_removed(removed);
+        window
+            .update(cx, |_, window, cx| assert!(window.display(cx).is_none()))
+            .unwrap();
+        assert_eq!(window_events.take(), [(window.window_id(), None)]);
+
+        window
+            .update(cx, |_, window, _| {
+                window.set_bounds(window.bounds(), Some(remaining))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            window_events.take(),
+            [(window.window_id(), Some(remaining))]
+        );
+    }
+
+    #[gpui::test]
+    fn display_removal_and_a_pending_window_move_notify_once(cx: &mut TestAppContext) {
+        let removed = cx.read(|cx| cx.primary_display().unwrap().id());
+        let remaining = DisplayId::new(2);
+        cx.simulate_display_added(remaining, None);
+
+        let window = cx.add_window(|_, _| Empty);
+        let window_events = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = window
+            .update(cx, {
+                let window_events = window_events.clone();
+                move |_, window, _| {
+                    window.set_bounds(window.bounds(), Some(remaining));
+                    window.observe_window_display(move |window, cx| {
+                        window_events
+                            .borrow_mut()
+                            .push(window.display(cx).map(|display| display.id()));
+                    })
+                }
+            })
+            .unwrap();
+
+        cx.simulate_display_removed(removed);
+        assert_eq!(&*window_events.borrow(), &[Some(remaining)]);
+        cx.run_until_parked();
+        assert_eq!(window_events.take(), [Some(remaining)]);
     }
 
     #[gpui::test]
