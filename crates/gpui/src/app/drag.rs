@@ -39,9 +39,28 @@ pub(super) struct DragState {
 }
 
 struct ActiveDrag {
-    // Once promoted, the platform session tracks its own source window.
-    local_source: Option<WindowId>,
+    owner: DragOwner,
     item: AnyDrag,
+}
+
+/// Decides which window's closing ends an active drag.
+#[derive(Clone, Copy)]
+enum DragOwner {
+    /// The window that the item was dragged from.
+    Source(WindowId),
+    /// The window that files from another application were last dragged into.
+    ExternalTarget(WindowId),
+    /// Once promoted, the platform session tracks its own source window.
+    PlatformSession,
+}
+
+impl DragOwner {
+    fn window(self) -> Option<WindowId> {
+        match self {
+            Self::Source(window) | Self::ExternalTarget(window) => Some(window),
+            Self::PlatformSession => None,
+        }
+    }
 }
 
 struct PlatformDrag {
@@ -112,17 +131,17 @@ impl App {
 
     pub(crate) fn start_local_drag(&mut self, source_window: WindowId, item: AnyDrag) {
         self.drag.active = Some(ActiveDrag {
-            local_source: Some(source_window),
+            owner: DragOwner::Source(source_window),
             item,
         });
     }
 
-    pub(super) fn close_drag_source(&mut self, window_id: WindowId) {
+    pub(super) fn close_drag_window(&mut self, window_id: WindowId) {
         if self
             .drag
             .active
             .as_ref()
-            .is_some_and(|drag| drag.local_source == Some(window_id))
+            .is_some_and(|drag| drag.owner.window() == Some(window_id))
         {
             self.drag.active = None;
             self.refresh_windows();
@@ -170,9 +189,10 @@ impl App {
     ) -> Option<R> {
         let drag = self.drag.active.take()?;
         let result = callback(&drag.item, self);
-        // Closing the source during the callback cannot cancel a drag hidden from the app.
+        // Closing the window during the callback cannot cancel a drag hidden from the app.
         if drag
-            .local_source
+            .owner
+            .window()
             .is_some_and(|id| !self.windows.contains_key(id))
         {
             self.refresh_windows();
@@ -235,23 +255,27 @@ impl App {
         position: Point<Pixels>,
         paths: ExternalPaths,
     ) {
-        let item = if let Some(drag) = self.restore_platform_drag(window_id) {
-            drag
-        } else if !self.has_active_drag() {
-            AnyDrag {
-                value: Arc::new(paths.clone()),
-                view: self.new(|_| paths).into(),
-                cursor_offset: position,
-                cursor_style: None,
-                external_payload_source: None,
+        let (owner, item) = if let Some(drag) = self.restore_platform_drag(window_id) {
+            (DragOwner::PlatformSession, drag)
+        } else if let Some(drag) = &mut self.drag.active {
+            match &mut drag.owner {
+                DragOwner::ExternalTarget(target) => *target = window_id,
+                DragOwner::Source(_) | DragOwner::PlatformSession => {}
             }
-        } else {
             return;
+        } else {
+            (
+                DragOwner::ExternalTarget(window_id),
+                AnyDrag {
+                    value: Arc::new(paths.clone()),
+                    view: self.new(|_| paths).into(),
+                    cursor_offset: position,
+                    cursor_style: None,
+                    external_payload_source: None,
+                },
+            )
         };
-        self.drag.active = Some(ActiveDrag {
-            local_source: None,
-            item,
-        });
+        self.drag.active = Some(ActiveDrag { owner, item });
     }
 
     fn restore_platform_drag(&mut self, window_id: WindowId) -> Option<AnyDrag> {

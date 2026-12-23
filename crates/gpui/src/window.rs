@@ -12065,6 +12065,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_the_window_under_an_external_file_drag_ends_it(cx: &mut TestAppContext) {
+        struct FileDropView(Rc<RefCell<Vec<PathBuf>>>);
+
+        impl Render for FileDropView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let drops = self.0.clone();
+                div()
+                    .size_full()
+                    .on_drop(move |paths: &ExternalPaths, _, _| {
+                        drops.borrow_mut().extend(paths.paths().iter().cloned())
+                    })
+            }
+        }
+
+        let first = cx.add_window(|_, _| Empty);
+        let second = cx.add_window(|_, _| Empty);
+        let drops = Rc::new(RefCell::new(Vec::new()));
+        let (_, target) = cx.add_window_view(|_, _| FileDropView(drops.clone()));
+        let position = point(px(30.), px(30.));
+        let enter = |path: &str| FileDropEvent::Entered {
+            position,
+            paths: ExternalPaths([PathBuf::from(path)].into_iter().collect()),
+        };
+
+        // The drag moves on from the first window to the second one.
+        for window in [first, second] {
+            window
+                .update(target, |_, window, cx| {
+                    window.dispatch_event(enter("/tmp/first").to_platform_input(), cx)
+                })
+                .unwrap();
+        }
+        first
+            .update(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(target.update(|_, cx| cx.has_active_drag()));
+        second
+            .update(target, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(!target.update(|_, cx| cx.has_active_drag()));
+
+        target.simulate_event(enter("/tmp/second"));
+        target.simulate_event(FileDropEvent::Submit { position });
+        assert_eq!(*drops.borrow(), [PathBuf::from("/tmp/second")]);
+    }
+
+    #[gpui::test]
     fn closing_the_drag_source_in_can_drop_does_not_restore_the_drag(cx: &mut TestAppContext) {
         struct Target {
             source: AnyWindowHandle,
