@@ -1015,18 +1015,21 @@ impl WindowTextSystem {
 
                 let run_len_within_line = cmp::min(line_end - run_start, *run_remaining);
 
-                let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
-                    && last_run.color == run.color
-                    && last_run.underline == run.underline
-                    && last_run.strikethrough == run.strikethrough
+                // A background doesn't affect glyphs, so it splits decorations but not
+                // shaping, as in `font_runs`.
+                let decoration_changed = decoration_runs.last().is_none_or(|last_run| {
+                    last_run.color != run.color
+                        || last_run.underline != run.underline
+                        || last_run.strikethrough != run.strikethrough
+                });
+                if !decoration_changed
+                    && let Some(last_run) = decoration_runs.last_mut()
                     && last_run.background_color == run.background_color
                 {
                     last_run.len += run_len_within_line as u32;
-                    false
                 } else {
                     decoration_runs.push(run.decoration(run_len_within_line));
-                    true
-                };
+                }
 
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()

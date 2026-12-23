@@ -517,6 +517,33 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn shape_text_shapes_across_a_background_change() -> Result<()> {
+    let text_system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let window_text_system = WindowTextSystem::new(text_system);
+    let run = |len, background_color| TextRun {
+        len,
+        font: font("Lilex"),
+        background_color,
+        ..Default::default()
+    };
+    let glyphs = |runs: &[TextRun]| -> Result<Vec<GlyphId>> {
+        let lines = window_text_system.shape_text("->".into(), px(16.), runs, None, None)?;
+        Ok(lines[0]
+            .runs()
+            .iter()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id))
+            .collect())
+    };
+
+    assert_eq!(
+        glyphs(&[run(1, None), run(1, Some(Default::default()))])?,
+        glyphs(&[run(2, None)])?
+    );
+    Ok(())
+}
+
+#[test]
 fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
     use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
 
