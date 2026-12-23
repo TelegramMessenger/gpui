@@ -8,12 +8,13 @@ use gpui::{
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
-use objc2_core_foundation::{CFRetained, CGSize};
+use objc2_core_foundation::{CFRetained, CFType, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
 use objc2_core_video::{
-    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
-    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
+    CVImageBuffer, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSProcessInfo, NSRange, NSString};
 #[cfg(any(test, feature = "bench-support"))]
@@ -1840,6 +1841,7 @@ impl MetalRenderer {
                 // SAFETY: The successful create call transfers ownership of this non-null texture.
                 Ok(unsafe { CFRetained::from_raw(texture) })
             };
+            let ycbcr_to_rgb = ycbcr_to_rgb(image_buffer);
             let y_texture = plane_texture(0, MTLPixelFormat::R8Unorm)?;
             let cb_cr_texture = plane_texture(1, MTLPixelFormat::RG8Unorm)?;
             let y_metal_texture =
@@ -1847,13 +1849,18 @@ impl MetalRenderer {
             let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_texture)
                 .context("retrieving chroma Metal texture")?;
 
-            // SAFETY: The size is copied from a live value, and both planes match their shader texture slots.
+            // SAFETY: The size and matrix are copied from live values, and both planes match their shader texture slots.
             // The frame completion handler retains the CoreVideo wrappers until GPU reads finish.
             unsafe {
                 command_encoder.setVertexBytes_length_atIndex(
                     ptr::NonNull::from(&texture_size).cast(),
                     mem::size_of_val(&texture_size),
                     SurfaceInputIndex::TextureSize as usize,
+                );
+                command_encoder.setFragmentBytes_length_atIndex(
+                    ptr::NonNull::from(&ycbcr_to_rgb).cast(),
+                    mem::size_of_val(&ycbcr_to_rgb),
+                    SurfaceInputIndex::YcbcrToRgb as usize,
                 );
                 command_encoder.setFragmentTexture_atIndex(
                     Some(&y_metal_texture),
@@ -1878,6 +1885,35 @@ impl MetalRenderer {
             }
         }
         Ok(())
+    }
+}
+
+/// The columns of the matrix that converts a surface's full-range YCbCr values to RGB.
+/// HD video is encoded with BT.709. Buffers that don't name a matrix are read as BT.601.
+fn ycbcr_to_rgb(image_buffer: &CVImageBuffer) -> [[f32; 4]; 4] {
+    // SAFETY: Both keys are immutable Core Video constants, and the attachment mode may be null.
+    let is_bt_709 = unsafe {
+        image_buffer
+            .attachment(kCVImageBufferYCbCrMatrixKey, ptr::null_mut())
+            .is_some_and(|matrix| {
+                let bt_709: &CFType = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                *matrix == *bt_709
+            })
+    };
+    if is_bt_709 {
+        [
+            [1.0, 1.0, 1.0, 0.0],
+            [0.0, -0.1873, 1.8556, 0.0],
+            [1.5748, -0.4681, 0.0, 0.0],
+            [-0.7874, 0.3277, -0.9278, 1.0],
+        ]
+    } else {
+        [
+            [1.0, 1.0, 1.0, 0.0],
+            [0.0, -0.3441, 1.7720, 0.0],
+            [1.4020, -0.7141, 0.0, 0.0],
+            [-0.7010, 0.5291, -0.8860, 1.0],
+        ]
     }
 }
 
@@ -2417,6 +2453,7 @@ enum SurfaceInputIndex {
     TextureSize = 3,
     YTexture = 4,
     CbCrTexture = 5,
+    YcbcrToRgb = 6,
 }
 
 #[repr(C)]
@@ -2846,6 +2883,89 @@ mod tests {
         let image =
             renderer.render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))?;
         assert!(image.pixels().iter().all(|pixel| *pixel == [255; 4]));
+        Ok(())
+    }
+
+    #[test]
+    fn surfaces_convert_colors_with_their_own_matrix() -> Result<()> {
+        // SAFETY: These are immutable Core Video constants available on our deployment targets.
+        let (keys, matrix_key, bt_709) = unsafe {
+            (
+                [
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    kCVPixelBufferMetalCompatibilityKey,
+                ],
+                objc2_core_video::kCVImageBufferYCbCrMatrixKey,
+                objc2_core_video::kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            )
+        };
+        let attributes = CFDictionary::<_, CFType>::from_slices(
+            &keys,
+            &[
+                &CFDictionary::<CFType, CFType>::empty(),
+                CFBoolean::new(true),
+            ],
+        );
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        let bounds = Bounds::new(Point::default(), viewport.map(|v| ScaledPixels(v.0 as f32)));
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        for (matrix, expected) in [(None, [202, 48, 101]), (Some(bt_709), [214, 66, 101])] {
+            let mut image_buffer = ptr::null_mut();
+            // SAFETY: The output pointer is writable and the attributes are valid.
+            let status = unsafe {
+                CVPixelBufferCreate(
+                    None,
+                    16,
+                    16,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    Some(attributes.as_opaque()),
+                    ptr::NonNull::from(&mut image_buffer),
+                )
+            };
+            assert_eq!(status, kCVReturnSuccess);
+            let image_buffer = ptr::NonNull::new(image_buffer).context("creating pixel buffer")?;
+            // SAFETY: The successful create call transfers ownership of the buffer. Its planes
+            // are written while it is locked, within the size it reports for each.
+            let image_buffer = unsafe {
+                let image_buffer = CFRetained::from_raw(image_buffer);
+                CVPixelBufferLockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+                for (plane, value) in [[100, 100], [128, 200]].iter().enumerate() {
+                    let bytes = slice::from_raw_parts_mut(
+                        CVPixelBufferGetBaseAddressOfPlane(&image_buffer, plane).cast::<u8>(),
+                        CVPixelBufferGetBytesPerRowOfPlane(&image_buffer, plane)
+                            * CVPixelBufferGetHeightOfPlane(&image_buffer, plane),
+                    );
+                    for pair in bytes.chunks_exact_mut(2) {
+                        pair.copy_from_slice(value);
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(&image_buffer, CVPixelBufferLockFlags::empty());
+                if let Some(matrix) = matrix {
+                    image_buffer.set_attachment(
+                        matrix_key,
+                        matrix,
+                        objc2_core_video::CVAttachmentMode::ShouldPropagate,
+                    );
+                }
+                image_buffer
+            };
+            let mut scene = Scene::default();
+            scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds,
+                content_mask: ContentMask { bounds },
+                image_buffer,
+            });
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            let [blue, green, red, _] = image.pixels()[0];
+            for (actual, expected) in [red, green, blue].into_iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(expected) <= 2,
+                    "{red}, {green}, {blue} with {matrix:?}"
+                );
+            }
+        }
         Ok(())
     }
 
