@@ -4,7 +4,7 @@
 //! measurement. This is much faster than the full layout system, but only works for
 //! elements with uniform height.
 
-use crate::elements::interactivity::UniformChildBounds;
+use crate::elements::interactivity::{UniformChildBounds, allows_programmatic_scroll};
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Display, Element, ElementId, Entity,
     GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, Interactivity, IntoElement,
@@ -498,6 +498,8 @@ impl Element for UniformList {
                     return hitbox;
                 }
 
+                let shared_scroll_to_item =
+                    shared_scroll_to_item.filter(|_| allows_programmatic_scroll(style.overflow.y));
                 if self.item_count > 0 {
                     let mut scroll_offset = shared_scroll_offset.borrow_mut();
                     let content_width = content_size.width + padding.left + padding.right;
@@ -1809,8 +1811,11 @@ mod test {
     }
 
     #[gpui::test]
-    fn hidden_overflow_uses_only_programmatic_scrolling(cx: &mut TestAppContext) {
+    fn vertical_overflow_controls_programmatic_scrolling(cx: &mut TestAppContext) {
+        use crate::Overflow;
+
         struct ClippedList {
+            overflow: Overflow,
             handle: Option<UniformListScrollHandle>,
             flipped: bool,
             rows: Rc<RefCell<Vec<usize>>>,
@@ -1819,7 +1824,7 @@ mod test {
         impl Render for ClippedList {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let rows = self.rows.clone();
-                let list = uniform_list("entries", 100, move |range, _, _| {
+                let mut list = uniform_list("entries", 100, move |range, _, _| {
                     range
                         .map(|index| {
                             let rows = rows.clone();
@@ -1836,6 +1841,7 @@ mod test {
                 .y_flipped(self.flipped)
                 .w_full()
                 .h(px(60.));
+                list.style().overflow.y = Some(self.overflow);
                 match &self.handle {
                     Some(handle) => list.track_scroll(handle),
                     None => list,
@@ -1844,10 +1850,11 @@ mod test {
         }
 
         let cx = cx.add_empty_window();
-        let draw = |cx: &mut VisualTestContext, handle: Option<&UniformListScrollHandle>| {
+        let draw = |cx: &mut VisualTestContext, handle: Option<&UniformListScrollHandle>, y| {
             let rows = Rc::new(RefCell::new(Vec::new()));
             cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
                 cx.new(|_| ClippedList {
+                    overflow: y,
                     handle: handle.cloned(),
                     flipped: false,
                     rows: rows.clone(),
@@ -1857,18 +1864,25 @@ mod test {
             rows.take()
         };
 
-        assert_eq!(draw(cx, None), [0, 1, 2]);
+        assert_eq!(draw(cx, None, Overflow::Hidden), [0, 1, 2]);
         wheel(cx, px(-20.));
-        assert_eq!(draw(cx, None), [0, 1, 2]);
+        assert_eq!(draw(cx, None, Overflow::Hidden), [0, 1, 2]);
 
         let handle = UniformListScrollHandle::new();
+        for overflow in [Overflow::Clip, Overflow::Visible] {
+            handle.scroll_to_item_strict(7, ScrollStrategy::Top);
+            assert_eq!(draw(cx, Some(&handle), overflow), [0, 1, 2]);
+            assert_eq!(handle.logical_scroll_top_index(), 0);
+        }
+
         handle.scroll_to_item_strict(7, ScrollStrategy::Top);
-        assert_eq!(draw(cx, Some(&handle)), [7, 8, 9]);
+        assert_eq!(draw(cx, Some(&handle), Overflow::Hidden), [7, 8, 9]);
         wheel(cx, px(-20.));
-        assert_eq!(draw(cx, Some(&handle)), [7, 8, 9]);
+        assert_eq!(draw(cx, Some(&handle), Overflow::Hidden), [7, 8, 9]);
 
         let rows = Rc::new(RefCell::new(Vec::new()));
         let flipped = cx.new(|_| ClippedList {
+            overflow: Overflow::Hidden,
             handle: None,
             flipped: true,
             rows: rows.clone(),

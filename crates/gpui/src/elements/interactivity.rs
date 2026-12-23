@@ -4726,7 +4726,7 @@ impl ChildBounds {
     }
 }
 
-fn allows_programmatic_scroll(overflow: Overflow) -> bool {
+pub(super) fn allows_programmatic_scroll(overflow: Overflow) -> bool {
     match overflow {
         Overflow::Scroll | Overflow::Hidden => true,
         Overflow::Visible | Overflow::Clip => false,
