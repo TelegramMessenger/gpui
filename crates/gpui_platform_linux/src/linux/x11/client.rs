@@ -1585,7 +1585,7 @@ impl X11Client {
                     xinput_event_position(event.event_x, event.event_y, state.scale_factor);
                 match button_or_scroll_from_event_detail(event.detail) {
                     Some(ButtonOrScroll::Button(button)) => {
-                        let click_count = state.click.current_count;
+                        let click_count = state.click.release_count(button);
                         drop(state);
                         window.handle_input(PlatformInput::MouseUp(gpui::MouseUpEvent {
                             button,

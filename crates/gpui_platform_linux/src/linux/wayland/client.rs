@@ -3192,7 +3192,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 button,
                                 position: state.mouse_location.unwrap(),
                                 modifiers: state.modifiers,
-                                click_count: state.click.current_count,
+                                click_count: state.click.release_count(button),
                             });
                             drop(state);
                             window.handle_input(input);
@@ -5299,6 +5299,66 @@ mod tests {
         assert_eq!(
             [cursor(&[SHAPE]), cursor(&[])],
             [[Some(CursorStyle::Arrow); 2]; 2]
+        );
+    }
+
+    #[test]
+    fn a_release_has_the_click_count_of_its_own_press() {
+        use wl_pointer::ButtonState::{Pressed, Released};
+        const BTN_LEFT: u32 = 0x110;
+        const BTN_RIGHT: u32 = 0x111;
+
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let released = Rc::new(RefCell::new(Vec::new()));
+        window.on_input(Box::new({
+            let released = released.clone();
+            move |input| {
+                if let PlatformInput::MouseUp(event) = input {
+                    released
+                        .borrow_mut()
+                        .push((event.button, event.click_count));
+                }
+                gpui::DispatchEventResult::default()
+            }
+        }));
+
+        let pointer = wl_pointer::WlPointer::inert(client.connection().backend().downgrade());
+        client.send(
+            &pointer,
+            wl_pointer::Event::Enter {
+                serial: 1,
+                surface: window.0.surface(),
+                surface_x: 30.0,
+                surface_y: 40.0,
+            },
+        );
+        for (button, state) in [
+            (BTN_LEFT, Pressed),
+            (BTN_LEFT, Released),
+            (BTN_LEFT, Pressed),
+            (BTN_RIGHT, Pressed),
+            (BTN_LEFT, Released),
+            (BTN_RIGHT, Released),
+        ] {
+            client.send(
+                &pointer,
+                wl_pointer::Event::Button {
+                    serial: 2,
+                    time: 0,
+                    button,
+                    state: WEnum::Value(state),
+                },
+            );
+        }
+
+        assert_eq!(
+            *released.borrow(),
+            [
+                (MouseButton::Left, 1),
+                (MouseButton::Left, 2),
+                (MouseButton::Right, 1),
+            ]
         );
     }
 

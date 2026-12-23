@@ -267,7 +267,10 @@ pub(crate) struct ClickState {
     last_button: MouseButton,
     last_position: Point<Pixels>,
     last_time: f64,
-    pub(crate) current_count: usize,
+    current_count: usize,
+    /// The count of the last press of each button, for its release. Another button can be
+    /// pressed before then.
+    press_counts: FxHashMap<MouseButton, usize>,
 }
 
 impl Default for ClickState {
@@ -277,6 +280,7 @@ impl Default for ClickState {
             last_position: Point::default(),
             last_time: 0.0,
             current_count: 0,
+            press_counts: FxHashMap::default(),
         }
     }
 }
@@ -301,7 +305,15 @@ impl ClickState {
         self.last_button = button;
         self.last_position = position;
         self.last_time = time;
+        self.press_counts.insert(button, self.current_count);
         self.current_count
+    }
+
+    pub(crate) fn release_count(&self, button: MouseButton) -> usize {
+        self.press_counts
+            .get(&button)
+            .copied()
+            .unwrap_or(self.current_count)
     }
 }
 
@@ -516,6 +528,19 @@ mod tests {
         let counts = [MouseButton::Right, MouseButton::Left, MouseButton::Left]
             .map(|button| clicks.register_click(button, position, 1_000.));
         assert_eq!(counts, [1, 1, 2]);
+    }
+
+    #[test]
+    fn a_release_has_the_click_count_of_its_own_press() {
+        let position = point(px(10.), px(10.));
+        let mut clicks = ClickState::default();
+        clicks.register_click(MouseButton::Left, position, 1_000.);
+        clicks.register_click(MouseButton::Left, position, 1_100.);
+        clicks.register_click(MouseButton::Right, position, 1_150.);
+        assert_eq!(
+            [MouseButton::Left, MouseButton::Right].map(|button| clicks.release_count(button)),
+            [2, 1]
+        );
     }
 
     #[test]

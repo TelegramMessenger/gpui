@@ -350,7 +350,7 @@ impl WebWindowInner {
 
             this.pressed_button.set(None);
             this.held_buttons.set(0);
-            let click_count = this.click_state.borrow().current_count;
+            let click_count = this.click_state.borrow().release_count(button);
 
             this.state.borrow_mut().mouse_position = position;
             this.report_pointer_modifiers(modifiers);
@@ -627,7 +627,7 @@ impl WebWindowInner {
                 first_mouse: false,
             }));
         } else {
-            let click_count = self.click_state.borrow().current_count;
+            let click_count = self.click_state.borrow().release_count(button);
             self.dispatch_input(PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
