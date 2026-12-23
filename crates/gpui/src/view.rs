@@ -455,23 +455,20 @@ fn request_layout_view(
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>) {
-    window.with_rendered_view(entity_id, |window| {
-        let caching_disabled = window.is_inspector_picking(cx);
-        match cached_style {
-            Some(style) if !caching_disabled => {
-                let mut root_style = Style::default();
-                root_style.refine(style);
-                let layout_id = window.request_layout(root_style, None, cx);
-                (layout_id, None)
-            }
-            _ => {
-                // A hand-written `View` can render without reading its entity, but still has to
-                // redraw when the entity is notified.
-                cx.record_accessed_entity(entity_id);
-                let mut element = render(window, cx);
-                let layout_id = element.request_layout(window, cx);
-                (layout_id, Some(element))
-            }
+    window.with_rendered_view(entity_id, |window| match cached_style {
+        Some(style) => {
+            let mut root_style = Style::default();
+            root_style.refine(style);
+            let layout_id = window.request_layout(root_style, None, cx);
+            (layout_id, None)
+        }
+        None => {
+            // A hand-written `View` can render without reading its entity, but still has to
+            // redraw when the entity is notified.
+            cx.record_accessed_entity(entity_id);
+            let mut element = render(window, cx);
+            let layout_id = element.request_layout(window, cx);
+            (layout_id, Some(element))
         }
     })
 }
@@ -559,4 +556,140 @@ fn paint_component(
     window.with_id(ElementId::Name(name.into()), |window| {
         prepainted.element.as_mut().unwrap().paint(window, cx);
     });
+}
+
+#[cfg(all(test, any(feature = "inspector", debug_assertions)))]
+mod inspector_tests {
+    use super::*;
+    use crate::{
+        AppContext, Bounds, Context, DivInspectorState, Inspector, Modifiers, ParentElement,
+        Pixels, Styled, TestAppContext, div, point, px, size,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct FillingChild {
+        recorded_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    }
+
+    impl Render for FillingChild {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let recorded_bounds = self.recorded_bounds.clone();
+            div().size_full().child(
+                div()
+                    .size_full()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        recorded_bounds.set(bounds.first().copied());
+                    })
+                    .child(div().size_full()),
+            )
+        }
+    }
+
+    struct CachedViewsRoot {
+        entity_child: Entity<FillingChild>,
+        any_view_child: AnyView,
+    }
+
+    impl Render for CachedViewsRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .size_full()
+                .child(
+                    self.entity_child.clone().cached(
+                        StyleRefinement::default()
+                            .w(px(120.))
+                            .h(px(80.))
+                            .ml(px(40.))
+                            .mt(px(30.)),
+                    ),
+                )
+                .child(
+                    self.any_view_child.clone().cached(
+                        StyleRefinement::default()
+                            .w(px(90.))
+                            .h(px(60.))
+                            .ml(px(20.))
+                            .mt(px(10.)),
+                    ),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn cached_views_preserve_layout_style_during_inspector_picking(cx: &mut TestAppContext) {
+        let entity_bounds = Rc::new(Cell::new(None));
+        let any_view_bounds = Rc::new(Cell::new(None));
+        let picked_bounds = Rc::new(Cell::new(None));
+        let inspector_entity = Rc::new(std::cell::RefCell::new(None::<Entity<Inspector>>));
+
+        cx.update(|cx| {
+            let inspector_entity = inspector_entity.clone();
+            cx.set_inspector_renderer(Box::new(move |inspector, window, cx| {
+                *inspector_entity.borrow_mut() = Some(cx.entity());
+                div()
+                    .children(inspector.render_inspector_states(window, cx))
+                    .into_any_element()
+            }));
+            let picked_bounds = picked_bounds.clone();
+            cx.register_inspector_element(move |_, _| {
+                let picked_bounds = picked_bounds.clone();
+                move |_, state: &DivInspectorState, _: &mut Window, _: &mut App| {
+                    picked_bounds.set(Some(state.bounds));
+                    div()
+                }
+            });
+        });
+
+        let (root, cx) = cx.add_window_view(|_, cx| {
+            let entity_child = cx.new(|_| FillingChild {
+                recorded_bounds: entity_bounds.clone(),
+            });
+            let any_view_child = cx
+                .new(|_| FillingChild {
+                    recorded_bounds: any_view_bounds.clone(),
+                })
+                .into();
+            CachedViewsRoot {
+                entity_child,
+                any_view_child,
+            }
+        });
+
+        let expected_entity = Bounds::new(point(px(40.), px(30.)), size(px(120.), px(80.)));
+        let expected_any_view = Bounds::new(point(px(180.), px(10.)), size(px(90.), px(60.)));
+
+        cx.run_until_parked();
+        assert_eq!(entity_bounds.get(), Some(expected_entity));
+        assert_eq!(any_view_bounds.get(), Some(expected_any_view));
+
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        cx.run_until_parked();
+        assert_eq!(entity_bounds.get(), Some(expected_entity));
+        assert_eq!(any_view_bounds.get(), Some(expected_any_view));
+
+        cx.simulate_mouse_move(expected_entity.center(), None, Modifiers::none());
+        cx.simulate_click(expected_entity.center(), Modifiers::none());
+        cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
+        assert_eq!(picked_bounds.take(), Some(expected_entity));
+
+        // Re-enter picking without a full window refresh while a cached recording exists.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            inspector_entity
+                .borrow()
+                .as_ref()
+                .expect("inspector rendered")
+                .update(cx, |inspector, _| inspector.start_picking());
+            root.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert_eq!(entity_bounds.get(), Some(expected_entity));
+        assert_eq!(any_view_bounds.get(), Some(expected_any_view));
+
+        cx.simulate_mouse_move(expected_any_view.center(), None, Modifiers::none());
+        cx.simulate_click(expected_any_view.center(), Modifiers::none());
+        cx.update(|window, cx| assert!(!window.is_inspector_picking(cx)));
+        assert_eq!(picked_bounds.take(), Some(expected_any_view));
+    }
 }

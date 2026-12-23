@@ -95,6 +95,18 @@ impl Window {
                 return PrepaintedView::uncached(element);
             }
 
+            let mut render_and_prepaint = |window: &mut Window, cx: &mut App| {
+                let mut element = render(window, cx);
+                element.layout_as_root(Size::<AvailableSpace>::from(bounds.size), window, cx);
+                element.prepaint_at(bounds.origin, window, cx);
+                element
+            };
+
+            if window.is_inspector_picking(cx) {
+                cx.record_accessed_entity(entity_id);
+                return PrepaintedView::uncached(render_and_prepaint(window, cx));
+            }
+
             window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
                 let cache_key = ViewCacheKey {
                     bounds,
@@ -149,16 +161,7 @@ impl Window {
 
                 let first_draw = window.rendered_frame.active_deferred_draws.len();
                 let (record, (element, accessed_entities)) = window.record_prepaint(|window| {
-                    cx.detect_accessed_entities(|cx| {
-                        let mut element = render(window, cx);
-                        element.layout_as_root(
-                            Size::<AvailableSpace>::from(bounds.size),
-                            window,
-                            cx,
-                        );
-                        element.prepaint_at(bounds.origin, window, cx);
-                        element
-                    })
+                    cx.detect_accessed_entities(|cx| render_and_prepaint(window, cx))
                 });
 
                 *slot = Some(ViewRecording {
