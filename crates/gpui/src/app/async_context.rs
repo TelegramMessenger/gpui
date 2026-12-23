@@ -111,6 +111,7 @@ impl AppContext for AsyncApp {
         lock.with_window(entity_id, f)
     }
 
+    #[track_caller]
     fn read_window<T, R>(
         &self,
         window: &WindowHandle<T>,
@@ -120,7 +121,7 @@ impl AppContext for AsyncApp {
         T: 'static,
     {
         let app = self.app.upgrade().context("app was released")?;
-        let lock = app.borrow();
+        let lock = app.try_borrow()?;
         if lock.quitting {
             bail!("app is quitting");
         }
@@ -483,6 +484,7 @@ impl AppContext for AsyncWindowContext {
         app.with_window_or(entity_id, self.window.window_id(), f)
     }
 
+    #[track_caller]
     fn read_window<T, R>(
         &self,
         window: &WindowHandle<T>,
@@ -563,10 +565,18 @@ impl VisualContext for AsyncWindowContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppContext, TestAppContext};
+    use crate::{AppContext, Empty, IntoElement, TestAppContext};
 
     struct TestGlobal;
     impl Global for TestGlobal {}
+
+    struct TestView(usize);
+
+    impl Render for TestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            Empty
+        }
+    }
 
     #[gpui::test]
     fn async_app_read_globals_can_reenter_shared_borrows(cx: &mut TestAppContext) {
@@ -600,6 +610,57 @@ mod tests {
             other_async_app
                 .try_read_global::<TestGlobal, _>(|_, _| ())
                 .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn async_app_read_window_returns_err_during_mutable_borrow(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| TestView(42));
+        let entity = cx.new(|_| ());
+        let async_app = cx.to_async();
+        let async_window = AsyncWindowContext::new_context(async_app.clone(), window.into());
+
+        cx.read_entity(&entity, |_, _| {
+            assert_eq!(
+                async_app
+                    .read_window(&window, |view, app| view.read(app).0)
+                    .unwrap(),
+                42
+            );
+            assert_eq!(
+                async_window
+                    .read_window(&window, |view, app| view.read(app).0)
+                    .unwrap(),
+                42
+            );
+        });
+
+        cx.update(|_| {
+            let app_err = async_app
+                .read_window(&window, |view, app| view.read(app).0)
+                .unwrap_err();
+            assert!(
+                app_err.to_string().contains("RefCell already borrowed"),
+                "{app_err}"
+            );
+
+            let window_err = async_window
+                .read_window(&window, |view, app| view.read(app).0)
+                .unwrap_err();
+            assert!(
+                window_err.to_string().contains("RefCell already borrowed"),
+                "{window_err}"
+            );
+        });
+
+        let mut other = cx.new_app();
+        let other_window = other.add_window(|_, _| TestView(7));
+        let other_async_app = other.to_async();
+        drop(other);
+        assert!(
+            other_async_app
+                .read_window(&other_window, |view, app| view.read(app).0)
+                .is_err()
         );
     }
 }
