@@ -280,6 +280,18 @@ impl App {
         position: Point<Pixels>,
         paths: ExternalPaths,
     ) {
+        // The platform can enter another window before it reports the source exit.
+        if let Some(platform) = &self.drag.platform
+            && platform.source_window != window_id
+            && self
+                .drag
+                .active
+                .as_ref()
+                .is_some_and(|drag| matches!(drag.owner, DragOwner::PlatformSession))
+        {
+            self.exit_platform_file_drag(platform.source_window);
+        }
+
         let (owner, item) = if let Some(drag) = self.restore_platform_drag(window_id) {
             (DragOwner::PlatformSession, drag)
         } else if let Some(drag) = &mut self.drag.active {
@@ -351,5 +363,71 @@ impl App {
         self.drag.platform = None;
         self.drag.active = None;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FileDragPaths, FileDropEvent, InteractiveElement, Styled, TestAppContext, div, point, px,
+    };
+    use std::path::PathBuf;
+
+    #[gpui::test]
+    fn promoted_drag_enters_target_before_source_exit(cx: &mut TestAppContext) {
+        struct Target(Option<ExternalPaths>);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
+                        this.0 = Some(paths.clone());
+                    }))
+            }
+        }
+
+        let mut source_cx = cx.clone();
+        let source = source_cx.add_empty_window();
+        let (view, target) = cx.add_window_view(|_, _| Target(None));
+        let path = "file.txt";
+        let paths = ExternalPaths([PathBuf::from(path)].into_iter().collect());
+        let position = point(px(20.), px(20.));
+        let enter = || FileDropEvent::Entered {
+            position,
+            paths: paths.clone(),
+        };
+        source.update(|window, cx| {
+            let item = AnyDrag {
+                view: cx.new(|_| Empty).into(),
+                value: Arc::new(path),
+                cursor_offset: position,
+                cursor_style: None,
+                external_payload_source: Some(Box::new(move |_, _| {
+                    let files = FileDragPaths::new([(path.into(), false)]);
+                    Some(ExternalDragPayload::Files(files))
+                })),
+            };
+            cx.start_local_drag(window.window_handle().window_id(), item);
+            cx.promote_active_drag(window, |_, _| true);
+        });
+
+        source.simulate_event(enter());
+        target.simulate_event(enter());
+        source.simulate_event(FileDropEvent::Exited);
+        target.update(|_, cx| {
+            assert!(cx.has_active_drag());
+            assert_eq!(cx.active_drag_value().unwrap().downcast_ref(), Some(&paths));
+        });
+
+        source.simulate_event(enter());
+        source.update(|_, cx| {
+            assert_eq!(cx.active_drag_value().unwrap().downcast_ref(), Some(&path));
+        });
+        target.simulate_event(enter());
+        source.simulate_event(FileDropEvent::Exited);
+        target.simulate_event(FileDropEvent::Submit { position });
+        target.update(|_, cx| assert_eq!(view.read(cx).0.as_ref(), Some(&paths)));
     }
 }
