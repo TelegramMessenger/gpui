@@ -22,6 +22,7 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
 
     let mut impl_debug_on_refinement = false;
     let mut derives_serialize = false;
+    let mut derives_deserialize = false;
     let mut refinement_traits_to_derive = vec![];
 
     if let Some(refineable_attr) = refineable_attr {
@@ -31,6 +32,9 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
             } else {
                 if meta.path.is_ident("Serialize") {
                     derives_serialize = true;
+                }
+                if meta.path.is_ident("Deserialize") {
+                    derives_deserialize = true;
                 }
                 refinement_traits_to_derive.push(meta.path);
             }
@@ -62,6 +66,8 @@ pub fn derive_refineable(input: TokenStream) -> TokenStream {
                 } else {
                     quote! { #[serde(skip_serializing_if = "::std::option::Option::is_none")] }
                 }
+            } else if derives_deserialize && is_refineable_field(f) {
+                quote! { #[serde(default)] }
             } else {
                 quote! {}
             }
