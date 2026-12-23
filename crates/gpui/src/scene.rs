@@ -2748,10 +2748,13 @@ impl Occluder {
         }
         if quad.background.tag != crate::color::BackgroundTag::Solid
             || quad.background.solid.a < 1.0
-            || quad.border_widths.top.0 > 0.0
-            || quad.border_widths.right.0 > 0.0
-            || quad.border_widths.bottom.0 > 0.0
-            || quad.border_widths.left.0 > 0.0
+        {
+            return None;
+        }
+        let border = quad.border_widths;
+        if ![border.top, border.right, border.bottom, border.left]
+            .into_iter()
+            .all(|width| width.0.is_finite() && width.0 >= 0.)
         {
             return None;
         }
@@ -2775,10 +2778,10 @@ impl Occluder {
             (0., reach)
         };
         let mask = quad.content_mask.bounds;
-        let left = (bounds.left().0 + inset_x).max(mask.left().0) + 1.;
-        let top = (bounds.top().0 + inset_y).max(mask.top().0) + 1.;
-        let right = (bounds.right().0 - inset_x).min(mask.right().0) - 1.;
-        let bottom = (bounds.bottom().0 - inset_y).min(mask.bottom().0) - 1.;
+        let left = (bounds.left().0 + inset_x.max(border.left.0)).max(mask.left().0) + 1.;
+        let top = (bounds.top().0 + inset_y.max(border.top.0)).max(mask.top().0) + 1.;
+        let right = (bounds.right().0 - inset_x.max(border.right.0)).min(mask.right().0) - 1.;
+        let bottom = (bounds.bottom().0 - inset_y.max(border.bottom.0)).min(mask.bottom().0) - 1.;
         let width = right - left;
         let height = bottom - top;
         // Skip tiny occluders so dense text scenes with many row fills avoid scanning them.
@@ -3626,13 +3629,47 @@ mod tests {
     }
 
     #[test]
+    fn bordered_panels_occlude_only_the_fill_inside_all_four_edges() {
+        for style in [BorderStyle::Solid, BorderStyle::Dashed] {
+            let mut scene = Scene::default();
+            let mut panel = test_quad(10., 10., 300., 200., 1.);
+            panel.border_style = style;
+            panel.border_widths = Edges {
+                top: ScaledPixels(8.5),
+                right: ScaledPixels(38.25),
+                bottom: ScaledPixels(18.5),
+                left: ScaledPixels(24.),
+            };
+            panel.corner_radii = Corners::all(ScaledPixels(12.));
+            let exposed = [
+                test_quad(30., 80., 8., 8., 0.5),
+                test_quad(267., 80., 8., 8., 0.5),
+                test_quad(100., 18.75, 8., 8., 0.5),
+                test_quad(100., 183., 8., 8., 0.5),
+            ];
+            scene.push_layer();
+            for quad in exposed {
+                scene.insert_primitive(quad);
+            }
+            scene.insert_primitive(test_quad(90., 70., 80., 90., 0.5));
+            scene.pop_layer();
+            scene.insert_primitive(panel);
+            scene.finish();
+            assert_eq!(scene.culled_primitives(), 1);
+            for (kept, original) in scene.quads.iter().zip(exposed) {
+                assert_eq!(kept.bounds, original.bounds);
+            }
+        }
+    }
+
+    #[test]
     fn rounded_corners_borders_and_translucent_fills_do_not_occlude() {
         let mut scene = Scene::default();
         scene.insert_primitive(test_quad(50., 50., 40., 40., 0.5));
         let mut rounded = test_quad(48., 48., 120., 120., 1.0);
         rounded.corner_radii = Corners::all(ScaledPixels(16.));
         scene.insert_primitive(rounded);
-        let mut bordered = test_quad(20., 20., 120., 120., 1.0);
+        let mut bordered = test_quad(49.5, 49.5, 120., 120., 1.0);
         bordered.border_widths = Edges::all(ScaledPixels(1.));
         scene.insert_primitive(bordered);
         scene.insert_primitive(test_quad(20., 20., 120., 120., 0.99));
