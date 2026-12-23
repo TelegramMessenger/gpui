@@ -8323,9 +8323,9 @@ impl Window {
             | PlatformInput::TouchDrag(_)
             | PlatformInput::BackGesture(_)
             | PlatformInput::KeyDown(_) => true,
+            PlatformInput::KeyUp(event) => !event.keystroke.is_modifier_key(),
             PlatformInput::MouseExited(_)
             | PlatformInput::FileDrop(_)
-            | PlatformInput::KeyUp(_)
             | PlatformInput::ModifiersChanged(_) => false,
         };
 

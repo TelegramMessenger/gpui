@@ -2395,6 +2395,31 @@ mod tests {
     }
 
     #[crate::test]
+    fn releasing_another_key_cancels_a_standalone_modifier_tap(cx: &mut TestAppContext) {
+        let (cx, action_count, _) =
+            setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
+
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("f1").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::KeyUpEvent {
+            keystroke: Keystroke::parse("shift-f1").unwrap(),
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 0);
+
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_event(crate::KeyUpEvent {
+            keystroke: Keystroke::parse("shift").unwrap(),
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(action_count.get(), 1);
+    }
+
+    #[crate::test]
     fn test_pointer_and_capslock_input_cancel_pending_modifier_tap(cx: &mut TestAppContext) {
         let (cx, action_count, _) =
             setup_pending_input_test(cx, [KeyBinding::new("shift", TestAction, Some("Terminal"))]);
