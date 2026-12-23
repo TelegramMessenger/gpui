@@ -1268,7 +1268,12 @@ pub(crate) fn record_input(timing: InputTiming) {
 }
 
 pub(crate) fn record_view(timing: ViewTiming) {
-    with_journal(|journal| journal.record_event(ForegroundEvent::View(timing)));
+    with_journal(|journal| {
+        journal.detect_suspend_with(|_| timing.end);
+        if !journal.power_interrupted_since(timing.start) {
+            journal.record_event(ForegroundEvent::View(timing));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2005,6 +2010,65 @@ mod tests {
                     ForegroundJournalEntry::Event(ForegroundEvent::TaskPoll(_))
                 ))
         );
+    }
+
+    fn view_timing(start: Instant, duration: Duration) -> ViewTiming {
+        ViewTiming {
+            name: "test",
+            phase: crate::ViewPhase::Paint,
+            start,
+            end: start + duration,
+            self_duration: duration,
+        }
+    }
+
+    #[test]
+    fn record_view_drops_a_view_spanning_sleep_and_wake() {
+        let (executor, clock) = test_executor();
+        let (journal, _guard) = install_test_foreground_journal(32, 4, executor);
+        let mut collector = journal.collector();
+        let start = clock.now();
+        record_power_transition(PowerState::Suspended);
+        clock.advance(Duration::from_secs(5));
+        record_power_transition(PowerState::Awake);
+        record_view(view_timing(start, Duration::from_secs(5)));
+
+        let entries = collector.collect_unseen().entries;
+        assert!(!entries.iter().any(|entry| matches!(
+            entry,
+            ForegroundJournalEntry::Event(ForegroundEvent::View(_))
+        )));
+    }
+
+    #[test]
+    fn record_view_seals_the_interval_on_unnotified_suspend() {
+        let (executor, clock) = test_executor();
+        let (journal, _guard) = install_test_foreground_journal(32, 4, executor);
+        let mut collector = journal.collector();
+        let timing = view_timing(clock.now(), Duration::from_secs(2));
+        advance_test_suspended_time(Duration::from_secs(2));
+        record_view(timing);
+
+        let entries = collector.collect_unseen().entries;
+        assert!(matches!(
+            entries.as_slice(),
+            [ForegroundJournalEntry::Boundary(IntervalBoundary::PowerTransition { ended_at })]
+                if *ended_at == timing.end
+        ));
+    }
+
+    #[test]
+    fn record_view_keeps_an_uninterrupted_view() {
+        let (executor, clock) = test_executor();
+        let (journal, _guard) = install_test_foreground_journal(32, 4, executor);
+        let mut collector = journal.collector();
+        record_view(view_timing(clock.now(), Duration::from_millis(1)));
+
+        let entries = collector.collect_unseen().entries;
+        assert!(matches!(
+            entries.as_slice(),
+            [ForegroundJournalEntry::Event(ForegroundEvent::View(_))]
+        ));
     }
 
     #[test]
