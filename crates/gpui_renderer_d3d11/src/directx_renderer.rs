@@ -129,6 +129,7 @@ pub struct D3D11Renderer {
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
+    requested_size: Size<DevicePixels>,
     width: u32,
     height: u32,
 
@@ -437,6 +438,7 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            requested_size: Size::new(DevicePixels(1), DevicePixels(1)),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -706,10 +708,8 @@ impl D3D11Renderer {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Recreating DirectX devices")?;
-        let max_dimension = max_texture_dimension(&devices.device);
-        self.width = self.width.min(max_dimension);
-        self.height = self.height.min(max_dimension);
-        let resources = DirectXResources::new(&devices, self.width, self.height, target)
+        let (width, height) = self.target_dimensions(max_texture_dimension(&devices.device) as i32);
+        let resources = DirectXResources::new(&devices, width, height, target)
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectXGlobalElements")?;
@@ -732,6 +732,8 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.width = width;
+        self.height = height;
         self.skip_draws = true;
         self.damage.reset();
         self.presented = None;
@@ -1134,9 +1136,9 @@ impl D3D11Renderer {
 
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         // A window can span more pixels than fit in a texture. Recovery wouldn't help then.
+        self.requested_size = new_size;
         let max_dimension = self.atlas.max_texture_dimension().0;
-        let width = new_size.width.0.clamp(1, max_dimension) as u32;
-        let height = new_size.height.0.clamp(1, max_dimension) as u32;
+        let (width, height) = self.target_dimensions(max_dimension);
         if self.width == width && self.height == height {
             return Ok(());
         }
@@ -1180,6 +1182,12 @@ impl D3D11Renderer {
         }
 
         Ok(())
+    }
+
+    fn target_dimensions(&self, max_dimension: i32) -> (u32, u32) {
+        let width = self.requested_size.width.0.clamp(1, max_dimension) as u32;
+        let height = self.requested_size.height.0.clamp(1, max_dimension) as u32;
+        (width, height)
     }
 
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
@@ -2553,25 +2561,100 @@ mod tests {
     use gpui::{
         BorderStyle, Bounds, ContentMask, Corners, Edges, PathBuilder, Point, ScaledPixels,
     };
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::{
+        Foundation::HMODULE,
+        Graphics::{
+            Direct3D::{
+                D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_11_0,
+            },
+            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+            Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+        },
+    };
     use windows::core::{GUID, IUnknown, Interface};
 
     const TEST_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn test_renderer(width: i32, height: i32) -> Result<D3D11Renderer> {
         let devices = DirectXDevices::new()?;
+        test_renderer_with_devices(&devices, width, height)
+    }
+
+    fn test_renderer_with_devices(
+        devices: &DirectXDevices,
+        width: i32,
+        height: i32,
+    ) -> Result<D3D11Renderer> {
         let font_params = FontRenderingParams {
             gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
             grayscale_enhanced_contrast: 1.0,
             subpixel_enhanced_contrast: 0.5,
             is_bgr: false,
         };
-        let mut renderer = D3D11Renderer::new_offscreen(&devices, font_params)?;
+        let mut renderer = D3D11Renderer::new_offscreen(devices, font_params)?;
         renderer.try_resize(Size {
             width: DevicePixels(width),
             height: DevicePixels(height),
         })?;
         Ok(renderer)
+    }
+
+    fn warp_devices(feature_level: D3D_FEATURE_LEVEL) -> Result<DirectXDevices> {
+        let mut device: Option<ID3D11Device> = None;
+        let mut device_context = None;
+        // SAFETY: the feature level and both output slots live through the call.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[feature_level]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut device_context),
+            )?;
+        }
+        let device = device.context("WARP device missing")?;
+        let dxgi_device: IDXGIDevice = device.cast()?;
+        // SAFETY: the DXGI device is live, and creating a factory has no preconditions.
+        let (adapter, dxgi_factory) =
+            unsafe { (dxgi_device.GetAdapter()?.cast()?, CreateDXGIFactory1()?) };
+        Ok(DirectXDevices {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context: device_context.context("WARP device context missing")?,
+        })
+    }
+
+    #[test]
+    fn recovery_restores_requested_size_after_a_smaller_texture_limit() -> Result<()> {
+        let larger = warp_devices(D3D_FEATURE_LEVEL_11_0)?;
+        let smaller = warp_devices(D3D_FEATURE_LEVEL_10_1)?;
+        let narrow_limit = max_texture_dimension(&smaller.device) as i32;
+        let initial_width = narrow_limit + 1;
+        let latest_width = narrow_limit + 2;
+        let mut renderer = test_renderer_with_devices(&larger, initial_width, 8)?;
+        let target_width = |renderer: &D3D11Renderer| -> Result<i32> {
+            let target = renderer.render_target().context("render target missing")?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: the texture is live and the descriptor lives through the call.
+            unsafe { target.GetDesc(&mut desc) };
+            Ok(desc.Width as i32)
+        };
+        assert_eq!(target_width(&renderer)?, initial_width);
+
+        renderer.handle_device_lost(&smaller)?;
+        assert_eq!(target_width(&renderer)?, narrow_limit);
+        renderer.resize(Size::new(DevicePixels(latest_width), DevicePixels(8)));
+        assert_eq!(target_width(&renderer)?, narrow_limit);
+
+        renderer.handle_device_lost(&larger)?;
+        assert_eq!(target_width(&renderer)?, latest_width);
+        Ok(())
     }
 
     fn scaled_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
