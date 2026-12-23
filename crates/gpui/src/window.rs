@@ -4116,7 +4116,11 @@ impl Window {
     }
 
     pub(crate) fn appearance_changed(&mut self, cx: &mut App) {
-        self.appearance = self.platform_window.appearance();
+        let appearance = self.platform_window.appearance();
+        if self.appearance != appearance {
+            self.appearance = appearance;
+            self.mark_dirty();
+        }
 
         self.appearance_observers
             .clone()
@@ -13155,6 +13159,42 @@ mod tests {
             .simulate_appearance_change(WindowAppearance::Dark);
         cx.run_until_parked();
         assert_eq!(seen.get(), Some(WindowAppearance::Dark));
+    }
+
+    #[gpui::test]
+    fn cached_view_repaints_when_an_idle_window_changes_appearance(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            let child = fn_view(cx, |window, _| {
+                let color = if window.appearance() == WindowAppearance::Dark {
+                    crate::black()
+                } else {
+                    crate::white()
+                };
+                div().size_full().bg(color).into_any_element()
+            });
+            FnView(Box::new(move |_, _| cached_box(&child, 40.)))
+        });
+        let platform_window = cx.platform_window();
+        let painted_color = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.rendered_frame.scene.quads[0].background.solid)
+        };
+
+        assert_eq!(painted_color(cx), crate::white());
+        for (appearance, color) in [
+            (WindowAppearance::Dark, crate::black()),
+            (WindowAppearance::Light, crate::white()),
+        ] {
+            let wakes = platform_window.frame_wake_count();
+            platform_window.simulate_appearance_change(appearance);
+            cx.run_until_parked();
+            assert_eq!(painted_color(cx), color, "{appearance:?}");
+            assert!(platform_window.frame_wake_count() > wakes, "{appearance:?}");
+        }
+
+        let wakes = platform_window.frame_wake_count();
+        platform_window.simulate_appearance_change(WindowAppearance::Light);
+        cx.run_until_parked();
+        assert_eq!(platform_window.frame_wake_count(), wakes);
     }
 
     #[gpui::test]
