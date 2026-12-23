@@ -41,6 +41,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bench_metrics::{AllocationCounter, AllocationMetric, MetricScope};
+use criterion::measurement::Measurement as _;
 use gpui::prelude::*;
 use gpui::{
     BenchAppContext, Context, Entity, Window,
@@ -239,20 +241,22 @@ fn measure_prepared<State>(
     let mut state = window.update(|window, cx| tree.update(cx, |tree, _| prepare(tree, window)));
 
     let mut summary = SeedTotals::default();
-    let mut previous_iteration: Option<(Instant, Option<bench_metrics::AllocationStats>)> = None;
+    let allocation_counter =
+        AllocationCounter::new(AllocationMetric::Allocations, MetricScope::Process).ok();
+    let mut previous_iteration: Option<(Instant, Option<u64>)> = None;
     cx.bench_renderer(tree, |tree, window, cx| {
         // From one iteration's start to the next is one whole iteration, the frame
         // included, as Criterion times it; the reads add well under a microsecond.
         let now = Instant::now();
-        let stats = bench_metrics::allocation_stats();
-        if let Some((started, started_stats)) = previous_iteration {
+        let allocations = allocation_counter.as_ref().map(|counter| counter.start());
+        if let Some((started, started_allocations)) = previous_iteration {
             summary.elapsed += now - started;
             summary.iterations += 1;
-            if let Some((start, end)) = started_stats.zip(stats) {
-                summary.allocations += end.allocations - start.allocations;
+            if let Some((start, end)) = started_allocations.zip(allocations) {
+                summary.allocations += end - start;
             }
         }
-        previous_iteration = Some((now, stats));
+        previous_iteration = Some((now, allocations));
 
         mutate(&mut state, tree, window, cx);
     });

@@ -1210,12 +1210,29 @@ impl AllocationStats {
     }
 }
 
-/// Returns the process's allocation totals, or `None` when this binary's
-/// global allocator is not a [`CountingAllocator`]. Differences between two
-/// calls give the allocations, bytes, and live-heap change of the code between
-/// them, across every thread.
+/// Returns a snapshot of the process's allocation totals across every thread.
+/// Returns `None` if the binary has no [`CountingAllocator`] or the totals keep
+/// changing while sampled. For cumulative counts during continuous allocation,
+/// use a process-scoped [`AllocationCounter`].
 pub fn allocation_stats() -> Option<AllocationStats> {
-    allocation_counts::installed().then(allocation_counts::read)
+    if !allocation_counts::installed() {
+        return None;
+    }
+    stable_allocation_snapshot(allocation_counts::read_snapshot)
+}
+
+fn stable_allocation_snapshot(
+    mut read: impl FnMut() -> AllocationStats,
+) -> Option<AllocationStats> {
+    let mut previous = read();
+    for _ in 0..4 {
+        let current = read();
+        if current == previous {
+            return Some(current);
+        }
+        previous = current;
+    }
+    None
 }
 
 /// Counters shared by every thread, plus each thread's own. Each thread
@@ -1310,14 +1327,17 @@ mod allocation_counts {
         }
     }
 
-    pub(super) fn read() -> AllocationStats {
+    pub(super) fn read_snapshot() -> AllocationStats {
+        read(Ordering::Acquire)
+    }
+
+    pub(super) fn read(ordering: Ordering) -> AllocationStats {
         SHARDS
             .iter()
             .fold(AllocationStats::default(), |total, shard| AllocationStats {
-                allocations: total.allocations + shard.allocations.load(Ordering::Relaxed),
-                allocated_bytes: total.allocated_bytes
-                    + shard.allocated_bytes.load(Ordering::Relaxed),
-                freed_bytes: total.freed_bytes + shard.freed_bytes.load(Ordering::Relaxed),
+                allocations: total.allocations + shard.allocations.load(ordering),
+                allocated_bytes: total.allocated_bytes + shard.allocated_bytes.load(ordering),
+                freed_bytes: total.freed_bytes + shard.freed_bytes.load(ordering),
             })
     }
 }
@@ -1392,7 +1412,7 @@ impl AllocationCounter {
 
     fn read(&self) -> u64 {
         let stats = match self.scope {
-            MetricScope::Process => allocation_counts::read(),
+            MetricScope::Process => allocation_counts::read(std::sync::atomic::Ordering::Relaxed),
             MetricScope::CallingThread => allocation_counts::read_calling_thread(),
         };
         self.metric.read(&stats)
@@ -2144,7 +2164,7 @@ mod tests {
                 .expect("this test binary installs CountingAllocator");
         let bytes = AllocationCounter::new(AllocationMetric::AllocatedBytes, MetricScope::Process)
             .expect("this test binary installs CountingAllocator");
-        let before = allocation_stats().expect("CountingAllocator is installed");
+        let before = allocation_counts::read(Ordering::Relaxed);
         let allocations_start = allocations.start();
         let bytes_start = bytes.start();
 
@@ -2152,14 +2172,46 @@ mod tests {
         for _ in 0..10 {
             buffers.push(std::hint::black_box(vec![0_u8; 1 << 16]));
         }
-        let during = allocation_stats().expect("CountingAllocator is installed");
+        let during = allocation_counts::read(Ordering::Relaxed);
         drop(std::hint::black_box(buffers));
 
         assert!(allocations.end(allocations_start) >= 11.0);
         assert!(bytes.end(bytes_start) >= (10 << 16) as f64);
-        let after = allocation_stats().expect("CountingAllocator is installed");
+        let after = allocation_counts::read(Ordering::Relaxed);
         assert!(after.freed_bytes - during.freed_bytes >= 10 << 16);
         assert!(during.allocated_bytes - before.allocated_bytes >= 10 << 16);
+    }
+
+    #[test]
+    fn allocation_snapshot_retries_after_a_torn_read() {
+        let torn = AllocationStats {
+            allocations: 1,
+            allocated_bytes: 0,
+            freed_bytes: 512 * 1024,
+        };
+        let released = AllocationStats {
+            allocated_bytes: torn.freed_bytes,
+            ..torn
+        };
+        let mut readings = [torn, released, released].into_iter();
+        assert_eq!(
+            stable_allocation_snapshot(|| readings.next().unwrap()),
+            Some(released)
+        );
+    }
+
+    #[test]
+    fn allocation_snapshot_is_unavailable_if_the_worker_keeps_allocating() {
+        let mut allocations = 0;
+        let sample = stable_allocation_snapshot(|| {
+            allocations += 1;
+            AllocationStats {
+                allocations,
+                allocated_bytes: allocations * 1024,
+                freed_bytes: allocations * 1024,
+            }
+        });
+        assert_eq!(sample, None);
     }
 
     #[test]
