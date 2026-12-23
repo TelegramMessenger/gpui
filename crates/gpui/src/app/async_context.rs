@@ -364,8 +364,17 @@ impl AsyncWindowContext {
         &mut self,
         read: impl FnOnce(&G, &Window, &App) -> R,
     ) -> Result<R> {
-        self.app
-            .update_window(self.window, |_, window, cx| read(cx.global(), window, cx))
+        let app = self.app.app.upgrade().context("app was released")?;
+        let app = app.try_borrow()?;
+        if app.quitting {
+            bail!("app is quitting");
+        }
+        let window = app
+            .windows
+            .get(self.window.window_id())
+            .and_then(Option::as_deref)
+            .context("window not found")?;
+        Ok(read(app.global(), window, &app))
     }
 
     /// A convenience method for [`App::update_global`](BorrowAppContext::update_global).
@@ -660,6 +669,74 @@ mod tests {
         assert!(
             other_async_app
                 .read_window(&other_window, |view, app| view.read(app).0)
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
+    fn async_window_read_global_uses_shared_borrow(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        cx.set_global(TestGlobal);
+        let window = cx.add_window(|_, _| TestView(42));
+        let entity = cx.new(|_| ());
+        let async_app = cx.to_async();
+        let mut async_window = AsyncWindowContext::new_context(async_app, window.into());
+
+        cx.read_entity(&entity, |_, _| {
+            let value = AsyncWindowContext::read_global::<TestGlobal, _>(
+                &mut async_window,
+                |_, current_window, app| {
+                    assert_eq!(current_window.window_handle(), window.into());
+                    app.read_window(&window, |view, app| view.read(app).0)
+                        .unwrap()
+                },
+            )
+            .unwrap();
+            assert_eq!(value, 42);
+        });
+
+        let released = Rc::new(Cell::new(false));
+        let ephemeral = cx.new(|cx| {
+            let released = released.clone();
+            cx.on_release(move |_, _| released.set(true)).detach();
+        });
+        drop(ephemeral);
+        let value =
+            AsyncWindowContext::read_global::<TestGlobal, _>(&mut async_window, |_, _, app| {
+                app.read_window(&window, |view, app| view.read(app).0)
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(value, 42);
+        assert!(!released.get());
+
+        cx.update(|_| {
+            let err =
+                AsyncWindowContext::read_global::<TestGlobal, _>(&mut async_window, |_, _, _| ())
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("RefCell already borrowed"),
+                "{err}"
+            );
+        });
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        assert!(
+            AsyncWindowContext::read_global::<TestGlobal, _>(&mut async_window, |_, _, _| ())
+                .is_err()
+        );
+
+        let mut other = cx.new_app();
+        other.set_global(TestGlobal);
+        let other_window = other.add_window(|_, _| TestView(7));
+        let mut other_async_window =
+            AsyncWindowContext::new_context(other.to_async(), other_window.into());
+        drop(other);
+        assert!(
+            AsyncWindowContext::read_global::<TestGlobal, _>(&mut other_async_window, |_, _, _| ())
                 .is_err()
         );
     }
