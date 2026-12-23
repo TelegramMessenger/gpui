@@ -869,6 +869,39 @@ fn glyph_bounds(case: &&str, cx: &mut BenchAppContext) {
 }
 
 #[cfg(target_os = "windows")]
+#[gpui::bench(inputs = ["keycaps_8", "keycaps_64", "keycaps_256", "stars", "spaced", "color"], input_name = "emoji_fallback", group = "LineLayout")]
+fn emoji_fallback(case: &&str, cx: &mut BenchAppContext) {
+    let system = gpui_platform::current_text_system();
+    let font_id = system.font_id(&font("Segoe UI")).unwrap();
+    let keycap = "1\u{FE0F}\u{20E3}";
+    let text = match *case {
+        "keycaps_8" => keycap.repeat(8),
+        "keycaps_64" => keycap.repeat(64),
+        "keycaps_256" => keycap.repeat(256),
+        "stars" => "⭐".repeat(64),
+        "spaced" => format!("{keycap} ").repeat(64),
+        "color" => "🚀".repeat(64),
+        _ => unreachable!(),
+    };
+    let runs = [gpui::FontRun {
+        font_id,
+        len: text.len(),
+    }];
+    let layout = || system.layout_line(&text, px(16.), &runs);
+    let line = layout();
+    assert_eq!(line.len, text.len());
+    assert!(line.width > gpui::Pixels::ZERO);
+    assert!(
+        line.runs
+            .iter()
+            .any(|run| run.glyphs.iter().any(|glyph| glyph.is_emoji))
+    );
+    cx.bench_iter(|_| {
+        black_box(layout());
+    });
+}
+
+#[cfg(target_os = "windows")]
 #[gpui::bench(inputs = ["grayscale", "cleartype", "emoji", "interleaved", "pixels-only"], input_name = "raster", group = "LineLayout")]
 fn glyph_raster(case: &&str, cx: &mut BenchAppContext) {
     let system = gpui_platform::current_text_system();
@@ -1169,7 +1202,7 @@ gpui::bench_group!(
     glyph_bounds
 );
 #[cfg(target_os = "windows")]
-gpui::bench_group!(direct_write, glyph_raster);
+gpui::bench_group!(direct_write, glyph_raster, emoji_fallback);
 #[cfg(target_os = "windows")]
 gpui::bench_main!(benches, direct_write);
 #[cfg(not(target_os = "windows"))]

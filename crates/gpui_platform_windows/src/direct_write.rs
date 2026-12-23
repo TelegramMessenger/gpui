@@ -2194,20 +2194,32 @@ fn monochrome_emoji(
                 .glyph_for_char(character)
                 .is_some_and(|glyph_id| emoji_font.face_info.is_color_glyph(glyph_id))
     };
-    let mut utf16_offset = 0;
-    text.grapheme_indices(true)
-        .filter_map(|(index, grapheme)| {
-            let range = DWRITE_TEXT_RANGE {
-                startPosition: utf16_offset,
-                length: grapheme.encode_utf16().count() as u32,
-            };
-            utf16_offset += range.length;
-            (has_emoji_presentation(grapheme)
-                && !color_glyph_indices.contains(&index)
-                && grapheme.chars().next().is_some_and(has_color_glyph))
-            .then_some(range)
-        })
-        .collect()
+    let mut ranges: Vec<DWRITE_TEXT_RANGE> = Vec::new();
+    let mut byte_end = 0;
+    let mut utf16_end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if color_glyph_indices.contains(&index)
+            || !has_emoji_presentation(grapheme)
+            || !grapheme.chars().next().is_some_and(has_color_glyph)
+        {
+            continue;
+        }
+        let length = grapheme.encode_utf16().count() as u32;
+        if index == byte_end
+            && let Some(previous) = ranges.last_mut()
+        {
+            previous.length += length;
+        } else {
+            utf16_end += text[byte_end..index].encode_utf16().count() as u32;
+            ranges.push(DWRITE_TEXT_RANGE {
+                startPosition: utf16_end,
+                length,
+            });
+        }
+        byte_end = index + grapheme.len();
+        utf16_end += length;
+    }
+    ranges
 }
 
 /// Returns whether `grapheme` should look like an emoji rather than text, by the rules of
@@ -3860,6 +3872,63 @@ mod tests {
             .flat_map(|run| &run.glyphs)
             .map(|glyph| (glyph.index, glyph.is_emoji))
             .collect()
+    }
+
+    #[test]
+    fn emoji_fallback_joins_only_adjacent_utf16_ranges() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let state = fonts.state.read();
+        let emoji = state.emoji_font(&fonts.components).context("emoji font")?;
+        let prefix = "𐐀⭐♥\u{FE0F}1\u{FE0F}\u{20E3}";
+        let text = format!("{prefix}⭐▶\u{FE0F}⭐\u{FE0E}©\u{FE0F}#\u{FE0F}\u{20E3} ⭐");
+        let colored = gpui::ShapedRun {
+            font_id: gpui::FontId(0),
+            glyphs: gpui::ShapedGlyphs::from_vec(vec![gpui::ShapedGlyph {
+                id: GlyphId(1),
+                position: gpui::point(px(0.), px(0.)),
+                index: prefix.len(),
+                is_emoji: true,
+            }]),
+        };
+        let ranges = super::monochrome_emoji(&text, &[colored], emoji);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| (r.startPosition, r.length))
+                .collect::<Vec<_>>(),
+            [(2, 6), (9, 2), (13, 5), (19, 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_emoji_keep_color_across_font_runs() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let left = "ж⭐♥\u{FE0F}";
+        let right = "1\u{FE0F}\u{20E3}©\u{FE0F}b";
+        let runs = [
+            FontRun {
+                font_id: fonts.font_id(&gpui::font("Segoe UI"))?,
+                len: left.len(),
+            },
+            FontRun {
+                font_id: fonts.font_id(&gpui::font("Consolas").italic())?,
+                len: right.len(),
+            },
+        ];
+        let text = format!("{left}{right}");
+        assert_eq!(
+            is_emoji_by_grapheme(&fonts, &text, &runs),
+            [
+                (0, false),
+                (2, true),
+                (5, true),
+                (11, true),
+                (18, true),
+                (23, false)
+            ]
+        );
+        Ok(())
     }
 
     /// DirectWrite takes these from a font that draws them in black: the base font when it maps
