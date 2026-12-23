@@ -783,11 +783,11 @@ impl Platform for TestPlatform {
     fn add_recent_document(&self, _paths: &Path) {}
 
     fn app_path(&self) -> Result<std::path::PathBuf> {
-        unimplemented!()
+        Ok(std::env::current_exe()?)
     }
 
-    fn path_for_auxiliary_executable(&self, _name: &str) -> Result<std::path::PathBuf> {
-        unimplemented!()
+    fn path_for_auxiliary_executable(&self, name: &str) -> Result<std::path::PathBuf> {
+        gpui_util::sibling_executable(name)
     }
 
     fn set_cursor_style(&self, style: crate::CursorStyle) {

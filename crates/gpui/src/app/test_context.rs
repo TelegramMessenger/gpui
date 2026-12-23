@@ -1523,6 +1523,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn executable_paths_resolve_to_the_test_binary(cx: &mut TestAppContext) {
+        let executable = std::env::current_exe().unwrap();
+
+        let app_path = cx.update(|cx| cx.app_path()).unwrap();
+        assert_eq!(app_path, executable);
+
+        let helper = format!("helper{}", std::env::consts::EXE_SUFFIX);
+        let helper_path = cx
+            .update(|cx| cx.path_for_auxiliary_executable(&helper))
+            .unwrap();
+        assert_eq!(helper_path, executable.with_file_name(helper));
+        assert!(
+            cx.update(|cx| cx.path_for_auxiliary_executable("../helper"))
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
     fn test_mobile_lifecycle_subscriptions(cx: &mut TestAppContext) {
         use crate::AppLifecyclePhase;
 
