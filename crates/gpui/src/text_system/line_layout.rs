@@ -1888,10 +1888,14 @@ impl LineLayout {
 
         for (run_ix, run) in self.runs.iter().enumerate() {
             let glyphs = &run.glyphs;
+            let ordered = glyphs.position_order == GlyphPositionOrder::NonDecreasing;
             let skip = glyphs.len() >= 64
-                && glyphs.position_order == GlyphPositionOrder::NonDecreasing
-                && continuation.is_none()
-                && wrap_width.0.is_finite();
+                && wrap_width.0.is_finite()
+                && if ordered {
+                    continuation.is_none()
+                } else {
+                    glyphs[8].position.x - glyphs[0].position.x <= wrap_width
+                };
             let at = |glyph_ix| WrapBoundary { run_ix, glyph_ix };
             let mut glyph_ix = 0;
             while glyph_ix < glyphs.len() {
@@ -1918,9 +1922,23 @@ impl LineLayout {
                     let rest = &glyphs[glyph_ix + 1..];
                     let fits = |g: &ShapedGlyph| !wrapping.overflows(g.position.x, wrap_width);
                     if rest.get(7).is_some_and(fits) {
-                        let count = 8 + rest[8..].partition_point(fits);
-                        if let Some(index) =
-                            WrapPlan::last_preferred(preferred, flat, flat + count - 1)
+                        let count = if ordered {
+                            8 + rest[8..].partition_point(fits)
+                        } else {
+                            // The probe only predicts whether scanning will pay off.
+                            // Check every x and leave a cluster start pending.
+                            let count = rest.iter().take_while(|g| fits(g)).count();
+                            match continuation {
+                                Some(bits) => {
+                                    WrapPlan::prev_non_continuation(bits, flat + count).unwrap()
+                                        - flat
+                                }
+                                None => count,
+                            }
+                        };
+                        if count > 0
+                            && let Some(index) =
+                                WrapPlan::last_preferred(preferred, flat, flat + count - 1)
                         {
                             let index = index - offset;
                             wrapping.prefer((at(index), glyphs[index].position.x));
