@@ -27,7 +27,7 @@ use gpui_util::{
     canonical_float_bits,
     collections::{FxBuildHasher, FxHashMap, FxHashSet},
 };
-use hashlink::LruCache;
+use hashlink::{LinkedHashMap, LruCache};
 use itertools::{Either, Itertools};
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::{SmallVec, smallvec};
@@ -312,6 +312,7 @@ impl Drop for MissingGlyphReceiver {
 /// process.
 const MAX_RASTER_BOUNDS: usize = 1 << 16;
 const MAX_IDLE_WRAPPERS: usize = 64;
+const MAX_FONT_RESOLUTIONS: usize = 4096;
 
 /// The GPUI text rendering sub system.
 pub struct TextSystem {
@@ -334,9 +335,18 @@ enum CachedFont {
     Missing(Arc<anyhow::Error>),
 }
 
+type FontResolutions<T> = LinkedHashMap<Font, T, FxBuildHasher>;
+
+fn remember_resolution<T>(cache: &mut FontResolutions<T>, font: Font, resolution: T) {
+    cache.insert(font, resolution);
+    if cache.len() > MAX_FONT_RESOLUTIONS {
+        cache.pop_front();
+    }
+}
+
 #[derive(Default)]
 struct FontCache {
-    resolutions: FxHashMap<Font, CachedFont>,
+    resolutions: FontResolutions<CachedFont>,
     direct_fonts: FxHashMap<FontId, Font>,
 }
 
@@ -345,7 +355,7 @@ impl FontCache {
         if let CachedFont::Direct(id) = resolution {
             self.direct_fonts.entry(id).or_insert_with(|| font.clone());
         }
-        self.resolutions.insert(font, resolution);
+        remember_resolution(&mut self.resolutions, font, resolution);
     }
 }
 
@@ -839,7 +849,7 @@ const MAX_DENSE_FONT_METRICS: usize = 256;
 struct WindowFontCache {
     font_generation: usize,
     last_fonts: [Option<(Font, FontId)>; 2],
-    font_ids_by_font: FxHashMap<Font, FontId>,
+    font_ids_by_font: FontResolutions<FontId>,
     font_metrics: Vec<Option<FontMetrics>>,
 }
 
@@ -870,7 +880,7 @@ impl WindowTextSystem {
             font_cache: RefCell::new(WindowFontCache {
                 font_generation,
                 last_fonts: [None, None],
-                font_ids_by_font: FxHashMap::default(),
+                font_ids_by_font: FontResolutions::default(),
                 font_metrics: Vec::new(),
             }),
             text_system,
@@ -887,7 +897,7 @@ impl WindowTextSystem {
             let mut cache = self.font_cache.borrow_mut();
             if cache.font_generation != generation {
                 cache.last_fonts = [None, None];
-                cache.font_ids_by_font = FxHashMap::default();
+                cache.font_ids_by_font = FontResolutions::default();
                 cache.font_generation = generation;
             }
             if let Some((last_font, font_id)) = &cache.last_fonts[slot]
@@ -905,7 +915,7 @@ impl WindowTextSystem {
         let mut cache = self.font_cache.borrow_mut();
         if cache.font_generation == self.font_generation() {
             cache.last_fonts[slot] = Some((font.clone(), font_id));
-            cache.font_ids_by_font.insert(font.clone(), font_id);
+            remember_resolution(&mut cache.font_ids_by_font, font.clone(), font_id);
         }
         font_id
     }
@@ -1823,6 +1833,7 @@ pub(crate) mod font_resolution_tests {
         pub(crate) rasterize_calls: AtomicUsize,
         pub(crate) layout_line_calls: AtomicUsize,
         returned_font_id: AtomicUsize,
+        only_family: Option<&'static str>,
     }
 
     impl CountingTextSystem {
@@ -1834,6 +1845,7 @@ pub(crate) mod font_resolution_tests {
                 rasterize_calls: AtomicUsize::new(0),
                 layout_line_calls: AtomicUsize::new(0),
                 returned_font_id: AtomicUsize::new(initial_font_id),
+                only_family: None,
             }
         }
     }
@@ -1846,8 +1858,14 @@ pub(crate) mod font_resolution_tests {
         fn all_font_names(&self) -> Vec<String> {
             Vec::new()
         }
-        fn font_id(&self, _descriptor: &Font) -> Result<FontId> {
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
             self.font_id_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .only_family
+                .is_some_and(|family| descriptor.family.as_str() != family)
+            {
+                anyhow::bail!("missing font {}", descriptor.family);
+            }
             Ok(FontId(self.returned_font_id.load(Ordering::SeqCst)))
         }
         fn font_metrics(&self, font_id: FontId) -> FontMetrics {
@@ -1898,6 +1916,44 @@ pub(crate) mod font_resolution_tests {
         ) -> TextRenderingMode {
             NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
         }
+    }
+
+    #[test]
+    fn font_resolution_caches_stay_bounded_as_documents_change() {
+        let mut platform = CountingTextSystem::new(3);
+        platform.only_family = Some("Arial");
+        let platform = Arc::new(platform);
+        let system = Arc::new(TextSystem::new(platform.clone()));
+        let window = WindowTextSystem::new(system.clone());
+        let direct = font("Arial");
+        let id = window.resolve_font(&direct);
+        for index in 0..4 * MAX_FONT_RESOLUTIONS {
+            let family = SharedString::from(format!("Document font {index}"));
+            let requested = font(family.clone());
+            if index % 2 == 0 {
+                assert_eq!(
+                    system.resolve_font_stack(direct.clone(), [family].into_iter()),
+                    Some(id)
+                );
+            } else {
+                assert_eq!(window.resolve_font(&requested), id);
+            }
+        }
+        let global = system.fonts.read().resolutions.len();
+        let local = window.font_cache.borrow().font_ids_by_font.len();
+        assert!(
+            global <= MAX_FONT_RESOLUTIONS && local <= MAX_FONT_RESOLUTIONS,
+            "retained {global} global and {local} window resolutions"
+        );
+        assert_eq!(system.get_font_for_id(id), Some(direct.clone()));
+        let recent = font(format!("Document font {}", 4 * MAX_FONT_RESOLUTIONS - 1));
+        let calls = platform.font_id_calls.load(Ordering::SeqCst);
+        assert_eq!(system.resolve_font(&recent), id);
+        assert_eq!(window.resolve_font(&recent), id);
+        assert_eq!(platform.font_id_calls.load(Ordering::SeqCst), calls);
+        system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(window.resolve_font(&recent), FontId(4));
+        assert_eq!(system.get_font_for_id(FontId(4)), Some(direct));
     }
 
     #[test]
