@@ -684,7 +684,8 @@ impl<'a> A11ySubtreeBuilder<'a> {
         let mut hasher = std::hash::DefaultHasher::default();
         self.parent_id.0.hash(&mut hasher);
         key.hash(&mut hasher);
-        NodeId(hasher.finish())
+        let hash = hasher.finish();
+        NodeId(if hash == ROOT_NODE_ID.0 { 1 } else { hash })
     }
 
     /// Append a synthetic leaf node as a child of this element's node.
@@ -765,7 +766,7 @@ impl A11yNodeBuilder {
     fn can_push(&mut self, id: NodeId) -> bool {
         debug_assert!(!self.ids_stack.is_empty(), "node pushed before push_root");
 
-        if !self.seen_ids.insert(id) {
+        if id == ROOT_NODE_ID || !self.seen_ids.insert(id) {
             debug_assert!(
                 false,
                 "Duplicate a11y node id: {id:?}. In a release build, this node would be silently discarded from the a11y tree."
@@ -1064,7 +1065,7 @@ impl A11yNodeBuilder {
 mod tests {
     // Import specific items rather than glob-importing `super`, which would pull
     // in gpui's own `test` attribute macro and shadow the standard one.
-    use super::{A11y, A11yNodeBuilder, ROOT_NODE_ID};
+    use super::{A11y, A11yNodeBuilder, A11ySubtreeBuilder, ROOT_NODE_ID};
     use crate::{Bounds, ContentMask, FocusId};
     use accesskit::{NodeId, Role};
     use std::sync::{Arc, atomic::AtomicBool};
@@ -1463,6 +1464,65 @@ mod tests {
         a11y.rollback(checkpoint);
         a11y.end_transaction();
         assert_eq!(a11y.node_bounds[&id], original);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Duplicate a11y node id"))]
+    fn push_child_rejects_root_node_id() {
+        let mut builder = new_builder();
+        let parent = NodeId(1);
+        assert!(builder.push(parent, test_node()));
+
+        let mut subtree = A11ySubtreeBuilder::new(parent, &mut builder);
+        let child = subtree.synthetic_node_id("child");
+        assert_ne!(child, ROOT_NODE_ID);
+        assert!(subtree.push_child(child, test_node()));
+        assert!(!subtree.push_child(ROOT_NODE_ID, test_node()));
+        builder.pop();
+
+        let update = builder.finalize();
+        assert_eq!(
+            update
+                .nodes
+                .iter()
+                .filter(|(id, _)| *id == ROOT_NODE_ID)
+                .count(),
+            1
+        );
+        assert!(
+            update
+                .nodes
+                .iter()
+                .all(|(_, node)| !node.children().contains(&ROOT_NODE_ID))
+        );
+        let (_, parent_node) = update.nodes.iter().find(|(id, _)| *id == parent).unwrap();
+        assert_eq!(parent_node.children(), &[child]);
+        let (_, root_node) = update
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == ROOT_NODE_ID)
+            .unwrap();
+        assert_eq!(root_node.role(), Role::Window);
+        assert_eq!(root_node.children(), &[parent]);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Duplicate a11y node id"))]
+    fn push_node_rejects_root_node_id() {
+        let mut a11y = new_a11y();
+        assert!(!a11y.push_node(
+            ROOT_NODE_ID,
+            test_node(),
+            Bounds::default(),
+            ContentMask::default(),
+        ));
+        assert!(!a11y.node_bounds.contains_key(&ROOT_NODE_ID));
+
+        let update = a11y.end_frame(Default::default());
+        assert_eq!(update.nodes.len(), 1);
+        assert_eq!(update.nodes[0].0, ROOT_NODE_ID);
+        assert_eq!(update.nodes[0].1.role(), Role::Window);
+        assert!(update.nodes[0].1.children().is_empty());
     }
 
     #[test]
