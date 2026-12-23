@@ -1,18 +1,17 @@
-use calloop::{
-    EventLoop, PostAction,
-    channel::{self, Sender},
-    timer::TimeoutAction,
-};
+use calloop::{EventLoop, PostAction};
 use gpui_util::ResultExt;
+use parking_lot::Mutex;
 
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     mem::MaybeUninit,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -20,14 +19,89 @@ use gpui::{
     ThreadPriority, profiler,
 };
 
+#[derive(Default)]
+struct TimerQueue {
+    pending: BinaryHeap<TimerAfter>,
+    sequence: u64,
+    closed: bool,
+}
+
 struct TimerAfter {
-    duration: Duration,
+    // Overflowed deadlines stay pending behind every finite deadline.
+    deadline: Option<Reverse<Instant>>,
+    sequence: u64,
     runnable: RunnableVariant,
+}
+
+impl PartialEq for TimerAfter {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for TimerAfter {}
+
+impl PartialOrd for TimerAfter {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerAfter {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| other.sequence.cmp(&self.sequence))
+    }
+}
+
+fn run_timers(timers: &Mutex<TimerQueue>, source: calloop::ping::PingSource) {
+    // Disconnect senders even if a runnable unwinds the timer thread.
+    let _disconnect = gpui_util::defer(|| {
+        let mut queue = timers.lock();
+        queue.closed = true;
+        let pending = std::mem::take(&mut queue.pending);
+        drop(queue);
+        drop(pending);
+    });
+    let mut event_loop = EventLoop::try_new().expect("Failed to initialize timer loop!");
+    event_loop
+        .handle()
+        .insert_source(source, |(), _, _| {})
+        .expect("Failed to register timer wakeup");
+
+    loop {
+        let mut queue = timers.lock();
+        if queue.closed {
+            break;
+        }
+        let timeout = queue
+            .pending
+            .peek()
+            .and_then(|first| first.deadline)
+            .map(|Reverse(deadline)| deadline.saturating_duration_since(Instant::now()));
+        if timeout == Some(Duration::ZERO) {
+            let runnable = queue.pending.pop().unwrap().runnable;
+            drop(queue);
+            let location = runnable.metadata().location;
+            let spawned = runnable.metadata().spawned;
+            profiler::update_running_task(spawned, location);
+            runnable.run();
+            profiler::save_task_timing();
+            continue;
+        }
+        drop(queue);
+        // A ping between unlocking and dispatch stays readable until dispatch consumes it.
+        if event_loop.dispatch(timeout, &mut ()).log_err().is_none() {
+            break;
+        }
+    }
 }
 
 pub(crate) struct LinuxDispatcher {
     main_sender: PriorityQueueCalloopSender<RunnableVariant>,
-    timer_sender: Sender<TimerAfter>,
+    timers: Arc<Mutex<TimerQueue>>,
+    timer_ping: calloop::ping::Ping,
     background_sender: PriorityQueueSender<RunnableVariant>,
     _background_threads: Vec<thread::JoinHandle<()>>,
     main_thread_id: thread::ThreadId,
@@ -59,57 +133,54 @@ impl LinuxDispatcher {
             })
             .collect::<Vec<_>>();
 
-        let (timer_sender, timer_channel) = calloop::channel::channel::<TimerAfter>();
-        let timer_thread = std::thread::Builder::new()
+        let timers = Arc::new(Mutex::new(TimerQueue::default()));
+        let thread_timers = timers.clone();
+        let (timer_ping, source) = calloop::ping::make_ping().expect("Failed to create timer ping");
+        let timer_thread = thread::Builder::new()
             .name("Timer".to_owned())
-            .spawn(move || {
-                let mut event_loop: EventLoop<()> =
-                    EventLoop::try_new().expect("Failed to initialize timer loop!");
-
-                let handle = event_loop.handle();
-                let timer_handle = event_loop.handle();
-                let signal = event_loop.get_signal();
-                handle
-                    .insert_source(timer_channel, move |e, _, _| {
-                        // The dispatcher owning the sender is gone; timers already
-                        // scheduled would run tasks nothing can observe.
-                        if let channel::Event::Closed = e {
-                            signal.stop();
-                        }
-                        if let channel::Event::Msg(timer) = e {
-                            let mut runnable = Some(timer.runnable);
-                            timer_handle
-                                .insert_source(
-                                    calloop::timer::Timer::from_duration(timer.duration),
-                                    move |_, _, _| {
-                                        if let Some(runnable) = runnable.take() {
-                                            let location = runnable.metadata().location;
-                                            let spawned = runnable.metadata().spawned;
-                                            profiler::update_running_task(spawned, location);
-                                            runnable.run();
-                                            profiler::save_task_timing();
-                                        }
-                                        TimeoutAction::Drop
-                                    },
-                                )
-                                .expect("Failed to start timer");
-                        }
-                    })
-                    .expect("Failed to start timer thread");
-
-                event_loop.run(None, &mut (), |_| {}).log_err();
-            })
+            .spawn(move || run_timers(&thread_timers, source))
             .unwrap();
 
         background_threads.push(timer_thread);
 
         Self {
             main_sender,
-            timer_sender,
+            timers,
+            timer_ping,
             background_sender,
             _background_threads: background_threads,
             main_thread_id: thread::current().id(),
         }
+    }
+
+    fn schedule_timer(&self, deadline: Option<Instant>, runnable: RunnableVariant) {
+        let mut queue = self.timers.lock();
+        if queue.closed {
+            // Canceling the runnable would panic an awaiter during shutdown.
+            std::mem::forget(runnable);
+            return;
+        }
+
+        let deadline = deadline.map(Reverse);
+        let wake = deadline > queue.pending.peek().and_then(|first| first.deadline);
+        let sequence = queue.sequence;
+        queue.sequence += 1;
+        queue.pending.push(TimerAfter {
+            deadline,
+            sequence,
+            runnable,
+        });
+        drop(queue);
+        if wake {
+            self.timer_ping.ping();
+        }
+    }
+}
+
+impl Drop for LinuxDispatcher {
+    fn drop(&mut self) {
+        // Dropping the sole timer_ping after this wakes the loop on close.
+        self.timers.lock().closed = true;
     }
 }
 
@@ -141,12 +212,7 @@ impl PlatformDispatcher for LinuxDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        if let Err(err) = self.timer_sender.send(TimerAfter { duration, runnable }) {
-            // The timer thread has shut down. Dropping a scheduled runnable cancels its task
-            // and makes the next poll of any awaiter panic. Leaking leaves the task pending,
-            // which is acceptable during shutdown.
-            std::mem::forget(err);
-        }
+        self.schedule_timer(Instant::now().checked_add(duration), runnable);
     }
 
     fn spawn_dedicated_thread(
@@ -349,7 +415,70 @@ impl<T> calloop::EventSource for PriorityQueueCalloopReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::atomic::AtomicUsize, time::Instant};
+    use std::sync::{atomic::AtomicUsize, mpsc};
+
+    #[test]
+    fn timers_wake_in_deadline_order_and_stop_on_drop() {
+        struct Capture(mpsc::Sender<RunnableVariant>);
+
+        impl PlatformDispatcher for Capture {
+            fn is_main_thread(&self) -> bool {
+                true
+            }
+            fn dispatch(&self, runnable: RunnableVariant, _: Priority) {
+                self.0.send(runnable).unwrap();
+            }
+            fn dispatch_on_main_thread(&self, _: RunnableVariant, _: Priority) {
+                unreachable!()
+            }
+            fn dispatch_after(&self, _: Duration, _: RunnableVariant) {
+                unreachable!()
+            }
+            fn spawn_dedicated_thread(
+                &self,
+                _: String,
+                _: ThreadPriority,
+                _: Box<dyn FnOnce() + Send>,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let (capture, tasks) = mpsc::channel();
+        let executor =
+            gpui::ForegroundExecutor::new(Arc::new(Capture(capture))).background_executor();
+        let (tx, rx) = mpsc::channel();
+        let task = |id| {
+            let tx = tx.clone();
+            executor.spawn(async move { tx.send(id).unwrap() }).detach();
+            tasks.recv().unwrap()
+        };
+        let (sender, _receiver) = PriorityQueueCalloopReceiver::new();
+        let mut dispatcher = LinuxDispatcher::new(sender);
+        dispatcher.dispatch_after(Duration::from_secs(60), task(4));
+        dispatcher.dispatch_after(Duration::MAX, task(5));
+        dispatcher.dispatch_after(Duration::ZERO, task(0));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), 0);
+        thread::sleep(Duration::from_millis(10));
+
+        let due = Instant::now() + Duration::from_millis(50);
+        dispatcher.schedule_timer(Some(due), task(2));
+        dispatcher.schedule_timer(Some(due), task(3));
+        dispatcher.dispatch_after(Duration::ZERO, task(1));
+        for id in 1..=3 {
+            assert_eq!(rx.recv_timeout(timeout).unwrap(), id);
+        }
+
+        let timer = dispatcher._background_threads.pop().unwrap();
+        drop(dispatcher);
+        drop(tx);
+        assert_eq!(
+            rx.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        timer.join().unwrap();
+    }
 
     struct CountingSource<S> {
         inner: S,
