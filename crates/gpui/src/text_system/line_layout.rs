@@ -3847,19 +3847,23 @@ impl CacheKey {
     }
 }
 
-fn layout_bytes(layout: &LineLayout) -> usize {
-    let glyphs = layout
-        .runs
-        .iter()
-        .map(|run| run.glyphs.glyphs.capacity() * size_of::<ShapedGlyph>())
-        .sum::<usize>();
-    arc_bytes::<LineLayout>() + layout.runs.capacity() * size_of::<ShapedRun>() + glyphs
+fn layout_bytes_and_glyph_count(layout: &LineLayout) -> (usize, usize) {
+    let mut capacity = 0;
+    let mut count = 0;
+    for run in &layout.runs {
+        capacity += run.glyphs.glyphs.capacity();
+        count += run.glyphs.len();
+    }
+    let bytes = arc_bytes::<LineLayout>()
+        + layout.runs.capacity() * size_of::<ShapedRun>()
+        + capacity * size_of::<ShapedGlyph>();
+    (bytes, count)
 }
 
 /// Bytes retained by a cached line, including the wrap plan it may build later.
 fn line_bytes(key: &CacheKey, layout: &LineLayout) -> usize {
-    let glyph_count = layout.runs.iter().map(|run| run.glyphs.len()).sum();
-    key.entry_bytes::<CachedLine>() + layout_bytes(layout) + WrapPlan::max_heap_bytes(glyph_count)
+    let (bytes, glyph_count) = layout_bytes_and_glyph_count(layout);
+    key.entry_bytes::<CachedLine>() + bytes + WrapPlan::max_heap_bytes(glyph_count)
 }
 
 /// Bytes retained by a cached wrapped line, not counting an unwrapped line it shares.
@@ -3871,7 +3875,7 @@ fn wrapped_line_bytes(key: &CacheKey, cached: &CachedWrap) -> usize {
         0
     };
     let own_glyphs = if cached.original.is_some() {
-        layout_bytes(&line.unwrapped_layout)
+        layout_bytes_and_glyph_count(&line.unwrapped_layout).0
     } else {
         0
     };
@@ -8409,7 +8413,7 @@ mod tests {
                 + text.len()
                 + 2 * size_of::<usize>()
                 + std::mem::size_of_val(&runs)
-                + layout_bytes(&line)
+                + layout_bytes_and_glyph_count(&line).0
                 + WrapPlan::max_heap_bytes(glyph_count)
         );
         drop(line);
@@ -8738,7 +8742,7 @@ mod tests {
         let boundaries = narrow.wrap_boundaries.capacity() * size_of::<WrapBoundary>();
         assert_eq!(
             cache.state.borrow().retained_bytes - before - shared,
-            shared + boundaries + layout_bytes(&narrow.unwrapped_layout)
+            shared + boundaries + layout_bytes_and_glyph_count(&narrow.unwrapped_layout).0
         );
     }
 
