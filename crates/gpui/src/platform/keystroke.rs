@@ -133,111 +133,69 @@ impl Keystroke {
         os: Option<OperatingSystem>,
     ) -> std::result::Result<Self, InvalidKeystrokeError> {
         let mut modifiers = Modifiers::none();
-        let mut key = None;
-        let mut key_char = None;
-
-        let mut components = source.split('-').peekable();
-        while let Some(component) = components.next() {
-            let modifier = if component.eq_ignore_ascii_case("ctrl") {
-                Some("control")
-            } else if component.eq_ignore_ascii_case("alt") {
-                Some("alt")
-            } else if component.eq_ignore_ascii_case("shift") {
-                Some("shift")
-            } else if component.eq_ignore_ascii_case("fn") {
-                Some("function")
-            } else if component.eq_ignore_ascii_case("secondary") {
-                let os = os.ok_or_else(|| InvalidKeystrokeError {
-                    keystroke: source.to_owned(),
-                })?;
-                Some(if os == OperatingSystem::Mac {
-                    "platform"
-                } else {
-                    "control"
-                })
-            } else if component.eq_ignore_ascii_case("cmd")
-                || component.eq_ignore_ascii_case("super")
-                || component.eq_ignore_ascii_case("win")
-            {
-                Some("platform")
-            } else {
-                None
-            };
-
-            if let Some(modifier) = modifier {
-                if components.peek().is_some() {
-                    match modifier {
-                        "control" => modifiers.control = true,
-                        "alt" => modifiers.alt = true,
-                        "shift" => modifiers.shift = true,
-                        "function" => modifiers.function = true,
-                        "platform" => modifiers.platform = true,
-                        _ => unreachable!(),
-                    }
-                    continue;
-                }
-            }
-
-            // An empty source stays a keystroke without a key: `simulate_input` relies on it.
-            let key_token = if component.is_empty() && !source.is_empty() {
-                // Splitting a `-` key leaves two empty components before either end-of-input
-                // or a `->key_char` suffix.
-                if components.next() != Some("") {
-                    return Err(InvalidKeystrokeError {
-                        keystroke: source.to_owned(),
-                    });
-                }
-                "-"
-            } else {
-                modifier.unwrap_or(component)
-            };
-
-            if let Some(next) = components.next() {
-                let Some(rest) = next.strip_prefix('>') else {
-                    return Err(InvalidKeystrokeError {
-                        keystroke: source.to_owned(),
-                    });
-                };
-                key_char = if rest.is_empty() {
-                    // `key->-` splits into `[key, ">", ""]`.
-                    if components.next() == Some("") && components.next().is_none() {
-                        Some(String::from("-"))
-                    } else {
-                        return Err(InvalidKeystrokeError {
-                            keystroke: source.to_owned(),
-                        });
-                    }
-                } else if components.next().is_none() {
-                    Some(rest.to_owned())
-                } else {
-                    return Err(InvalidKeystrokeError {
-                        keystroke: source.to_owned(),
-                    });
-                };
-            }
-
-            let mut key_str = key_token.to_string();
-            if key_token.len() == 1 && key_token.as_bytes()[0].is_ascii_uppercase() {
-                // Convert to shift + lowercase char
-                modifiers.shift = true;
-                key_str.make_ascii_lowercase();
-            } else {
-                // convert ascii chars to lowercase so that named keys like "tab" and "enter"
-                // are accepted case insensitively and stored how we expect so they are matched properly
-                key_str.make_ascii_lowercase()
-            }
-            key = Some(match key_str.as_str() {
-                " " => "space".into(),
-                "\t" => "tab".into(),
-                "\n" => "enter".into(),
-                _ => key_str,
-            });
-            break;
-        }
-
-        let key = key.ok_or_else(|| InvalidKeystrokeError {
+        let invalid = || InvalidKeystrokeError {
             keystroke: source.to_owned(),
-        })?;
+        };
+        let mut rest = source;
+        let (key, suffix) = loop {
+            if let Some(suffix) = rest.strip_prefix('-') {
+                break ("-", suffix);
+            }
+
+            let end = rest.bytes().position(|b| b == b'-').unwrap_or(rest.len());
+            let (token, suffix) = rest.split_at(end);
+            let (flag, name) = if token.eq_ignore_ascii_case("ctrl") {
+                (&mut modifiers.control, "control")
+            } else if token.eq_ignore_ascii_case("alt") {
+                (&mut modifiers.alt, "alt")
+            } else if token.eq_ignore_ascii_case("shift") {
+                (&mut modifiers.shift, "shift")
+            } else if token.eq_ignore_ascii_case("fn") {
+                (&mut modifiers.function, "function")
+            } else if token.eq_ignore_ascii_case("secondary") {
+                if os.ok_or_else(invalid)? == OperatingSystem::Mac {
+                    (&mut modifiers.platform, "platform")
+                } else {
+                    (&mut modifiers.control, "control")
+                }
+            } else if token.eq_ignore_ascii_case("cmd")
+                || token.eq_ignore_ascii_case("super")
+                || token.eq_ignore_ascii_case("win")
+            {
+                (&mut modifiers.platform, "platform")
+            } else {
+                break (token, suffix);
+            };
+
+            if suffix.is_empty() {
+                break (name, suffix);
+            }
+            *flag = true;
+            rest = &suffix[1..];
+            if rest.is_empty() {
+                return Err(invalid());
+            }
+        };
+
+        let key_char = if suffix.is_empty() {
+            None
+        } else {
+            let value = suffix.strip_prefix("->").ok_or_else(invalid)?;
+            if value.is_empty() || (value != "-" && value.contains('-')) {
+                return Err(invalid());
+            }
+            Some(value.to_owned())
+        };
+
+        if key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
+            modifiers.shift = true;
+        }
+        let key = match key {
+            " " => "space".into(),
+            "\t" => "tab".into(),
+            "\n" => "enter".into(),
+            _ => key.to_ascii_lowercase(),
+        };
 
         Ok(Keystroke {
             modifiers,
