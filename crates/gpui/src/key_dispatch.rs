@@ -752,20 +752,19 @@ impl DispatchTree {
         action: &dyn Action,
         mut target: Option<DispatchNodeId>,
     ) -> bool {
-        let mut listeners = SmallVec::<[&[DispatchActionListener]; 32]>::new();
+        let action_type = action.as_any().type_id();
         while let Some(node_id) = target {
             let node = self.node(node_id);
-            if !node.action_listeners.is_empty() {
-                listeners.push(&node.action_listeners);
+            if node
+                .action_listeners
+                .iter()
+                .any(|listener| listener.action_type == action_type)
+            {
+                return true;
             }
             target = node.parent;
         }
-        let action_type = action.as_any().type_id();
-        listeners.iter().rev().any(|group| {
-            group
-                .iter()
-                .any(|listener| listener.action_type == action_type)
-        })
+        false
     }
 
     /// Returns key bindings that invoke an action on the currently focused element. Bindings are
