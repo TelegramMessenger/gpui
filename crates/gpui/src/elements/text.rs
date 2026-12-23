@@ -457,12 +457,12 @@ impl StyledText {
                 });
             }
             debug_assert!(text.is_char_boundary(range.end));
-            runs.push(
-                default_style
-                    .clone()
-                    .highlight(highlight)
-                    .to_run(range.len()),
-            );
+            let mut run = TextRun {
+                len: range.len(),
+                ..base_run.clone()
+            };
+            highlight.apply_to_run(&mut run);
+            runs.push(run);
             ix = range.end;
         }
         if ix < text.len() {
@@ -4138,6 +4138,33 @@ mod tests {
             StyledText::compute_runs("abc", &default_style, []),
             vec![default_style.to_run(3)]
         );
+
+        let fallback_styles = [
+            TextStyle {
+                font_fallbacks: Some(crate::FontFallbacks::from_fonts(vec![])),
+                font_features: crate::FontFeatures::new([(
+                    crate::FontFeatureTag::expect_valid(*b"liga"),
+                    0,
+                )]),
+                ..default_style.clone()
+            },
+            TextStyle {
+                font_fallbacks: Some(crate::FontFallbacks::from_fonts(vec!["Fallback".into()])),
+                font_features: crate::FontFeatures::new([(crate::FontFeatureTag::CALT, 1)]),
+                ..default_style
+            },
+        ];
+        for style in fallback_styles {
+            let actual = StyledText::compute_runs(text, &style, highlights.clone());
+            let expected = vec![
+                style.clone().highlight(highlights[0].1).to_run(0),
+                style.to_run(3),
+                style.clone().highlight(highlights[1].1).to_run(2),
+                style.clone().highlight(highlights[2].1).to_run(3),
+                style.to_run(3),
+            ];
+            assert_eq!(actual, expected);
+        }
     }
 
     #[crate::test]

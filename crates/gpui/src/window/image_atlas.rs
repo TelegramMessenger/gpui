@@ -4,10 +4,7 @@ use crate::{
     PlatformAtlas, RenderImage, RenderImageParams, Size, Window, scene::BufferRetention,
 };
 use anyhow::Result;
-use gpui_util::{
-    ResultExt,
-    collections::{FxHashMap, FxHashSet},
-};
+use gpui_util::{ResultExt, collections::FxHashMap};
 use std::{
     borrow::Cow,
     collections::hash_map::Entry,
@@ -622,23 +619,17 @@ impl Window {
         );
         let is_painted = |tile: AtlasTile| painted.contains(&(tile.texture_id, tile.tile_id));
 
-        let mut unused = FxHashSet::default();
-        self.sprite_atlas.remove_where(&mut |key| {
-            if !matches!(key, AtlasKey::Image(_)) {
-                unused.insert(key.clone());
-            }
-            false
-        });
+        if self.sprite_atlas.take_glyphs_invalidated() {
+            self.glyph_cache.clear();
+        }
         let mut painted_bytes = 0;
-        unused.retain(|key| {
-            let tile = self
-                .sprite_atlas
-                .get_or_insert_with(key.clone(), &mut || Ok(None))
-                .log_err()
-                .flatten();
-            let Some(tile) = tile.filter(|tile| is_painted(*tile)) else {
+        self.sprite_atlas.remove_entries_where(&mut |key, tile| {
+            if matches!(key, AtlasKey::Image(_)) {
+                return false;
+            }
+            if !is_painted(*tile) {
                 return true;
-            };
+            }
             let bytes_per_pixel = match key.texture_kind() {
                 AtlasTextureKind::Monochrome => 1,
                 AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
@@ -647,13 +638,6 @@ impl Window {
             painted_bytes += size.width.0 as usize * size.height.0 as usize * bytes_per_pixel;
             false
         });
-
-        // The flag also reports a cleared atlas, whose tiles the glyph cache must forget.
-        if self.sprite_atlas.take_glyphs_invalidated() {
-            self.glyph_cache.clear();
-        }
-        self.sprite_atlas
-            .remove_where(&mut |key| unused.contains(key));
         self.sprite_atlas.take_glyphs_invalidated();
         self.glyph_cache
             .entries
@@ -1351,6 +1335,124 @@ mod tests {
     }
 
     #[gpui::test]
+    fn evicting_unused_sprites_updates_budget_and_clears_invalidated_glyph_cache(
+        cx: &mut TestAppContext,
+    ) {
+        let text_system = crate::text_system::font_resolution_tests::CountingTextSystem::new(1);
+        let mut test_cx = TestAppContext::build_with_text_system(
+            cx.dispatcher.clone(),
+            None,
+            Arc::new(text_system),
+        );
+        let (view, cx) = test_cx.add_window_view(|_, _| SizedSprites {
+            extent: Rc::new(Cell::new(16.)),
+            child: None,
+        });
+        view.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let live_svg_key = AtlasKey::Svg(crate::RenderSvgParams {
+                path: "live.svg".into(),
+                size: size(DevicePixels(2048), DevicePixels(1536)),
+            });
+            let unused_svg_key = AtlasKey::Svg(crate::RenderSvgParams {
+                path: "unused.svg".into(),
+                size: size(DevicePixels(16), DevicePixels(16)),
+            });
+            let unused_glyph_key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(999),
+                font_size: px(16.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            let live_svg_tile = window
+                .sprite_atlas
+                .get_or_insert_with(live_svg_key.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(2048), DevicePixels(1536)),
+                        Cow::Borrowed(&[]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            let _unused_svg_tile = window
+                .sprite_atlas
+                .get_or_insert_with(unused_svg_key.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(16), DevicePixels(16)),
+                        Cow::Borrowed(&[]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            let _unused_glyph_tile = window
+                .sprite_atlas
+                .get_or_insert_with(unused_glyph_key.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(16), DevicePixels(16)),
+                        Cow::Borrowed(&[]),
+                    )))
+                })
+                .unwrap()
+                .unwrap();
+            let mut live_sprite = window.rendered_frame.scene.monochrome_sprites[0];
+            live_sprite.tile = live_svg_tile;
+            window
+                .rendered_frame
+                .scene
+                .monochrome_sprites
+                .push(live_sprite);
+            let mut expected_bytes = 0;
+            for sprite in &window.rendered_frame.scene.monochrome_sprites {
+                let tile_size = sprite.tile.bounds.size;
+                expected_bytes += tile_size.width.0 as usize * tile_size.height.0 as usize;
+            }
+            window.sprite_atlas.take_glyphs_invalidated();
+
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+
+            assert!(window.sprite_atlas.contains(&live_svg_key));
+            assert!(!window.sprite_atlas.contains(&unused_svg_key));
+            assert!(!window.sprite_atlas.contains(&unused_glyph_key));
+            assert_eq!(window.glyph_cache.entries.len(), 1);
+            assert_eq!(window.glyph_cache.added_tile_bytes, 0);
+            assert_eq!(window.glyph_cache.max_added_tile_bytes, expected_bytes);
+            assert!(expected_bytes > super::MIN_SPRITE_EVICTION_BYTES);
+            assert!(!window.sprite_atlas.take_glyphs_invalidated());
+
+            let extra_glyph_key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(1),
+                glyph_id: GlyphId(1000),
+                font_size: px(16.),
+                subpixel_variant: Point::default(),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering: false,
+                dilation: 0,
+            });
+            window
+                .sprite_atlas
+                .get_or_insert_with(extra_glyph_key.clone(), &mut || {
+                    Ok(Some((
+                        size(DevicePixels(8), DevicePixels(8)),
+                        Cow::Borrowed(&[]),
+                    )))
+                })
+                .unwrap();
+            window.sprite_atlas.remove(&extra_glyph_key);
+            window.glyph_cache.added_tile_bytes = window.glyph_cache.max_added_tile_bytes + 1;
+            window.evict_unused_sprites();
+            assert!(window.glyph_cache.entries.is_empty());
+        });
+        test_cx.quit();
+    }
+
+    #[gpui::test]
     fn evicting_unused_sprites_shrinks_oversized_glyph_cache(cx: &mut TestAppContext) {
         struct Empty;
         impl Render for Empty {
@@ -1911,6 +2013,13 @@ mod tests {
             self.atlas.remove_where(predicate);
         }
 
+        fn remove_entries_where(
+            &self,
+            predicate: &mut dyn FnMut(&AtlasKey, &crate::AtlasTile) -> bool,
+        ) {
+            self.atlas.remove_entries_where(predicate);
+        }
+
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {
             self.atlas.texture_bytes(texture_id)
         }
@@ -2344,6 +2453,15 @@ mod tests {
 
         fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
             self.keys.borrow_mut().retain(|key, _| !predicate(key));
+        }
+
+        fn remove_entries_where(
+            &self,
+            predicate: &mut dyn FnMut(&AtlasKey, &crate::AtlasTile) -> bool,
+        ) {
+            self.keys
+                .borrow_mut()
+                .retain(|key, tile| !predicate(key, tile));
         }
 
         fn texture_bytes(&self, texture_id: crate::AtlasTextureId) -> usize {

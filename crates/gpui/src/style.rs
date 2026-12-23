@@ -531,6 +531,30 @@ pub struct HighlightStyle {
 }
 
 impl HighlightStyle {
+    pub(crate) fn apply_to_run(self, run: &mut TextRun) {
+        if let Some(weight) = self.font_weight {
+            run.font.weight = weight;
+        }
+        if let Some(style) = self.font_style {
+            run.font.style = style;
+        }
+        if let Some(color) = self.color {
+            run.color = run.color.blend(color);
+        }
+        if let Some(factor) = self.fade_out {
+            run.color.fade_out(factor);
+        }
+        if let Some(background_color) = self.background_color {
+            run.background_color = Some(background_color);
+        }
+        if let Some(underline) = self.underline {
+            run.underline = Some(underline);
+        }
+        if let Some(strikethrough) = self.strikethrough {
+            run.strikethrough = Some(strikethrough);
+        }
+    }
+
     fn key(&self) -> impl Eq + Hash {
         let Self {
             color,

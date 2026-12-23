@@ -182,6 +182,10 @@ impl PlatformAtlas for DirectXAtlas {
         self.state.borrow_mut().remove_where(predicate);
     }
 
+    fn remove_entries_where(&self, predicate: &mut dyn FnMut(&AtlasKey, &AtlasTile) -> bool) {
+        self.state.borrow_mut().remove_entries_where(predicate);
+    }
+
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.state.borrow().texture_bytes(texture_id)
     }

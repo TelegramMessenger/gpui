@@ -12112,6 +12112,13 @@ mod tests {
                 self.inner.remove_where(predicate);
             }
 
+            fn remove_entries_where(
+                &self,
+                predicate: &mut dyn FnMut(&AtlasKey, &AtlasTile) -> bool,
+            ) {
+                self.inner.remove_entries_where(predicate);
+            }
+
             fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
                 self.inner.texture_bytes(texture_id)
             }

@@ -2178,6 +2178,25 @@ pub trait PlatformAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool);
 
+    fn remove_entries_where(&self, predicate: &mut dyn FnMut(&AtlasKey, &AtlasTile) -> bool) {
+        let mut keys = Vec::new();
+        self.remove_where(&mut |key| {
+            keys.push(key.clone());
+            false
+        });
+        let mut remove = gpui_util::collections::FxHashSet::default();
+        for key in keys {
+            if let Ok(Some(tile)) = self.get_or_insert_with(key.clone(), &mut || Ok(None)) {
+                if predicate(&key, &tile) {
+                    remove.insert(key);
+                }
+            }
+        }
+        if !remove.is_empty() {
+            self.remove_where(&mut |key| remove.contains(key));
+        }
+    }
+
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
     /// Returns `true` if the atlas was cleared or any glyph tile was removed
@@ -2311,10 +2330,17 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
     }
 
     pub fn remove_where(&mut self, mut predicate: impl FnMut(&AtlasKey) -> bool) {
+        self.remove_entries_where(|key, _| predicate(key));
+    }
+
+    pub fn remove_entries_where(
+        &mut self,
+        mut predicate: impl FnMut(&AtlasKey, &AtlasTile) -> bool,
+    ) {
         let backend = &mut self.backend;
         let mut removed_glyph = false;
         self.tiles_by_key.retain(|key, entry| {
-            if predicate(key) {
+            if predicate(key, &entry.tile) {
                 removed_glyph |= matches!(key, AtlasKey::Glyph(_));
                 backend.remove(entry.tile);
                 false
@@ -2424,6 +2450,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
         self.state.borrow_mut().remove_where(predicate);
+    }
+
+    fn remove_entries_where(&self, predicate: &mut dyn FnMut(&AtlasKey, &AtlasTile) -> bool) {
+        self.state.borrow_mut().remove_entries_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -4221,6 +4251,67 @@ mod atlas_tests {
         assert_eq!(state.backend.removed_tiles.len(), 2);
         assert!(state.backend.removed_tiles.contains(&tile_one));
         assert!(state.backend.removed_tiles.contains(&tile_three));
+        Ok(())
+    }
+
+    #[test]
+    fn remove_entries_where_passes_tiles_and_invalidates_glyphs() -> Result<()> {
+        let mut state = AtlasState::new(RecordingAtlasBackend::default());
+        let invalidated = state.glyphs_invalidated_flag();
+        let glyph_key = AtlasKey::Glyph(RenderGlyphParams {
+            font_id: FontId(1),
+            glyph_id: GlyphId(2),
+            font_size: px(14.),
+            subpixel_variant: Point::default(),
+            scale_factor: 1.0,
+            is_emoji: false,
+            subpixel_rendering: false,
+            dilation: 0,
+        });
+        let svg_key = AtlasKey::Svg(RenderSvgParams {
+            path: "icon.svg".into(),
+            size: size(DevicePixels(16), DevicePixels(16)),
+        });
+        let image_key = image_key(7);
+
+        let glyph_tile = state
+            .get_or_insert_with(glyph_key.clone(), &mut build_tile)?
+            .context("builder should produce a glyph tile")?;
+        let svg_tile = state
+            .get_or_insert_with(svg_key.clone(), &mut build_tile)?
+            .context("builder should produce an svg tile")?;
+        let image_tile = state
+            .get_or_insert_with(image_key.clone(), &mut build_tile)?
+            .context("builder should produce an image tile")?;
+
+        let mut seen = Vec::new();
+        state.remove_entries_where(|key, tile| {
+            seen.push((key.clone(), *tile));
+            *key == svg_key
+        });
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(&(glyph_key.clone(), glyph_tile)));
+        assert!(seen.contains(&(svg_key.clone(), svg_tile)));
+        assert!(seen.contains(&(image_key.clone(), image_tile)));
+        assert!(!state.contains(&svg_key));
+        assert!(state.contains(&glyph_key));
+        assert!(state.contains(&image_key));
+        assert_eq!(state.backend.removed_tiles, vec![svg_tile]);
+        assert!(!invalidated.take());
+
+        state.remove_entries_where(|key, _| *key == glyph_key);
+        assert!(!state.contains(&glyph_key));
+        assert!(state.contains(&image_key));
+        assert_eq!(state.backend.removed_tiles, vec![svg_tile, glyph_tile]);
+        assert!(invalidated.take());
+
+        state.remove_entries_where(|key, _| *key == image_key);
+        assert!(!state.contains(&image_key));
+        assert_eq!(
+            state.backend.removed_tiles,
+            vec![svg_tile, glyph_tile, image_tile]
+        );
+        assert!(!invalidated.take());
         Ok(())
     }
 

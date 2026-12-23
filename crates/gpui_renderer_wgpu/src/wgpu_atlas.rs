@@ -454,11 +454,15 @@ impl PlatformAtlas for WgpuAtlas {
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.remove_entries_where(&mut |key, _| predicate(key));
+    }
+
+    fn remove_entries_where(&self, predicate: &mut dyn FnMut(&AtlasKey, &AtlasTile) -> bool) {
         #[cfg(not(target_family = "wasm"))]
         let reclaim_targets = {
             let mut state = self.state.borrow_mut();
             let dropped_before = state.backend.dropped_texture_count;
-            state.remove_where(predicate);
+            state.remove_entries_where(predicate);
             (state.backend.dropped_texture_count != dropped_before).then(|| {
                 (
                     Arc::clone(&state.backend.device),
@@ -468,7 +472,7 @@ impl PlatformAtlas for WgpuAtlas {
             })
         };
         #[cfg(target_family = "wasm")]
-        self.state.borrow_mut().remove_where(predicate);
+        self.state.borrow_mut().remove_entries_where(predicate);
         #[cfg(not(target_family = "wasm"))]
         if let Some((device, queue, reclaim_poll)) = reclaim_targets {
             match device.poll(wgpu::PollType::Poll) {
