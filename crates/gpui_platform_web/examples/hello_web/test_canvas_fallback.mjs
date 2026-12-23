@@ -114,6 +114,7 @@ try {
         const tests = await import("/font-fallback-test.js");
         await tests.default();
         tests.test_missing_glyph_notifications();
+        tests.test_emoji_fallback_presentation();
     })()`);
     await evaluate("canvasCalls.length = 0");
     await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");

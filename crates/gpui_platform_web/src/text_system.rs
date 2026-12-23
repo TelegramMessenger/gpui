@@ -529,7 +529,9 @@ impl CanvasFont {
 
 fn canvas_families(descriptor: &Font, monospace: bool, color: bool) -> String {
     let mut families = Vec::new();
-    if !color && !descriptor.family.starts_with('.') {
+    if color {
+        families.push("emoji".to_owned());
+    } else if !descriptor.family.starts_with('.') {
         families.push(quote_family(&descriptor.family));
     }
     if let Some(fallbacks) = &descriptor.fallbacks {
@@ -540,16 +542,10 @@ fn canvas_families(descriptor: &Font, monospace: bool, color: bool) -> String {
                 .map(|family| quote_family(family)),
         );
     }
-    families.push(
-        if color {
-            "emoji"
-        } else if monospace {
-            "monospace"
-        } else {
-            "sans-serif"
-        }
-        .to_owned(),
-    );
+    if !color {
+        let generic_family = if monospace { "monospace" } else { "sans-serif" };
+        families.push(generic_family.to_owned());
+    }
     families.join(", ")
 }
 
@@ -622,7 +618,7 @@ mod tests {
         );
         assert_eq!(
             regular.css_font(px(12.), true).unwrap(),
-            r#"normal 400 12px "A\"B", "C\\D", emoji"#
+            r#"normal 400 12px emoji, "A\"B", "C\\D""#
         );
 
         let system = canvas_font(".SystemUIFont", &[], false);

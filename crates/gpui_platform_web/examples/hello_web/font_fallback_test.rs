@@ -1,5 +1,6 @@
 use gpui::{
-    FallbackFontClass, FontRun, MissingGlyph, MissingGlyphSink, RenderGlyphParams, font, px,
+    FallbackFontClass, FontFallbacks, FontRun, MissingGlyph, MissingGlyphSink, RenderGlyphParams,
+    font, px,
 };
 use std::{
     borrow::Cow,
@@ -139,5 +140,75 @@ pub fn test_missing_glyph_notifications() -> Result<(), JsValue> {
     text_system.set_missing_glyph_sink(None);
     text_system.layout_line(text, px(24.), &runs);
     assert!(reports.0.lock().expect("report lock").is_empty());
+    Ok(())
+}
+
+#[wasm_bindgen]
+pub fn test_emoji_fallback_presentation() -> Result<(), JsValue> {
+    let platform = gpui_platform::current_platform(false);
+    let text_system = platform.text_system();
+    text_system
+        .add_fonts(vec![Cow::Borrowed(include_bytes!(
+            "../../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+
+    let default_font = font("Lilex");
+    let mut custom_font = default_font.clone();
+    custom_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["DejaVu Sans".into()]));
+    let font_size = px(64.);
+    let render = |font, text: &str, is_emoji| -> Result<_, JsValue> {
+        let font_id = text_system
+            .font_id(font)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let layout = text_system.layout_line(
+            text,
+            font_size,
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let [run] = layout.runs.as_slice() else {
+            panic!("Expected one emoji run");
+        };
+        assert_ne!(run.font_id, font_id);
+        let glyph = &run.glyphs[0];
+        assert_eq!(glyph.is_emoji, is_emoji, "Presentation for {text:?}");
+        let params = RenderGlyphParams {
+            font_id: run.font_id,
+            glyph_id: glyph.id,
+            font_size,
+            subpixel_variant: Default::default(),
+            scale_factor: 1.,
+            is_emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        let bounds = text_system
+            .glyph_raster_bounds(&params)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let raster = text_system
+            .rasterize_glyph(&params, bounds)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        Ok((layout.width, raster))
+    };
+
+    for text in ["😀", "🕸\u{fe0f}"] {
+        let (default_width, default_raster) = render(&default_font, text, true)?;
+        let (custom_width, custom_raster) = render(&custom_font, text, true)?;
+        assert_eq!(
+            custom_width, default_width,
+            "Measure the browser emoji face for {text:?}"
+        );
+        assert!(
+            custom_raster == default_raster,
+            "Draw the browser emoji face for {text:?}"
+        );
+    }
+    for text in ["🕸", "🕸\u{fe0e}"] {
+        let (_, (_, alpha)) = render(&custom_font, text, false)?;
+        assert!(alpha.iter().any(|&value| value > 0), "Draw {text:?}");
+    }
     Ok(())
 }
