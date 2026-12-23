@@ -144,7 +144,7 @@ impl Rgba {
 impl From<Rgba> for u32 {
     fn from(rgba: Rgba) -> Self {
         let Rgba { r, g, b, a } = rgba;
-        u32::from_be_bytes([r, g, b, a].map(|channel| (channel * 255.0).round() as u8))
+        u32::from_be_bytes([r, g, b, a].map(|channel| (f64::from(channel * 255.0) + 0.5) as u8))
     }
 }
 
