@@ -1198,7 +1198,13 @@ impl ShelfUploadStaging {
         queue: &wgpu::Queue,
         pending_upload_padding_bytes: &mut usize,
     ) {
+        // Reservations grow in index order and survive flushes until clear resets all slots.
+        let mut reserved = OPEN_SHELF_SLOTS;
         for slot_index in 0..OPEN_SHELF_SLOTS {
+            if self.slots[slot_index].reserved_len == 0 {
+                reserved = slot_index;
+                break;
+            }
             if self.slots[slot_index]
                 .active
                 .is_some_and(|active| active.overlaps_shelf_box(id, bounds, shelf_height))
@@ -1212,7 +1218,7 @@ impl ShelfUploadStaging {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
 
-        if let Some(slot_index) = self.slots.iter().position(|slot| {
+        if let Some(slot_index) = self.slots[..reserved].iter().position(|slot| {
             slot.active
                 .is_some_and(|active| active.can_append(id, bounds, shelf_height, row_bytes))
         }) {
@@ -1259,14 +1265,15 @@ impl ShelfUploadStaging {
         }
 
         let needed_len = (shelf_height.0 as usize).saturating_mul(pitch);
-        let slot_index = if let Some(predecessor_index) = self.slots.iter().position(|slot| {
-            slot.active
-                .is_some_and(|active| active.follows_on_same_shelf(id, bounds, shelf_height))
-        }) {
+        let slot_index = if let Some(predecessor_index) =
+            self.slots[..reserved].iter().position(|slot| {
+                slot.active
+                    .is_some_and(|active| active.follows_on_same_shelf(id, bounds, shelf_height))
+            }) {
             self.flush_slot(predecessor_index, storage, queue);
             predecessor_index
         } else {
-            self.acquire_free_slot(needed_len, storage, queue)
+            self.acquire_free_slot(reserved, needed_len, storage, queue)
         };
 
         let slot_index = self.reserve_slot_buffer(slot_index, needed_len, storage, queue);
@@ -1298,35 +1305,36 @@ impl ShelfUploadStaging {
 
     fn acquire_free_slot(
         &mut self,
+        reserved: usize,
         needed_len: usize,
         storage: &WgpuAtlasStorage,
         queue: &wgpu::Queue,
     ) -> usize {
-        if let Some((best_index, _)) = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.active.is_none() && slot.reserved_len >= needed_len)
-            .min_by_key(|(_, slot)| slot.reserved_len)
-        {
-            return best_index;
+        let slots = &self.slots[..reserved];
+        let mut best = None;
+        let mut tail = None;
+        let mut first = None;
+        for (index, slot) in slots.iter().enumerate() {
+            if slot.active.is_some() {
+                continue;
+            }
+            first.get_or_insert(index);
+            if slot.reserved_len >= needed_len {
+                if best.is_none_or(|(_, len)| slot.reserved_len < len) {
+                    best = Some((index, slot.reserved_len));
+                }
+            } else if slot.buffer_offset + slot.reserved_len == self.used_len {
+                tail = Some(index);
+            }
         }
-        if let Some(tail_index) = self.slots.iter().position(|slot| {
-            slot.active.is_none()
-                && slot.reserved_len > 0
-                && slot.buffer_offset + slot.reserved_len == self.used_len
-        }) {
-            return tail_index;
+        if let Some(index) = best.map(|(index, _)| index).or(tail) {
+            return index;
         }
-        if let Some(empty_index) = self
-            .slots
-            .iter()
-            .position(|slot| slot.active.is_none() && slot.reserved_len == 0)
-        {
-            return empty_index;
+        if reserved < OPEN_SHELF_SLOTS {
+            return reserved;
         }
-        if let Some(free_index) = self.slots.iter().position(|slot| slot.active.is_none()) {
-            return free_index;
+        if let Some(index) = first {
+            return index;
         }
         let victim_index = self
             .slots
