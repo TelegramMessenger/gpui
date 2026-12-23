@@ -129,7 +129,16 @@ async fn fetch_remote_image(
     };
 
     // `http::Uri` rejects spaces and international domain names, which a URL parser encodes.
-    let request_uri = Url::parse(uri).map_or_else(|_| uri.to_string(), String::from);
+    let request_uri = match Url::parse(uri) {
+        Ok(mut url) => {
+            url.set_fragment(None);
+            String::from(url)
+        }
+        Err(_) => uri
+            .split_once('#')
+            .map_or(uri.as_str(), |(base, _)| base)
+            .to_owned(),
+    };
     let request = Request::get(request_uri)
         .follow_redirects(RedirectPolicy::FollowAll)
         .timeout(REMOTE_IMAGE_TIMEOUT)
@@ -587,6 +596,34 @@ mod remote {
             block_on(fetch_remote_image(client.clone(), &uri.into(), 1024))
                 .unwrap_or_else(|error| panic!("{uri} should load: {error}"));
             assert_eq!(requested.lock().unwrap().pop().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn remote_image_request_omits_fragments() {
+        let long = "a".repeat(65536);
+        for (uri, expected) in [
+            (
+                "https://example.com/logo.png#gh-dark-mode-only",
+                "https://example.com/logo.png",
+            ),
+            (
+                "https://example.com/img.png?v=1#dark",
+                "https://example.com/img.png?v=1",
+            ),
+            ("/img.png#v1", "/img.png"),
+            (
+                &format!("https://example.com/img.png?v=1#{long}"),
+                "https://example.com/img.png?v=1",
+            ),
+            (&format!("/img.png?a=1#{long}"), "/img.png?a=1"),
+        ] {
+            let client = FakeHttpClient::create(move |request| async move {
+                assert_eq!(request.uri().to_string(), expected);
+                Ok(Response::new(AsyncBody::from("image")))
+            });
+            let body = block_on(fetch_remote_image(client, &uri.to_owned().into(), 1024)).unwrap();
+            assert_eq!(body.as_ref(), b"image");
         }
     }
 
