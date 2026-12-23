@@ -40,24 +40,24 @@ impl PlatformKeyboardMapper for MacKeyboardMapper {
         mut keystroke: Keystroke,
         use_key_equivalents: bool,
     ) -> KeybindingKeystroke {
-        if use_key_equivalents && let Some(key_equivalents) = &self.key_equivalents {
-            if keystroke.key.chars().count() == 1 {
-                let key = keystroke.key.chars().next().unwrap();
-                let equivalent = if keystroke.modifiers.shift && key.is_ascii_lowercase() {
-                    key_equivalents
-                        .get(&key.to_ascii_uppercase())
-                        .or_else(|| key_equivalents.get(&key))
-                } else {
-                    key_equivalents.get(&key)
-                };
-
-                if let Some(equivalent) = equivalent {
-                    keystroke.key = equivalent.to_string();
-                    if keystroke.modifiers.shift && equivalent.is_uppercase() {
-                        keystroke.modifiers.shift = false;
-                    }
+        if use_key_equivalents
+            && let Some(equivalents) = &self.key_equivalents
+            && let Ok(key) = keystroke.key.parse::<char>()
+            && let Some(mut equivalent) = equivalents.get(&key).copied()
+        {
+            if keystroke.modifiers.shift {
+                // Shift acts on the mapped key. German maps [ to ö and { to Ö,
+                // but Swiss German maps [ to ö and { to é.
+                let mut uppercase = equivalent.to_uppercase();
+                if let (Some(upper), None) = (uppercase.next(), uppercase.next())
+                    && upper.is_uppercase()
+                    && equivalents.values().any(|&value| value == upper)
+                {
+                    equivalent = upper;
+                    keystroke.modifiers.shift = false;
                 }
             }
+            keystroke.key = equivalent.to_string();
         }
         KeybindingKeystroke::from_keystroke(keystroke)
     }
@@ -110,7 +110,6 @@ impl MacKeyboardMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Modifiers;
 
     fn mapped(layout: &str, binding: &'static str) -> (Keystroke, KeybindingKeystroke) {
         let mapper = MacKeyboardMapper::new(layout);
@@ -122,36 +121,46 @@ mod tests {
     #[test]
     fn maps_shifted_uppercase_key_equivalents() {
         for (layout, binding, typed) in [
+            ("com.apple.keylayout.German", "cmd-shift-[", "cmd-Ö"),
+            (
+                "com.apple.keylayout.German",
+                "ctrl-cmd-shift-;",
+                "ctrl-cmd-Ü",
+            ),
             ("com.apple.keylayout.Azeri", "cmd-shift-w", "cmd-Ü"),
             ("com.apple.keylayout.NorthernSami", "cmd-shift-q", "cmd-Á"),
             ("com.apple.keylayout.Sami-PC", "cmd-shift-x", "cmd-Č"),
             ("com.apple.keylayout.Turkmen", "cmd-shift-c", "cmd-Ç"),
         ] {
             let (binding, mapped) = mapped(layout, binding);
-            assert_eq!(mapped.inner().key, typed.strip_prefix("cmd-").unwrap());
-            assert_eq!(
-                mapped.inner().modifiers,
-                Modifiers {
-                    platform: true,
-                    ..Default::default()
-                }
-            );
-            assert!(Keystroke::parse(typed).unwrap().should_match(&mapped));
+            let typed = Keystroke::parse(typed).unwrap();
+            assert_eq!(mapped.inner(), &typed);
+            assert!(typed.should_match(&mapped));
             assert_ne!(binding, mapped.inner().clone());
         }
     }
 
     #[test]
     fn preserves_shift_when_no_uppercase_equivalent_exists() {
-        let mapper = MacKeyboardMapper::new("com.apple.keylayout.Russian");
-        let binding = Keystroke::parse("cmd-shift-a").unwrap();
-        let mapped = mapper.map_key_equivalent(binding.clone(), true);
-        assert_eq!(mapped.inner(), &binding);
-        assert!(
-            Keystroke::parse("cmd-shift-a")
-                .unwrap()
-                .should_match(&mapped)
-        );
+        for (layout, binding, expected) in [
+            ("com.apple.keylayout.Russian", "cmd-shift-a", "cmd-shift-a"),
+            (
+                "com.apple.keylayout.SwissGerman",
+                "cmd-shift-[",
+                "cmd-shift-ö",
+            ),
+            ("com.apple.keylayout.German", "cmd-shift-/", "cmd-shift-ß"),
+            (
+                "com.apple.keylayout.German",
+                "cmd-shift-left",
+                "cmd-shift-left",
+            ),
+        ] {
+            let (_, mapped) = mapped(layout, binding);
+            let expected = Keystroke::parse(expected).unwrap();
+            assert_eq!(mapped.inner(), &expected);
+            assert!(expected.should_match(&mapped));
+        }
     }
 
     #[test]
