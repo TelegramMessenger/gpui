@@ -14,7 +14,7 @@ use crate::linux::LinuxCommon;
 
 /// A client of a compositor that announces its globals and then stays silent.
 /// The test plays the compositor's events, without a display server or a GPU.
-pub(super) struct TestClient {
+pub(in crate::linux::wayland) struct TestClient {
     pub(super) wayland: WaylandConnection,
     _event_loop: EventLoop<'static, ()>,
 }
@@ -37,7 +37,7 @@ const GLOBALS: [RegistryEvent; 5] = [
 ];
 
 impl TestClient {
-    pub(super) fn connect() -> Self {
+    pub(in crate::linux::wayland) fn connect() -> Self {
         Self::connect_with(&[], &[])
     }
 
@@ -66,7 +66,7 @@ impl TestClient {
     }
 
     /// Opens a window that is never drawn. It must be dropped before the client.
-    pub(super) fn open_window(&self) -> WaylandWindow {
+    pub(in crate::linux::wayland) fn open_window(&self) -> WaylandWindow {
         let pointer = WaylandClientStatePtr(Rc::downgrade(&self.wayland.0));
         let mut state = self.wayland.0.borrow_mut();
         let id = state.windows.len() as u64 + 1;
