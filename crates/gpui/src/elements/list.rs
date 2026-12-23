@@ -470,18 +470,18 @@ impl ListState {
         if let Some(anchor) = state.scroll_anchor.as_mut()
             && range.contains(&anchor.position.item_ix)
         {
-            anchor.pending = match mode {
-                ScrollAnchorMode::Absolute => match anchor.pending {
-                    // These already wait for the item's next height.
-                    Some(PendingScroll::FromEnd(_) | PendingScroll::Reveal { .. }) => {
-                        anchor.pending
+            anchor.pending = match anchor.pending {
+                // These already wait for the item's next height.
+                Some(PendingScroll::FromEnd(_) | PendingScroll::Reveal { .. }) => anchor.pending,
+                Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)) | None => {
+                    match mode {
+                        ScrollAnchorMode::Absolute => {
+                            Some(PendingScroll::Absolute(anchor.position.offset_in_item))
+                        }
+                        ScrollAnchorMode::Proportional => {
+                            proportional_scroll(&state.items, &anchor.position).or(anchor.pending)
+                        }
                     }
-                    Some(PendingScroll::Absolute(_) | PendingScroll::Proportional(_)) | None => {
-                        Some(PendingScroll::Absolute(anchor.position.offset_in_item))
-                    }
-                },
-                ScrollAnchorMode::Proportional => {
-                    proportional_scroll(&state.items, &anchor.position).or(anchor.pending)
                 }
             };
         }
@@ -6850,6 +6850,22 @@ mod test {
         state.scroll_to_reveal_item(9);
         let painted = draw_painted_list(&state, [0.; 2], |ix| if ix == 8 { 70. } else { 20. }, cx);
         assert!(painted.contains(&(9, px(80.), px(100.))), "{painted:?}");
+    }
+
+    #[gpui::test]
+    fn test_remeasure_keeps_a_pending_reveal(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+        for page in [0, 5, 0] {
+            state.scroll_to(list_offset(page, 0.));
+            draw_painted_list(&state, [0.; 2], |_| 20., cx);
+        }
+        // Row 8 has to be measured before row 9 can be revealed.
+        state.remeasure_items(8..9);
+        state.scroll_to_reveal_item(9);
+        state.remeasure();
+        let painted = draw_painted_list(&state, [0.; 2], |_| 25., cx);
+        assert_eq!(painted.last(), Some(&(9, px(75.), px(100.))));
     }
 
     #[gpui::test]
