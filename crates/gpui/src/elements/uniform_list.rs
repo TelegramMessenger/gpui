@@ -52,8 +52,7 @@ where
     }
 }
 
-type RenderItems =
-    dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>;
+type RenderItems = dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> Vec<AnyElement>;
 
 /// A list element for efficiently laying out and displaying a list of uniform-height elements.
 pub struct UniformList {
