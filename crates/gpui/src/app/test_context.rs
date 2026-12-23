@@ -1043,7 +1043,14 @@ impl VisualTestContext {
     where
         E: Element,
     {
-        self.update(|window, cx| window.draw_element_for_test(origin, space.into(), f, cx))
+        self.update(|window, cx| {
+            // Hover styles, tooltips and scrolling ask for a redraw of their view. The element
+            // has none, so it gets an unused id and stays until the test draws again.
+            let view_id = cx.reserve_entity::<()>().entity_id();
+            window.with_rendered_view(view_id, |window| {
+                window.draw_element_for_test(origin, space.into(), f, cx)
+            })
+        })
     }
 
     /// Simulate an event from the platform, e.g. a ScrollEvent
@@ -1245,8 +1252,10 @@ impl AnyWindowHandle {
 #[cfg(test)]
 mod tests {
     use crate::{
-        App, AppContext as _, EventEmitter, Modifiers, PathPromptOptions, SystemNotification,
-        SystemNotificationAction, SystemNotificationResponse, TestAppContext, point, px, size,
+        AnyElement, App, AppContext as _, EventEmitter, InteractiveElement as _, IntoElement as _,
+        Modifiers, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _,
+        Styled as _, SystemNotification, SystemNotificationAction, SystemNotificationResponse,
+        TestAppContext, VisualTestContext, Window, div, point, px, size,
     };
     use futures::{FutureExt as _, StreamExt as _, stream::FusedStream as _};
     use std::cell::{Cell, RefCell};
@@ -1322,6 +1331,44 @@ mod tests {
 
         cx.update(|window, cx| window.on_window_should_close(cx, |_, _| false));
         assert!(!cx.simulate_close());
+    }
+
+    #[gpui::test]
+    fn draw_accepts_elements_that_redraw_their_view(cx: &mut TestAppContext) {
+        type BuildElement = fn(&mut Window, &mut App) -> AnyElement;
+
+        fn button(_: &mut Window, _: &mut App) -> AnyElement {
+            let button = div().id("button").size_full();
+            button
+                .hover(|style| style.bg(crate::red()))
+                .into_any_element()
+        }
+
+        fn draw(element: BuildElement, cx: &mut VisualTestContext) -> usize {
+            cx.draw(point(px(10.), px(10.)), size(px(50.), px(50.)), element);
+            cx.update(|window, _| window.rendered_frame.scene.quads.len())
+        }
+
+        let elements: [BuildElement; 5] = [
+            button,
+            |_, _| {
+                let tooltip = |_: &mut Window, cx: &mut App| cx.new(|_| crate::EmptyView).into();
+                div().id("tooltip").tooltip(tooltip).into_any_element()
+            },
+            |_, _| div().id("list").overflow_y_scroll().into_any_element(),
+            |_, _| div().child(crate::deferred(div())).into_any_element(),
+            |window, cx| {
+                window.use_state(cx, |_, _| 0);
+                div().into_any_element()
+            },
+        ];
+        let cx = cx.add_empty_window();
+        for element in elements {
+            assert_eq!(draw(element, cx), 0);
+        }
+
+        cx.simulate_mouse_move(point(px(15.), px(15.)), None, Modifiers::default());
+        assert_eq!(draw(button, cx), 1, "the button should look hovered");
     }
 
     #[gpui::test]
