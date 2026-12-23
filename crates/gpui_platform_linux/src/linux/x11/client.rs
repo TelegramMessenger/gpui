@@ -223,7 +223,8 @@ struct ScrollAxisState {
     multiplier: f32,
     /// Last scroll value for calculating scroll delta.
     ///
-    /// This gets set to `None` whenever it might be invalid - when devices change or when window focus changes.
+    /// This gets set to `None` whenever it might be invalid - when devices change, when window focus changes,
+    /// or when the pointer enters or leaves a window.
     /// The logic errs on the side of invalidating this, since the consequence is just skipping the delta of one scroll event.
     /// The consequence of not invalidating it can be large invalid deltas, which are much more user visible.
     scroll_value: Option<i64>,
@@ -1645,12 +1646,16 @@ impl X11Client {
                     }
                 }
             }
-            Event::XinputEnter(event) if event.mode == xinput::NotifyMode::NORMAL => {
-                let window = self.get_window(event.event)?;
-                window.set_hovered(true);
-                let mut state = self.0.borrow_mut();
-                state.mouse_focused_window = Some(event.event);
-                state.restore_cursor_after_hide();
+            Event::XinputEnter(event) => {
+                let moved_in =
+                    pointer_entered(event.mode, &mut self.0.borrow_mut().pointer_device_states);
+                if moved_in {
+                    let window = self.get_window(event.event)?;
+                    window.set_hovered(true);
+                    let mut state = self.0.borrow_mut();
+                    state.mouse_focused_window = Some(event.event);
+                    state.restore_cursor_after_hide();
+                }
             }
             Event::XinputLeave(event) if event.mode == xinput::NotifyMode::NORMAL => {
                 let mut state = self.0.borrow_mut();
@@ -2984,6 +2989,17 @@ fn scroll_data_to_axis_state(
     }
 }
 
+/// Forgets the last scroll values as the pointer enters. They count the scrolling anywhere, and a
+/// grab by another client takes the pointer away without a `NORMAL` leave event. Returns whether
+/// the pointer moved into the window, as opposed to a grab ending over it.
+fn pointer_entered(
+    mode: xinput::NotifyMode,
+    pointer_device_states: &mut BTreeMap<xinput::DeviceId, PointerDeviceState>,
+) -> bool {
+    reset_all_pointer_device_scroll_positions(pointer_device_states);
+    mode == xinput::NotifyMode::NORMAL
+}
+
 fn reset_all_pointer_device_scroll_positions(
     pointer_device_states: &mut BTreeMap<xinput::DeviceId, PointerDeviceState>,
 ) {
@@ -3460,6 +3476,51 @@ mod tests {
                 assert_eq!(scroll_to(step.into()), Some(-SCROLL_LINES / 256.0));
             }
             assert_eq!(scroll_to(3.0), Some(SCROLL_LINES / 256.0));
+        }
+    }
+
+    #[test]
+    fn scrolling_during_another_clients_grab_is_not_replayed() {
+        let scroll_class = xinput::DeviceClassDataScroll {
+            number: 0,
+            scroll_type: xinput::ScrollType::VERTICAL,
+            flags: xinput::ScrollFlags::default(),
+            increment: xinput::Fp3232 {
+                integral: 1,
+                frac: 0,
+            },
+        };
+        let mut devices = BTreeMap::from([(
+            2,
+            PointerDeviceState {
+                horizontal: ScrollAxisState::default(),
+                vertical: scroll_data_to_axis_state(&scroll_class, None),
+            },
+        )]);
+        let scroll_to = |devices: &mut BTreeMap<_, PointerDeviceState>, value| {
+            let event = xinput::MotionEvent {
+                valuator_mask: vec![1],
+                axisvalues: vec![xinput::Fp3232 {
+                    integral: value,
+                    frac: 0,
+                }],
+                ..Default::default()
+            };
+            let device = devices.get_mut(&2).expect("the device is listed");
+            get_scroll_delta_and_update_state(device, &event).map(|delta| delta.y)
+        };
+
+        // A grab that ends over the window, and a pointer that moved out during a grab.
+        for (mode, moves_in) in [
+            (xinput::NotifyMode::UNGRAB, false),
+            (xinput::NotifyMode::NORMAL, true),
+        ] {
+            scroll_to(&mut devices, 0);
+            assert_eq!(scroll_to(&mut devices, 1), Some(-SCROLL_LINES));
+
+            assert_eq!(pointer_entered(mode, &mut devices), moves_in);
+            assert_eq!(scroll_to(&mut devices, 100), None, "{mode:?}");
+            assert_eq!(scroll_to(&mut devices, 101), Some(-SCROLL_LINES));
         }
     }
 
