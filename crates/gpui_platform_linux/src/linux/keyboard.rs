@@ -159,6 +159,7 @@ impl LinuxKeyboardMapper {
 
         #[derive(Default)]
         struct Candidates {
+            iso_symbol: Option<String>,
             direct: ShiftedKeys,
             fallback: ShiftedKeys,
             symbols: Vec<String>,
@@ -167,19 +168,25 @@ impl LinuxKeyboardMapper {
         // XKB includes the extra ISO key even on ANSI keyboards. Use its
         // unshifted symbol only if no other key types it on either level.
         let iso = keymap.key_by_name("LSGT");
-        let mut iso_symbol = iso.map(|code| plain(code).key);
-        let mut keys = Candidates::default();
-        let mut with_control = Candidates::default();
+        let mut keys = Candidates {
+            iso_symbol: iso.map(|code| plain(code).key),
+            ..Candidates::default()
+        };
+        let mut with_control = Candidates {
+            iso_symbol: iso.map(|code| control(code).key),
+            ..Candidates::default()
+        };
         keymap.key_for_each(|_, code| {
             if keymap.num_layouts_for_key(code) == 0 {
                 return;
             }
             let text = plain(code);
             let shifted_text = shifted(code);
-            if Some(code) != iso && shifted_text.key_char == iso_symbol {
-                iso_symbol = None;
-            }
-            let record = |keys: &mut Candidates, base: &str, shifted: &str| {
+            let record = |keys: &mut Candidates, base: &str, shifted_keystroke: &Keystroke| {
+                if Some(code) != iso && shifted_keystroke.key_char == keys.iso_symbol {
+                    keys.iso_symbol = None;
+                }
+                let shifted = shifted_keystroke.key.as_str();
                 if Some(code) != iso && base != shifted && shift_is_part_of_key(base) {
                     let map = if text.key_char.as_deref() == Some(base) {
                         &mut keys.direct
@@ -199,31 +206,20 @@ impl LinuxKeyboardMapper {
                     keys.symbols.push(shifted.to_owned());
                 }
             };
-            record(&mut keys, &text.key, &shifted_text.key);
-            record(
-                &mut with_control,
-                &control(code).key,
-                &control_shift(code).key,
-            );
+            record(&mut keys, &text.key, &shifted_text);
+            record(&mut with_control, &control(code).key, &control_shift(code));
         });
-
-        if let (Some(code), Some(key)) = (iso, iso_symbol)
-            && key != shifted(code).key
-            && shift_is_part_of_key(&key)
-        {
-            keys.direct
-                .entry(key.clone())
-                .or_insert_with(|| shifted(code).key);
-            with_control
-                .direct
-                .entry(key)
-                .or_insert_with(|| control_shift(code).key);
-        }
 
         // Prefer a key that types the symbol without Shift, then a US fallback
         // such as German ö for ;. Number-row chords keep plain and shifted
         // bindings distinct instead of making one of them unreachable.
-        let finish = |mut keys: Candidates| {
+        let finish = |mut keys: Candidates, shifted: &dyn Fn(xkb::Keycode) -> Keystroke| {
+            if let (Some(code), Some(key)) = (iso, keys.iso_symbol) {
+                let shifted_key = shifted(code).key;
+                if key != shifted_key && shift_is_part_of_key(&key) {
+                    keys.direct.entry(key).or_insert(shifted_key);
+                }
+            }
             for (key, shifted) in keys.fallback {
                 keys.direct.entry(key).or_insert(shifted);
             }
@@ -236,8 +232,8 @@ impl LinuxKeyboardMapper {
             keys.direct
         };
         Self {
-            shifted_keys: finish(keys),
-            shifted_keys_with_control: finish(with_control),
+            shifted_keys: finish(keys, &shifted),
+            shifted_keys_with_control: finish(with_control, &control_shift),
         }
     }
 }
@@ -514,6 +510,42 @@ mod mapper_tests {
         let mut second = keyboard.layout();
         second.name = first.name.clone();
         assert!(first != second);
+    }
+
+    #[test]
+    fn control_shift_iso_symbol_uses_the_control_layer() {
+        const KEYMAP: &str = r#"xkb_keymap {
+    xkb_keycodes "gpui" { <AB08> = 59; <LSGT> = 94; <LCTL> = 37; <LFSH> = 50; };
+    xkb_types "gpui" {
+        type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; };
+        type "ONE_LEVEL" { modifiers = None; };
+    };
+    xkb_compat "gpui" {
+        interpret Control_L+AnyOfOrNone(all) { action = SetMods(modifiers=Control); };
+    };
+    xkb_symbols "gpui" {
+        name[Group1] = "English";
+        name[Group2] = "NonLatin";
+        key <AB08> { type = "TWO_LEVEL", symbols[Group1] = [ comma, less ], symbols[Group2] = [ Cyrillic_be, Cyrillic_BE ] };
+        key <LSGT> { type = "TWO_LEVEL", symbols[Group1] = [ less, greater ], symbols[Group2] = [ less, greater ] };
+        key <LCTL> { type = "ONE_LEVEL", [ Control_L ] };
+        key <LFSH> { type = "ONE_LEVEL", [ Shift_L ] };
+        modifier_map Control { <LCTL> };
+        modifier_map Shift { <LFSH> };
+    };
+};"#;
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &context,
+            KEYMAP.to_string(),
+            xkb::FORMAT_TEXT_V1,
+            xkb::COMPILE_NO_FLAGS,
+        )
+        .expect("test keymap should compile");
+        let mapper = LinuxKeyboardMapper::new(&keymap, 1);
+        let binding = parse("ctrl-shift-<");
+        let mapped = mapper.map_key_equivalent(binding, false);
+        assert_eq!(mapped.unparse(OperatingSystem::Linux), "ctrl-<");
     }
 }
 
