@@ -1,8 +1,7 @@
 use anyhow::{Context as _, Ok, Result};
 use cosmic_text::{
-    Attrs, AttrsList, Ellipsize, Fallback as _, Family, Font as CosmicTextFont,
-    FontFeatures as CosmicFontFeatures, FontSystem, ShapeBuffer, ShapeLine, ShapeWord, Stretch,
-    Style, Weight,
+    Attrs, AttrsList, Fallback as _, Family, Font as CosmicTextFont,
+    FontFeatures as CosmicFontFeatures, FontSystem, ShapeLine, ShapeWord, Stretch, Style, Weight,
     fallback::{FontFallbackIter, PlatformFallback},
     skrifa::{
         MetadataProvider as _, Tag as SkrifaTag,
@@ -525,7 +524,6 @@ struct CosmicTextSystemState {
     /// Compact `cmap` codepoint ranges and `wght` axis bounds parsed lazily on the
     /// first probe of each `system_db` face, avoiding repeated file opens/mmaps.
     system_face_coverage: FxHashMap<cosmic_text::fontdb::ID, SystemFaceCoverage>,
-    scratch: ShapeBuffer,
     scratch_line: Option<ShapeLine>,
     /// Bytes of text shaped since `FontSystem::shape_run_cache` was last trimmed.
     shaped_text_len: usize,
@@ -731,7 +729,6 @@ impl CosmicTextSystem {
                 probed_system_fallbacks: FxHashSet::default(),
                 uncovered_system_chars: FxHashSet::default(),
                 system_face_coverage: FxHashMap::default(),
-                scratch: ShapeBuffer::default(),
                 scratch_line: None,
                 shaped_text_len: 0,
                 loaded_fonts: Vec::new(),
@@ -1928,7 +1925,6 @@ impl CosmicTextSystemState {
             promoted_any = true;
             line.build(&mut self.font_system, text, &attrs_list, shaping, 4);
         }
-        let line_is_rtl = line.rtl;
         let has_split_word = has_several_scripts(text)
             && split_words_at_scripts(&mut line, &mut self.font_system, text, &attrs_list);
         if let Some(shared_words) = shared_words {
@@ -1943,117 +1939,273 @@ impl CosmicTextSystemState {
         if has_partial_span || has_split_word {
             order_runs_in_rtl_words(&mut line);
         }
-        let mut layout_lines = Vec::with_capacity(1);
-        line.layout_to_buffer(
-            &mut self.scratch,
-            f32::from(font_size),
-            None, // We do our own wrapping
-            // With `Wrap::None`, cosmic-text 0.19 drops a number at the start of a
-            // right-to-left line. Fixed by https://github.com/pop-os/cosmic-text/pull/514,
-            // not released yet. Without a width, `Wrap::Word` keeps one line.
-            cosmic_text::Wrap::Word,
-            Ellipsize::None,
-            None,
-            &mut layout_lines,
-            None,
-            cosmic_text::Hinting::Disabled,
+        let layout = self.emit_line_layout(
+            &line,
+            text.len(),
+            font_size,
+            font_runs,
+            max_ascent,
+            max_descent,
         );
-
         if first_segment {
             self.scratch_line = (text.len() <= SHAPED_TEXT_BEFORE_TRIM).then_some(line);
         }
+        layout
+    }
 
-        let Some(mut layout) = layout_lines.pop() else {
+    #[cold]
+    fn resolve_glyph_font_id(
+        &mut self,
+        meta_font_id: FontId,
+        cosmic_font_id: cosmic_text::fontdb::ID,
+        font_weight: Weight,
+    ) -> Option<FontId> {
+        if self.loaded_fonts.get(meta_font_id.0).is_some_and(|loaded| {
+            loaded.font.id() == cosmic_font_id
+                && (loaded.weight_axis.is_none() || loaded.weight == font_weight)
+        }) {
+            return Some(meta_font_id);
+        }
+        match self.font_id_for_cosmic_id(cosmic_font_id, font_weight) {
+            std::result::Result::Ok(resolved_id) => Some(resolved_id),
+            Err(error) => {
+                log::warn!("failed to resolve cosmic font id {cosmic_font_id:?}: {error:#}");
+                None
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn emit_shaped_glyph(
+        &mut self,
+        emitter: &mut LineRunEmitter,
+        cached_key: &mut Option<(FontId, cosmic_text::fontdb::ID, Weight, FontId)>,
+        glyph: PositionedGlyph,
+    ) {
+        let meta_font_id = span_font_id(glyph.metadata);
+        let font_id = if let Some((cm, cf, cw, cr)) = *cached_key
+            && cm == meta_font_id
+            && cf == glyph.cosmic_id
+            && cw == glyph.weight
+        {
+            cr
+        } else if let Some(resolved) =
+            self.resolve_glyph_font_id(meta_font_id, glyph.cosmic_id, glyph.weight)
+        {
+            *cached_key = Some((meta_font_id, glyph.cosmic_id, glyph.weight, resolved));
+            resolved
+        } else {
+            return;
+        };
+
+        let id = GlyphId(glyph.glyph_id.into());
+        let is_emoji = self.loaded_font(font_id).face_info.is_color_glyph(id);
+        let shaped = ShapedGlyph {
+            id,
+            position: point(glyph.px_x.into(), glyph.px_y.into()),
+            index: glyph.start,
+            is_emoji,
+        };
+        emitter.push(font_id, shaped, glyph.zero_width);
+    }
+
+    /// Emits a GPUI [`LineLayout`] directly from a shaped cosmic-text [`ShapeLine`],
+    /// skipping `ShapeLine::layout_to_buffer`'s multi-line wrapping, alignment,
+    /// decoration, and intermediate `LayoutGlyph` buffer passes.
+    #[inline(never)]
+    fn emit_line_layout(
+        &mut self,
+        line: &ShapeLine,
+        text_len: usize,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        max_ascent: f32,
+        max_descent: f32,
+    ) -> LineLayout {
+        let size_px = f32::from(font_size);
+        let mut active_spans: SmallVec<[usize; 8]> = SmallVec::new();
+        let mut total_glyphs = 0usize;
+        for (span_idx, span) in line.spans.iter().enumerate() {
+            if span.words.is_empty() {
+                continue;
+            }
+            active_spans.push(span_idx);
+            for word in &span.words {
+                total_glyphs += word.glyphs.len();
+            }
+        }
+
+        if active_spans.is_empty() {
             return LineLayout {
                 font_size,
                 width: Pixels::ZERO,
                 ascent: max_ascent.into(),
                 descent: max_descent.into(),
                 runs: Vec::new(),
-                len: text.len(),
+                len: text_len,
             };
-        };
-
-        if line_is_rtl {
-            // cosmic-text lays a right-to-left line out from its right edge, so
-            // its glyphs come back in right-to-left order. GPUI's wrapping and
-            // painting expect visual order, left to right, as DirectWrite and
-            // Core Text return.
-            layout.glyphs.reverse();
         }
 
-        // GPUI takes the edge of a cluster from its first glyph, so the glyphs that take up space
-        // stay in visual order. A mark can come before its letter, and is placed away from that edge.
-        for cluster in layout.glyphs.chunk_by_mut(|a, b| a.start == b.start) {
-            cluster.sort_by_key(|glyph| glyph.w == 0.);
-        }
+        let need_layout_metrics = max_ascent == 0.0 && max_descent == 0.0;
+        let mut layout_ascent = 0.0f32;
+        let mut layout_descent = 0.0f32;
+        let mut emitter = LineRunEmitter::new(font_runs, total_glyphs);
+        let mut cached_key: Option<(FontId, cosmic_text::fontdb::ID, Weight, FontId)> = None;
 
-        let mut runs: Vec<ShapedRun> = Vec::new();
-        for group in layout.glyphs.chunk_by(|a, b| {
-            span_font_id(a.metadata) == span_font_id(b.metadata)
-                && a.font_id == b.font_id
-                && a.font_weight == b.font_weight
-        }) {
-            let glyph = &group[0];
-            let mut font_id = span_font_id(glyph.metadata);
-            if self.loaded_fonts.get(font_id.0).is_none_or(|loaded_font| {
-                loaded_font.font.id() != glyph.font_id
-                    || (loaded_font.weight_axis.is_some()
-                        && loaded_font.weight != glyph.font_weight)
-            }) {
-                match self.font_id_for_cosmic_id(glyph.font_id, glyph.font_weight) {
-                    std::result::Result::Ok(resolved_id) => {
-                        font_id = resolved_id;
+        // Fast path: single LTR span (the overwhelmingly common case).
+        // Accumulates `line_width` in the same single pass over glyphs.
+        let line_width = if !line.rtl
+            && active_spans.len() == 1
+            && !line.spans[active_spans[0]].level.is_rtl()
+        {
+            let span = &line.spans[active_spans[0]];
+            let mut x = 0.0f32;
+            let mut y = 0.0f32;
+            let mut span_w = 0.0f32;
+            for word in &span.words {
+                let mut word_w = 0.0f32;
+                for glyph in &word.glyphs {
+                    debug_assert!(glyph.metrics_opt.is_none());
+                    let x_advance = size_px.mul_add(glyph.x_advance, 0.0);
+                    word_w += size_px * glyph.x_advance;
+                    let y_advance = size_px * glyph.y_advance;
+                    let gx = x;
+                    let gy = y;
+                    x += x_advance;
+                    y += y_advance;
+                    if need_layout_metrics {
+                        layout_ascent = layout_ascent.max(size_px * glyph.ascent);
+                        layout_descent = layout_descent.max(size_px * glyph.descent);
                     }
-                    Err(error) => {
-                        log::warn!(
-                            "failed to resolve cosmic font id {:?}: {error:#}",
-                            glyph.font_id
-                        );
-                        continue;
+                    self.emit_shaped_glyph(
+                        &mut emitter,
+                        &mut cached_key,
+                        PositionedGlyph::new(
+                            glyph,
+                            gx + glyph.x_offset * size_px,
+                            gy - glyph.y_offset * size_px,
+                            x_advance == 0.0,
+                        ),
+                    );
+                }
+                span_w += word_w;
+            }
+            span_w
+        } else {
+            // Compute line width in logical span order (and logical word order for incongruent
+            // spans, whose `words` were reversed by `ShapeSpan::build`) to match
+            // `ShapeLine::layout_to_buffer`'s width summation bit-for-bit.
+            let mut line_width = 0.0f32;
+            for &span_idx in &active_spans {
+                let span = &line.spans[span_idx];
+                let mut span_w = 0.0f32;
+                if line.rtl != span.level.is_rtl() {
+                    for word in span.words.iter().rev() {
+                        span_w += word.width(size_px);
+                    }
+                } else {
+                    for word in &span.words {
+                        span_w += word.width(size_px);
                     }
                 }
+                line_width += span_w;
             }
-            let loaded_font = self.loaded_font(font_id);
-            // Neighboring spans can fall back to the same face.
-            let run = if let Some(last_run) = runs
-                .last_mut()
-                .filter(|last_run| last_run.font_id == font_id)
-            {
-                last_run
-            } else {
-                runs.push_mut(ShapedRun {
-                    font_id,
-                    glyphs: gpui::ShapedGlyphs::with_capacity(group.len()),
-                })
-            };
-            for glyph in group {
-                let id = GlyphId(glyph.glyph_id.into());
-                run.glyphs.push(ShapedGlyph {
-                    id,
-                    position: point(
-                        (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
-                        (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
-                    ),
-                    index: glyph.start,
-                    is_emoji: loaded_font.face_info.is_color_glyph(id),
-                });
-            }
-        }
 
+            let visual_spans: SmallVec<[usize; 8]> = if active_spans.len() > 1 {
+                let levels: SmallVec<[unicode_bidi::Level; 8]> = active_spans
+                    .iter()
+                    .map(|&span_idx| line.spans[span_idx].level)
+                    .collect();
+                unicode_bidi::BidiInfo::reorder_visual(&levels)
+                    .into_iter()
+                    .map(|pos| active_spans[pos])
+                    .collect()
+            } else {
+                active_spans
+            };
+
+            if !line.rtl {
+                // `ShapeSpan::build` already reversed `span.words` for incongruent spans,
+                // so emission walks `span.words` forward, matching `layout_to_buffer`.
+                let mut x = 0.0f32;
+                let mut y = 0.0f32;
+                for &span_idx in &visual_spans {
+                    for word in &line.spans[span_idx].words {
+                        for glyph in &word.glyphs {
+                            debug_assert!(glyph.metrics_opt.is_none());
+                            let x_advance = size_px.mul_add(glyph.x_advance, 0.0);
+                            let y_advance = size_px * glyph.y_advance;
+                            let gx = x;
+                            let gy = y;
+                            x += x_advance;
+                            y += y_advance;
+                            if need_layout_metrics {
+                                layout_ascent = layout_ascent.max(size_px * glyph.ascent);
+                                layout_descent = layout_descent.max(size_px * glyph.descent);
+                            }
+                            self.emit_shaped_glyph(
+                                &mut emitter,
+                                &mut cached_key,
+                                PositionedGlyph::new(
+                                    glyph,
+                                    gx + glyph.x_offset * size_px,
+                                    gy - glyph.y_offset * size_px,
+                                    x_advance == 0.0,
+                                ),
+                            );
+                        }
+                    }
+                }
+            } else {
+                // RTL lines are laid out from the right edge (`line_width`) and then reversed
+                // into left-to-right visual order, matching `layout_to_buffer` bit-for-bit.
+                // `ShapeSpan::build` already reversed `span.words` for incongruent spans and
+                // reversed `word.glyphs` on RTL lines, so words are walked forward here too.
+                let mut x = line_width;
+                let mut y = 0.0f32;
+                let mut rtl_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(total_glyphs);
+                for &span_idx in visual_spans.iter().rev() {
+                    for word in &line.spans[span_idx].words {
+                        for glyph in &word.glyphs {
+                            debug_assert!(glyph.metrics_opt.is_none());
+                            let x_advance = size_px.mul_add(glyph.x_advance, 0.0);
+                            x -= x_advance;
+                            let y_advance = size_px * glyph.y_advance;
+                            rtl_glyphs.push(PositionedGlyph::new(
+                                glyph,
+                                x + glyph.x_offset * size_px,
+                                y - glyph.y_offset * size_px,
+                                x_advance == 0.0,
+                            ));
+                            y += y_advance;
+                            if need_layout_metrics {
+                                layout_ascent = layout_ascent.max(size_px * glyph.ascent);
+                                layout_descent = layout_descent.max(size_px * glyph.descent);
+                            }
+                        }
+                    }
+                }
+                for positioned in rtl_glyphs.into_iter().rev() {
+                    self.emit_shaped_glyph(&mut emitter, &mut cached_key, positioned);
+                }
+            }
+            line_width
+        };
+
+        let runs = emitter.finish();
         let (ascent, descent) = if max_ascent > 0.0 || max_descent > 0.0 {
             (max_ascent, max_descent)
         } else {
-            (layout.max_ascent, layout.max_descent)
+            (layout_ascent, layout_descent)
         };
 
         LineLayout {
             font_size,
-            width: layout.w.into(),
+            width: line_width.into(),
             ascent: ascent.into(),
             descent: descent.into(),
             runs,
-            len: text.len(),
+            len: text_len,
         }
     }
 
@@ -2647,6 +2799,124 @@ impl CosmicTextSystemState {
 
     fn fallback_font_class(&self, font_id: FontId) -> FallbackFontClass {
         self.loaded_font(font_id).face_info.fallback_class()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PositionedGlyph {
+    metadata: usize,
+    cosmic_id: cosmic_text::fontdb::ID,
+    weight: Weight,
+    glyph_id: u16,
+    start: usize,
+    px_x: f32,
+    px_y: f32,
+    zero_width: bool,
+}
+
+impl PositionedGlyph {
+    #[inline(always)]
+    fn new(glyph: &cosmic_text::ShapeGlyph, px_x: f32, px_y: f32, zero_width: bool) -> Self {
+        Self {
+            metadata: glyph.metadata,
+            cosmic_id: glyph.font_id,
+            weight: glyph.font_weight,
+            glyph_id: glyph.glyph_id,
+            start: glyph.start,
+            px_x,
+            px_y,
+            zero_width,
+        }
+    }
+}
+
+/// Accumulates shaped glyphs into [`ShapedRun`]s in visual order while stably placing
+/// zero-width glyphs after spacing glyphs within each cluster (`glyph.index`).
+struct LineRunEmitter {
+    runs: Vec<ShapedRun>,
+    current_font_id: Option<FontId>,
+    current_glyphs: gpui::ShapedGlyphs,
+    pending_zero: SmallVec<[(FontId, ShapedGlyph); 4]>,
+    cluster_start: usize,
+    first_run_cap: usize,
+    remaining_glyphs: usize,
+}
+
+impl LineRunEmitter {
+    fn new(font_runs: &[FontRun], total_glyphs: usize) -> Self {
+        let first_run_cap = if font_runs.len() <= 1 {
+            total_glyphs
+        } else {
+            font_runs[0].len.min(total_glyphs)
+        };
+        Self {
+            runs: Vec::with_capacity(font_runs.len().max(1)),
+            current_font_id: None,
+            current_glyphs: gpui::ShapedGlyphs::default(),
+            pending_zero: SmallVec::new(),
+            cluster_start: usize::MAX,
+            first_run_cap,
+            remaining_glyphs: total_glyphs,
+        }
+    }
+
+    #[inline]
+    fn emit_glyph(&mut self, font_id: FontId, glyph: ShapedGlyph) {
+        if self.current_font_id == Some(font_id) {
+            self.current_glyphs.push(glyph);
+        } else {
+            self.switch_run(font_id, glyph);
+        }
+    }
+
+    #[cold]
+    fn switch_run(&mut self, font_id: FontId, glyph: ShapedGlyph) {
+        if let Some(prev_id) = self.current_font_id.replace(font_id) {
+            self.runs.push(ShapedRun {
+                font_id: prev_id,
+                glyphs: std::mem::take(&mut self.current_glyphs),
+            });
+            self.current_glyphs =
+                gpui::ShapedGlyphs::with_capacity(self.remaining_glyphs.clamp(1, 32));
+        } else {
+            self.current_glyphs = gpui::ShapedGlyphs::with_capacity(self.first_run_cap.max(1));
+        }
+        self.current_glyphs.push(glyph);
+    }
+
+    #[inline]
+    fn push(&mut self, font_id: FontId, glyph: ShapedGlyph, zero_width: bool) {
+        self.remaining_glyphs = self.remaining_glyphs.saturating_sub(1);
+        if !self.pending_zero.is_empty() && glyph.index != self.cluster_start {
+            self.flush_pending_zero();
+        }
+        self.cluster_start = glyph.index;
+        if zero_width {
+            self.pending_zero.push((font_id, glyph));
+        } else {
+            self.emit_glyph(font_id, glyph);
+        }
+    }
+
+    #[cold]
+    fn flush_pending_zero(&mut self) {
+        let pending = std::mem::take(&mut self.pending_zero);
+        for (font_id, glyph) in pending {
+            self.emit_glyph(font_id, glyph);
+        }
+    }
+
+    fn finish(mut self) -> Vec<ShapedRun> {
+        if !self.pending_zero.is_empty() {
+            self.flush_pending_zero();
+        }
+        if let Some(font_id) = self.current_font_id {
+            self.runs.push(ShapedRun {
+                font_id,
+                glyphs: self.current_glyphs,
+            });
+        }
+        self.runs
     }
 }
 
@@ -6481,6 +6751,197 @@ mod tests {
                 .weight_axis
                 .is_none()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn direct_emit_orders_clusters_and_bidi_runs_like_layout_to_buffer() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![
+            Cow::Borrowed(include_bytes!(
+                "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
+            )),
+            Cow::Borrowed(NOTO_HEBREW),
+            Cow::Borrowed(include_bytes!(
+                "../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf"
+            )),
+        ])?;
+        let regular = system.font_id(&gpui::font("IBM Plex Sans"))?;
+        let semibold = system.font_id(&Font {
+            weight: gpui::FontWeight::SEMIBOLD,
+            ..gpui::font("IBM Plex Sans")
+        })?;
+
+        // Test empty, single-run LTR, combining marks, mixed LTR+RTL, multi-word
+        // opposite-direction bidi spans, RTL with leading number, and multi-font runs.
+        let cases: Vec<(&str, Vec<FontRun>)> = vec![
+            ("", vec![]),
+            (
+                "Hello e\u{0301} world",
+                vec![FontRun {
+                    len: "Hello e\u{0301} world".len(),
+                    font_id: regular,
+                }],
+            ),
+            (
+                "a \u{05d0}\u{05b8} b \u{0639}\u{0646}\u{062f}\u{0645}\u{0627} 123 c",
+                vec![FontRun {
+                    len: "a \u{05d0}\u{05b8} b \u{0639}\u{0646}\u{062f}\u{0645}\u{0627} 123 c"
+                        .len(),
+                    font_id: regular,
+                }],
+            ),
+            (
+                "hello \u{05d0}\u{05d1} \u{05d2}\u{05d3} world",
+                vec![FontRun {
+                    len: "hello \u{05d0}\u{05d1} \u{05d2}\u{05d3} world".len(),
+                    font_id: regular,
+                }],
+            ),
+            (
+                "\u{05d0}\u{05d1} hello world \u{05d2}\u{05d3}",
+                vec![FontRun {
+                    len: "\u{05d0}\u{05d1} hello world \u{05d2}\u{05d3}".len(),
+                    font_id: regular,
+                }],
+            ),
+            (
+                "123 \u{05d0}\u{05d1} abc \u{05d2}\u{05d3}",
+                vec![FontRun {
+                    len: "123 \u{05d0}\u{05d1} abc \u{05d2}\u{05d3}".len(),
+                    font_id: regular,
+                }],
+            ),
+            (
+                "\u{05d0}\u{05d1} (12:45) hello \u{05d2}\u{05d3}",
+                vec![
+                    FontRun {
+                        len: "\u{05d0}\u{05d1} (12:45) ".len(),
+                        font_id: regular,
+                    },
+                    FontRun {
+                        len: "hello ".len(),
+                        font_id: semibold,
+                    },
+                    FontRun {
+                        len: "\u{05d2}\u{05d3}".len(),
+                        font_id: regular,
+                    },
+                ],
+            ),
+        ];
+
+        for (text, runs) in cases {
+            let direct = system.layout_line(text, gpui::px(16.), &runs);
+            let mut state = system.0.write();
+            let mut attrs_list = AttrsList::new(&Attrs::new());
+            let mut offs = 0;
+            for run in &runs {
+                let end = offs + run.len;
+                let props = state.font_match_properties(run.font_id).unwrap();
+                let attrs = props.attributes(run.font_id, &props.primary_family_name);
+                attrs_list.add_span(offs..end, &attrs);
+                offs = end;
+            }
+            mark_right_to_left_spans(text, offs, &mut attrs_list);
+            let mut line = ShapeLine::new(
+                &mut state.font_system,
+                text,
+                &attrs_list,
+                cosmic_text::Shaping::Advanced,
+                4,
+            );
+            let line_is_rtl = line.rtl;
+            let has_partial = attrs_list
+                .spans_iter()
+                .next()
+                .is_some_and(|(range, _)| *range != (0..text.len()));
+            let has_split = has_several_scripts(text)
+                && split_words_at_scripts(&mut line, &mut state.font_system, text, &attrs_list);
+            if has_partial || has_split {
+                order_runs_in_rtl_words(&mut line);
+            }
+            let mut scratch = cosmic_text::ShapeBuffer::default();
+            let mut lines = Vec::with_capacity(1);
+            line.layout_to_buffer(
+                &mut scratch,
+                16.0,
+                None,
+                cosmic_text::Wrap::Word,
+                cosmic_text::Ellipsize::None,
+                None,
+                &mut lines,
+                None,
+                cosmic_text::Hinting::Disabled,
+            );
+            let mut expected_layout = lines.pop().unwrap();
+            if line_is_rtl {
+                expected_layout.glyphs.reverse();
+            }
+            for cluster in expected_layout
+                .glyphs
+                .chunk_by_mut(|a, b| a.start == b.start)
+            {
+                cluster.sort_by_key(|glyph| glyph.w == 0.);
+            }
+            assert_eq!(
+                f32::from(direct.width).to_bits(),
+                expected_layout.w.to_bits(),
+                "width mismatch on {text:?}"
+            );
+            let direct_glyphs: Vec<(u32, u32, u32, usize)> = direct
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs.iter().map(|g| {
+                        (
+                            g.id.0,
+                            f32::from(g.position.x).to_bits(),
+                            f32::from(g.position.y).to_bits(),
+                            g.index,
+                        )
+                    })
+                })
+                .collect();
+            let expected_glyphs: Vec<(u32, u32, u32, usize)> = expected_layout
+                .glyphs
+                .iter()
+                .map(|g| {
+                    (
+                        u32::from(g.glyph_id),
+                        (g.x + g.x_offset * 16.0).to_bits(),
+                        (g.y - g.y_offset * 16.0).to_bits(),
+                        g.start,
+                    )
+                })
+                .collect();
+            assert_eq!(direct_glyphs, expected_glyphs, "glyph mismatch on {text:?}");
+        }
+
+        // Verify `LineRunEmitter` places a leading zero-width mark after a spacing glyph
+        // even when the mark comes from a different font in the same cluster.
+        let mut emitter = LineRunEmitter::new(&[], 2);
+        let mark = ShapedGlyph {
+            id: GlyphId(10),
+            position: point(gpui::px(1.), gpui::px(0.)),
+            index: 0,
+            is_emoji: false,
+        };
+        let base = ShapedGlyph {
+            id: GlyphId(20),
+            position: point(gpui::px(0.), gpui::px(0.)),
+            index: 0,
+            is_emoji: false,
+        };
+        emitter.push(semibold, mark, true);
+        emitter.push(regular, base, false);
+        let emitted = emitter.finish();
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].font_id, regular);
+        assert_eq!(emitted[0].glyphs[0].id, GlyphId(20));
+        assert_eq!(emitted[1].font_id, semibold);
+        assert_eq!(emitted[1].glyphs[0].id, GlyphId(10));
 
         Ok(())
     }
