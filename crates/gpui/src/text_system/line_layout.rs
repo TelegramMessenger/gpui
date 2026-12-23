@@ -100,6 +100,14 @@ impl GlyphIndexOrder {
         }
     }
 
+    fn direction(self) -> Option<WritingDirection> {
+        match self {
+            Self::Ascending => Some(WritingDirection::LeftToRight),
+            Self::Descending => Some(WritingDirection::RightToLeft),
+            Self::Constant | Self::Unordered => None,
+        }
+    }
+
     fn combine(self, other: Self) -> Self {
         use GlyphIndexOrder::{Ascending, Constant, Descending, Unordered};
         match (self, other) {
@@ -874,6 +882,18 @@ impl LineLayout {
         }
         if self.is_rtl() {
             return Some(WritingDirection::RightToLeft);
+        }
+        self.mixed_run_direction_for_index(index)
+    }
+
+    fn mixed_run_direction_for_index(&self, index: usize) -> Option<WritingDirection> {
+        if self.runs.len() > 1
+            && index < self.len
+            && let Some(at) = self.glyph_for_index(index)
+            && self.glyph(at).index == index
+            && let Some(direction) = self.runs[at.run_ix].glyphs.order.direction()
+        {
+            return Some(direction);
         }
         run_direction_from_clusters(&line_clusters(self), index, self.len)
     }
@@ -2238,10 +2258,8 @@ fn direction_in_paint_order(
     index: usize,
     index_at: impl Fn(usize) -> Option<usize>,
 ) -> WritingDirection {
-    match order {
-        GlyphIndexOrder::Descending => return WritingDirection::RightToLeft,
-        GlyphIndexOrder::Ascending => return WritingDirection::LeftToRight,
-        GlyphIndexOrder::Constant | GlyphIndexOrder::Unordered => {}
+    if let Some(direction) = order.direction() {
+        return direction;
     }
     let incoming_decreases = paint_ix
         .checked_sub(1)
