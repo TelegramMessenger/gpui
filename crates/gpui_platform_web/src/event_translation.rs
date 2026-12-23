@@ -106,18 +106,35 @@ pub(crate) fn latin_key(key: String, code: &str, shift: bool) -> String {
     let (Some(character), None) = (characters.next(), characters.next()) else {
         return key;
     };
-    if !character.is_alphabetic()
-        || matches!(
-            character.script(),
-            Script::Latin | Script::Common | Script::Inherited
-        )
+    // Several scripts share the Arabic digits, so they belong to none.
+    if matches!(
+        character.script(),
+        Script::Latin | Script::Common | Script::Inherited
+    ) && !matches!(character, '\u{660}'..='\u{669}')
     {
         return key;
     }
     if let Some(letter) = code.strip_prefix("Key") {
         return letter.to_lowercase();
     }
+    if let Some(digit) = code.strip_prefix("Digit").filter(|_| !shift) {
+        return digit.to_string();
+    }
     match (code, shift) {
+        ("Digit1", true) => "!",
+        ("Digit2", true) => "@",
+        ("Digit3", true) => "#",
+        ("Digit4", true) => "$",
+        ("Digit5", true) => "%",
+        ("Digit6", true) => "^",
+        ("Digit7", true) => "&",
+        ("Digit8", true) => "*",
+        ("Digit9", true) => "(",
+        ("Digit0", true) => ")",
+        ("Minus", false) => "-",
+        ("Minus", true) => "_",
+        ("Equal", false) => "=",
+        ("Equal", true) => "+",
         ("BracketLeft", false) => "[",
         ("BracketLeft", true) => "{",
         ("BracketRight", false) => "]",
@@ -501,7 +518,20 @@ mod tests {
             ("ㅎ", "KeyG", false, "g"),
             ("б", "Comma", false, ","),
             ("б", "Comma", true, "<"),
+            // The digits of Persian, Arabic and Hindi layouts, and a Thai layout.
+            ("۱", "Digit1", false, "1"),
+            ("٢", "Digit2", false, "2"),
+            ("३", "Digit3", false, "3"),
+            ("จ", "Digit0", false, "0"),
+            ("๑", "Digit2", true, "@"),
+            ("ข", "Minus", false, "-"),
+            ("ช", "Equal", false, "="),
+            // A tone mark, which is not a letter.
+            ("\u{e48}", "KeyJ", false, "j"),
             ("ö", "Semicolon", false, "ö"),
+            ("ß", "Minus", false, "ß"),
+            ("é", "Digit2", false, "é"),
+            ("№", "Digit3", true, "№"),
             ("a", "KeyQ", false, "a"),
             ("enter", "Enter", false, "enter"),
         ] {
