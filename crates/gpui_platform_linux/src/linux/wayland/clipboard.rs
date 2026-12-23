@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
@@ -66,6 +67,8 @@ impl ReceiveData for ZwpPrimarySelectionOfferV1 {
 pub(crate) struct DataOffer<T: ReceiveData> {
     pub(super) inner: T,
     mime_types: Vec<String>,
+    /// A transfer of the current read has failed, so the source gets no more requests.
+    stalled: Cell<bool>,
 }
 
 impl<T: ReceiveData> DataOffer<T> {
@@ -73,6 +76,7 @@ impl<T: ReceiveData> DataOffer<T> {
         Self {
             inner: offer,
             mime_types: Vec::new(),
+            stalled: Cell::new(false),
         }
     }
 
@@ -85,6 +89,10 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        // A frozen source would take another full timeout for each format.
+        if self.stalled.get() {
+            return None;
+        }
         let pipe = Pipe::new().ok()?;
         self.inner.receive_data(mime_type.to_string(), unsafe {
             // SAFETY: The write end stays open through the receive request.
@@ -99,6 +107,7 @@ impl<T: ReceiveData> DataOffer<T> {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
+                self.stalled.set(true);
                 None
             }
         }
@@ -272,6 +281,7 @@ impl Clipboard {
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
         }
+        offer.stalled.set(false);
 
         if offer.has_mime_type(&self.self_mime) {
             return self.contents.clone();
@@ -296,6 +306,7 @@ impl Clipboard {
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
         }
+        offer.stalled.set(false);
 
         if offer.has_mime_type(&self.self_mime) {
             return self.primary_contents.clone();
@@ -422,6 +433,31 @@ mod tests {
         };
         // Sandboxed apps have their own process IDs, so two of them can have the same one.
         assert_ne!(clipboard().self_mime(), clipboard().self_mime());
+    }
+
+    #[test]
+    fn a_frozen_source_is_asked_for_one_format_only() {
+        #[derive(Default)]
+        struct Source(std::cell::RefCell<Vec<OwnedFd>>);
+
+        impl ReceiveData for Source {
+            fn receive_data(&self, _mime_type: String, fd: BorrowedFd<'_>) {
+                // Keeps the pipe open without writing to it.
+                self.0.borrow_mut().push(fd.try_clone_to_owned().unwrap());
+            }
+        }
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut offer = DataOffer::new(Source::default());
+        for mime in ["text/plain", "image/png", "image/jpeg", "image/webp"] {
+            offer.add_mime_type(mime.into());
+        }
+        let preferences = ClipboardImagePreferences::new(&[]);
+
+        assert_eq!(offer.read_text(&connection), None);
+        assert_eq!(offer.read_image(&connection, &preferences), None);
+        assert_eq!(offer.inner.0.borrow().len(), 1);
     }
 
     #[test]
