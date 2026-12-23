@@ -1,0 +1,1 @@
+gpui: Speed up single-run and branchless coordinate queries (`index_for_position`, `closest_index_for_position`, `position_for_index`, `index_for_x`, and `closest_index_for_x`) in `LineLayout` and `WrappedLineLayout`.
