@@ -1806,7 +1806,10 @@ impl WaylandWindowStatePtr {
         let callback = self.callbacks.borrow_mut().hover_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
-            self.callbacks.borrow_mut().hover_status_change = Some(fun);
+            self.callbacks
+                .borrow_mut()
+                .hover_status_change
+                .get_or_insert(fun);
         }
     }
 

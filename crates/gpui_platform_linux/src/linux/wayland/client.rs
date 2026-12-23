@@ -5854,6 +5854,60 @@ mod tests {
     }
 
     #[test]
+    fn pointer_crossings_keep_a_replacement_hover_callback() {
+        let mut client = TestClient::connect();
+        let window = Rc::new(client.open_window());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        window.on_hover_status_change(Box::new({
+            let calls = calls.clone();
+            let window = Rc::downgrade(&window);
+            move |hovered| {
+                let window = window.upgrade().unwrap();
+                assert_eq!(window.is_hovered(), hovered);
+                calls.borrow_mut().push(("first", hovered));
+                let calls = calls.clone();
+                window.on_hover_status_change(Box::new(move |hovered| {
+                    calls.borrow_mut().push(("replacement", hovered));
+                }));
+            }
+        }));
+
+        let seat = client.state().wl_seat.id().protocol_id();
+        client.emit(
+            seat,
+            wl_seat::EVT_CAPABILITIES_OPCODE,
+            &[wl_seat::Capability::Pointer.into()],
+        );
+        let pointer = client
+            .state()
+            .wl_pointer
+            .as_ref()
+            .unwrap()
+            .id()
+            .protocol_id();
+        let surface = window.0.surface().id().protocol_id();
+        client.emit(
+            pointer,
+            wl_pointer::EVT_ENTER_OPCODE,
+            &[1, surface, 256, 256],
+        );
+        client.emit(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[2, surface]);
+        client.emit(
+            pointer,
+            wl_pointer::EVT_ENTER_OPCODE,
+            &[3, surface, 256, 256],
+        );
+        assert_eq!(
+            &*calls.borrow(),
+            &[
+                ("first", true),
+                ("replacement", false),
+                ("replacement", true)
+            ]
+        );
+    }
+
+    #[test]
     fn the_pointer_leaves_a_window_blocked_by_a_dialog() {
         let client = TestClient::connect();
         let [window, dialog] = [client.open_window(), client.open_window()];
