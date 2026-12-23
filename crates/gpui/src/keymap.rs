@@ -178,12 +178,12 @@ impl Keymap {
     ) -> impl DoubleEndedIterator<Item = &'a KeyBinding> {
         self.bindings_for_action(action).filter(move |binding| {
             let keystrokes = binding.keystrokes();
-            self.bindings_for_input(keystrokes, context)
+            self.input_matches(keystrokes, context)
                 .0
                 .first()
-                .is_some_and(|winner| winner.action().partial_eq(action))
+                .is_some_and(|(_, winner)| winner.action().partial_eq(action))
                 && (1..keystrokes.len())
-                    .all(|len| self.bindings_for_input(&keystrokes[..len], context).1)
+                    .all(|len| self.input_matches(&keystrokes[..len], context).1)
         })
     }
 
@@ -251,12 +251,7 @@ impl Keymap {
         input: &[impl AsKeystroke],
         context_stack: &[KeyContext],
     ) -> (SmallVec<[KeyBinding; 1]>, bool) {
-        // На коротких картах не проверяем вариант Either для каждой привязки.
-        let (bindings, pending) = if self.bindings.len() <= LINEAR_KEYMAP_LIMIT {
-            self.resolve_bindings_for_input(input, context_stack, self.bindings().enumerate().rev())
-        } else {
-            self.resolve_bindings_for_input(input, context_stack, self.input_candidates(input))
-        };
+        let (bindings, pending) = self.input_matches(input, context_stack);
         (
             bindings
                 .into_iter()
@@ -264,6 +259,19 @@ impl Keymap {
                 .collect(),
             pending,
         )
+    }
+
+    fn input_matches(
+        &self,
+        input: &[impl AsKeystroke],
+        context_stack: &[KeyContext],
+    ) -> (SmallVec<[(BindingIndex, &KeyBinding); 1]>, bool) {
+        // На коротких картах не проверяем вариант Either для каждой привязки.
+        if self.bindings.len() <= LINEAR_KEYMAP_LIMIT {
+            self.resolve_bindings_for_input(input, context_stack, self.bindings().enumerate().rev())
+        } else {
+            self.resolve_bindings_for_input(input, context_stack, self.input_candidates(input))
+        }
     }
 
     /// Same as `bindings_for_input`, but only looks at `keymap_bindings` instead of the whole
