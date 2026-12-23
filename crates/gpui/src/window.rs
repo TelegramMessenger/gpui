@@ -6582,6 +6582,9 @@ impl Window {
         shadows: &[BoxShadow],
     ) {
         self.invalidator.debug_assert_paint();
+        if shadows.is_empty() {
+            return;
+        }
 
         let scale_factor = self.scale_factor();
         let content_mask = self.snapped_content_mask();
@@ -6730,15 +6733,22 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
-        let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
+        let content_mask = self.snapped_content_mask();
+        // A scrolled container paints all of its children, and most of them are outside the clip.
+        if snapped_bounds.intersect(&content_mask.bounds).is_empty() {
+            self.rendered_frame.scene.record_culled_primitive();
+            return;
+        }
+
+        let opacity = self.element_opacity();
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let corner_radii =
             self.snap_corner_radii(quad.corner_radii, quad.bounds.size, snapped_bounds.size);
         let quad = Quad {
             order: 0,
             bounds: snapped_bounds,
-            content_mask: self.snapped_content_mask(),
+            content_mask,
             background: quad.background.opacity(opacity).scale(self.scale_factor()),
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
@@ -16437,6 +16447,50 @@ mod tests {
             for quad in rounded {
                 assert_eq!(quad.corner_radii, expected);
             }
+        });
+    }
+
+    #[gpui::test]
+    fn quads_outside_the_clip_are_culled_as_a_whole(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let clip = Bounds::new(point(px(30.3), px(40.3)), size(px(20.), px(20.)));
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let mask = window.snapped_content_mask().bounds;
+                let mut hidden = 0;
+                for (x, y) in [(-1., 0.), (1., 0.), (0., -1.), (0., 1.), (1., 1.)] {
+                    for half_pixels in -5..=5 {
+                        // Over an edge of the clip, or up to three device pixels beside it.
+                        let distance = 20. + half_pixels as f32 * 0.5 / scale;
+                        let bounds = clip + point(px(x * distance), px(y * distance));
+                        let snapped = window.snap_bounds(bounds);
+                        let is_visible = snapped.left() < mask.right()
+                            && snapped.right() > mask.left()
+                            && snapped.top() < mask.bottom()
+                            && snapped.bottom() > mask.top();
+                        for quad in [
+                            crate::fill(bounds, crate::red()),
+                            crate::fill(bounds, crate::red()).corner_radii(px(4.)),
+                            crate::fill(bounds, crate::red())
+                                .border_widths(px(2.))
+                                .border_color(crate::blue()),
+                            crate::outline(bounds, crate::blue(), Default::default())
+                                .corner_radii(px(4.)),
+                        ] {
+                            window.clear_painted_scene();
+                            window.paint_quad(quad);
+                            let scene = window.flatten_painted_scene();
+                            let message = format!("scale={scale}, bounds={snapped:?}, {mask:?}");
+                            assert_eq!(!scene.quads.is_empty(), is_visible, "{message}");
+                            if !is_visible {
+                                assert_eq!(scene.culled_primitives(), 1, "{message}");
+                                hidden += 1;
+                            }
+                        }
+                    }
+                }
+                assert!(hidden > 40);
+            });
         });
     }
 
