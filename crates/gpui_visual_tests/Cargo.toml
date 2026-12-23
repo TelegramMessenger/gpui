@@ -40,6 +40,10 @@ required-features = ["test-support"]
 name = "invariants"
 required-features = ["test-support"]
 
+[[test]]
+name = "frame_context"
+required-features = ["test-support"]
+
 [dependencies]
 anyhow.workspace = true
 gpui = { workspace = true, optional = true }

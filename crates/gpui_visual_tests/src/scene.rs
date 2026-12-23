@@ -3,8 +3,8 @@ use std::{fmt, time::Duration};
 use anyhow::Result;
 use gpui::{
     AnyView, AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, Size, Window, rgb,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    Size, Window, rgb,
 };
 
 /// Every scale factor a scene can render at. 1.25 and 1.5 are common on Windows, and the
@@ -325,13 +325,11 @@ pub struct FrameContext<'a> {
 }
 
 impl FrameContext<'_> {
-    /// Moves the mouse to `position`, in logical pixels from the scene's top left corner.
+    /// Moves the mouse to `position`, in logical pixels from the scene's top left corner,
+    /// reporting a button that is still held.
     pub fn move_mouse(&mut self, position: Point<Pixels>) -> Result<()> {
-        self.dispatch(PlatformInput::MouseMove(MouseMoveEvent {
-            position: position + self.offset,
-            pressed_button: None,
-            modifiers: Modifiers::default(),
-        }))
+        let position = position + self.offset;
+        self.update_window(|window, cx| window.dispatch_mouse_move(position, cx))
     }
 
     /// Presses the left mouse button at `position` without releasing it.

@@ -10177,15 +10177,24 @@ impl Window {
         self.dispatch_mouse_move(position, cx);
     }
 
-    /// Dispatches mouse motion inside a window update to exercise hover and tooltip
-    /// handlers without changing cursor visibility. For simulated platform input,
-    /// use [`crate::VisualTestContext::simulate_mouse_move`].
+    /// Dispatches mouse motion inside a window update to exercise hover, tooltip, and
+    /// drag handlers without changing cursor visibility, reporting a button that is
+    /// still held. For simulated platform input, use
+    /// [`crate::VisualTestContext::simulate_mouse_move`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn dispatch_mouse_move(&mut self, position: Point<Pixels>, cx: &mut App) {
+        let pressed_button = if self.pressed_buttons.contains_key(&MouseButton::Left) {
+            Some(MouseButton::Left)
+        } else {
+            self.pressed_buttons
+                .iter()
+                .max_by_key(|&(_, generation)| generation)
+                .map(|(&button, _)| button)
+        };
         let event = PlatformInput::MouseMove(MouseMoveEvent {
             position,
             modifiers: self.modifiers,
-            pressed_button: None,
+            pressed_button,
         });
         let _ = self.dispatch_event(event, cx);
     }
