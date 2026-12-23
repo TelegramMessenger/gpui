@@ -44,6 +44,8 @@ pub struct TestPlatform {
     displays_changed_callback: RefCell<Option<Box<dyn FnMut()>>>,
     active_cursor: Mutex<CursorStyle>,
     cursor_visible: Cell<bool>,
+    pub(super) modifiers: Cell<crate::Modifiers>,
+    pub(super) capslock: Cell<crate::Capslock>,
     current_clipboard_item: Mutex<Option<ClipboardItem>>,
     credentials: RefCell<BTreeMap<String, (String, Vec<u8>)>>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -237,6 +239,8 @@ impl TestPlatform {
             prompts: Default::default(),
             active_cursor: Default::default(),
             cursor_visible: Cell::new(true),
+            modifiers: Default::default(),
+            capslock: Default::default(),
             displays: RefCell::new(vec![TestDisplay::new()]),
             displays_changed_callback: Default::default(),
             windows: Default::default(),

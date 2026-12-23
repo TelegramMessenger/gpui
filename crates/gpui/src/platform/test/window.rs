@@ -544,10 +544,16 @@ impl TestWindow {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_input(&mut self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
-        if let PlatformInput::MouseMove(_) = &event
-            && let Some(platform) = lock.platform.upgrade()
-        {
-            platform.restore_cursor_visibility();
+        if let Some(platform) = lock.platform.upgrade() {
+            if let PlatformInput::MouseMove(_) = &event {
+                platform.restore_cursor_visibility();
+            }
+            if let Some(modifiers) = input_modifiers(&event) {
+                platform.modifiers.set(modifiers);
+            }
+            if let PlatformInput::ModifiersChanged(event) = &event {
+                platform.capslock.set(event.capslock);
+            }
         }
         if let Some(position) = pointer_position(&event) {
             lock.mouse_position = position;
@@ -757,11 +763,21 @@ impl PlatformWindow for TestWindow {
     }
 
     fn modifiers(&self) -> crate::Modifiers {
-        crate::Modifiers::default()
+        self.0
+            .lock()
+            .platform
+            .upgrade()
+            .map(|platform| platform.modifiers.get())
+            .unwrap_or_default()
     }
 
     fn capslock(&self) -> crate::Capslock {
-        crate::Capslock::default()
+        self.0
+            .lock()
+            .platform
+            .upgrade()
+            .map(|platform| platform.capslock.get())
+            .unwrap_or_default()
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -1146,6 +1162,27 @@ impl PlatformWindow for TestWindow {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn input_modifiers(event: &PlatformInput) -> Option<crate::Modifiers> {
+    match event {
+        PlatformInput::ModifiersChanged(event) => Some(event.modifiers),
+        PlatformInput::MouseMove(event) => Some(event.modifiers),
+        PlatformInput::MouseDown(event) => Some(event.modifiers),
+        PlatformInput::MouseUp(event) => Some(event.modifiers),
+        PlatformInput::MousePressure(event) => Some(event.modifiers),
+        PlatformInput::MouseExited(event) => Some(event.modifiers),
+        PlatformInput::Scroll(event) => Some(event.modifiers),
+        PlatformInput::Pinch(event) => Some(event.modifiers),
+        PlatformInput::KeyDown(_)
+        | PlatformInput::KeyUp(_)
+        | PlatformInput::FileDrop(_)
+        | PlatformInput::LongPress(_)
+        | PlatformInput::TouchDrag(_)
+        | PlatformInput::BackGesture(_)
+        | PlatformInput::Touch(_) => None,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn pointer_position(event: &PlatformInput) -> Option<Point<Pixels>> {
     match event {
         PlatformInput::MouseMove(event) => Some(event.position),
@@ -1267,5 +1304,76 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(window_bounds(cx), WindowBounds::Windowed(bounds));
+    }
+
+    #[gpui::test]
+    fn activation_changes_preserve_modifiers_and_capslock(cx: &mut TestAppContext) {
+        let first = cx.add_window(|_, _| EmptyView);
+        let second = cx.add_window(|_, _| EmptyView);
+        let mut first = crate::VisualTestContext::from_window(first.into(), cx);
+        let mut second = crate::VisualTestContext::from_window(second.into(), cx);
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+
+        first.simulate_modifiers_change(crate::Modifiers::shift());
+        first.simulate_capslock_change(true);
+
+        first.deactivate_window();
+        first.update(|window, _| {
+            assert!(!window.is_window_active());
+            assert_eq!(window.modifiers(), crate::Modifiers::shift());
+            assert!(window.capslock().on);
+        });
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.update(|window, _| {
+            assert!(window.is_window_active());
+            assert_eq!(window.modifiers(), crate::Modifiers::shift());
+            assert!(window.capslock().on);
+        });
+
+        let debug_state = cx.update(|cx| cx.debug_state());
+        assert_eq!(
+            debug_state["windows"][0]["modifiers"]["platform"],
+            debug_state["windows"][0]["modifiers"]["cached"]
+        );
+
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.update(|window, _| {
+            assert!(window.is_window_active());
+            assert_eq!(window.modifiers(), crate::Modifiers::shift());
+            assert!(window.capslock().on);
+        });
+
+        let debug_state = cx.update(|cx| cx.debug_state());
+        for i in 0..2 {
+            assert_eq!(
+                debug_state["windows"][i]["modifiers"]["platform"],
+                debug_state["windows"][i]["modifiers"]["cached"]
+            );
+        }
+
+        second.simulate_modifiers_change(crate::Modifiers::none());
+        second.simulate_capslock_change(false);
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.update(|window, _| {
+            assert!(window.is_window_active());
+            assert_eq!(window.modifiers(), crate::Modifiers::none());
+            assert!(!window.capslock().on);
+        });
+
+        first.simulate_mouse_move(point(px(10.), px(20.)), None, crate::Modifiers::control());
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.update(|window, _| {
+            assert!(window.is_window_active());
+            assert_eq!(window.modifiers(), crate::Modifiers::control());
+            assert!(!window.capslock().on);
+        });
     }
 }
