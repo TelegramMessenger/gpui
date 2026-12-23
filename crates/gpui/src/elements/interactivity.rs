@@ -4001,6 +4001,7 @@ impl ScrollHandle {
     /// Update [ScrollHandleState]'s active item for scrolling to in prepaint
     pub fn scroll_to_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.scroll_to_bottom = false;
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::default(),
@@ -4011,6 +4012,7 @@ impl ScrollHandle {
     /// This scrolls the minimal amount to ensure that the child is the first visible element
     pub fn scroll_to_top_of_item(&self, ix: usize) {
         let mut state = self.0.borrow_mut();
+        state.scroll_to_bottom = false;
         state.active_item = Some(ScrollActiveItem {
             index: ix,
             strategy: ScrollStrategy::Top,
@@ -4070,6 +4072,7 @@ impl ScrollHandle {
     /// Scrolls to the bottom.
     pub fn scroll_to_bottom(&self) {
         let mut state = self.0.borrow_mut();
+        state.active_item = None;
         state.scroll_to_bottom = true;
     }
 
@@ -7726,5 +7729,31 @@ mod tests {
                 assert_eq!(set_hidden(false), Some(point(px(-30.), px(-300.))));
             }
         }
+    }
+
+    #[gpui::test]
+    fn last_scroll_request_before_a_draw_wins(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let column = ScrollColumn {
+            height: px(40.),
+            ..Default::default()
+        };
+        let handle = &column.handle;
+        let rows = [px(30.); 5];
+        handle.scroll_to_bottom();
+        handle.scroll_to_item(0);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(0.));
+        handle.scroll_to_bottom();
+        handle.scroll_to_top_of_item(1);
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-30.));
+        handle.scroll_to_item(5);
+        handle.scroll_to_bottom();
+        column.draw(cx, &rows);
+        assert_eq!(handle.offset().y, px(-110.));
+        // The bottom replaced the request for a row that did not exist yet.
+        column.draw(cx, &[px(30.); 7]);
+        assert_eq!(handle.offset().y, px(-110.));
     }
 }
