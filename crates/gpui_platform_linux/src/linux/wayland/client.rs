@@ -515,6 +515,16 @@ fn outside_popups<W>(mut window: W, popup_parent: impl Fn(&W) -> Option<W>) -> W
     window
 }
 
+/// The window a portal dialog belongs to, if it has one. The portal takes the surface of an
+/// `xdg_toplevel`, and the compositor disconnects an application that exports any other.
+fn portal_parent<W>(
+    focused: W,
+    popup_parent: impl Fn(&W) -> Option<W>,
+    is_toplevel: impl Fn(&W) -> bool,
+) -> Option<W> {
+    Some(outside_popups(focused, popup_parent)).filter(is_toplevel)
+}
+
 /// Double-buffered text-input state, applied by the next `done`.
 #[derive(Debug, Default, PartialEq)]
 struct PendingIme {
@@ -1746,8 +1756,15 @@ impl WaylandConnection {
         }
 
         let client_state = self.0.borrow();
-        let active_window = client_state.keyboard_focused_window.as_ref();
-        inner(active_window.map(|aw| aw.surface()))
+        let parent = client_state
+            .keyboard_focused_window
+            .clone()
+            .and_then(|focused| {
+                portal_parent(focused, WaylandWindowStatePtr::popup_parent, |window| {
+                    window.toplevel().is_some()
+                })
+            });
+        inner(parent.map(|window| window.surface()))
     }
 }
 
@@ -3757,6 +3774,28 @@ mod tests {
         };
         for focused in ["window", "menu", "submenu"] {
             assert_eq!(outside_popups(focused, popup_parent), "window", "{focused}");
+        }
+    }
+
+    #[test]
+    fn only_a_toplevel_is_exported_to_the_portal() {
+        // A menu open over a window, and one open over a layer-shell panel.
+        let popup_parent = |window: &&str| match *window {
+            "window menu" => Some("window"),
+            "panel menu" => Some("panel"),
+            _ => None,
+        };
+        for (focused, parent) in [
+            ("window", Some("window")),
+            ("window menu", Some("window")),
+            ("panel", None),
+            ("panel menu", None),
+        ] {
+            assert_eq!(
+                portal_parent(focused, popup_parent, |window| *window == "window"),
+                parent,
+                "{focused}"
+            );
         }
     }
 
