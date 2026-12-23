@@ -1,11 +1,10 @@
-use crate::util::atomic_incr_if_not_zero;
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use slotmap::SlotMap;
 use smallvec::SmallVec;
 use std::sync::{
     Arc, Weak,
     atomic::{
-        AtomicBool, AtomicUsize,
+        AtomicBool,
         Ordering::{Acquire, Release},
     },
 };
@@ -22,8 +21,8 @@ pub(crate) struct FocusRegistry {
 
 #[derive(Default)]
 struct FocusState {
-    map: RwLock<FocusMap>,
-    // Both transitions happen under the map's write lock so draining a batch
+    map: Mutex<FocusMap>,
+    // Both transitions happen under the map's mutex so draining a batch
     // cannot clear a concurrent final drop's notification.
     has_drops: AtomicBool,
 }
@@ -35,7 +34,7 @@ struct FocusMap {
 }
 
 struct FocusRef {
-    ref_count: AtomicUsize,
+    ref_count: usize,
     tab_index: isize,
     tab_stop: bool,
 }
@@ -58,8 +57,8 @@ impl std::fmt::Debug for FocusHandle {
 
 impl FocusRegistry {
     pub(crate) fn allocate(&self) -> FocusHandle {
-        let id = self.inner.map.write().handles.insert(FocusRef {
-            ref_count: AtomicUsize::new(1),
+        let id = self.inner.map.lock().handles.insert(FocusRef {
+            ref_count: 1,
             tab_index: 0,
             tab_stop: false,
         });
@@ -87,7 +86,7 @@ impl FocusRegistry {
         if !self.inner.has_drops.load(Acquire) {
             return SmallVec::new();
         }
-        let mut map = self.inner.map.write();
+        let mut map = self.inner.map.lock();
         let dropped = std::mem::take(&mut map.dropped_handles);
         self.inner.has_drops.store(false, Release);
         for id in &dropped {
@@ -99,11 +98,12 @@ impl FocusRegistry {
 
 impl FocusHandle {
     fn for_id(id: FocusId, handles: &Arc<FocusState>) -> Option<Self> {
-        let lock = handles.map.read();
-        let focus = lock.handles.get(id)?;
-        if atomic_incr_if_not_zero(&focus.ref_count) == 0 {
+        let mut lock = handles.map.lock();
+        let focus = lock.handles.get_mut(id)?;
+        if focus.ref_count == 0 {
             return None;
         }
+        focus.ref_count += 1;
         Some(Self {
             id,
             tab_index: focus.tab_index,
@@ -115,7 +115,7 @@ impl FocusHandle {
     /// Sets the tab index of the element associated with this handle.
     pub fn tab_index(mut self, index: isize) -> Self {
         self.tab_index = index;
-        if let Some(focus) = self.handles.map.write().handles.get_mut(self.id) {
+        if let Some(focus) = self.handles.map.lock().handles.get_mut(self.id) {
             focus.tab_index = index;
         }
         self
@@ -126,7 +126,7 @@ impl FocusHandle {
     /// When `false`, the element will not be included in the tab order.
     pub fn tab_stop(mut self, tab_stop: bool) -> Self {
         self.tab_stop = tab_stop;
-        if let Some(focus) = self.handles.map.write().handles.get_mut(self.id) {
+        if let Some(focus) = self.handles.map.lock().handles.get_mut(self.id) {
             focus.tab_stop = tab_stop;
         }
         self
@@ -157,9 +157,9 @@ impl Eq for FocusHandle {}
 
 impl Drop for FocusHandle {
     fn drop(&mut self) {
-        let mut map = self.handles.map.write();
+        let mut map = self.handles.map.lock();
         let focus = map.handles.get_mut(self.id).expect("focus handle missing");
-        let count = focus.ref_count.get_mut();
+        let count = &mut focus.ref_count;
         assert_ne!(*count, 0, "over-released focus handle");
         *count -= 1;
         if *count == 0 {
@@ -238,7 +238,7 @@ mod tests {
 
         cx.update(|_| {});
         {
-            let handles = registry.map.read();
+            let handles = registry.map.lock();
             assert_eq!(handles.handles.len(), 2);
             assert!(handles.dropped_handles.is_empty());
         }
@@ -246,10 +246,10 @@ mod tests {
 
         cx.background_spawn(async move { drop(retained) }).await;
         assert_eq!(weak_handle.upgrade(), None);
-        assert_eq!(registry.map.read().dropped_handles.as_slice(), [handle_id]);
+        assert_eq!(registry.map.lock().dropped_handles.as_slice(), [handle_id]);
         cx.update(|_| {});
         {
-            let handles = registry.map.read();
+            let handles = registry.map.lock();
             assert_eq!(handles.handles.keys().collect::<Vec<_>>(), [survivor.id]);
             assert!(handles.dropped_handles.is_empty());
         }
@@ -261,7 +261,7 @@ mod tests {
             cx.defer(move |_| drop(survivor));
         });
         {
-            let handles = registry.map.read();
+            let handles = registry.map.lock();
             assert_eq!(handles.handles.len(), 0);
             assert!(handles.dropped_handles.is_empty());
         }
