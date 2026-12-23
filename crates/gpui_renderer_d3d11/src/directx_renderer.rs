@@ -177,33 +177,62 @@ struct PathUpload {
     paints: Vec<PathPaint>,
     curves: Vec<PathCurve>,
     tiles: Vec<PathTile>,
+    tile_offsets: Vec<usize>,
 }
 
 impl PathUpload {
-    fn new(paths: &[PaintedPath]) -> Result<Self> {
+    fn new(paths: &[PaintedPath], regions: &[DamageRegion]) -> Result<Self> {
+        let mut paint_count = 0usize;
         let mut curve_count = 0usize;
         let mut tile_count = 0usize;
+        let partial = !regions.is_empty() && paths.len() > 1;
+        let mut tile_offsets = Vec::new();
+        if partial {
+            tile_offsets.reserve_exact(paths.len() + 1);
+            tile_offsets.push(0);
+        }
         for path in paths {
-            curve_count = curve_count.saturating_add(path.curve_count());
-            tile_count = tile_count.saturating_add(path.tile_count());
+            if !partial || Self::intersects(path, regions) {
+                paint_count += 1;
+                curve_count = curve_count.saturating_add(path.curve_count());
+                tile_count = tile_count.saturating_add(path.tile_count());
+            }
+            if partial {
+                tile_offsets.push(tile_count);
+            }
         }
         anyhow::ensure!(
-            paths.len() <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathPaint>()
+            paint_count <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathPaint>()
                 && curve_count <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathCurve>()
                 && tile_count <= MAX_INSTANCE_BUFFER_SIZE / size_of::<PathTile>(),
             "path data exceeds the Direct3D instance buffer limit"
         );
-        let mut paints = Vec::with_capacity(paths.len());
+        let mut paints = Vec::with_capacity(paint_count);
         let mut curves = Vec::with_capacity(curve_count);
         let mut tiles = Vec::with_capacity(tile_count);
-        for path in paths {
+        for (index, path) in paths.iter().enumerate() {
+            if partial && tile_offsets[index] == tile_offsets[index + 1] {
+                continue;
+            }
             path.append_to(&mut paints, &mut curves, &mut tiles);
         }
         Ok(Self {
             paints,
             curves,
             tiles,
+            tile_offsets,
         })
+    }
+
+    fn intersects(path: &PaintedPath, regions: &[DamageRegion]) -> bool {
+        let bounds = path.bounds().intersect(&path.content_mask().bounds);
+        !bounds.is_empty()
+            && regions.iter().any(|region| {
+                bounds.right().as_f32() + 1.0 > region.left as f32
+                    && bounds.left().as_f32() - 1.0 < region.right as f32
+                    && bounds.bottom().as_f32() + 1.0 > region.top as f32
+                    && bounds.top().as_f32() - 1.0 < region.bottom as f32
+            })
     }
 }
 
@@ -521,7 +550,7 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, &[])?;
         self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
@@ -539,7 +568,7 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, &[])?;
         self.clear_opaque_quads(&scene.quads, scale, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
@@ -555,12 +584,12 @@ impl D3D11Renderer {
             .is_some_and(|devices| devices.clear_depth_rects)
     }
 
-    fn pre_draw(
+    fn pre_draw<'a>(
         &self,
         clear_color: &[f32; 4],
         depth_scale: f32,
-        damage: Option<&Damage>,
-    ) -> Result<()> {
+        damage: Option<&'a Damage>,
+    ) -> Result<&'a [DamageRegion]> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().expect("devices missing");
         let device_context = &devices.device_context;
@@ -654,7 +683,20 @@ impl D3D11Renderer {
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
-        Ok(())
+        let Some((_, damage)) = partial else {
+            return Ok(&[]);
+        };
+        if let Some(regions) = regions {
+            return Ok(regions);
+        }
+        if scissor.left <= 0
+            && scissor.top <= 0
+            && scissor.right >= self.width as i32
+            && scissor.bottom >= self.height as i32
+        {
+            return Ok(&[]);
+        }
+        Ok(slice::from_ref(&damage.bounds))
     }
 
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
@@ -840,8 +882,8 @@ impl D3D11Renderer {
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.use_depth_format(scene_depth_format(depth_scale))?;
-        self.pre_draw(&clear_color, depth_scale, damage)?;
-        self.upload_scene_buffers(scene)?;
+        let regions = self.pre_draw(&clear_color, depth_scale, damage)?;
+        let tile_offsets = self.upload_scene_buffers(scene, regions)?;
 
         let annotation = self
             .devices
@@ -884,6 +926,9 @@ impl D3D11Renderer {
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
                     self.draw_quads(range.start, range.len())
+                }
+                PrimitiveBatch::Paths(range) if !tile_offsets.is_empty() => {
+                    self.draw_paths(tile_offsets[range.start]..tile_offsets[range.end])
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -1179,7 +1224,11 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(
+        &mut self,
+        scene: &Scene,
+        regions: &[DamageRegion],
+    ) -> Result<Vec<usize>> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let mut shrunk = false;
 
@@ -1195,12 +1244,13 @@ impl D3D11Renderer {
             &scene.quads,
         )?;
 
-        {
+        let offsets = {
             let PathUpload {
                 paints,
                 curves,
                 tiles,
-            } = PathUpload::new(&scene.paths)?;
+                tile_offsets,
+            } = PathUpload::new(&scene.paths, regions)?;
             shrunk |= self.pipelines.path_tile_pipeline.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -1216,7 +1266,8 @@ impl D3D11Renderer {
                 &devices.device_context,
                 &paints,
             )?;
-        }
+            tile_offsets
+        };
 
         shrunk |= self.pipelines.underline_pipeline.update_buffer(
             &devices.device,
@@ -1274,7 +1325,7 @@ impl D3D11Renderer {
             }
         }
 
-        Ok(())
+        Ok(offsets)
     }
 
     fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
@@ -2628,7 +2679,7 @@ mod tests {
             triangle_path(17.0, mask)?,
         ];
         for count in 0..=paths.len() {
-            let upload = PathUpload::new(&paths[..count])?;
+            let upload = PathUpload::new(&paths[..count], &[])?;
             let mut paints = Vec::new();
             let mut curves = Vec::new();
             let mut tiles = Vec::new();
@@ -2642,6 +2693,89 @@ mod tests {
             assert_eq!(upload.curves.capacity(), curves.len());
             assert_eq!(upload.tiles.capacity(), tiles.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn path_upload_keeps_sparse_tile_ranges_in_scene_order() -> Result<()> {
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(64.0)),
+            },
+        };
+        let paths = [
+            triangle_path(0.0, mask)?,
+            triangle_path(44.0, mask)?,
+            triangle_path(88.0, mask)?,
+        ];
+        let left = DamageRegion {
+            left: 4,
+            top: 0,
+            right: 12,
+            bottom: 20,
+        };
+        let right = DamageRegion {
+            left: 90,
+            right: 96,
+            ..left
+        };
+        let gap = DamageRegion {
+            left: 30,
+            right: 32,
+            ..left
+        };
+        let upload = PathUpload::new(&paths, &[left, right])?;
+        let expected = PathUpload::new(&[paths[0].clone(), paths[2].clone()], &[])?;
+        assert_eq!(upload.paints, expected.paints);
+        assert_eq!(upload.curves, expected.curves);
+        assert_eq!(upload.tiles, expected.tiles);
+        let first = paths[0].tile_count();
+        assert_eq!(upload.tile_offsets, [0, first, first, expected.tiles.len()]);
+        let empty = PathUpload::new(&paths, &[gap])?;
+        assert_eq!(empty.tile_offsets, [0; 4]);
+        assert!(empty.paints.is_empty() && empty.tiles.is_empty() && empty.curves.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn partial_path_upload_matches_full_redraw_across_batches() -> Result<()> {
+        let mut renderer = test_renderer(128, 64)?;
+        let mask = ContentMask {
+            bounds: Bounds {
+                origin: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                size: gpui::size(gpui::px(128.0), gpui::px(64.0)),
+            },
+        };
+        let scene = |x| -> Result<Scene> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(triangle_path(0.0, mask)?);
+            scene.insert_primitive(solid_quad(0.0, 5.0, 124.0, 5.0, gpui::red()));
+            scene.insert_primitive(triangle_path(x, mask)?);
+            scene.finish();
+            Ok(scene)
+        };
+        renderer.render(&scene(80.0)?, TEST_CLEAR_COLOR)?;
+        let updated = scene(96.0)?;
+        assert_eq!(
+            updated
+                .batches()
+                .filter(|batch| matches!(batch, PrimitiveBatch::Paths(_)))
+                .count(),
+            2
+        );
+        let mut damage = Damage::default();
+        damage.bounds = DamageRegion {
+            left: 72,
+            top: 0,
+            right: 128,
+            bottom: 32,
+        };
+        renderer.render_region(&updated, TEST_CLEAR_COLOR, Some(&damage))?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render(&updated, TEST_CLEAR_COLOR)?;
+        let full = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        assert_eq!(partial.pixels(), full.pixels());
         Ok(())
     }
 
