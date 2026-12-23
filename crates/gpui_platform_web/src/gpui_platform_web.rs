@@ -34,6 +34,8 @@ mod logging;
 #[cfg(target_family = "wasm")]
 mod platform;
 #[cfg(any(target_family = "wasm", test))]
+mod reentrant_slot;
+#[cfg(any(target_family = "wasm", test))]
 mod run_replacements;
 #[cfg(any(target_family = "wasm", test))]
 mod text_system;

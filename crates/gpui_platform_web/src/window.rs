@@ -3,6 +3,7 @@ use crate::event_translation::{ClickState, TouchIds, ime_mirror_bounds};
 use crate::events::{EventListenerHandle, WebEventListeners, is_mac_platform};
 use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
+use crate::reentrant_slot::ReentrantSlot;
 use crate::viewport::WebViewport;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
 
@@ -19,17 +20,17 @@ use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
 pub(crate) struct WebWindowCallbacks {
-    pub(crate) request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
-    pub(crate) input: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
-    pub(crate) active_status_change: Option<Box<dyn FnMut(bool)>>,
-    pub(crate) visibility_change: Option<Box<dyn FnMut(WindowVisibility)>>,
-    pub(crate) hover_status_change: Option<Box<dyn FnMut(bool)>>,
-    pub(crate) resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
-    pub(crate) visual_viewport_changed: Option<Box<dyn FnMut()>>,
-    pub(crate) moved: Option<Box<dyn FnMut()>>,
-    pub(crate) should_close: Option<Box<dyn FnMut() -> bool>>,
-    pub(crate) close: Option<Box<dyn FnOnce()>>,
-    pub(crate) appearance_changed: Option<Box<dyn FnMut()>>,
+    pub(crate) request_frame: ReentrantSlot<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub(crate) input: ReentrantSlot<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    pub(crate) active_status_change: ReentrantSlot<Box<dyn FnMut(bool)>>,
+    pub(crate) visibility_change: ReentrantSlot<Box<dyn FnMut(WindowVisibility)>>,
+    pub(crate) hover_status_change: ReentrantSlot<Box<dyn FnMut(bool)>>,
+    pub(crate) resize: ReentrantSlot<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    pub(crate) visual_viewport_changed: ReentrantSlot<Box<dyn FnMut()>>,
+    pub(crate) moved: ReentrantSlot<Box<dyn FnMut()>>,
+    pub(crate) should_close: ReentrantSlot<Box<dyn FnMut() -> bool>>,
+    pub(crate) close: ReentrantSlot<Box<dyn FnOnce()>>,
+    pub(crate) appearance_changed: ReentrantSlot<Box<dyn FnMut()>>,
 }
 
 pub(crate) struct WebWindowMutableState {
@@ -38,7 +39,7 @@ pub(crate) struct WebWindowMutableState {
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) scale_factor: f32,
     pub(crate) max_texture_dimension: u32,
-    pub(crate) input_handler: Option<PlatformInputHandler>,
+    pub(crate) input_handler: ReentrantSlot<PlatformInputHandler>,
     pub(crate) is_fullscreen: bool,
     pub(crate) is_active: bool,
     pub(crate) visibility: WindowVisibility,
@@ -194,7 +195,7 @@ impl WebWindow {
             bounds: initial_bounds,
             scale_factor: dpr,
             max_texture_dimension,
-            input_handler: None,
+            input_handler: ReentrantSlot::new(),
             is_fullscreen: false,
             is_active: document_is_active(&browser_window),
             visibility: document_visibility(&browser_window),
@@ -443,15 +444,22 @@ impl WebWindowInner {
     /// re-enters the platform window (dispatching input, registering
     /// handlers) would otherwise panic with a `BorrowMutError`. A re-entrant
     /// invocation of the same callback finds the slot empty and is a no-op.
+    /// If the slot is replaced during the call, the checked-out callback is
+    /// dropped instead of overwriting the updated slot.
     pub(crate) fn with_callback<C, R>(
         &self,
-        select: impl Fn(&mut WebWindowCallbacks) -> &mut Option<C>,
+        select: impl Fn(&mut WebWindowCallbacks) -> &mut ReentrantSlot<C>,
         invoke: impl FnOnce(&mut C) -> R,
     ) -> Option<R> {
-        let mut callback = select(&mut self.callbacks.borrow_mut()).take()?;
-        let result = invoke(&mut callback);
-        *select(&mut self.callbacks.borrow_mut()) = Some(callback);
-        Some(result)
+        ReentrantSlot::with_in(&self.callbacks, select, invoke)
+    }
+
+    fn set_callback<C>(
+        &self,
+        select: impl FnOnce(&mut WebWindowCallbacks) -> &mut ReentrantSlot<C>,
+        callback: C,
+    ) {
+        ReentrantSlot::set_in(&self.callbacks, select, callback);
     }
 
     fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
@@ -578,10 +586,7 @@ impl WebWindowInner {
         &self,
         f: impl FnOnce(&mut PlatformInputHandler) -> R,
     ) -> Option<R> {
-        let mut handler = self.state.borrow_mut().input_handler.take()?;
-        let result = f(&mut handler);
-        self.state.borrow_mut().input_handler = Some(handler);
-        Some(result)
+        ReentrantSlot::with_in(&self.state, |state| &mut state.input_handler, f)
     }
 
     /// Moves the hidden input element to the caret of the composition in progress.
@@ -803,11 +808,15 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
-        self.inner.state.borrow_mut().input_handler = Some(input_handler);
+        ReentrantSlot::set_in(
+            &self.inner.state,
+            |state| &mut state.input_handler,
+            input_handler,
+        );
     }
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
-        self.inner.state.borrow_mut().input_handler.take()
+        ReentrantSlot::take_in(&self.inner.state, |state| &mut state.input_handler)
     }
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
@@ -862,7 +871,8 @@ impl PlatformWindow for WebWindow {
     }
 
     fn on_visual_viewport_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.callbacks.borrow_mut().visual_viewport_changed = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.visual_viewport_changed, callback);
     }
 
     fn insets(&self) -> WindowInsets {
@@ -1009,46 +1019,56 @@ impl PlatformWindow for WebWindow {
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.inner.callbacks.borrow_mut().request_frame = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.request_frame, callback);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
-        self.inner.callbacks.borrow_mut().input = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.input, callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner.callbacks.borrow_mut().active_status_change = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.active_status_change, callback);
     }
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
-        self.inner.callbacks.borrow_mut().visibility_change = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.visibility_change, callback);
     }
 
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>) {
-        self.inner.callbacks.borrow_mut().hover_status_change = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.hover_status_change, callback);
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
-        self.inner.callbacks.borrow_mut().resize = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.resize, callback);
     }
 
     fn on_moved(&self, callback: Box<dyn FnMut()>) {
-        self.inner.callbacks.borrow_mut().moved = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.moved, callback);
     }
 
     // The browser is the only display, and it never changes.
     fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
-        self.inner.callbacks.borrow_mut().should_close = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.should_close, callback);
     }
 
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
-        self.inner.callbacks.borrow_mut().close = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.close, callback);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
-        self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
+        self.inner
+            .set_callback(|callbacks| &mut callbacks.appearance_changed, callback);
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
