@@ -357,6 +357,42 @@ async fn windows_that_cannot_be_resized_are_not_maximized(cx: &mut AsyncApp) {
     }
 }
 
+#[test]
+async fn windows_that_cannot_be_resized_stay_in_place_when_zoomed(cx: &mut AsyncApp) {
+    let WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..
+    } = crate::desktop::window_options()
+    else {
+        panic!("test windows have bounds");
+    };
+    for window_bounds in [
+        WindowBounds::Windowed(bounds),
+        WindowBounds::Maximized(bounds),
+    ] {
+        let options = WindowOptions {
+            window_bounds: Some(window_bounds),
+            is_resizable: false,
+            show: false,
+            ..crate::desktop::window_options()
+        };
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        handle
+            .update(cx, |_, window, _| {
+                assert_eq!(window.bounds(), bounds, "opened with {window_bounds:?}");
+                window.zoom_window();
+            })
+            .unwrap();
+        cx.foreground_executor().spawn(async {}).await;
+        handle
+            .update(cx, |_, window, _| assert_eq!(window.bounds(), bounds))
+            .unwrap();
+    }
+}
+
 #[test(window_manager)]
 async fn activation_restores_a_minimized_window_and_resumes_frames(cx: &mut AsyncApp) {
     let handle = open_window(true, cx).await;

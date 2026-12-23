@@ -1331,7 +1331,9 @@ impl MacWindow {
             // animates `zoom:` only for a visible window.
             // Position it first, so that it zooms on the right screen and is restored
             // to the right place.
-            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            // `zoom:` moves a window that can't be resized.
+            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_))
+                && style_mask.contains(NSWindowStyleMask::Resizable);
             if is_maximized {
                 let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
                 let _: () = msg_send![native_window, zoom: ptr::null_mut::<AnyObject>()];
@@ -2202,7 +2204,10 @@ impl PlatformWindow for MacWindow {
         this.foreground_executor
             .spawn(async move {
                 if_window_not_closed(closed, || unsafe {
-                    let _: () = msg_send![window, zoom: ptr::null_mut::<AnyObject>()];
+                    let window = &*window.cast::<NSWindow>();
+                    if window.styleMask().contains(NSWindowStyleMask::Resizable) {
+                        window.zoom(None);
+                    }
                 })
             })
             .detach();
