@@ -1952,7 +1952,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
         if let Some(text) = text {
             // Tabs have layout advances but no glyph advances. Keep invisible
             // glyphs so LineLayout can map their byte indices to caret positions.
-            let mut glyphs = ShapedGlyphs::default();
+            let mut glyphs = Vec::new();
             let mut run_left = f32::INFINITY;
             for (offset, &character) in text.iter().enumerate() {
                 if character != u16::from(b'\t') {
@@ -1986,6 +1986,10 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                 run_left = run_left.min(metrics.left);
             }
             if !glyphs.is_empty() {
+                if glyphrun.bidiLevel % 2 == 1 {
+                    glyphs.reverse();
+                }
+                let glyphs = ShapedGlyphs::from_vec(glyphs);
                 context.push_run(run_left, ShapedRun { font_id, glyphs });
             }
         } else {
@@ -3621,6 +3625,37 @@ mod tests {
                 layout.width,
                 native_metrics.widthIncludingTrailingWhitespace
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn carets_beside_tabs_of_a_right_to_left_line_go_leftwards() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let font_id = system.font_id(&Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        })?;
+        for text in ["\t\tאב", "א\t\t\tב"] {
+            let runs = [FontRun {
+                len: text.len(),
+                font_id,
+            }];
+            let layout = system.layout_line(text, px(16.), &runs);
+            let carets: Vec<_> = text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain([text.len()])
+                .filter_map(|index| layout.caret_bounds_for_index(index, px(20.)))
+                .map(|caret| caret.origin.x)
+                .collect();
+            assert_eq!(carets.len(), text.chars().count() + 1);
+            assert!(
+                carets.is_sorted_by(|a, b| a > b),
+                "{text:?} has carets at {carets:?}"
+            );
+            assert_eq!(carets[0], layout.width, "{text:?}");
+            assert_eq!(layout.closest_index_for_x(layout.width), 0, "{text:?}");
         }
         Ok(())
     }
