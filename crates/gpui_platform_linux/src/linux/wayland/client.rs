@@ -1987,7 +1987,11 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     output.release();
                 }
                 if was_complete {
+                    let windows = state.windows.values().cloned().collect::<Vec<_>>();
                     drop(state);
+                    for window in windows {
+                        window.outputs_changed(Some(&id));
+                    }
                     this.report_displays_changed();
                 }
             }
@@ -3858,6 +3862,67 @@ mod tests {
             .set_appearance(WindowAppearance::Dark);
         assert_eq!(observed.get(), Some(true));
         assert_eq!(window.appearance(), WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn windows_forget_a_disconnected_output_even_after_leaving_it() {
+        const EXTERNAL: u32 = 100;
+        let client =
+            TestClient::connect_with(&[RegistryEvent::Global(EXTERNAL, "wl_output", 4)], &[]);
+        let outputs = {
+            let mut state = client.wayland.0.borrow_mut();
+            for output in state.in_progress_outputs.values_mut() {
+                output.position = Some(Point::default());
+                output.size = Some(size(DevicePixels(1920), DevicePixels(1080)));
+            }
+            state.wl_outputs.values().cloned().collect::<Vec<_>>()
+        };
+        for output in &outputs {
+            client.send(output, wl_output::Event::Done);
+        }
+        let external = {
+            let state = client.state();
+            state.wl_outputs[&state.output_globals[&EXTERNAL]].clone()
+        };
+        let windows = [client.open_window(), client.open_window()];
+        for window in &windows {
+            client.send(
+                &window.0.surface(),
+                wl_surface::Event::Enter {
+                    output: external.clone(),
+                },
+            );
+        }
+        client.send(
+            &windows[0].0.surface(),
+            wl_surface::Event::Leave { output: external },
+        );
+        // A surface with no outputs remembers its last display while it is still connected.
+        let previous = windows[0].display().unwrap().id();
+        assert_eq!(windows[1].display().unwrap().id(), previous);
+        let changes = Rc::new(Cell::new(0));
+        for window in &windows {
+            let changes = changes.clone();
+            window.on_display_changed(Box::new(move || changes.set(changes.get() + 1)));
+        }
+
+        let connection = client.connection();
+        let (globals, queue) = registry_queue_init::<WaylandClientStatePtr>(&connection).unwrap();
+        WaylandClientStatePtr::event(
+            &mut WaylandClientStatePtr(Rc::downgrade(&client.wayland.0)),
+            globals.registry(),
+            wl_registry::Event::GlobalRemove { name: EXTERNAL },
+            globals.contents(),
+            &connection,
+            &queue.handle(),
+        );
+        let remaining = client.wayland.displays();
+        assert_eq!(remaining.len(), 1);
+        assert_ne!(previous, remaining[0].id());
+        for window in &windows {
+            assert_eq!(window.display().unwrap().id(), remaining[0].id());
+        }
+        assert_eq!(changes.get(), windows.len());
     }
 
     #[test]

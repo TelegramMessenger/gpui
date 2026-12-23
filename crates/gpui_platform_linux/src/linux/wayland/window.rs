@@ -1514,17 +1514,26 @@ impl WaylandWindowStatePtr {
         }
 
         drop(state);
-        self.outputs_changed();
+        self.outputs_changed(None);
     }
 
     /// Applies the properties of the outputs that the window is on.
-    fn outputs_changed(&self) {
+    pub(super) fn outputs_changed(&self, disconnected: Option<&ObjectId>) {
         let mut state = self.state.borrow_mut();
+        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
+        if let Some(id) = disconnected {
+            let entered = state.outputs.remove(id);
+            if previous_display.as_ref() == Some(id) {
+                // A surface may have left this output but still remember it as its last display.
+                state.display = None;
+            } else if entered.is_none() {
+                return;
+            }
+        }
         let scale_source = SurfaceScaleSource::for_surface(
             state.surface.version(),
             state.globals.fractional_scale_manager().is_some(),
         );
-        let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
         let scale = state.primary_output_scale();
         let display_changed = state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
         state.update_subpixel_layout();
@@ -1740,7 +1749,7 @@ impl WaylandWindowStatePtr {
             *display = output.clone();
         }
         drop(state);
-        self.outputs_changed();
+        self.outputs_changed(None);
     }
 
     fn report_visibility(&self, visibility: WindowVisibility) {
