@@ -186,6 +186,10 @@ impl PlatformAtlas for DirectXAtlas {
         self.state.borrow().texture_bytes(texture_id)
     }
 
+    fn trim_tile_index(&self) {
+        self.state.borrow_mut().trim_tile_index();
+    }
+
     fn take_glyphs_invalidated(&self) -> bool {
         self.glyphs_invalidated.take()
     }

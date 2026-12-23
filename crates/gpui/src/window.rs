@@ -4838,6 +4838,7 @@ impl Window {
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
+        self.sprite_atlas.trim_tile_index();
         if self.platform_window.prepare_frame() {
             self.refresh();
         }

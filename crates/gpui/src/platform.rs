@@ -2180,6 +2180,10 @@ pub trait PlatformAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize;
 
+    /// Sample tile index usage once per window draw, outside eviction batches.
+    #[doc(hidden)]
+    fn trim_tile_index(&self) {}
+
     /// Returns `true` if the atlas was cleared or any glyph tile was removed
     /// since the last call.
     fn take_glyphs_invalidated(&self) -> bool;
@@ -2222,6 +2226,8 @@ impl AtlasInvalidationFlag {
 #[doc(hidden)]
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
+    low_usage_draws: u8,
+    peak_low_usage: usize,
     glyphs_invalidated: AtlasInvalidationFlag,
     pub backend: Backend,
 }
@@ -2230,6 +2236,8 @@ impl<Backend> AtlasState<Backend> {
     pub fn new(backend: Backend) -> Self {
         Self {
             tiles_by_key: FxHashMap::default(),
+            low_usage_draws: 0,
+            peak_low_usage: 0,
             glyphs_invalidated: AtlasInvalidationFlag::default(),
             backend,
         }
@@ -2241,6 +2249,26 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
         self.tiles_by_key.contains_key(key)
+    }
+
+    /// Keep room for scrolling through full pages, but release a gallery's
+    /// high-water allocation once the smaller working set has settled.
+    pub fn trim_tile_index(&mut self) {
+        let capacity = self.tiles_by_key.capacity();
+        let used = self.tiles_by_key.len();
+        if capacity <= 16 * 1024 / size_of::<(AtlasKey, AtlasEntry)>() || used > capacity / 4 {
+            self.low_usage_draws = 0;
+            self.peak_low_usage = 0;
+            return;
+        }
+
+        self.peak_low_usage = self.peak_low_usage.max(used);
+        self.low_usage_draws += 1;
+        if self.low_usage_draws == 64 {
+            self.tiles_by_key.shrink_to(2 * self.peak_low_usage);
+            self.low_usage_draws = 0;
+            self.peak_low_usage = 0;
+        }
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {
@@ -2428,6 +2456,10 @@ impl PlatformAtlas for HeadlessAtlas {
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
         self.state.borrow().texture_bytes(texture_id)
+    }
+
+    fn trim_tile_index(&self) {
+        self.state.borrow_mut().trim_tile_index();
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
@@ -4191,6 +4223,46 @@ mod atlas_tests {
         assert_eq!(reset_calls, 1);
         assert!(!state.contains(&other_key));
         assert_eq!(state.backend.removed_tiles, vec![tile]);
+        Ok(())
+    }
+
+    #[test]
+    fn tile_index_shrinks_only_after_sustained_low_usage() -> Result<()> {
+        let atlas = HeadlessAtlas::default();
+        let capacity = || atlas.state.borrow().tiles_by_key.capacity();
+        let first = atlas.get_or_insert_with(image_key(0), &mut build_tile)?;
+        assert!(first.is_some());
+        for id in 1..4096 {
+            atlas.get_or_insert_with(image_key(id), &mut build_tile)?;
+        }
+        atlas.trim_tile_index();
+
+        for id in 1..4096 {
+            atlas.remove(&image_key(id));
+        }
+        let retained = capacity();
+        for _ in 0..63 {
+            atlas.trim_tile_index();
+        }
+        assert_eq!(capacity(), retained);
+
+        // A refill interrupts the quiet period even if the next eviction is immediate.
+        for id in 1..4096 {
+            atlas.get_or_insert_with(image_key(id), &mut build_tile)?;
+        }
+        atlas.trim_tile_index();
+        atlas.remove_where(&mut |key| *key != image_key(0));
+        let retained = capacity();
+        for _ in 0..63 {
+            atlas.trim_tile_index();
+        }
+        assert_eq!(capacity(), retained);
+        atlas.trim_tile_index();
+        assert!(capacity() < retained / 2);
+        assert_eq!(
+            atlas.get_or_insert_with(image_key(0), &mut || anyhow::bail!("lost the live tile"))?,
+            first
+        );
         Ok(())
     }
 
