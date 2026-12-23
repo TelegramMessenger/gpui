@@ -495,7 +495,10 @@ fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
         .0
         .chunks(BLOCK_PIXELS)
         .position(|block| {
-            block.iter().fold(u8::MAX, |alpha, pixel| alpha & pixel[3]) != u8::MAX
+            let common = block
+                .iter()
+                .fold(u32::MAX, |bits, pixel| bits & u32::from_le_bytes(*pixel));
+            common >> 24 != 0xff
                 && block
                     .iter()
                     .any(|pixel| pixel[3] != u8::MAX && *pixel != [0; 4])
@@ -504,12 +507,25 @@ fn premultiply(pixels: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
         return pixels;
     };
     let mut pixels = pixels.into_owned();
-    for [color @ .., alpha] in &mut pixels.as_chunks_mut::<4>().0[first * BLOCK_PIXELS..] {
-        for channel in color {
-            *channel = ((u16::from(*channel) * u16::from(*alpha) + 127) / 255) as u8;
-        }
+    for pixel in &mut pixels.as_chunks_mut::<4>().0[first * BLOCK_PIXELS..] {
+        *pixel = premultiply_pixel(*pixel);
     }
     Cow::Owned(pixels)
+}
+
+/// Multiplies the colors of a BGRA pixel by its alpha, two channels at once in 16-bit lanes.
+fn premultiply_pixel(pixel: [u8; 4]) -> [u8; 4] {
+    const MASK: u32 = 0x00ff_00ff;
+    let bgra = u32::from_le_bytes(pixel);
+    let alpha = bgra >> 24;
+    let scale = |channels: u32| {
+        let product = channels * alpha + 0x007f_007f;
+        // `(x + 1 + (x >> 8)) >> 8` is `x / 255` for every `x` below 65,535.
+        ((product + 0x0001_0001 + ((product >> 8) & MASK)) >> 8) & MASK
+    };
+    let blue_red = scale(bgra & MASK);
+    let green = scale((bgra >> 8) & 0xff);
+    (blue_red | (green << 8) | (alpha << 24)).to_le_bytes()
 }
 
 impl Window {
@@ -1762,6 +1778,31 @@ mod tests {
                 [0, 0, 128, 128, 0, 255, 0, 255]
             );
         });
+    }
+
+    #[test]
+    fn premultiplying_scales_every_channel_to_the_nearest_value() {
+        let pixels: Vec<[u8; 4]> = (0..=255u8)
+            .flat_map(|alpha| {
+                (0..=255u8).map(move |channel| [channel, !channel, channel.rotate_left(3), alpha])
+            })
+            .collect();
+        let expected: Vec<[u8; 4]> = pixels
+            .iter()
+            .map(|&[blue, green, red, alpha]| {
+                let scale =
+                    |channel: u8| ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8;
+                [scale(blue), scale(green), scale(red), alpha]
+            })
+            .collect();
+        let result = super::premultiply(pixels.as_flattened().into());
+        assert!(result.as_ref() == expected.as_flattened());
+        for (pixel, expected) in pixels.iter().zip(&expected) {
+            assert_eq!(
+                super::premultiply(pixel.as_slice().into()).as_ref(),
+                expected
+            );
+        }
     }
 
     #[gpui::test]

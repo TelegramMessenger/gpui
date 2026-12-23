@@ -1,13 +1,14 @@
-use std::{borrow::Cow, cell::RefCell, hint::black_box, rc::Rc, time::Duration};
+use std::{borrow::Cow, cell::RefCell, hint::black_box, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use bench_metrics::MetricReport;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use gpui::{
-    AtlasKey, AtlasTextureKind, AtlasTile, BenchMeasurement, Bounds, ContentMask, Corners,
-    DevicePixels, Hsla, ImageId, MonochromeSprite, PaddedBool32, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, size,
+    AtlasKey, AtlasTextureKind, AtlasTile, BenchAppContext, BenchMeasurement, Bounds, ContentMask,
+    Context, Corners, DevicePixels, Hsla, ImageFrame, ImageId, IntoElement, MonochromeSprite,
+    PaddedBool32, PlatformAtlas, PlatformHeadlessRenderer, Point, PolychromeSprite, Render,
+    RenderImage, RenderImageParams, RenderSvgParams, ScaledPixels, Scene, SharedString, Size,
+    Styled, TransformationMatrix, Window, canvas, px, size,
 };
 
 const BATCHES_PER_READBACK: u64 = 32;
@@ -166,6 +167,64 @@ fn atlas_image_frame(criterion: &mut Criterion<BenchMeasurement>) {
         assert_eq!(present(true).expect("check grid after reuse"), misses);
     }
     group.finish();
+}
+
+struct Picture(Arc<RenderImage>);
+
+impl Render for Picture {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let image = self.0.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let size = image.size(0).map(|side| px(side.0 as f32));
+                let bounds = Bounds::new(Point::default(), size);
+                window
+                    .paint_image(bounds, bounds, Corners::default(), image, 0, false)
+                    .unwrap();
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = ["opaque", "disc", "translucent"], input_name = "pixels", group = "atlas_new_image")]
+fn paint_new_image(pixels: &&str, cx: &mut BenchAppContext) {
+    const SIDE: i32 = 512;
+    let alpha: fn(i32, i32) -> i32 = match *pixels {
+        "opaque" => |_, _| 255,
+        "disc" => |x, y| {
+            let (x, y) = (x - SIDE / 2, y - SIDE / 2);
+            (SIDE * SIDE / 4 - x * x - y * y).clamp(0, 255)
+        },
+        _ => |x, y| (x ^ y) & 255,
+    };
+    let images = [90, 180].map(|shade| {
+        let pixels = (0..SIDE * SIDE)
+            .flat_map(|index| match alpha(index % SIDE, index / SIDE) {
+                0 => [0; 4],
+                alpha => [shade, 200, index as u8, alpha as u8],
+            })
+            .collect();
+        let frame = ImageFrame::from_bgra(SIDE as u32, SIDE as u32, pixels, Duration::ZERO);
+        Arc::new(RenderImage::from_frames([frame.unwrap()]))
+    });
+    let mut window = cx.add_empty_window();
+    let mut index = 0;
+    cx.bench_iter(|cx| {
+        window.update(|window, cx| {
+            let previous = images[index].clone();
+            index = 1 - index;
+            let image = images[index].clone();
+            window.replace_root(cx, |_, _| Picture(image));
+            cx.drop_image(previous, Some(window));
+        });
+        cx.run_until_idle();
+    });
+    window.update(|window, _| {
+        let counts = window.rendered_scene().primitive_counts();
+        assert_eq!(counts.polychrome_sprites, 1);
+    });
 }
 
 impl Fixture {
@@ -405,6 +464,6 @@ gpui::bench_group! {
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(2))
         .without_plots();
-    targets = atlas_upload, atlas_image_frame
+    targets = atlas_upload, atlas_image_frame, paint_new_image
 }
 gpui::bench_main!(benches);
