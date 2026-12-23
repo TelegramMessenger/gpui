@@ -57,8 +57,21 @@ enum ToastCommand {
 
 struct Toasts {
     notifier: Option<ToastNotifier>,
-    active_toasts: FxHashMap<SharedString, ToastNotification>,
+    active_toasts: FxHashMap<SharedString, Toast>,
     response_sender: mpsc::UnboundedSender<SystemNotificationResponse>,
+}
+
+/// Windows never frees a toast that is released with its `Activated` handler
+/// still registered, so this removes the handler first.
+struct Toast {
+    notification: ToastNotification,
+    activated: i64,
+}
+
+impl Drop for Toast {
+    fn drop(&mut self) {
+        self.notification.RemoveActivated(self.activated).log_err();
+    }
 }
 
 impl SystemNotificationState {
@@ -186,7 +199,21 @@ impl Toasts {
             return Ok(());
         };
 
-        let document = toast_document(&notification)?;
+        let toast = self.create_toast(&notification)?;
+
+        // Hiding fails for a toast that the user or Windows already removed.
+        if let Some(previous) = self.active_toasts.remove(&notification.tag)
+            && let Err(error) = notifier.Hide(&previous.notification)
+        {
+            log::debug!("the replaced system notification is already gone: {error}");
+        }
+        notifier.Show(&toast.notification)?;
+        self.active_toasts.insert(notification.tag, toast);
+        Ok(())
+    }
+
+    fn create_toast(&self, notification: &SystemNotification) -> windows::core::Result<Toast> {
+        let document = toast_document(notification)?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
         // Windows caps toast tags at 64 characters (post-Creators Update),
         // so hash the arbitrary GPUI tag down to a fixed-width value.
@@ -199,7 +226,7 @@ impl Toasts {
 
         let sender = self.response_sender.clone();
         let response_tag = notification.tag.clone();
-        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+        let token = toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_sender, arguments| {
                 let action_id = arguments
                     .as_ref()
@@ -216,16 +243,10 @@ impl Toasts {
                 Ok(())
             },
         ))?;
-
-        // Hiding fails for a toast that the user or Windows already removed.
-        if let Some(previous) = self.active_toasts.remove(&notification.tag)
-            && let Err(error) = notifier.Hide(&previous)
-        {
-            log::debug!("the replaced system notification is already gone: {error}");
-        }
-        notifier.Show(&toast)?;
-        self.active_toasts.insert(notification.tag, toast);
-        Ok(())
+        Ok(Toast {
+            notification: toast,
+            activated: token,
+        })
     }
 
     fn dismiss(&mut self, tag: &str) {
@@ -235,7 +256,7 @@ impl Toasts {
         let Some(notifier) = &self.notifier else {
             return;
         };
-        if let Err(error) = notifier.Hide(&toast) {
+        if let Err(error) = notifier.Hide(&toast.notification) {
             log::warn!("failed to dismiss system notification: {error}");
         }
     }
@@ -399,14 +420,36 @@ mod tests {
         toasts.show(false, identity, notification("first", "", "Open"))?;
         // The user or Windows can take a toast away at any time.
         let notifier = toasts.notifier.clone().unwrap();
-        notifier.Hide(&toasts.active_toasts["tag"])?;
+        notifier.Hide(&toasts.active_toasts["tag"].notification)?;
         toasts.show(false, identity, notification("second", "", "Open"))?;
 
         assert_eq!(
-            texts(&toasts.active_toasts["tag"].Content()?),
+            texts(&toasts.active_toasts["tag"].notification.Content()?),
             ["second", ""]
         );
         toasts.dismiss("tag");
+        Ok(())
+    }
+
+    #[test]
+    fn a_dropped_toast_releases_its_activation_handler() -> windows::core::Result<()> {
+        let _apartment = ComApartment::new(COINIT_MULTITHREADED)?;
+        let (response_sender, mut responses) = mpsc::unbounded();
+        let toasts = Toasts {
+            notifier: None,
+            active_toasts: FxHashMap::default(),
+            response_sender,
+        };
+
+        // The toast is never shown.
+        drop(toasts.create_toast(&notification("title", "body", "Open"))?);
+        drop(toasts);
+
+        // The channel closes once nothing can send a response any more.
+        assert!(
+            matches!(responses.try_recv(), Err(mpsc::TryRecvError::Closed)),
+            "the handler of the dropped toast is still alive"
+        );
         Ok(())
     }
 
