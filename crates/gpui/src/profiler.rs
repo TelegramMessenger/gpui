@@ -87,6 +87,7 @@ pub fn get_current_thread_timings(_included: TasksIncluded) -> gpui::ThreadTaskT
         timings: Vec::new(),
         stats: TaskStatistics::default(),
         total_pushed: 0,
+        running_timings: 0,
     }
 }
 #[cfg(not(feature = "profiler"))]
@@ -166,6 +167,9 @@ pub struct ThreadTaskTimings {
     pub timings: Vec<TaskTiming>,
     pub stats: TaskStatistics,
     pub total_pushed: u64,
+    /// Active (in-progress) timings appended at the tail of `timings`, excluded
+    /// from `total_pushed`.
+    running_timings: usize,
 }
 
 impl ThreadTaskTimings {
@@ -374,17 +378,19 @@ impl ProfilingCollector {
             let hashed_id = hasher.finish();
 
             let prev_cursor = self.cursors.get(&thread.thread_id).copied().unwrap_or(0);
-            let buffer_len = thread.timings.len() as u64;
+            let completed_len = thread.timings.len().saturating_sub(thread.running_timings);
+            let completed = &thread.timings[..completed_len];
+            let buffer_len = completed.len() as u64;
             let buffer_start = thread.total_pushed.saturating_sub(buffer_len);
 
             let slice = if prev_cursor < buffer_start || prev_cursor > thread.total_pushed {
                 // The cursor fell behind the buffer because entries were evicted,
                 // or it is ahead because the buffer was cleared.
                 // Return everything still in the buffer.
-                thread.timings.as_slice()
+                completed
             } else {
                 let skip = (prev_cursor - buffer_start) as usize;
-                &thread.timings[skip.min(thread.timings.len())..]
+                &completed[skip.min(completed.len())..]
             };
 
             let cursor_advance = thread.total_pushed;
@@ -423,6 +429,7 @@ mod collector_tests {
             timings: (0..count).map(|_| TaskTiming::placeholder()).collect(),
             stats: TaskStatistics::default(),
             total_pushed: count,
+            running_timings: 0,
         };
         let mut collector = ProfilingCollector::new(Instant::now());
         collector.collect_unseen(vec![thread(5)]);
@@ -430,6 +437,84 @@ mod collector_tests {
         // Disabling tracing clears the buffers and restarts `total_pushed`.
         let deltas = collector.collect_unseen(vec![thread(2)]);
         assert_eq!(deltas.first().map(|delta| delta.new_timings.len()), Some(2));
+    }
+
+    #[test]
+    fn collect_unseen_ignores_running_tasks_when_computing_buffer_start() {
+        let anchor = Instant::now();
+        let timing_at = |offset_ms: u64, location: &'static core::panic::Location<'static>| {
+            let start = anchor + Duration::from_millis(offset_ms);
+            TaskTiming {
+                location,
+                spawned: SpawnTime(start),
+                start,
+                end: YieldTime(start + Duration::from_millis(1)),
+            }
+        };
+        let id = std::thread::current().id();
+        let mut timings = ThreadTimings::new(None, id);
+
+        let loc_first = std::panic::Location::caller();
+        let loc_second = std::panic::Location::caller();
+        let loc_third = std::panic::Location::caller();
+        let loc_running = std::panic::Location::caller();
+
+        // Simulate a wrapped or cleared buffer with 7 evicted entries and 3 retained completed entries.
+        timings.total_pushed = 10;
+        timings.timings.push_back(timing_at(10, loc_first));
+        timings.timings.push_back(timing_at(20, loc_second));
+        timings.timings.push_back(timing_at(30, loc_third));
+
+        let mut collector = ProfilingCollector::new(anchor);
+        let mut initial_state = ThreadTimings::new(None, id);
+        initial_state.total_pushed = 8;
+        assert!(
+            collector
+                .collect_unseen(vec![
+                    initial_state.get_thread_task_timings(TasksIncluded::OnlyCompleted),
+                ])
+                .is_empty()
+        );
+
+        timings.running = Some(ActiveTiming {
+            kind: TaskKind::Cooperative,
+            location: loc_running,
+            spawned: SpawnTime(anchor + Duration::from_millis(40)),
+            start: anchor + Duration::from_millis(40),
+        });
+
+        let snapshot = timings.get_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        let lines: Vec<u32> = collector
+            .collect_unseen(vec![snapshot])
+            .into_iter()
+            .flat_map(|delta| delta.new_timings)
+            .map(|timing| timing.location.line)
+            .collect();
+        assert_eq!(lines, [loc_second.line(), loc_third.line()]);
+
+        let repeat = timings.get_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        assert!(collector.collect_unseen(vec![repeat]).is_empty());
+
+        // When only the newest completed entry remains and cursor fell behind it,
+        // the discontinuity still returns only the completed entry.
+        timings.timings.pop_front();
+        timings.timings.pop_front();
+        let mut lagging_collector = ProfilingCollector::new(anchor);
+        assert!(
+            lagging_collector
+                .collect_unseen(vec![
+                    initial_state.get_thread_task_timings(TasksIncluded::OnlyCompleted),
+                ])
+                .is_empty()
+        );
+        let discontinuity = timings.get_thread_task_timings(TasksIncluded::CompletedAndRunning);
+        let discontinuity_lines: Vec<u32> = lagging_collector
+            .collect_unseen(vec![discontinuity])
+            .into_iter()
+            .flat_map(|delta| delta.new_timings)
+            .map(|timing| timing.location.line)
+            .collect();
+        assert_eq!(discontinuity_lines, [loc_third.line()]);
     }
 }
 
@@ -771,6 +856,7 @@ impl ThreadTimings {
             timings,
             stats: self.stats.clone(),
             total_pushed: self.total_pushed,
+            running_timings: active_len,
         }
     }
 
@@ -2735,6 +2821,72 @@ mod tests {
         set_trace_enabled(true);
         assert_eq!(record_and_collect(2), (2, 2));
         assert_eq!(record_and_collect(0), (0, 0));
+    }
+
+    #[test]
+    fn collect_unseen_skips_active_nested_polls_after_tracing_restarts() {
+        let _trace_test_guard = TraceTestGuard::new();
+        let mut collector = ProfilingCollector::new(Instant::now());
+
+        set_trace_enabled(true);
+        let before_clear = std::panic::Location::caller();
+        for _ in 0..3 {
+            update_running_task(SpawnTime(Instant::now()), before_clear);
+            save_task_timing();
+        }
+        let initial = collector.collect_unseen(vec![get_current_thread_timings(
+            TasksIncluded::OnlyCompleted,
+        )]);
+        assert_eq!(
+            initial.first().map(|delta| delta.new_timings.len()),
+            Some(3)
+        );
+
+        set_trace_enabled(false);
+        set_trace_enabled(true);
+
+        let first_after_clear = std::panic::Location::caller();
+        update_running_task(SpawnTime(Instant::now()), first_after_clear);
+        save_task_timing();
+
+        let second_after_clear = std::panic::Location::caller();
+        update_running_task(SpawnTime(Instant::now()), second_after_clear);
+        save_task_timing();
+
+        let outer_running = std::panic::Location::caller();
+        let inner_running = std::panic::Location::caller();
+        update_running_task(SpawnTime(Instant::now()), outer_running);
+        update_running_task(SpawnTime(Instant::now()), inner_running);
+
+        let during_active = collector.collect_unseen(vec![get_current_thread_timings(
+            TasksIncluded::CompletedAndRunning,
+        )]);
+        let repeat_during_active = collector.collect_unseen(vec![get_current_thread_timings(
+            TasksIncluded::CompletedAndRunning,
+        )]);
+        save_task_timing();
+        save_task_timing();
+
+        let active_lines: Vec<u32> = during_active
+            .into_iter()
+            .flat_map(|delta| delta.new_timings)
+            .map(|timing| timing.location.line)
+            .collect();
+        assert_eq!(
+            active_lines,
+            [first_after_clear.line(), second_after_clear.line()]
+        );
+        assert!(repeat_during_active.is_empty());
+
+        let after_yield = collector.collect_unseen(vec![get_current_thread_timings(
+            TasksIncluded::CompletedAndRunning,
+        )]);
+        let yielded_lines: Vec<u32> = after_yield
+            .into_iter()
+            .flat_map(|delta| delta.new_timings)
+            .map(|timing| timing.location.line)
+            .collect();
+        assert_eq!(yielded_lines, [inner_running.line(), outer_running.line()]);
     }
 
     #[cfg(feature = "profiler")]

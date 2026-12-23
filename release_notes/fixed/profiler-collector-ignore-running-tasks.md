@@ -1,0 +1,1 @@
+gpui: Exclude active running tasks when computing the completed-task window in `ProfilingCollector::collect_unseen`, preventing missed completed timings and duplicate in-progress entries after buffer clears or wrap-around.
