@@ -310,7 +310,7 @@ impl Clipboard {
     }
 
     pub(super) fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
-        // The receiver made the pipe, usually in blocking mode. The duplicate shares its mode.
+        // The receiver may have supplied a blocking descriptor. The duplicate shares its mode.
         if FileDescriptor::dup(&fd)
             .and_then(|mut fd| fd.set_non_blocking(true))
             .log_err()
@@ -318,32 +318,37 @@ impl Clipboard {
         {
             return;
         }
+        let file = File::from(fd);
         let mut written = 0;
-        self.loop_handle
-            .insert_source(
-                calloop::generic::Generic::new(
-                    File::from(fd),
-                    calloop::Interest::WRITE,
-                    calloop::Mode::Level,
-                ),
-                move |_, file, _| {
-                    let file = unsafe { file.get_mut() };
-                    loop {
-                        match file.write(&bytes[written..]) {
-                            Ok(n) if written + n == bytes.len() => {
-                                written += n;
-                                break Ok(PostAction::Remove);
-                            }
-                            Ok(n) => written += n,
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                break Ok(PostAction::Continue);
-                            }
-                            Err(_) => break Ok(PostAction::Remove),
-                        }
+        let mut write_pending = move |mut file: &File| {
+            while written < bytes.len() {
+                match file.write(&bytes[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => return PostAction::Continue,
+                    Err(err) => {
+                        log::error!("Failed to write clipboard data: {err}");
+                        break;
                     }
-                },
-            )
-            .unwrap();
+                }
+            }
+            PostAction::Remove
+        };
+
+        // Regular files and /dev/null accept writes but cannot be watched by epoll.
+        if matches!(write_pending(&file), PostAction::Continue) {
+            self.loop_handle
+                .insert_source(
+                    calloop::generic::Generic::new(
+                        file,
+                        calloop::Interest::WRITE,
+                        calloop::Mode::Level,
+                    ),
+                    move |_, file, _| Ok(write_pending(file)),
+                )
+                .log_err();
+        }
     }
 }
 
@@ -436,6 +441,34 @@ mod tests {
         }
         assert_eq!(push_offer(&mut offers, Offer(5)), None);
         assert_eq!(push_offer(&mut offers, Offer(6)), Some(Offer(1)));
+    }
+
+    #[test]
+    fn paste_to_dev_null_does_not_panic() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let sink = File::create("/dev/null").unwrap();
+
+        clipboard.send_bytes(sink.into(), b"sample".to_vec());
+    }
+
+    #[test]
+    fn paste_to_a_regular_file_writes_all_bytes() {
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let event_loop = EventLoop::try_new().unwrap();
+        let clipboard = Clipboard::new(connection, event_loop.handle());
+        let path = std::env::temp_dir().join(format!("gpui-paste-{}", Uuid::new_v4()));
+        let writer = File::create_new(&path).unwrap();
+        let mut reader = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        clipboard.send_bytes(writer.into(), b"sample".to_vec());
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"sample");
     }
 
     #[test]
