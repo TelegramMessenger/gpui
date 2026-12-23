@@ -729,19 +729,36 @@ impl DispatchTree {
     }
 
     pub(crate) fn available_actions(&self, target: Option<DispatchNodeId>) -> Vec<Box<dyn Action>> {
-        let mut actions = Vec::<Box<dyn Action>>::new();
-        for node_id in self.dispatch_path(target) {
-            let node = &self.nodes[node_id.0];
-            for DispatchActionListener { action_type, .. } in &node.action_listeners {
-                if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.as_any().type_id())
-                {
-                    // Intentionally silence these errors without logging.
-                    // If an action cannot be built by default, it's not available.
-                    let action = self.action_registry.build_action_type(action_type).ok();
-                    if let Some(action) = action {
-                        actions.insert(ix, action);
-                    }
+        let mut action_types = SmallVec::<[TypeId; 64]>::new();
+        let mut current_node_id = target;
+        while let Some(node_id) = current_node_id {
+            let node = self.node(node_id);
+            if !node.action_listeners.is_empty() {
+                action_types.extend(
+                    node.action_listeners
+                        .iter()
+                        .map(|listener| listener.action_type),
+                );
+            }
+            current_node_id = node.parent;
+        }
+        if action_types.is_empty() {
+            return Vec::new();
+        }
+        if action_types.len() > 1 {
+            action_types.sort_unstable();
+            action_types.dedup();
+        }
+
+        let mut actions = Vec::new();
+        for (ix, action_type) in action_types.iter().enumerate() {
+            // Intentionally silence these errors without logging.
+            // If an action cannot be built by default, it's not available.
+            if let Ok(action) = self.action_registry.build_action_type(action_type) {
+                if actions.is_empty() {
+                    actions.reserve(action_types.len() - ix);
                 }
+                actions.push(action);
             }
         }
         actions
@@ -1440,6 +1457,101 @@ mod tests {
         let keybinding = tree.bindings_for_action(&TestAction, &contexts);
 
         assert!(keybinding[0].action.partial_eq(&TestAction))
+    }
+
+    #[crate::test]
+    fn test_available_actions_sorts_deduplicates_and_skips_unbuildable(cx: &mut TestAppContext) {
+        use crate::{InteractiveElement as _, ParentElement as _, div};
+        use std::any::TypeId;
+
+        actions!(
+            available_actions_test,
+            [
+                ParentAction,
+                ChildAction,
+                SharedAction,
+                SiblingAction,
+                GlobalOnlyAction
+            ]
+        );
+
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = available_actions_test, no_json)]
+        struct NoJsonAction;
+
+        #[derive(Clone, PartialEq, Action)]
+        #[action(namespace = available_actions_test, no_register)]
+        struct UnregisteredAction;
+
+        struct ActionsView {
+            root_focus: FocusHandle,
+            child_focus: FocusHandle,
+        }
+
+        impl Render for ActionsView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .track_focus(&self.root_focus)
+                    .on_action(|_: &ParentAction, _, _| {})
+                    .on_action(|_: &SharedAction, _, _| {})
+                    .on_action(|_: &NoJsonAction, _, _| {})
+                    .child(div().on_action(|_: &SiblingAction, _, _| {}))
+                    .child(
+                        div().child(
+                            div()
+                                .track_focus(&self.child_focus)
+                                .on_action(|_: &ChildAction, _, _| {})
+                                .on_action(|_: &SharedAction, _, _| {})
+                                .on_action(|_: &SharedAction, _, _| {})
+                                .on_action(|_: &NoJsonAction, _, _| {})
+                                .on_action(|_: &UnregisteredAction, _, _| {}),
+                        ),
+                    )
+            }
+        }
+
+        let mut tree = test_dispatch_tree(Vec::new());
+        assert!(tree.available_actions(None).is_empty());
+        let empty_root = tree.push_node();
+        let unbuildable_only = tree.push_node();
+        tree.on_action(TypeId::of::<NoJsonAction>(), Rc::new(|_, _, _, _| {}));
+        tree.on_action(TypeId::of::<UnregisteredAction>(), Rc::new(|_, _, _, _| {}));
+        tree.pop_node();
+        tree.pop_node();
+        tree.publish(Some(empty_root));
+
+        assert!(tree.available_actions(Some(empty_root)).is_empty());
+        let unbuildable = tree.available_actions(Some(unbuildable_only));
+        assert!(unbuildable.is_empty());
+        assert_eq!(unbuildable.capacity(), 0);
+
+        cx.update(|cx| {
+            cx.on_action(|_: &GlobalOnlyAction, _| {});
+            cx.on_action(|_: &SharedAction, _| {});
+        });
+
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let root_focus = cx.focus_handle();
+            let child_focus = cx.focus_handle();
+            window.focus(&child_focus, cx);
+            ActionsView {
+                root_focus,
+                child_focus,
+            }
+        });
+
+        cx.update(|window, cx| {
+            let actions = window.available_actions(cx);
+            let actual_types: Vec<TypeId> = actions.iter().map(|a| a.as_any().type_id()).collect();
+            let mut expected_types = vec![
+                TypeId::of::<ParentAction>(),
+                TypeId::of::<SharedAction>(),
+                TypeId::of::<ChildAction>(),
+                TypeId::of::<GlobalOnlyAction>(),
+            ];
+            expected_types.sort_unstable();
+            assert_eq!(actual_types, expected_types);
+        });
     }
 
     #[test]
