@@ -186,13 +186,14 @@ impl Serialize for Rgba {
     where
         S: Serializer,
     {
-        let r = (self.r * 255.0).round() as u8;
-        let g = (self.g * 255.0).round() as u8;
-        let b = (self.b * 255.0).round() as u8;
-        let a = (self.a * 255.0).round() as u8;
-
-        let s = format!("#{r:02x}{g:02x}{b:02x}{a:02x}");
-        serializer.serialize_str(&s)
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut color = *b"#00000000";
+        let bytes = u32::from(*self).to_be_bytes();
+        for (pair, byte) in color[1..].chunks_exact_mut(2).zip(bytes) {
+            pair[0] = HEX[(byte >> 4) as usize];
+            pair[1] = HEX[(byte & 0xf) as usize];
+        }
+        serializer.serialize_str(std::str::from_utf8(&color).expect("hex digits are ASCII"))
     }
 }
 
