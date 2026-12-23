@@ -699,7 +699,7 @@ fn document_visibility(browser_window: &web_sys::Window) -> WindowVisibility {
     }
 }
 
-fn document_is_active(browser_window: &web_sys::Window) -> bool {
+pub(crate) fn document_is_active(browser_window: &web_sys::Window) -> bool {
     document_visibility(browser_window).is_visible()
         && browser_window
             .document()

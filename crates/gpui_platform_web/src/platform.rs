@@ -7,7 +7,7 @@ use crate::events::EventListenerHandle;
 use crate::http_client::FetchHttpClient;
 use crate::keyboard::WebKeyboardLayout;
 use crate::text_system::WebTextSystem;
-use crate::window::WebWindow;
+use crate::window::{WebWindow, document_is_active};
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
@@ -363,7 +363,9 @@ impl Platform for WebPlatform {
     fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
-        *self.active_window.borrow()
+        self.active_window
+            .borrow()
+            .filter(|_| document_is_active(&self.browser_window))
     }
 
     fn open_window(
