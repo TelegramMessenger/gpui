@@ -299,6 +299,10 @@ impl PaintingViewer {
         }
     }
 
+    fn finish_stroke(&mut self, _: &gpui::MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self._painting = false;
+    }
+
     fn clear(&mut self, cx: &mut Context<Self>) {
         self.lines.clear();
         cx.notify();
@@ -491,9 +495,11 @@ impl Render for PaintingViewer {
                     }))
                     .on_mouse_up(
                         gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
-                            this._painting = false;
-                        }),
+                        cx.listener(Self::finish_stroke),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(Self::finish_stroke),
                     ),
             )
     }
