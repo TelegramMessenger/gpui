@@ -46,6 +46,142 @@ fn isolated_display_input_and_clipboard() {
     // Not checked in the app, because a panic there can crash in the Wayland teardown.
     let libraries = NEEDLESS_LIBRARIES.take();
     assert!(libraries.is_empty(), "loaded {libraries:?} without a GPU");
+    #[cfg(feature = "x11")]
+    if std::env::var("GPUI_TEST_COMPOSITOR").as_deref() == Ok("X11") {
+        check_refresh_rate_after_mode_change();
+    }
+}
+
+// The monitor's refresh rate changes in its settings, or a laptop is docked.
+#[cfg(feature = "x11")]
+fn check_refresh_rate_after_mode_change() {
+    use crate::linux::{LinuxCommon, X11Connection};
+    use gpui::{Bounds, Empty, GraphicalEnvironment, WindowBounds, WindowKind, WindowParams, size};
+    use x11rb::{
+        connection::Connection as _,
+        protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
+    };
+
+    let mut event_loop = calloop::EventLoop::try_new().unwrap();
+    let (common, _main, _power) = LinuxCommon::new(event_loop.get_signal());
+    let client = X11Connection::attach(
+        event_loop.handle(),
+        Rc::new(RefCell::new(common)),
+        &GraphicalEnvironment::detect(),
+    )
+    .unwrap();
+    let params = WindowParams {
+        window_bounds: WindowBounds::Windowed(Bounds::new(
+            Point::default(),
+            size(px(100.), px(100.)),
+        )),
+        titlebar: None,
+        kind: WindowKind::Normal,
+        is_movable: true,
+        app_owns_titlebar_drag: false,
+        is_resizable: true,
+        is_minimizable: true,
+        focus: false,
+        show: true,
+        icon: None,
+        display_id: None,
+        app_id: None,
+        window_min_size: None,
+    };
+    let handle = WindowHandle::<Empty>::new(1.into());
+    let mut window = client.open_window(handle.into(), params).unwrap();
+    window.map_window().unwrap();
+    let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+        panic!("expected an XCB window");
+    };
+    let mut wait_for = |wanted: &dyn Fn(Duration) -> bool| {
+        for _ in 0..500 {
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+            if let Some(interval) = client.refresh_interval(raw.window.get())
+                && wanted(interval)
+            {
+                break;
+            }
+        }
+        client.refresh_interval(raw.window.get()).unwrap()
+    };
+    let before = wait_for(&|_| true);
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let resources = connection
+        .randr_get_screen_resources_current(root)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let crtc = resources.crtcs[0];
+    let timestamp = resources.config_timestamp;
+    let monitor = connection
+        .randr_get_crtc_info(crtc, timestamp)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let (htotal, vtotal) = (monitor.width + 320, monitor.height + 38);
+    let name = b"gpui-test-144hz";
+    let mode = ModeInfo {
+        width: monitor.width,
+        height: monitor.height,
+        dot_clock: u32::from(htotal) * u32::from(vtotal) * 144,
+        htotal,
+        vtotal,
+        name_len: name.len() as u16,
+        ..Default::default()
+    };
+    let mode = connection
+        .randr_create_mode(root, mode, name)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .mode;
+    for &output in &monitor.outputs {
+        connection
+            .randr_add_output_mode(output, mode)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    let show = |mode| {
+        let reply = connection
+            .randr_set_crtc_config(
+                crtc,
+                0,
+                timestamp,
+                monitor.x,
+                monitor.y,
+                mode,
+                monitor.rotation,
+                &monitor.outputs,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.status, SetConfig::SUCCESS);
+    };
+    let at_144_hz = Duration::from_micros(1_000_000 / 144);
+    assert_ne!(before, at_144_hz);
+    show(mode);
+    let after = wait_for(&|interval| interval == at_144_hz);
+    show(monitor.mode);
+    for &output in &monitor.outputs {
+        connection
+            .randr_delete_output_mode(output, mode)
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+    connection
+        .randr_destroy_mode(mode)
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(after, at_144_hz);
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {
@@ -103,6 +239,8 @@ async fn exercise_display(cx: &mut AsyncApp) {
         check_selection(cx);
         #[cfg(feature = "x11")]
         check_input_region(handle, cx);
+        #[cfg(feature = "x11")]
+        check_display_resize(handle, cx);
         #[cfg(feature = "x11")]
         check_failed_dialog(handle, &mut received, cx).await;
         #[cfg(feature = "x11")]
@@ -194,6 +332,64 @@ fn check_input_region(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
             assert_eq!(input(), original);
         })
         .unwrap();
+}
+
+// A smaller mode, a rotation or another monitor resizes the X screen while the app runs.
+#[cfg(feature = "x11")]
+fn check_display_resize(handle: WindowHandle<Probe>, cx: &mut AsyncApp) {
+    use x11rb::{
+        connection::Connection as _,
+        protocol::randr::{ConnectionExt as _, SetConfig},
+    };
+
+    let (connection, screen) = x11rb::connect(None).unwrap();
+    let screen = &connection.setup().roots[screen];
+    let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+    let resources = connection
+        .randr_get_screen_resources_current(screen.root)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let crtc = resources.crtcs[0];
+    let timestamp = resources.config_timestamp;
+    let monitor = connection
+        .randr_get_crtc_info(crtc, timestamp)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let show = |mode, outputs: &[u32]| {
+        let rotation = monitor.rotation;
+        let reply = connection
+            .randr_set_crtc_config(crtc, 0, timestamp, 0, 0, mode, rotation, outputs)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(reply.status, SetConfig::SUCCESS);
+    };
+    let resize = |width, height| {
+        connection
+            .randr_set_screen_size(screen.root, width, height, 270, 200)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    let reported = |cx: &mut AsyncApp| {
+        let size = handle.update(cx, |_, window, cx| {
+            let bounds = window.display(cx).unwrap().bounds();
+            bounds.size.to_device_pixels(window.scale_factor())
+        });
+        let size = size.unwrap();
+        (size.width.0 as u16, size.height.0 as u16)
+    };
+
+    assert_eq!(reported(cx), (width, height));
+    // The screen can't be smaller than what a monitor shows of it.
+    show(x11rb::NONE, &[]);
+    resize(width - 100, height - 60);
+    let resized = reported(cx);
+    resize(width, height);
+    show(monitor.mode, &monitor.outputs);
+    assert_eq!(resized, (width - 100, height - 60));
 }
 
 #[cfg(feature = "x11")]
