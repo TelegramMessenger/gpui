@@ -60,6 +60,7 @@ fn check_refresh_rate_after_mode_change() {
     use x11rb::{
         connection::Connection as _,
         protocol::randr::{ConnectionExt as _, ModeInfo, SetConfig},
+        wrapper::ConnectionExt as _,
     };
 
     let mut event_loop = calloop::EventLoop::try_new().unwrap();
@@ -70,7 +71,7 @@ fn check_refresh_rate_after_mode_change() {
         &GraphicalEnvironment::detect(),
     )
     .unwrap();
-    let params = WindowParams {
+    let params = || WindowParams {
         window_bounds: WindowBounds::Windowed(Bounds::new(
             Point::default(),
             size(px(100.), px(100.)),
@@ -89,7 +90,18 @@ fn check_refresh_rate_after_mode_change() {
         window_min_size: None,
     };
     let handle = WindowHandle::<Empty>::new(1.into());
-    let mut window = client.open_window(handle.into(), params).unwrap();
+    let mut window = client.open_window(handle.into(), params()).unwrap();
+    check_events_during_frames(&mut event_loop, &*window);
+    // A closed window leaves an event on the renderer's connection. They must not add up.
+    for id in 2..7 {
+        let handle = WindowHandle::<Empty>::new(id.into());
+        let closed = client.open_window(handle.into(), params()).unwrap();
+        closed.draw(&gpui::Scene::default());
+    }
+    let renderer = client.0.borrow().renderer_connection.clone();
+    renderer.sync().unwrap();
+    let left = std::iter::from_fn(|| renderer.poll_for_event().unwrap()).count();
+    assert!(left <= 1, "{left} events of closed windows are left");
     window.map_window().unwrap();
     let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
         panic!("expected an XCB window");
@@ -182,6 +194,58 @@ fn check_refresh_rate_after_mode_change() {
         .check()
         .unwrap();
     assert_eq!(after, at_144_hz);
+}
+
+// The GPU driver waits for the end of a frame in a thread of its own. This thread must not take the
+// window's events, since a hidden window has no refresh loop that would find them later.
+#[cfg(feature = "x11")]
+fn check_events_during_frames(
+    event_loop: &mut calloop::EventLoop<()>,
+    window: &dyn gpui::PlatformWindow,
+) {
+    use x11rb::{
+        protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask},
+        wrapper::ConnectionExt as _,
+    };
+
+    let RawWindowHandle::Xcb(raw) = window.window_handle().unwrap().as_raw() else {
+        panic!("expected an XCB window");
+    };
+    let closes = Rc::new(Cell::new(0));
+    window.on_should_close(Box::new({
+        let closes = closes.clone();
+        move || {
+            closes.set(closes.get() + 1);
+            false
+        }
+    }));
+    let (connection, _) = x11rb::connect(None).unwrap();
+    let atom = |name: &[u8]| {
+        let cookie = connection.intern_atom(false, name).unwrap();
+        cookie.reply().unwrap().atom
+    };
+    let close = ClientMessageEvent::new(
+        32,
+        raw.window.get(),
+        atom(b"WM_PROTOCOLS"),
+        [atom(b"WM_DELETE_WINDOW"), 0, 0, 0, 0],
+    );
+    for frame in 1..=500 {
+        window.draw(&gpui::Scene::default());
+        connection
+            .send_event(false, close.window, EventMask::NO_EVENT, close)
+            .unwrap();
+        connection.sync().unwrap();
+        for _ in 0..500 {
+            if closes.get() == frame {
+                break;
+            }
+            event_loop
+                .dispatch(Some(Duration::from_millis(10)), &mut ())
+                .unwrap();
+        }
+        assert_eq!(closes.get(), frame, "no event after frame {frame}");
+    }
 }
 
 async fn exercise_display(cx: &mut AsyncApp) {

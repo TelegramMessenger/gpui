@@ -247,6 +247,9 @@ pub(crate) struct X11ClientState {
 
     xkb_context: xkbc::Context,
     pub(crate) xcb_connection: Rc<XCBConnection>,
+    /// What the renderer draws through. Mesa waits for the end of a frame in a thread of its own,
+    /// which reads any other event of the connection as well, without waking the event loop.
+    pub(crate) renderer_connection: Rc<XCBConnection>,
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     /// Whether each X screen's window manager supports `_NET_MOVERESIZE_WINDOW`,
@@ -450,6 +453,8 @@ impl X11Connection {
             std::ffi::CString::new(display).context("X display name contains a NUL byte")?;
         let (xcb_connection, x_root_index) = XCBConnection::connect(Some(&display_name))
             .with_context(|| format!("failed to connect to X server {display:?}"))?;
+        let (renderer_connection, _) = XCBConnection::connect(Some(&display_name))
+            .with_context(|| format!("failed to connect the renderer to X server {display:?}"))?;
         xcb_connection.prefetch_extension_information(xkb::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(randr::X11_EXTENSION_NAME)?;
         xcb_connection.prefetch_extension_information(render::X11_EXTENSION_NAME)?;
@@ -622,6 +627,7 @@ impl X11Connection {
 
                 xkb_context,
                 xcb_connection,
+                renderer_connection: Rc::new(renderer_connection),
                 xkb_device_id,
                 client_side_decorations_supported,
                 net_moveresize_supported_by_screen,
@@ -2012,6 +2018,8 @@ impl X11Client {
             .context("X11: Failed to generate window ID")?;
 
         let xcb_connection = state.xcb_connection.clone();
+        // Late events of closed windows, which the GPU driver no longer reads.
+        while let Ok(Some(_)) = state.renderer_connection.poll_for_event() {}
         let client_side_decorations_supported = state.client_side_decorations_supported;
         let net_moveresize_supported_by_screen = state.net_moveresize_supported_by_screen.clone();
         let x_root_index = state.x_root_index;
@@ -2032,6 +2040,7 @@ impl X11Client {
             compositor_gpu,
             params,
             &xcb_connection,
+            &state.renderer_connection,
             client_side_decorations_supported,
             &net_moveresize_supported_by_screen,
             x_root_index,
