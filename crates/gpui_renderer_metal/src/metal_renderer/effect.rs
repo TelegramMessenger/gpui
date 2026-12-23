@@ -45,9 +45,9 @@ const IDLE_ENCODES: u64 = 64;
 /// GPU objects for backdrop effects, reused across frames.
 #[derive(Default)]
 pub(super) struct Effects {
-    modules: HashMap<*const u8, Result<Module, String>>,
+    modules: HashMap<ShaderKey, Result<Module, String>>,
     draws: HashMap<DrawKey, Result<RenderPipeline, String>>,
-    computes: HashMap<(*const u8, &'static str), Result<ComputePipeline, String>>,
+    computes: HashMap<(ShaderKey, &'static str), Result<ComputePipeline, String>>,
     sampler: Option<Retained<ProtocolObject<dyn MTLSamplerState>>>,
     /// Intermediate textures and copies of frames, shared by all effects.
     pool: Vec<PooledTexture>,
@@ -61,8 +61,10 @@ pub(super) struct Effects {
     used: Option<Vec<Box<dyn Any>>>,
 }
 
+type ShaderKey = (*const u8, usize);
+
 type DrawKey = (
-    *const u8,
+    ShaderKey,
     &'static str,
     &'static str,
     EffectBlend,
@@ -1085,7 +1087,7 @@ impl Effects {
         shader: &EffectShader,
         entry: &'static str,
     ) -> Result<ComputePipeline> {
-        let key = (shader.source.as_ptr(), entry);
+        let key = (shader_key(shader), entry);
         if !self.computes.contains_key(&key) {
             let pipeline = self
                 .function(device, shader, entry, MTLFunctionType::Kernel)
@@ -1109,7 +1111,7 @@ impl Effects {
         blend: EffectBlend,
         format: MTLPixelFormat,
     ) -> Result<RenderPipeline> {
-        let key = (shader.source.as_ptr(), vertex, fragment, blend, format);
+        let key = (shader_key(shader), vertex, fragment, blend, format);
         if !self.draws.contains_key(&key) {
             let pipeline = self
                 .new_draw_pipeline(device, shader, vertex, fragment, blend, format)
@@ -1159,7 +1161,7 @@ impl Effects {
     ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>> {
         let module = self
             .modules
-            .entry(shader.source.as_ptr())
+            .entry(shader_key(shader))
             .or_insert_with(|| {
                 compile(device, shader).map_err(|error| format!("{}: {error:#}", shader.label))
             })
@@ -1188,10 +1190,18 @@ enum Resource<'a> {
     Buffer(Buffer),
 }
 
+fn shader_source(shader: &EffectShader) -> &'static str {
+    shader.half_source.unwrap_or(shader.source)
+}
+
+fn shader_key(shader: &EffectShader) -> ShaderKey {
+    let source = shader_source(shader);
+    (source.as_ptr(), source.len())
+}
+
 /// Translates WGSL to Metal's language and compiles it.
 fn compile(device: &ProtocolObject<dyn MTLDevice>, shader: &EffectShader) -> Result<Module> {
-    let source = shader.half_source.unwrap_or(shader.source);
-    let (source, names) = translate(source)?;
+    let (source, names) = translate(shader_source(shader))?;
     let library = device
         .newLibraryWithSource_options_error(&NSString::from_str(&source), None)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -2041,6 +2051,244 @@ mod tests {
         let damaged = renderer.read_headless_image()?;
         let full = renderer.render_scene_to_image(&scene(gpui::blue()), size)?;
         assert!(damaged == full);
+        Ok(())
+    }
+
+    #[test]
+    fn shader_caches_key_by_effective_source_and_length() -> Result<()> {
+        const DRAW_RED: &str = "
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+            }
+        ";
+        const DRAW_HALF_GREEN: &str = "
+            enable f16;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(vec4<f16>(0.0h, 1.0h, 0.0h, 1.0h));
+            }
+        ";
+        const DRAW_HALF_BLUE: &str = "
+            enable f16;
+
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn fragment() -> @location(0) vec4<f32> {
+                return vec4<f32>(vec4<f16>(0.0h, 0.0h, 1.0h, 1.0h));
+            }
+        ";
+        const FILL_HALF_GREEN: &str = "
+            enable f16;
+
+            @group(0) @binding(0) var target_texture: texture_storage_2d<rgba8unorm, write>;
+
+            @compute @workgroup_size(8, 8)
+            fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+                textureStore(target_texture, id.xy, vec4<f32>(vec4<f16>(0.0h, 1.0h, 0.0h, 1.0h)));
+            }
+        ";
+        const COMBINED_DRAW: &str = "
+            @vertex
+            fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+                let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
+                return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
+            }
+
+            @fragment
+            fn first() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0, 0.0, 1.0, 1.0);
+            }
+            // second
+            @fragment
+            fn second() -> @location(0) vec4<f32> {
+                return vec4<f32>(0.0, 1.0, 1.0, 1.0);
+            }
+        ";
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let frame = frame_texture(&renderer, MTLStorageMode::Private)?;
+        let mut encoder = EffectRenderer::new(&renderer.device);
+        let bounds = Bounds {
+            origin: gpui::point(ScaledPixels(AREA[0]), ScaledPixels(AREA[1])),
+            size: gpui::size(ScaledPixels(AREA[2]), ScaledPixels(AREA[3])),
+        };
+        let draw_effect = |shader: EffectShader, fragment: &'static str| BackdropEffect {
+            bounds,
+            textures: Vec::new(),
+            steps: vec![EffectStep::Draw {
+                shader,
+                vertex: "vertex",
+                fragment,
+                bindings: Vec::new(),
+                target: EffectTarget::Frame,
+                blend: EffectBlend::Replace,
+                vertices: 0..4,
+                area: Some(bounds),
+            }],
+        };
+        let compute_effect = |shader: EffectShader| BackdropEffect {
+            bounds,
+            textures: vec![EffectTexture {
+                size: SIZE,
+                format: EffectFormat::Rgba8Unorm,
+                mip_levels: 1,
+            }],
+            steps: vec![
+                EffectStep::Compute {
+                    shader,
+                    entry: "fill",
+                    bindings: vec![EffectBinding::Target],
+                    target: EffectTarget::Texture { index: 0, mip: 0 },
+                    workgroups: [8, 8],
+                },
+                EffectStep::Draw {
+                    shader: SAMPLE_TEXTURE,
+                    vertex: "vertex",
+                    fragment: "fragment",
+                    bindings: vec![EffectBinding::Texture(0)],
+                    target: EffectTarget::Frame,
+                    blend: EffectBlend::Replace,
+                    vertices: 0..4,
+                    area: Some(bounds),
+                },
+            ],
+        };
+
+        let draw_f32 = EffectShader {
+            label: "draw_f32",
+            source: DRAW_RED,
+            half_source: None,
+        };
+        let draw_half_green = EffectShader {
+            label: "draw_half_green",
+            source: DRAW_RED,
+            half_source: Some(DRAW_HALF_GREEN),
+        };
+        let draw_half_blue = EffectShader {
+            label: "draw_half_blue",
+            source: DRAW_RED,
+            half_source: Some(DRAW_HALF_BLUE),
+        };
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&draw_effect(draw_f32, "fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 0, 255, 255]);
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&draw_effect(draw_half_green, "fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&draw_effect(draw_half_blue, "fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [255, 0, 0, 255]);
+
+        let fill_half_green = EffectShader {
+            label: "fill_half_green",
+            source: FILL_TEXTURE.source,
+            half_source: Some(FILL_HALF_GREEN),
+        };
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&compute_effect(FILL_TEXTURE), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 0, 255, 255]);
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&compute_effect(fill_half_green), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+
+        let split = COMBINED_DRAW.find("// second").context("split marker")?;
+        let prefix = &COMBINED_DRAW[..split];
+        assert_eq!(prefix.as_ptr(), COMBINED_DRAW.as_ptr());
+        assert_ne!(prefix.len(), COMBINED_DRAW.len());
+
+        let prefix_shader = EffectShader {
+            label: "prefix",
+            source: prefix,
+            half_source: None,
+        };
+        let full_shader = EffectShader {
+            label: "full",
+            source: COMBINED_DRAW,
+            half_source: None,
+        };
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&draw_effect(prefix_shader, "first"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [255, 0, 255, 255]);
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            encoder.encode(&draw_effect(full_shader, "second"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [255, 255, 0, 255]);
+
+        let mut fresh = EffectRenderer::new(&renderer.device);
+        let draw_cut = DRAW_HALF_GREEN.find("fn vertex").context("fn vertex")?;
+        let truncated_draw = EffectShader {
+            label: "truncated_draw",
+            source: &DRAW_HALF_GREEN[..draw_cut],
+            half_source: None,
+        };
+        let full_draw = EffectShader {
+            label: "full_draw",
+            source: DRAW_HALF_GREEN,
+            half_source: None,
+        };
+        let commands = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        assert!(
+            fresh
+                .encode(&draw_effect(truncated_draw, "fragment"), &frame, &commands)
+                .is_err()
+        );
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            fresh.encode(&draw_effect(full_draw, "fragment"), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
+
+        let compute_cut = FILL_HALF_GREEN.find("fn fill").context("fn fill")?;
+        let truncated_compute = EffectShader {
+            label: "truncated_compute",
+            source: &FILL_HALF_GREEN[..compute_cut],
+            half_source: None,
+        };
+        let full_compute = EffectShader {
+            label: "full_compute",
+            source: FILL_HALF_GREEN,
+            half_source: None,
+        };
+        let commands = renderer
+            .command_queue
+            .commandBuffer()
+            .context("command buffer")?;
+        assert!(
+            fresh
+                .encode(&compute_effect(truncated_compute), &frame, &commands)
+                .is_err()
+        );
+        let pixels = draw(&mut renderer, &mut background(), &frame, |commands| {
+            fresh.encode(&compute_effect(full_compute), &frame, commands)
+        })?;
+        assert_eq!(bgra(&pixels, 12, 12), [0, 255, 0, 255]);
         Ok(())
     }
 }

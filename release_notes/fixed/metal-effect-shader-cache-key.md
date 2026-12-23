@@ -1,0 +1,1 @@
+gpui_renderer_metal: Key backdrop effect shader and pipeline caches by the compiled WGSL slice (`half_source` or `source`) and its length so distinct `EffectShader` values sharing `source` or a starting address do not collide.
