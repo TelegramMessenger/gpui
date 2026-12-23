@@ -270,14 +270,27 @@ impl Element for Div {
                     window.with_element_offset(scroll_offset, |window| {
                         if let Some(order_fn) = &self.prepaint_order_fn {
                             let order = order_fn(window, cx);
+                            let mut prepainted =
+                                SmallVec::<[bool; 8]>::from_elem(false, self.children.len());
                             let mut a11y_groups = SmallVec::<[(usize, Range<usize>); 8]>::new();
                             for idx in order {
-                                if let Some(child) = self.children.get_mut(idx) {
-                                    let start = window.a11y.nodes.current_child_count();
-                                    child.prepaint(window, cx);
-                                    let end = window.a11y.nodes.current_child_count();
-                                    a11y_groups.push((idx, start..end));
+                                if idx >= self.children.len() || prepainted[idx] {
+                                    continue;
                                 }
+                                prepainted[idx] = true;
+                                let start = window.a11y.nodes.current_child_count();
+                                self.children[idx].prepaint(window, cx);
+                                let end = window.a11y.nodes.current_child_count();
+                                a11y_groups.push((idx, start..end));
+                            }
+                            for idx in 0..self.children.len() {
+                                if prepainted[idx] {
+                                    continue;
+                                }
+                                let start = window.a11y.nodes.current_child_count();
+                                self.children[idx].prepaint(window, cx);
+                                let end = window.a11y.nodes.current_child_count();
+                                a11y_groups.push((idx, start..end));
                             }
                             // Assistive technology reads children in element order.
                             window.a11y.nodes.reorder_current_children(&mut a11y_groups);
@@ -489,5 +502,73 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(labels, ["first", "a", "b", "c", "d", "last"]);
         });
+    }
+
+    fn dynamic_prepaint_order_paints_each_child_once(
+        cx: &mut TestAppContext,
+        order: smallvec::SmallVec<[usize; 8]>,
+    ) {
+        struct View {
+            order: smallvec::SmallVec<[usize; 8]>,
+        }
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let button = |label: &'static str| {
+                    div()
+                        .id(label)
+                        .role(accesskit::Role::Button)
+                        .aria_label(label)
+                };
+
+                div()
+                    .with_dynamic_prepaint_order({
+                        let order = self.order.clone();
+                        move |_, _| order.clone()
+                    })
+                    .id("toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .child(button("first"))
+                    .child(crate::deferred(
+                        button("deferred").debug_selector(|| "deferred".into()),
+                    ))
+                    .child(button("last"))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| View { order });
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let node = |id| &update.nodes.iter().find(|(node, _)| *node == id).unwrap().1;
+            let (_, toolbar) = update
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Toolbar)
+                .unwrap();
+            let labels = toolbar
+                .children()
+                .iter()
+                .map(|id| node(*id).label().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(labels, ["first", "last"]);
+        });
+        assert!(cx.debug_bounds("deferred").is_some());
+    }
+
+    #[gpui::test]
+    fn dynamic_prepaint_order_paints_skipped_children(cx: &mut TestAppContext) {
+        dynamic_prepaint_order_paints_each_child_once(cx, smallvec::smallvec![0, 2]);
+    }
+
+    #[gpui::test]
+    fn dynamic_prepaint_order_ignores_duplicate_indices(cx: &mut TestAppContext) {
+        dynamic_prepaint_order_paints_each_child_once(cx, smallvec::smallvec![2, 1, 1, 0]);
+    }
+
+    #[gpui::test]
+    fn dynamic_prepaint_order_ignores_out_of_bounds_indices(cx: &mut TestAppContext) {
+        dynamic_prepaint_order_paints_each_child_once(cx, smallvec::smallvec![99, 2, 0]);
     }
 }
