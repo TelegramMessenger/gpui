@@ -1,8 +1,11 @@
 use crate::input::ime::{Edit, field};
 use crate::test;
 use block2::RcBlock;
-use futures::{StreamExt, channel::mpsc};
-use gpui::{AppContext, WindowBounds, WindowOptions, WindowVisibility};
+use futures::{
+    StreamExt,
+    channel::{mpsc, oneshot::Canceled},
+};
+use gpui::{AppContext, PromptLevel, WindowBounds, WindowOptions, WindowVisibility};
 use gpui::{AsyncApp, EmptyView, Window, WindowHandle};
 use gpui::{Menu, MenuItem, SystemMenuType};
 use objc2::{MainThreadMarker, class, msg_send, rc::Retained};
@@ -123,6 +126,60 @@ async fn window_title_round_trip(cx: &mut AsyncApp) {
             }
         })
         .unwrap();
+}
+
+#[test]
+async fn closing_a_window_cancels_its_prompts(cx: &mut AsyncApp) {
+    let handle = open_window(false, cx).await;
+    let (native, mut answers) = handle
+        .update(cx, |_, window, cx| {
+            let native = native_view(window).window().unwrap();
+            // AppKit shows a hidden window to attach a sheet to it.
+            native.setAlphaValue(0.);
+            let answers = ["shown", "queued"]
+                .map(|message| window.prompt(PromptLevel::Info, message, None, &["Ok"], cx));
+            (native, answers)
+        })
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    let sheets = native.sheets();
+    sheets.iter().for_each(|sheet| sheet.setAlphaValue(0.));
+    assert_eq!(sheets.len(), 2);
+    for answer in &mut answers {
+        assert_eq!(answer.try_recv(), Ok(None));
+    }
+
+    handle
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    // A sheet that is still attached keeps the closed window alive.
+    assert_eq!(native.sheets().len(), 0);
+    for answer in &mut answers {
+        assert_eq!(answer.try_recv(), Err(Canceled));
+    }
+}
+
+#[test]
+async fn closing_a_window_keeps_its_attached_gpui_window(cx: &mut AsyncApp) {
+    let parent = open_window(false, cx).await;
+    let dialog = open_window(false, cx).await;
+    let [parent_native, dialog_native] = [parent, dialog].map(|handle| {
+        let native = handle
+            .update(cx, |_, window, _| native_view(window).window().unwrap())
+            .unwrap();
+        native.setAlphaValue(0.);
+        native
+    });
+    parent_native.beginSheet_completionHandler(&dialog_native, None);
+
+    parent
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    // A dialog ends its own sheet, and until then the sheet keeps the parent alive for it.
+    assert_eq!(dialog_native.sheetParent().as_ref(), Some(&parent_native));
+    parent_native.endSheet(&dialog_native);
 }
 
 #[test]
