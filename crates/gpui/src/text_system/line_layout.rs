@@ -404,6 +404,11 @@ struct LineCluster {
     left: Pixels,
 }
 
+struct MixedRowStart {
+    logical_ix: usize,
+    byte: usize,
+}
+
 impl LineCluster {
     fn order(&self) -> GlyphIndexOrder {
         match self.placement {
@@ -1197,7 +1202,7 @@ impl LineLayout {
         clusters
     }
 
-    fn with_single_glyph_clusters(&self, clusters: &[LineCluster]) -> Self {
+    fn with_single_glyph_clusters(&self, clusters: &[&LineCluster]) -> Self {
         let mut runs = Vec::new();
         let mut width = Pixels::ZERO;
         let font = |cluster: &LineCluster| self.runs[cluster.start.run_ix].font_id;
@@ -1212,7 +1217,7 @@ impl LineLayout {
                 width += cluster.advance;
             }
             runs.push(ShapedRun {
-                font_id: font(&group[0]),
+                font_id: font(group[0]),
                 glyphs,
             });
         }
@@ -1228,7 +1233,7 @@ impl LineLayout {
 
     /// This line with `clusters` painted from left to right. Runs also end with a row and where
     /// the direction changes, so that a run still tells the direction of its clusters.
-    fn with_clusters(&self, clusters: &[LineCluster]) -> Self {
+    fn with_clusters(&self, clusters: &[&LineCluster]) -> Self {
         let glyph_count = self.runs.iter().map(|run| run.glyphs.len()).sum::<usize>();
         if glyph_count == clusters.len() {
             return self.with_single_glyph_clusters(clusters);
@@ -1292,63 +1297,71 @@ impl LineLayout {
         &self,
         text: &str,
         mut clusters: Vec<LineCluster>,
-        row_starts: &[usize],
+        mut logical: Vec<usize>,
+        row_starts: &[MixedRowStart],
         repeated_offsets: bool,
     ) -> (Self, SmallVec<[WrapBoundary; 1]>) {
-        let row_of = |index: usize| row_starts.partition_point(|&start| start <= index);
-        let mut row_start = 0;
-        let text_ends: SmallVec<[usize; 8]> = row_starts
-            .iter()
-            .map(|&next| {
-                let row = &text[row_start..next];
-                std::mem::replace(&mut row_start, next) + row.trim_end_matches(' ').len()
-            })
-            .collect();
         let from_the_right = self.starts_from_the_right();
-        let is_trailing =
-            |row: usize, index: usize| text_ends.get(row).is_some_and(|&end| index >= end);
         let deduplicated = repeated_offsets.then(|| line_clusters(self));
-        for paint_ix in 0..clusters.len() {
-            let cluster = &clusters[paint_ix];
-            let row = row_of(cluster.index);
-            let direction = if is_trailing(row, cluster.index) {
-                if from_the_right {
+        let mut first = 0;
+        let mut start_byte = 0;
+        for row in 0..=row_starts.len() {
+            let (end, trailing) = if let Some(next) = row_starts.get(row) {
+                let content = text[start_byte..next.byte].trim_end_matches(' ');
+                let trailing = start_byte + content.len();
+                start_byte = next.byte;
+                (next.logical_ix, trailing)
+            } else {
+                (logical.len(), usize::MAX)
+            };
+            let indices = &mut logical[first..end];
+            first = end;
+            let body_count = indices
+                .iter()
+                .rposition(|&ix| clusters[ix].index < trailing)
+                .map_or(0, |last| last + 1);
+            let (body, spaces) = indices.split_at_mut(body_count);
+            body.sort_unstable();
+            for &paint_ix in body.iter() {
+                let cluster = &clusters[paint_ix];
+                let direction = if let Some(unique) = &deduplicated {
+                    cluster_writing_direction(unique, cluster.index)
+                        .unwrap_or(WritingDirection::LeftToRight)
+                } else {
+                    direction_in_paint_order(
+                        self.runs[cluster.start.run_ix].glyphs.order,
+                        paint_ix,
+                        cluster.index,
+                        |ix| clusters.get(ix).map(|c| c.index),
+                    )
+                };
+                clusters[paint_ix].placement = Some((row, direction));
+            }
+            if !spaces.is_empty() {
+                let direction = if from_the_right {
                     WritingDirection::RightToLeft
                 } else {
                     WritingDirection::LeftToRight
+                };
+                for &paint_ix in spaces.iter() {
+                    clusters[paint_ix].placement = Some((row, direction));
                 }
-            } else if let Some(unique) = &deduplicated {
-                cluster_writing_direction(unique, cluster.index)
-                    .unwrap_or(WritingDirection::LeftToRight)
-            } else {
-                direction_in_paint_order(
-                    self.runs[cluster.start.run_ix].glyphs.order,
-                    paint_ix,
-                    cluster.index,
-                    |ix| clusters.get(ix).map(|c| c.index),
-                )
-            };
-            clusters[paint_ix].placement = Some((row, direction));
-        }
-        clusters.sort_by_key(|cluster| {
-            let row = cluster
-                .placement
-                .map_or_else(|| row_of(cluster.index), |(row, _)| row);
-            match (is_trailing(row, cluster.index), from_the_right) {
-                (false, _) => (row, 1, 0),
-                (true, false) => (row, 2, cluster.index),
-                (true, true) => (row, 0, usize::MAX - cluster.index),
+                if from_the_right {
+                    spaces.sort_by_key(|&ix| std::cmp::Reverse(clusters[ix].index));
+                    indices.rotate_left(body_count);
+                }
             }
-        });
+        }
 
-        let mut line = self.with_clusters(&clusters);
+        let ordered = logical.into_iter().map(|ix| &clusters[ix]).collect_vec();
+        let mut line = self.with_clusters(&ordered);
         let mut boundaries = SmallVec::new();
         for (run_ix, run) in line.runs.iter_mut().enumerate() {
             run.glyphs.find_space(text);
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 if row_starts
                     .get(boundaries.len())
-                    .is_some_and(|&next| glyph.index >= next)
+                    .is_some_and(|next| glyph.index >= next.byte)
                 {
                     boundaries.push(WrapBoundary { run_ix, glyph_ix });
                 }
@@ -4196,10 +4209,11 @@ impl WrapPlan {
 
     fn row_starts(
         &self,
-        clusters: &[&LineCluster],
+        clusters: &[LineCluster],
+        logical: &[usize],
         width: Pixels,
         max_lines: Option<usize>,
-    ) -> SmallVec<[usize; 8]> {
+    ) -> SmallVec<[MixedRowStart; 8]> {
         use super::line_wrapper::WrapState;
 
         let mut starts = SmallVec::new();
@@ -4214,7 +4228,7 @@ impl WrapPlan {
                 wrapping.prefer(item);
             }
             loop {
-                x += clusters[i].advance;
+                x += clusters[logical[i]].advance;
                 i += 1;
                 if i == clusters.len()
                     || continuation.is_none_or(|bits| bits[i / 64] & (1 << (i % 64)) == 0)
@@ -4223,7 +4237,10 @@ impl WrapPlan {
                 }
             }
             while let Some((at, _)) = wrapping.next_break(item, x, width) {
-                starts.push(clusters[at].index);
+                starts.push(MixedRowStart {
+                    logical_ix: at,
+                    byte: clusters[logical[at]].index,
+                });
                 if max_lines == Some(starts.len() + 1) {
                     return starts;
                 }
@@ -4381,23 +4398,24 @@ impl CachedLine {
         // Each row holds consecutive text, which a line with parts in both directions doesn't
         // paint side by side. Find the rows in the order of the text first.
         let clusters = line.clusters();
-        let mut logical = clusters.iter().collect_vec();
-        logical.sort_by_key(|cluster| cluster.index);
+        let mut logical = (0..clusters.len()).collect_vec();
+        logical.sort_by_key(|&ix| clusters[ix].index);
         let repeated_offsets = logical
             .windows(2)
-            .any(|pair| pair[0].index == pair[1].index);
+            .any(|pair| clusters[pair[0]].index == clusters[pair[1]].index);
         let plan = self.plan.get_or_init(|| {
             LineLayout::ordered_wrap_plan(
                 text,
                 logical.len(),
-                logical.iter().map(|cluster| cluster.index),
+                logical.iter().map(|&ix| clusters[ix].index),
             )
         });
-        let row_starts = plan.row_starts(&logical, width, max_lines);
+        let row_starts = plan.row_starts(&clusters, &logical, width, max_lines);
         if row_starts.is_empty() {
             return (line.clone(), SmallVec::new());
         }
-        let (line, boundaries) = line.in_rows(text, clusters, &row_starts, repeated_offsets);
+        let (line, boundaries) =
+            line.in_rows(text, clusters, logical, &row_starts, repeated_offsets);
         (Arc::new(line), boundaries)
     }
 }
@@ -6868,6 +6886,28 @@ mod tests {
         let wide = line.wrapped_layout(&text, Some(px(80.)), None);
         assert_eq!(wide.source_breaks().collect_vec(), [8, 16, 24]);
         assert_eq!(line.plan.get().unwrap().heap_bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_rows_keep_trailing_spaces_in_paragraph_order_only_at_breaks() {
+        let text = "אב  12  גד";
+        let painted = [12, 10, 8, 9, 6, 7, 4, 5, 2, 0];
+        let rows = |limit| {
+            wrap_fixture(text, &painted, 45., limit)
+                .rows()
+                .map(|row| {
+                    row.runs()
+                        .flat_map(|(_, glyphs)| glyphs)
+                        .map(|glyph| glyph.index)
+                        .collect_vec()
+                })
+                .collect_vec()
+        };
+        assert_eq!(
+            rows(None),
+            [vec![5, 4, 2, 0], vec![9, 8, 6, 7], vec![12, 10]]
+        );
+        assert_eq!(rows(Some(2)), [vec![5, 4, 2, 0], vec![12, 10, 8, 9, 6, 7]]);
     }
 
     #[test]
