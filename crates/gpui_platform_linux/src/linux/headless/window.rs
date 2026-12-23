@@ -23,6 +23,9 @@ struct HeadlessWindowState {
     input_handler: Option<PlatformInputHandler>,
     title: Option<String>,
     is_fullscreen: bool,
+    is_maximized: bool,
+    background_appearance: WindowBackgroundAppearance,
+    sprite_atlas: Rc<HeadlessAtlas>,
     foreground_executor: ForegroundExecutor,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
 }
@@ -54,6 +57,9 @@ impl HeadlessWindow {
     ) -> Self {
         Self(Rc::new(RefCell::new(HeadlessWindowState {
             bounds: params.window_bounds.get_bounds(),
+            is_maximized: false,
+            background_appearance: WindowBackgroundAppearance::Opaque,
+            sprite_atlas: Rc::new(HeadlessAtlas::default()),
             _lease: lease,
             input_handler: None,
             title: params
@@ -89,12 +95,14 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn is_maximized(&self) -> bool {
-        false
+        self.0.borrow().is_maximized
     }
 
     fn window_bounds(&self) -> WindowBounds {
         if self.is_fullscreen() {
             WindowBounds::Fullscreen(self.bounds())
+        } else if self.is_maximized() {
+            WindowBounds::Maximized(self.bounds())
         } else {
             WindowBounds::Windowed(self.bounds())
         }
@@ -190,7 +198,7 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
-        WindowBackgroundAppearance::Opaque
+        self.0.borrow().background_appearance
     }
 
     fn set_title(&mut self, title: &str) {
@@ -201,11 +209,16 @@ impl PlatformWindow for HeadlessWindow {
         self.0.borrow().title.clone().unwrap_or_default()
     }
 
-    fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
+    fn set_background_appearance(&self, background: WindowBackgroundAppearance) {
+        self.0.borrow_mut().background_appearance = background;
+    }
 
     fn minimize(&self) {}
 
-    fn zoom(&self) {}
+    fn zoom(&self) {
+        let mut state = self.0.borrow_mut();
+        state.is_maximized = !state.is_maximized;
+    }
 
     fn toggle_fullscreen(&self) {
         let mut state = self.0.borrow_mut();
@@ -247,7 +260,7 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
-        Rc::new(HeadlessAtlas::default())
+        self.0.borrow().sprite_atlas.clone()
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -263,5 +276,82 @@ impl PlatformWindow for HeadlessWindow {
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestDispatcher, WindowKind, px};
+
+    fn window(bounds: WindowBounds) -> HeadlessWindow {
+        let dispatcher = TestDispatcher::new(0);
+        HeadlessWindow::new(
+            WindowParams {
+                window_bounds: bounds,
+                titlebar: None,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                app_owns_titlebar_drag: false,
+                is_resizable: true,
+                is_minimizable: true,
+                focus: true,
+                show: true,
+                icon: None,
+                display_id: None,
+                app_id: None,
+                window_min_size: None,
+            },
+            Rc::new(()),
+            dispatcher.foreground_executor(),
+        )
+    }
+
+    #[test]
+    fn maximized_bounds_follow_zoom_state() {
+        let bounds = Bounds::new(Point::default(), Size::new(px(800.0), px(600.0)));
+        let window = window(WindowBounds::Maximized(bounds));
+
+        assert!(!window.is_maximized());
+        assert_eq!(window.window_bounds(), WindowBounds::Windowed(bounds));
+
+        window.zoom();
+        assert!(window.is_maximized());
+        assert_eq!(window.window_bounds(), WindowBounds::Maximized(bounds));
+
+        window.toggle_fullscreen();
+        assert_eq!(window.window_bounds(), WindowBounds::Fullscreen(bounds));
+
+        window.toggle_fullscreen();
+        assert!(window.is_maximized());
+        assert_eq!(window.window_bounds(), WindowBounds::Maximized(bounds));
+
+        window.zoom();
+        assert!(!window.is_maximized());
+        assert_eq!(window.window_bounds(), WindowBounds::Windowed(bounds));
+    }
+
+    #[test]
+    fn background_appearance_is_preserved() {
+        let window = window(WindowBounds::default());
+
+        assert_eq!(
+            window.background_appearance(),
+            WindowBackgroundAppearance::Opaque
+        );
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        assert_eq!(
+            window.background_appearance(),
+            WindowBackgroundAppearance::Transparent
+        );
+    }
+
+    #[test]
+    fn sprite_atlas_is_stable() {
+        let window = window(WindowBounds::default());
+        let first = window.sprite_atlas();
+        let second = window.sprite_atlas();
+
+        assert!(Rc::ptr_eq(&first, &second));
     }
 }
