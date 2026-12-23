@@ -1844,7 +1844,9 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
-        self.state.borrow_mut().appearance = appearance;
+        if std::mem::replace(&mut self.state.borrow_mut().appearance, appearance) == appearance {
+            return;
+        }
 
         let callback = self.callbacks.borrow_mut().appearance_changed.take();
         if let Some(mut fun) = callback {

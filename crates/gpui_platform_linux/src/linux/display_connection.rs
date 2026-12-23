@@ -154,6 +154,10 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.window_stack(), headless => None)
     }
 
+    pub(crate) fn apply_window_appearance(&self) {
+        dispatch!(self, connection => connection.apply_window_appearance(), headless => ())
+    }
+
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
         dispatch!(self, connection => connection.set_cursor_style(style), headless => ())
     }

@@ -83,6 +83,7 @@ x11rb::atom_manager! {
         _GTK_SHOW_WINDOW_MENU,
         _GTK_FRAME_EXTENTS,
         _GTK_EDGE_CONSTRAINTS,
+        _GTK_THEME_VARIANT,
         _NET_CLIENT_LIST_STACKING,
     }
 }
@@ -1542,8 +1543,43 @@ impl X11WindowStatePtr {
         }
     }
 
+    pub(crate) fn set_theme_variant(&self, appearance_override: Option<WindowAppearance>) {
+        let atoms = self.state.borrow().atoms;
+        match appearance_override {
+            Some(appearance) => {
+                let variant: &[u8] = match appearance {
+                    WindowAppearance::Light | WindowAppearance::VibrantLight => b"light",
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark => b"dark",
+                };
+                check_reply(
+                    || "X11 ChangeProperty8 on _GTK_THEME_VARIANT failed.",
+                    self.xcb.change_property8(
+                        xproto::PropMode::REPLACE,
+                        self.x_window,
+                        atoms._GTK_THEME_VARIANT,
+                        atoms.UTF8_STRING,
+                        variant,
+                    ),
+                )
+                .log_err();
+            }
+            None => {
+                check_reply(
+                    || "X11 DeleteProperty of _GTK_THEME_VARIANT failed.",
+                    self.xcb
+                        .delete_property(self.x_window, atoms._GTK_THEME_VARIANT),
+                )
+                .log_err();
+            }
+        }
+        xcb_flush(&self.xcb);
+    }
+
     pub(crate) fn set_appearance(&mut self, appearance: WindowAppearance) {
         let mut state = self.state.borrow_mut();
+        if state.appearance == appearance {
+            return;
+        }
         state.appearance = appearance;
         state.update_transparency();
         state.appearance = appearance;

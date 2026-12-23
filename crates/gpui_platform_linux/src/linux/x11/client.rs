@@ -712,17 +712,7 @@ impl X11Client {
                     match event {
                         XDPEvent::WindowAppearance(appearance) => {
                             client.with_common(|common| common.appearance = appearance);
-                            // Observers run inside the callback and can use the client.
-                            let windows = client
-                                .0
-                                .borrow()
-                                .windows
-                                .values()
-                                .map(|window| window.window.clone())
-                                .collect::<Vec<_>>();
-                            for mut window in windows {
-                                window.set_appearance(appearance);
-                            }
+                            client.apply_window_appearance();
                         }
                         XDPEvent::ButtonLayout(layout_str) => {
                             let layout = WindowButtonLayout::parse(&layout_str)
@@ -1960,6 +1950,28 @@ impl X11Client {
         "X11"
     }
 
+    pub(crate) fn apply_window_appearance(&self) {
+        let (appearance, appearance_override, windows) = {
+            let state = self.0.borrow();
+            let common = state.common.borrow();
+            let windows = state
+                .windows
+                .values()
+                .map(|window| window.window.clone())
+                .collect::<Vec<_>>();
+            (
+                common.window_appearance(),
+                common.appearance_override,
+                windows,
+            )
+        };
+        // Observers run inside the callback and can use the client.
+        for mut window in windows {
+            window.set_theme_variant(appearance_override);
+            window.set_appearance(appearance);
+        }
+    }
+
     pub(crate) fn with_common<R>(&self, f: impl FnOnce(&mut LinuxCommon) -> R) -> R {
         let common = self.0.borrow().common.clone();
         f(&mut common.borrow_mut())
@@ -2017,7 +2029,7 @@ impl X11Client {
         let x_root_index = state.x_root_index;
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
-        let appearance = state.common.borrow().appearance;
+        let appearance = state.common.borrow().window_appearance();
         let compositor_gpu = state.compositor_gpu;
         let supports_xinput_gestures = state.supports_xinput_gestures;
         let is_bgr = state
@@ -2054,6 +2066,9 @@ impl X11Client {
             ),
         )
         .log_err();
+        if let appearance_override @ Some(_) = state.common.borrow().appearance_override {
+            window.0.set_theme_variant(appearance_override);
+        }
         xcb_flush(&state.xcb_connection);
 
         let window_ref = WindowRef {

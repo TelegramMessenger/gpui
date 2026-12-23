@@ -918,11 +918,20 @@ impl WaylandClientStatePtr {
 
     fn set_appearance(&self, appearance: WindowAppearance) {
         if let Some(client) = self.0.upgrade() {
+            client.borrow().common.borrow_mut().appearance = appearance;
+            self.apply_window_appearance();
+        }
+    }
+
+    fn apply_window_appearance(&self) {
+        if let Some(client) = self.0.upgrade() {
             // Observers run inside the callback and can use the client.
-            let windows = {
+            let (appearance, windows) = {
                 let client = client.borrow();
-                client.common.borrow_mut().appearance = appearance;
-                client.windows.values().cloned().collect::<Vec<_>>()
+                (
+                    client.common.borrow().window_appearance(),
+                    client.windows.values().cloned().collect::<Vec<_>>(),
+                )
             };
             for mut window in windows {
                 window.set_appearance(appearance);
@@ -1737,7 +1746,7 @@ impl WaylandConnection {
                 .map(|(_, output)| output.clone())
         });
 
-        let appearance = state.common.borrow().appearance;
+        let appearance = state.common.borrow().window_appearance();
         let compositor_gpu = state.compositor_gpu;
 
         let (window, surface_id) = WaylandWindow::new(
@@ -1935,6 +1944,10 @@ impl WaylandConnection {
 
     pub(crate) fn compositor_name(&self) -> &'static str {
         "Wayland"
+    }
+
+    pub(crate) fn apply_window_appearance(&self) {
+        WaylandClientStatePtr(Rc::downgrade(&self.0)).apply_window_appearance();
     }
 
     pub(crate) fn window_identifier(
@@ -4237,6 +4250,36 @@ mod tests {
             .set_appearance(WindowAppearance::Dark);
         assert_eq!(observed.get(), Some(true));
         assert_eq!(window.appearance(), WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn a_forced_appearance_outlasts_desktop_changes() {
+        let client = TestClient::connect();
+        let window = client.open_window();
+        let changes = Rc::new(Cell::new(0));
+        window.on_appearance_changed(Box::new({
+            let changes = changes.clone();
+            move || changes.set(changes.get() + 1)
+        }));
+        let pointer = WaylandClientStatePtr(Rc::downgrade(&client.wayland.0));
+        let force = |appearance| {
+            client.state().common.borrow_mut().appearance_override = appearance;
+            client.wayland.apply_window_appearance();
+        };
+
+        force(Some(WindowAppearance::Dark));
+        assert_eq!(window.appearance(), WindowAppearance::Dark);
+        assert_eq!(changes.get(), 1);
+
+        pointer.set_appearance(WindowAppearance::Light);
+        assert_eq!(window.appearance(), WindowAppearance::Dark);
+        pointer.set_appearance(WindowAppearance::Dark);
+        pointer.set_appearance(WindowAppearance::Light);
+        assert_eq!(changes.get(), 1);
+
+        force(None);
+        assert_eq!(window.appearance(), WindowAppearance::Light);
+        assert_eq!(changes.get(), 2);
     }
 
     #[test]

@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "x11")]
+mod appearance;
 mod compose;
 #[cfg(feature = "x11")]
 mod file_drop;
@@ -269,6 +271,10 @@ async fn exercise_display(cx: &mut AsyncApp) {
     handle
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
+    #[cfg(feature = "x11")]
+    if compositor == "X11" {
+        appearance::check(cx).await;
+    }
     compose::check(cx).await;
     check_shifted_digit_bindings(cx).await;
 }
