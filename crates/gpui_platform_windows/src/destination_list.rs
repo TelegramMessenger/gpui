@@ -89,7 +89,14 @@ impl JumpList {
         let (names, actions): (Vec<_>, _) = menus
             .into_iter()
             .filter_map(|item| match item {
-                MenuItem::Action { name, action, .. } => Some((name, action)),
+                // A jump list task can't be greyed out, so a disabled one is left out.
+                MenuItem::Action {
+                    name,
+                    action,
+                    os_action: _,
+                    checked: _,
+                    disabled,
+                } => (!disabled).then_some((name, action)),
                 MenuItem::Separator | MenuItem::Submenu(_) | MenuItem::SystemMenu(_) => {
                     log::error!("Only `MenuItem::Action` is supported for dock menu on Windows.");
                     None
@@ -284,7 +291,7 @@ mod tests {
 
     use gpui::{
         ForegroundExecutor, MenuItem, NoAction, PlatformDispatcher, Priority, RunnableVariant,
-        SharedString, ThreadPriority,
+        SharedString, ThreadPriority, Unbind,
     };
     use parking_lot::Mutex;
     use smallvec::{SmallVec, smallvec};
@@ -449,6 +456,27 @@ mod tests {
         assert!(is_listed(&newer));
         assert!(!is_listed(&older));
         Ok(())
+    }
+
+    #[test]
+    fn dock_menu_leaves_out_disabled_items() {
+        let executor = ForegroundExecutor::new(Arc::new(LastFirst::default()));
+        let mut jump_list = JumpList::default();
+        let menu = vec![
+            MenuItem::action("Unavailable", NoAction {}).disabled(true),
+            MenuItem::action("Available", Unbind("editor::Save".into())),
+        ];
+        // The dispatcher only queues the commit, so no jump list is written.
+        jump_list
+            .update(executor.background_executor(), menu, None)
+            .detach();
+
+        assert_eq!(*jump_list.dock_menus.lock(), ["Available"]);
+        assert_eq!(
+            jump_list.action(0).map(|action| action.name()),
+            Some("gpui::Unbind")
+        );
+        assert!(jump_list.action(1).is_none());
     }
 
     #[test]
