@@ -929,6 +929,9 @@ impl MetalRenderer {
             &mut batch.surface_textures,
             damage,
         );
+        let end_of_frame = !offscreen && result.is_ok();
+        self.path_scratch.finish_pass(end_of_frame);
+        self.partial_instance_scratch.finish_pass(end_of_frame);
         if offscreen {
             self.offscreen_instances = Some(batch);
         } else if result.is_ok() {
@@ -2355,10 +2358,51 @@ impl<T> PreparedSlice<'_, T> {
 }
 
 #[derive(Default)]
+struct ScratchRetention {
+    frame_peak: usize,
+    low_usage_frames: u32,
+    peak_low_usage: usize,
+}
+
+impl ScratchRetention {
+    fn finish_pass<T>(&mut self, buffer: &mut Vec<T>, end_of_frame: bool) {
+        // Offscreen passes share the main frame's storage and must not age it independently.
+        self.frame_peak = self.frame_peak.max(buffer.len());
+        buffer.clear();
+        if !end_of_frame {
+            return;
+        }
+        let used = mem::take(&mut self.frame_peak);
+        if buffer.capacity() * size_of::<T>() > INITIAL_INSTANCE_BUFFER_SIZE
+            && used <= buffer.capacity() / INSTANCE_BUFFER_SHRINK_DIVISOR
+        {
+            self.peak_low_usage = self.peak_low_usage.max(used);
+            self.low_usage_frames += 1;
+            if self.low_usage_frames < INSTANCE_BUFFER_SHRINK_FRAMES {
+                return;
+            }
+            buffer.shrink_to(self.peak_low_usage * 2);
+        }
+        self.low_usage_frames = 0;
+        self.peak_low_usage = 0;
+    }
+}
+
+#[derive(Default)]
 struct PathScratch {
     paints: Vec<gpui::PathPaint>,
     curves: Vec<gpui::PathCurve>,
     tiles: Vec<gpui::PathTile>,
+    retention: [ScratchRetention; 3],
+}
+
+impl PathScratch {
+    fn finish_pass(&mut self, end_of_frame: bool) {
+        let [paints, curves, tiles] = &mut self.retention;
+        paints.finish_pass(&mut self.paints, end_of_frame);
+        curves.finish_pass(&mut self.curves, end_of_frame);
+        tiles.finish_pass(&mut self.tiles, end_of_frame);
+    }
 }
 
 #[derive(Default)]
@@ -2368,6 +2412,18 @@ struct PartialInstanceScratch {
     underline_offsets: Vec<usize>,
     monochrome_offsets: Vec<usize>,
     polychrome_offsets: Vec<usize>,
+    retention: [ScratchRetention; 5],
+}
+
+impl PartialInstanceScratch {
+    fn finish_pass(&mut self, end_of_frame: bool) {
+        let [quads, shadows, underlines, mono, poly] = &mut self.retention;
+        quads.finish_pass(&mut self.quad_offsets, end_of_frame);
+        shadows.finish_pass(&mut self.shadow_offsets, end_of_frame);
+        underlines.finish_pass(&mut self.underline_offsets, end_of_frame);
+        mono.finish_pass(&mut self.monochrome_offsets, end_of_frame);
+        poly.finish_pass(&mut self.polychrome_offsets, end_of_frame);
+    }
 }
 
 fn prepare_slice<'a, T>(
@@ -2469,9 +2525,6 @@ fn write_instances<'a>(
             polychrome_sprites: PreparedSlice::Original(&scene.polychrome_sprites),
         }
     };
-    paths.paints.clear();
-    paths.curves.clear();
-    paths.tiles.clear();
     for path in visible_paths(&scene.paths, damage) {
         path.append_to(&mut paths.paints, &mut paths.curves, &mut paths.tiles);
     }
@@ -2969,6 +3022,112 @@ mod tests {
         assert!(paths.paints.is_empty() && paths.curves.is_empty() && paths.tiles.is_empty());
         assert_eq!(capacities(paths), allocated);
         assert_eq!(renderer.render_scene_to_image(&scene, viewport)?, first);
+        Ok(())
+    }
+
+    #[test]
+    fn path_scratch_tracks_the_busiest_pass_of_each_frame() -> Result<()> {
+        use gpui::{point, px};
+
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        let target = renderer.new_scene_texture(viewport)?;
+        let mut path = gpui::PathBuilder::fill();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.)));
+        path.add_polygon(
+            &[bounds.origin, bounds.top_right(), bounds.bottom_left()],
+            true,
+        );
+        let triangle = PaintedPath::new(
+            path.build()?,
+            1.,
+            ContentMask { bounds },
+            gpui::blue().into(),
+        );
+        let mut many = Scene::default();
+        for _ in 0..2048 {
+            many.insert_primitive(triangle.clone());
+        }
+        many.finish();
+        let empty = Scene::default();
+        let capacity = |renderer: &MetalRenderer| {
+            let paths = &renderer.path_scratch;
+            [
+                paths.paints.capacity(),
+                paths.curves.capacity(),
+                paths.tiles.capacity(),
+            ]
+        };
+        let first = renderer.render_scene_to_image(&many, viewport)?;
+        let large = capacity(&renderer);
+        assert!(large.iter().all(|&count| count >= 2048));
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer.encode_offscreen(&empty, &target)?;
+        }
+        assert_eq!(capacity(&renderer), large);
+        renderer.encode_offscreen(&many, &target)?;
+        renderer
+            .render_scene(&empty, viewport)?
+            .waitUntilCompleted();
+        for _ in 1..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer
+                .render_scene(&empty, viewport)?
+                .waitUntilCompleted();
+        }
+        assert_eq!(capacity(&renderer), large);
+        renderer
+            .render_scene(&empty, viewport)?
+            .waitUntilCompleted();
+        assert_eq!(capacity(&renderer), [0; 3]);
+        assert_eq!(renderer.render_scene_to_image(&many, viewport)?, first);
+
+        let mut few = Scene::default();
+        for _ in 0..32 {
+            few.insert_primitive(triangle.clone());
+        }
+        few.finish();
+        renderer.encode_offscreen(&few, &target)?;
+        for _ in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer
+                .render_scene(&empty, viewport)?
+                .waitUntilCompleted();
+        }
+        assert_eq!(renderer.path_scratch.paints.capacity(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn full_redraws_retire_idle_partial_offsets() -> Result<()> {
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let viewport = size(DevicePixels(16), DevicePixels(16));
+        let mut many = Scene::default();
+        for index in 0..10_000 {
+            let x = if index % 2 == 0 { 0. } else { 10. };
+            many.insert_primitive(solid(x, 0., 4., 4., gpui::red().opacity(0.5)));
+        }
+        many.finish();
+        let left = Bounds::new(Default::default(), size(DevicePixels(8), DevicePixels(16)));
+        let empty = Scene::default();
+        renderer
+            .render_scene(&empty, viewport)?
+            .waitUntilCompleted();
+        renderer
+            .render_scene_damaged(&many, viewport, Some(left))?
+            .waitUntilCompleted();
+        let capacity =
+            |renderer: &MetalRenderer| renderer.partial_instance_scratch.quad_offsets.capacity();
+        let large = capacity(&renderer);
+        assert!(large >= 10_001);
+        for _ in 1..INSTANCE_BUFFER_SHRINK_FRAMES {
+            renderer
+                .render_scene(&empty, viewport)?
+                .waitUntilCompleted();
+        }
+        assert_eq!(capacity(&renderer), large);
+        renderer
+            .render_scene(&empty, viewport)?
+            .waitUntilCompleted();
+        assert_eq!(capacity(&renderer), 0);
         Ok(())
     }
 
