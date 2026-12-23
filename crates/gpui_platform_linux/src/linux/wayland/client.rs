@@ -3134,9 +3134,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
             wl_pointer::Event::Button {
                 serial,
+                time,
                 button,
                 state: WEnum::Value(button_state),
-                ..
             } => {
                 // Record presses only. Requests referencing this serial (popup grabs,
                 // interactive moves) are declined when given a release serial.
@@ -3183,7 +3183,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 window.handle().window_id(),
                                 button,
                                 position,
-                                Instant::now(),
+                                time,
                             );
                             let input = PlatformInput::MouseDown(MouseDownEvent {
                                 button,
@@ -5766,19 +5766,21 @@ mod tests {
                 surface_y: 40.0,
             },
         );
-        for (button, state) in [
-            (BTN_LEFT, Pressed),
-            (BTN_LEFT, Released),
-            (BTN_LEFT, Pressed),
-            (BTN_RIGHT, Pressed),
-            (BTN_LEFT, Released),
-            (BTN_RIGHT, Released),
+        for (button, state, time) in [
+            (BTN_LEFT, Pressed, 0),
+            (BTN_LEFT, Released, 1),
+            (BTN_LEFT, Pressed, 2),
+            (BTN_RIGHT, Pressed, 3),
+            (BTN_LEFT, Released, 4),
+            (BTN_RIGHT, Released, 5),
+            (BTN_RIGHT, Pressed, 650),
+            (BTN_RIGHT, Released, 651),
         ] {
             client.send(
                 &pointer,
                 wl_pointer::Event::Button {
                     serial: 2,
-                    time: 0,
+                    time,
                     button,
                     state: WEnum::Value(state),
                 },
@@ -5790,6 +5792,7 @@ mod tests {
             [
                 (MouseButton::Left, 1),
                 (MouseButton::Left, 2),
+                (MouseButton::Right, 1),
                 (MouseButton::Right, 1),
             ]
         );

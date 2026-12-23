@@ -8,12 +8,7 @@ use std::{
     sync::Arc,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{
-    ffi::OsString,
-    fs::File,
-    os::fd::AsFd,
-    time::{Duration, Instant},
-};
+use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
 #[cfg(feature = "wayland")]
 use std::{io::Read as _, os::fd::AsRawFd};
 
@@ -55,7 +50,7 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 // Values match the defaults on GTK.
 // Taken from https://github.com/GNOME/gtk/blob/main/gtk/gtksettings.c#L320
 #[cfg(any(feature = "wayland", feature = "x11"))]
-const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_INTERVAL_MS: u32 = 400;
 #[cfg(any(feature = "wayland", feature = "x11"))]
 const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
 const CREDENTIAL_KEY_ATTRIBUTE: &str = "credential-key";
@@ -1313,7 +1308,7 @@ struct MousePress {
     window: WindowId,
     button: MouseButton,
     position: Point<Pixels>,
-    time: Instant,
+    time_ms: u32,
 }
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
@@ -1323,12 +1318,12 @@ impl ClickState {
         window: WindowId,
         button: MouseButton,
         position: Point<Pixels>,
-        time: Instant,
+        time_ms: u32,
     ) -> usize {
         if self.last_press.as_ref().is_some_and(|last| {
             last.window == window
                 && last.button == button
-                && time.duration_since(last.time) < DOUBLE_CLICK_INTERVAL
+                && time_ms.wrapping_sub(last.time_ms) < DOUBLE_CLICK_INTERVAL_MS
                 && is_within_click_distance(last.position, position)
         }) {
             self.current_count += 1;
@@ -1339,7 +1334,7 @@ impl ClickState {
             window,
             button,
             position,
-            time,
+            time_ms,
         });
         self.press_counts.insert(button, self.current_count);
         self.current_count
@@ -2520,7 +2515,7 @@ mod tests {
         let a = WindowId::from(1);
         let b = WindowId::from(2);
         let position = Point::new(px(20.), px(40.));
-        let now = Instant::now();
+        let now = 100;
 
         let counts =
             [a, b, b, a, a, a].map(|window| clicks.press(window, MouseButton::Left, position, now));
@@ -2534,13 +2529,28 @@ mod tests {
         let window = WindowId::from(1);
         let here = Point::new(px(20.), px(40.));
         let there = Point::new(px(60.), px(40.));
-        let now = Instant::now();
+        let now = 100;
 
         assert_eq!(clicks.press(window, MouseButton::Left, here, now), 1);
         assert_eq!(clicks.press(window, MouseButton::Right, here, now), 1);
         assert_eq!(clicks.press(window, MouseButton::Right, there, now), 1);
-        let later = now + DOUBLE_CLICK_INTERVAL;
+        let later = now + DOUBLE_CLICK_INTERVAL_MS;
         assert_eq!(clicks.press(window, MouseButton::Right, there, later), 1);
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn click_intervals_cross_the_native_timestamp_wrap() {
+        let window = WindowId::from(1);
+        let point = Point::new(px(0.), px(0.));
+        for (next_ms, expected) in [(298, 2), (299, 1)] {
+            let mut clicks = ClickState::default();
+            clicks.press(window, MouseButton::Left, point, u32::MAX - 100);
+            assert_eq!(
+                clicks.press(window, MouseButton::Left, point, next_ms),
+                expected
+            );
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

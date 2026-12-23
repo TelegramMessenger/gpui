@@ -1554,9 +1554,7 @@ impl X11Client {
                     Some(ButtonOrScroll::Button(button)) => {
                         let window_id = window.state.borrow().handle.window_id();
                         let click_count =
-                            state
-                                .click
-                                .press(window_id, button, position, Instant::now());
+                            state.click.press(window_id, button, position, event.time);
 
                         drop(state);
                         window.handle_input(PlatformInput::MouseDown(gpui::MouseDownEvent {
