@@ -2,6 +2,7 @@ use super::{Primitive, Scene};
 #[cfg(any(test, feature = "test-support"))]
 use crate::{Background, Hsla, Rgba, point, size};
 use crate::{Bounds, ContentMask, ScaledPixels};
+use smallvec::SmallVec;
 
 /// Which compositing path produced a frame or a set of counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,6 +53,7 @@ pub(super) struct CompositeState {
     pub(super) path: CompositePath,
     pub(super) viewport: Option<Bounds<ScaledPixels>>,
     pub(super) root_opacity: f32,
+    pub(super) visible_clip: Option<Bounds<ScaledPixels>>,
     pub(super) open_groups: Vec<OpenCompositeGroup>,
     pub(super) groups: Vec<CompositeGroup>,
     pub(super) counters: CompositeCounters,
@@ -81,6 +83,7 @@ impl CompositeState {
             path: CompositePath::Optimized,
             viewport: None,
             root_opacity: 1.0,
+            visible_clip: None,
             open_groups: Vec::new(),
             groups: Vec::new(),
             counters: CompositeCounters::default(),
@@ -103,10 +106,12 @@ impl CompositeState {
     }
 
     pub(super) fn conservative_visible_clip(&self) -> Option<Bounds<ScaledPixels>> {
-        match (self.current_clip(), self.viewport) {
-            (Some(clip), Some(viewport)) => Some(clip.intersect(&viewport)),
-            (clip, viewport) => clip.or(viewport),
-        }
+        self.visible_clip
+    }
+
+    pub(super) fn set_viewport(&mut self, viewport: Bounds<ScaledPixels>) {
+        self.viewport = Some(viewport);
+        self.visible_clip = conservative_visible_clip(self.current_clip(), self.viewport);
     }
 
     pub(super) fn current_opacity(&self) -> f32 {
@@ -163,18 +168,23 @@ impl CompositeState {
             finished.opacity = group.opacity;
             finished.content_bounds = group.content_bounds;
         }
+        self.visible_clip = conservative_visible_clip(self.current_clip(), self.viewport);
     }
 
     pub(super) fn intersect_open_clip(&mut self, clip: Bounds<ScaledPixels>) {
-        if let Some(group) = self.open_groups.last_mut() {
-            group.clip = Some(match group.clip {
-                Some(current) => current.intersect(&clip),
-                None => clip,
-            });
-            if let Some(finished) = self.groups.get_mut(group.index) {
-                finished.clip = group.clip;
-            }
+        let Some(group) = self.open_groups.last_mut() else {
+            return;
+        };
+        group.clip = Some(match group.clip {
+            Some(current) => current.intersect(&clip),
+            None => clip,
+        });
+        let current_clip = group.clip;
+        let index = group.index;
+        if let Some(finished) = self.groups.get_mut(index) {
+            finished.clip = current_clip;
         }
+        self.visible_clip = conservative_visible_clip(current_clip, self.viewport);
     }
 
     pub(super) fn multiply_open_opacity(&mut self, opacity: f32) {
@@ -226,6 +236,16 @@ pub struct CompositeGroup {
     pub depth: u32,
     /// Index of the parent group, if this group is nested.
     pub parent: Option<usize>,
+}
+
+fn conservative_visible_clip(
+    clip: Option<Bounds<ScaledPixels>>,
+    viewport: Option<Bounds<ScaledPixels>>,
+) -> Option<Bounds<ScaledPixels>> {
+    match (clip, viewport) {
+        (Some(clip), Some(viewport)) => Some(clip.intersect(&viewport)),
+        (clip, viewport) => clip.or(viewport),
+    }
 }
 
 fn join_bounds(left: Bounds<ScaledPixels>, right: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
@@ -285,7 +305,7 @@ impl Scene {
 
     /// Sets the window rectangle used as the root clip.
     pub fn set_viewport(&mut self, bounds: Bounds<ScaledPixels>) {
-        self.composite.viewport = Some(bounds);
+        self.composite.set_viewport(bounds);
     }
 
     /// Intersects the open layer's clip with `clip`. Nested clips become the intersection of
@@ -436,7 +456,16 @@ fn count_groups(
     };
     let viewport_pixels = pixel_area(viewport);
     let viewport_bytes = scratch_bytes_for(viewport);
+    let mut live_bytes = SmallVec::<[u64; 16]>::with_capacity(groups.len());
     for group in groups {
+        let ancestor_live = group.parent.map(|index| live_bytes[index]).unwrap_or(0);
+        let own_live = match path {
+            CompositePath::Reference => viewport_bytes,
+            CompositePath::Optimized => scratch_bytes_for(group.visible_bounds),
+        };
+        let total_live = own_live.saturating_add(ancestor_live);
+        live_bytes.push(total_live);
+
         let hidden = match path {
             CompositePath::Reference => false,
             CompositePath::Optimized => group.hidden,
@@ -457,21 +486,7 @@ fn count_groups(
         }
         counters.passes = counters.passes.saturating_add(1);
         counters.offscreen_pixels = counters.offscreen_pixels.saturating_add(pixels);
-        let bytes = match path {
-            CompositePath::Reference => viewport_bytes,
-            CompositePath::Optimized => scratch_bytes_for(scratch),
-        };
-        let mut live = bytes;
-        let mut parent = group.parent;
-        while let Some(index) = parent {
-            let ancestor = &groups[index];
-            live = live.saturating_add(match path {
-                CompositePath::Reference => viewport_bytes,
-                CompositePath::Optimized => scratch_bytes_for(ancestor.visible_bounds),
-            });
-            parent = ancestor.parent;
-        }
-        counters.scratch_bytes = counters.scratch_bytes.max(live);
+        counters.scratch_bytes = counters.scratch_bytes.max(total_live);
     }
     counters
 }
@@ -1244,5 +1259,79 @@ mod tests {
         assert_eq!(quad_orders(&scene), quad_orders(&reference));
         assert_eq!(scene.culled_primitives(), 1);
         assert!(scene.composite_groups().iter().all(|group| group.hidden));
+    }
+
+    #[test]
+    fn composite_counters_match_reference_for_deep_nested_groups() {
+        for path in [CompositePath::Reference, CompositePath::Optimized] {
+            for depth in [32, 256] {
+                let initial_viewport = viewport_bounds(1920, 1080);
+                let final_viewport = viewport_bounds(1600, 900);
+                let mut scene = Scene::default();
+                scene.set_composite_recording(true);
+                scene.set_composite_path(path);
+                scene.set_viewport(initial_viewport);
+
+                for level in 0..depth {
+                    scene.push_composite_group();
+                    let inset = (level.min(8) as f32) * 2.;
+                    scene.set_open_layer_clip(mask(
+                        inset,
+                        inset,
+                        1920. - inset * 2.,
+                        1080. - inset * 2.,
+                    ));
+                    if level == depth / 2 {
+                        scene.set_viewport(final_viewport);
+                        scene.set_open_layer_clip(mask(4., 4., 1592., 892.));
+                    }
+                    scene.set_open_layer_opacity(0.9);
+                }
+
+                let content_mask = mask(0., 0., 1600., 900.);
+                scene.insert_primitive(quad(
+                    32.,
+                    32.,
+                    64.,
+                    64.,
+                    Hsla {
+                        h: 0.2,
+                        s: 0.6,
+                        l: 0.5,
+                        a: 1.0,
+                    },
+                    content_mask,
+                ));
+                for _ in 0..depth {
+                    scene.pop_composite_group();
+                }
+
+                scene.push_composite_group();
+                scene.set_open_layer_clip(mask(2000., 2000., 10., 10.));
+                scene.push_composite_group();
+                scene.set_open_layer_clip(mask(2000., 2000., 4., 4.));
+                scene.set_open_layer_opacity(0.0);
+                scene.insert_primitive(quad(2000., 2000., 4., 4., Hsla::default(), content_mask));
+                scene.pop_composite_group();
+                scene.pop_composite_group();
+
+                scene.finish();
+                let expected = match path {
+                    CompositePath::Reference => CompositeCounters {
+                        passes: (depth + 3) as u32,
+                        offscreen_pixels: ((depth + 2) as u64) * 1600 * 900,
+                        scratch_bytes: (depth as u64) * 1600 * 900 * 4,
+                    },
+                    CompositePath::Optimized => CompositeCounters {
+                        passes: (depth + 1) as u32,
+                        offscreen_pixels: (depth as u64) * 64 * 64,
+                        scratch_bytes: (depth as u64) * 64 * 64 * 4,
+                    },
+                };
+                assert_eq!(scene.composite_counters(), expected);
+                assert_eq!(scene.composite_counters_for(path, final_viewport), expected);
+                assert!(scene.composite_groups().iter().any(|group| group.hidden));
+            }
+        }
     }
 }
