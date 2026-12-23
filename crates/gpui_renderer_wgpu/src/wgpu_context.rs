@@ -530,9 +530,17 @@ impl WgpuContext {
         display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>,
         backends: wgpu::Backends,
     ) -> wgpu::Instance {
+        let mut flags = wgpu::InstanceFlags::default();
+        // For every device, wgpu compiles compute pipelines that check the arguments of indirect
+        // draws and dispatches. GPUI makes none. With the GL backend the checks stay, because
+        // OpenGL 3.3 can't compile them: `create_device` then fails on an adapter that can't run
+        // GPUI's shaders either, and the next adapter is tried.
+        if !backends.contains(wgpu::Backends::GL) {
+            flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+        }
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
@@ -1294,6 +1302,28 @@ mod tests {
         assert_eq!(
             parse_pci_id(&format!("{:#x}", 0x1234)).unwrap(),
             parse_pci_id(&format!("{:#X}", 0x1234)).unwrap(),
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vulkan_devices_are_created_without_checks_of_indirect_calls() {
+        let instance = super::WgpuContext::instance_with_backends(None, wgpu::Backends::VULKAN);
+        let Ok((context, _)) = super::WgpuContext::create_headless_on(instance, None, |_| true)
+        else {
+            return;
+        };
+        let Some(report) = context.device.generate_allocator_report() else {
+            return;
+        };
+        let names: Vec<_> = report
+            .allocations
+            .iter()
+            .map(|allocation| allocation.name.as_str())
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.contains("Indirect")),
+            "{names:?}"
         );
     }
 
