@@ -1402,7 +1402,12 @@ impl CosmicTextSystemState {
         }
 
         let mut runs: Vec<ShapedRun> = Vec::new();
-        for glyph in &layout.glyphs {
+        for group in layout.glyphs.chunk_by(|a, b| {
+            span_font_id(a.metadata) == span_font_id(b.metadata)
+                && a.font_id == b.font_id
+                && a.font_weight == b.font_weight
+        }) {
+            let glyph = &group[0];
             let mut font_id = span_font_id(glyph.metadata);
             let mut loaded_font = self.loaded_font(font_id);
             if loaded_font.font.id() != glyph.font_id
@@ -1422,27 +1427,28 @@ impl CosmicTextSystemState {
                     }
                 }
             }
-            let shaped_glyph = ShapedGlyph {
-                id: GlyphId(glyph.glyph_id as u32),
-                position: point(
-                    (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
-                    (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
-                ),
-                index: glyph.start,
-                is_emoji: loaded_font
-                    .face_info
-                    .is_color_glyph(GlyphId(glyph.glyph_id.into())),
-            };
-
-            if let Some(last_run) = runs
+            // Neighboring spans can fall back to the same face.
+            let run = if let Some(last_run) = runs
                 .last_mut()
                 .filter(|last_run| last_run.font_id == font_id)
             {
-                last_run.glyphs.push(shaped_glyph);
+                last_run
             } else {
-                runs.push(ShapedRun {
+                runs.push_mut(ShapedRun {
                     font_id,
-                    glyphs: gpui::ShapedGlyphs::from_vec(vec![shaped_glyph]),
+                    glyphs: gpui::ShapedGlyphs::with_capacity(group.len()),
+                })
+            };
+            for glyph in group {
+                let id = GlyphId(glyph.glyph_id.into());
+                run.glyphs.push(ShapedGlyph {
+                    id,
+                    position: point(
+                        (glyph.x + glyph.x_offset * f32::from(font_size)).into(),
+                        (glyph.y - glyph.y_offset * f32::from(font_size)).into(),
+                    ),
+                    index: glyph.start,
+                    is_emoji: loaded_font.face_info.is_color_glyph(id),
                 });
             }
         }
@@ -2944,6 +2950,36 @@ mod tests {
             start = end;
         }
         assert_eq!(start, text.len());
+    }
+
+    #[test]
+    fn adjacent_spans_that_use_the_same_fallback_share_one_run() -> Result<()> {
+        let system = text_system()?;
+        system.add_fonts(vec![Cow::Borrowed(LILEX), Cow::Borrowed(NOTO_HEBREW)])?;
+        let runs = [
+            FontRun {
+                len: "א".len(),
+                font_id: system.font_id(&gpui::font("IBM Plex Sans"))?,
+            },
+            FontRun {
+                len: "ב".len(),
+                font_id: system.font_id(&gpui::font("Lilex"))?,
+            },
+        ];
+        let layout = system.layout_line("אב", gpui::px(16.), &runs);
+        assert_eq!(layout.runs.len(), 1);
+        assert_eq!(
+            run_family_at(&system, &layout, 0).as_deref(),
+            Some("Noto Sans Hebrew")
+        );
+        assert!(
+            layout.runs[0]
+                .glyphs
+                .iter()
+                .map(|glyph| glyph.index)
+                .eq(["א".len(), 0])
+        );
+        Ok(())
     }
 
     #[test]
