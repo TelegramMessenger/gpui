@@ -1810,8 +1810,8 @@ impl Element for InteractiveText {
                         if pointer.hovered_index.replace(updated) != updated {
                             if let Some(hover_listener) = hover_listener.as_ref() {
                                 hover_listener(updated, event, window, cx);
+                                cx.notify(current_view);
                             }
-                            cx.notify(current_view);
                         }
                     }
                 });
@@ -3554,6 +3554,55 @@ mod tests {
         });
         cx.simulate_mouse_move(inside, None, Default::default());
         assert_eq!(*links.hovers.borrow(), [Some(3), None, Some(3)]);
+    }
+
+    #[crate::test]
+    fn interactive_text_without_a_hover_listener_redraws_only_at_link_edges(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::CursorStyle;
+
+        #[derive(Default)]
+        struct Message {
+            layout: TextLayout,
+            renders: usize,
+        }
+
+        impl Render for Message {
+            fn render(&mut self, _: &mut Window, _: &mut crate::Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                let text = StyledText::new("first and second");
+                self.layout = text.layout().clone();
+                div().child(
+                    InteractiveText::new("message", text).on_click(vec![10..16], |_, _, _| {}),
+                )
+            }
+        }
+
+        let (message, cx) = cx.add_window_view(|_, _| Message::default());
+        let positions = message.read_with(cx, |message, _| {
+            (0..16)
+                .map(|ix| message.layout.position_for_index(ix).unwrap() + point(px(1.), px(1.)))
+                .collect::<Vec<_>>()
+        });
+        let hover = |ix: usize, cx: &mut crate::VisualTestContext| {
+            cx.simulate_mouse_move(positions[ix], None, Default::default());
+            let cursor = cx.update(|window, _| window.rendered_frame.cursor_style(window));
+            (message.read_with(cx, |message, _| message.renders), cursor)
+        };
+
+        let (renders, _) = hover(0, cx);
+        for ix in 1..10 {
+            assert_eq!(hover(ix, cx), (renders, None), "before the link at {ix}");
+        }
+        for ix in 10..16 {
+            assert_eq!(
+                hover(ix, cx),
+                (renders + 1, Some(CursorStyle::PointingHand)),
+                "on the link at {ix}"
+            );
+        }
+        assert_eq!(hover(9, cx), (renders + 2, None), "after leaving the link");
     }
 
     #[crate::test]
