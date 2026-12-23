@@ -29,7 +29,7 @@ mod http_client;
 mod ime_mirror;
 #[cfg(target_family = "wasm")]
 mod keyboard;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", test))]
 mod logging;
 #[cfg(target_family = "wasm")]
 mod platform;
