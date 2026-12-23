@@ -77,10 +77,6 @@ impl Chunk {
         self.end.addr() - self.start.addr()
     }
 
-    fn used(&self) -> usize {
-        self.offset.addr() - self.start.addr()
-    }
-
     fn reset(&mut self) {
         self.offset = self.start;
     }
@@ -100,6 +96,7 @@ pub(crate) struct Arena {
     underused_clears: u8,
     peak_low_chunks: usize,
     peak_used_oversized: bool,
+    used_oversized_alloc: bool,
     underused_element_clears: u8,
     peak_low_elements: usize,
 }
@@ -123,6 +120,7 @@ impl Arena {
             underused_clears: 0,
             peak_low_chunks: 0,
             peak_used_oversized: false,
+            used_oversized_alloc: false,
             underused_element_clears: 0,
             peak_low_elements: 0,
         }
@@ -176,9 +174,7 @@ impl Arena {
             } else {
                 self.current_chunk_index + 1
             };
-            let used_oversized = self.chunks[..used_chunks]
-                .iter()
-                .any(|chunk| chunk.used() > self.chunk_size.get());
+            let used_oversized = self.used_oversized_alloc;
             let has_oversized = self
                 .chunks
                 .iter()
@@ -238,6 +234,7 @@ impl Arena {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
+        self.used_oversized_alloc = false;
         if !self.chunks.is_empty() {
             for chunk_index in 0..=self.current_chunk_index {
                 self.chunks[chunk_index].reset();
@@ -261,6 +258,7 @@ impl Arena {
         }
 
         let layout = alloc::Layout::new::<T>();
+        let oversized = !self.fits_in_chunk::<T>();
         let ptr = if let Some(ptr) = self
             .chunks
             .get_mut(self.current_chunk_index)
@@ -270,6 +268,7 @@ impl Arena {
         } else {
             self.allocate_next_chunk(layout)
         };
+        self.used_oversized_alloc |= oversized;
 
         unsafe { inner_writer(ptr.cast(), f) };
         self.elements.push(ArenaElement {
@@ -405,6 +404,20 @@ mod tests {
         assert!(arena.capacity() <= 2 * 64);
         burst(&mut arena);
         assert_eq!(arena.capacity(), peak);
+    }
+
+    #[test]
+    fn arena_releases_oversized_chunk_after_small_allocations() {
+        let mut arena = Arena::new(64);
+        arena.alloc(|| [0u8; 4096]);
+        arena.clear();
+        let peak = arena.capacity();
+        for _ in 0..CLEARS_BEFORE_SHRINK {
+            arena.alloc(|| [0u8; 33]);
+            arena.alloc(|| [0u8; 33]);
+            arena.clear();
+        }
+        assert!(arena.capacity() < peak);
     }
 
     #[gpui::test]
