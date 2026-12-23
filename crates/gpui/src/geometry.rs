@@ -3553,8 +3553,8 @@ impl Default for AbsoluteLength {
 impl Display for AbsoluteLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Pixels(pixels) => write!(f, "{pixels}"),
-            Self::Rems(rems) => write!(f, "{rems}"),
+            Self::Pixels(pixels) => Display::fmt(pixels, f),
+            Self::Rems(rems) => Display::fmt(rems, f),
         }
     }
 }
