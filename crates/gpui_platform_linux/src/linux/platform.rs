@@ -960,11 +960,12 @@ impl Platform for LinuxPlatform {
                 if let Some(environment) = environment {
                     environment.apply_to(&mut command);
                 }
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "running on a background thread, so blocking is fine"
-                )]
-                command.status().context("invoking xdg-open").log_err();
+                // Without a desktop environment, `xdg-open` only exits when the program does.
+                async_process::Command::from(command)
+                    .status()
+                    .await
+                    .context("invoking xdg-open")
+                    .log_err();
             })
             .detach();
     }
@@ -2212,6 +2213,84 @@ mod tests {
         let timeout = async_io::Timer::after(Duration::from_secs(15));
         if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
             panic!("timed out waiting for xdg-open");
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    const OPEN_PROGRAMS_ENV: &str = "GPUI_TEST_OPEN_PROGRAMS";
+
+    /// `xdg-open` is found in the environment, so this runs in a child process that has its own.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn programs_opened_with_the_system_leave_the_background_threads_free() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt as _, process::Stdio};
+
+        if env::var_os(OPEN_PROGRAMS_ENV).is_some() {
+            check_background_tasks_run_while_programs_are_open();
+            return Ok(());
+        }
+
+        let directory = env::temp_dir().join(format!("gpui-open-{}", std::process::id()));
+        fs::create_dir_all(&directory)?;
+        // Without a desktop environment, `xdg-open` runs the program itself and waits for it.
+        // These run until this process closes the input that they inherit.
+        let launcher = directory.join("xdg-open");
+        fs::write(&launcher, "#!/bin/sh\nexec cat >/dev/null 2>&1\n")?;
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755))?;
+
+        let mut search_path = directory.clone().into_os_string();
+        search_path.push(":");
+        search_path.push(env::var_os("PATH").unwrap_or_default());
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name =
+            format!("{module}::programs_opened_with_the_system_leave_the_background_threads_free");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the child runs"
+        )]
+        let mut child = new_std_command(env::current_exe()?)
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(OPEN_PROGRAMS_ENV, "1")
+            .env("PATH", search_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let programs_input = child.stdin.take();
+        let output = child.wait_with_output()?;
+        drop(programs_input);
+        fs::remove_dir_all(&directory)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real processes require a wall-clock timeout, not a GPUI scheduler timer"
+    )]
+    fn check_background_tasks_run_while_programs_are_open() {
+        use futures::future::{Either, select};
+
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let threads = std::thread::available_parallelism().map_or(2, |threads| threads.get());
+        for _ in 0..=threads {
+            platform.open_with_system(Path::new("report.pdf"));
+        }
+        let task = platform
+            .foreground_executor()
+            .background_executor()
+            .spawn(async {});
+        let timeout = async_io::Timer::after(Duration::from_secs(15));
+        if let Either::Right(_) = async_io::block_on(select(task, timeout)) {
+            panic!("the open programs occupy every background thread");
         }
     }
 
