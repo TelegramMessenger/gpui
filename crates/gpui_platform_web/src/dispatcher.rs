@@ -5,7 +5,7 @@ use gpui::{
     ThreadPriority,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,7 +270,7 @@ impl PlatformDispatcher for WebDispatcher {
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority) {
         if self.on_main_thread() {
-            schedule_runnable(&browser_window(), runnable);
+            MAIN_THREAD_QUEUE.with(|queue| queue.push(runnable));
         } else {
             self.main_thread_mailbox
                 .post(priority, MainThreadItem::Runnable(runnable));
@@ -370,6 +370,49 @@ fn execute_on_main_thread(window: &web_sys::Window, item: MainThreadItem) {
                     millis,
                 )
                 .ok();
+        }
+    }
+}
+
+thread_local! {
+    static MAIN_THREAD_QUEUE: MainThreadQueue = MainThreadQueue::new();
+}
+
+/// What the main thread dispatches to itself, one runnable per browser task.
+///
+/// Each runnable waits for a message and not for a timer of zero length. Browsers delay a timer
+/// that was set by another timer, by 4 ms in a visible tab and by a second or more in a hidden
+/// one, and tasks that wait for each other set such timers.
+struct MainThreadQueue {
+    runnables: RefCell<VecDeque<RunnableVariant>>,
+    channel: web_sys::MessageChannel,
+    _on_message: Closure<dyn Fn()>,
+}
+
+impl MainThreadQueue {
+    fn new() -> Self {
+        let channel = web_sys::MessageChannel::new().expect("browser has message channels");
+        let on_message = Closure::<dyn Fn()>::new(|| {
+            // Released before the call: a runnable can dispatch others.
+            let runnable = MAIN_THREAD_QUEUE.with(|queue| queue.runnables.borrow_mut().pop_front());
+            if let Some(runnable) = runnable {
+                runnable.run();
+            }
+        });
+        channel
+            .port1()
+            .set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        Self {
+            runnables: RefCell::default(),
+            channel,
+            _on_message: on_message,
+        }
+    }
+
+    fn push(&self, runnable: RunnableVariant) {
+        self.runnables.borrow_mut().push_back(runnable);
+        if let Err(error) = self.channel.port2().post_message(&JsValue::NULL) {
+            log::error!("failed to schedule a foreground task: {error:?}");
         }
     }
 }

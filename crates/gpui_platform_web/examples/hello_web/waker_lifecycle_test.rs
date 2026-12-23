@@ -5,10 +5,12 @@
 
 use gpui::{BackgroundExecutor, ForegroundExecutor};
 use gpui_platform_web::WebDispatcher;
+use std::future::poll_fn;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+use std::task::Poll;
 use wasm_bindgen::prelude::*;
 
 fn main() {}
@@ -63,6 +65,28 @@ impl WakerLifecycle {
                 })
                 .detach();
         }
+    }
+
+    /// Spawns a foreground task that wakes itself `count` times on the main thread.
+    pub fn wake_itself(&self, count: usize) {
+        let delivered = self.delivered.clone();
+        self.foreground
+            .spawn(async move {
+                for _ in 0..count {
+                    let mut woken = false;
+                    poll_fn(|cx| {
+                        if woken {
+                            return Poll::Ready(());
+                        }
+                        woken = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                    .await;
+                    delivered.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
     }
 
     pub fn submitted(&self) -> usize {

@@ -3,6 +3,7 @@ const state = {
     maximumPending: 0,
 };
 window.wakerLifecycleTest = state;
+const { setTimeout } = window;
 const waitAsync = Atomics.waitAsync;
 Atomics.waitAsync = function (view, index, value, timeout) {
     const result = waitAsync.call(this, view, index, value, timeout);
@@ -71,11 +72,24 @@ try {
     await until(() => settled(256));
     check(state.maximumPending === 1, "More than one dispatcher waiter was active");
     state.result = { delivered: fixture.delivered(), pending: state.pending };
+
+    // Browsers hold back a timer that was set by another one, for a second or
+    // more in a hidden tab, so a task must not need one to run again.
+    let timers = 0;
+    window.setTimeout = (...args) => {
+        timers++;
+        return setTimeout(...args);
+    };
+    fixture.wake_itself(64);
+    await until(() => fixture.delivered() === 320);
+    check(timers === 0, `A foreground task set ${timers} timers to wake itself`);
+
     fixture.free();
     await until(() => state.pending === 0);
 } catch (error) {
     state.error = String(error);
     console.error(error);
 } finally {
+    window.setTimeout = setTimeout;
     Atomics.waitAsync = waitAsync;
 }

@@ -79,6 +79,8 @@ web-sys = { workspace = true, features = [
     "KeyboardEvent",
     "Location",
     "MediaQueryList",
+    "MessageChannel",
+    "MessagePort",
     "MouseEvent",
     "Navigator",
     "OffscreenCanvas",
