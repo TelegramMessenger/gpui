@@ -64,7 +64,8 @@ try {
             else request.resolve(message.result);
         } else if (message.method === "Runtime.exceptionThrown" ||
             (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") ||
-            (message.method === "Log.entryAdded" && message.params.entry.text.includes("willReadFrequently"))) {
+            (message.method === "Log.entryAdded" &&
+                /willReadFrequently|INVALID_OPERATION/.test(message.params.entry.text))) {
             errors.push(message.params);
         }
     });
@@ -196,6 +197,16 @@ try {
     );
     const screenshot = await call("Page.captureScreenshot", { format: "png" });
     fs.writeFileSync(path.join(output, "input.png"), Buffer.from(screenshot.data, "base64"));
+
+    // The page loses its graphics context with the GPU process of the browser.
+    await call("Browser.crashGpuProcess");
+    let restored;
+    for (let attempt = 0; attempt < 100 && restored !== screenshot.data; attempt++) {
+        await delay(200);
+        restored = (await call("Page.captureScreenshot", { format: "png" })).data;
+    }
+    assert.ok(restored === screenshot.data, "The app should look the same after its graphics were lost");
+
     await key("Backspace");
     await key("Backspace");
     assert.equal(await readText(), text.slice(0, -"👨‍👩‍👧‍👦Z".length));

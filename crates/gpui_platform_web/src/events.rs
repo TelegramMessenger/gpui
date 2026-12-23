@@ -114,6 +114,8 @@ impl WebWindowInner {
             self.register_focus(),
             self.register_blur(),
             self.register_pointer_enter(),
+            self.register_context_lost(),
+            self.register_context_restored(),
         ];
         handles.extend(self.register_selection_change());
         handles.extend(self.register_visibility_change());
@@ -122,6 +124,27 @@ impl WebWindowInner {
         handles.extend(self.register_viewport_changes());
 
         WebEventListeners { _handles: handles }
+    }
+
+    fn register_context_lost(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        self.listen("webglcontextlost", move |event: JsValue| {
+            // Otherwise the browser never restores the context.
+            event.unchecked_into::<web_sys::Event>().prevent_default();
+            this.release_graphics();
+        })
+    }
+
+    fn register_context_restored(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        self.listen("webglcontextrestored", move |_| {
+            let this = Rc::clone(&this);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(error) = this.restore_graphics().await {
+                    log::error!("Failed to restore the graphics: {error:#}");
+                }
+            });
+        })
     }
 
     fn register_viewport_changes(self: &Rc<Self>) -> Vec<EventListenerHandle> {

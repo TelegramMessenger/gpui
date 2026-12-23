@@ -418,6 +418,7 @@ impl Platform for WebPlatform {
             self.browser_window.clone(),
             self.window_lifecycle.clone(),
             self.active_window.clone(),
+            &self.foreground_executor,
         );
         match window {
             Ok(window) => {

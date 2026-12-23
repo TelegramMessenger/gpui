@@ -5,17 +5,20 @@ use crate::ime_mirror::ImeMirror;
 use crate::platform::WebWindowLifecycle;
 use crate::reentrant_slot::ReentrantSlot;
 use crate::viewport::WebViewport;
-use std::{cell::Cell, cell::RefCell, rc::Rc};
+use std::{cell::Cell, cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, Decorations, DevicePixels, DispatchEventResult,
-    FrameRequestSource, GpuSpecs, Modifiers, MouseButton, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
-    WindowParams, WindowVisibility, px,
+    ForegroundExecutor, FrameRequestSource, GpuSpecs, Modifiers, MouseButton, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Task,
+    TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowInsets, WindowParams, WindowVisibility, px,
 };
-use gpui_renderer_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{
+    PreparedWebGraphics, WebBackendPreference, WgpuBackend, WgpuContext, WgpuRenderer,
+    WgpuSurfaceConfig, wgpu,
+};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -89,6 +92,10 @@ pub(crate) struct WebWindowInner {
     /// The next animation frame has to draw, even if GPUI has nothing new to show.
     /// Set when the renderer dropped its GPU state, so the next frame rebuilds the scene.
     redraw_requested: Cell<bool>,
+    /// The kind of context that the canvas has. It can't change.
+    graphics_backend: WebBackendPreference,
+    /// The browser took the graphics context away, and `restore_graphics` hasn't replaced it yet.
+    graphics_lost: Cell<bool>,
     raf_id: Cell<Option<i32>>,
     raf_function: RefCell<Option<js_sys::Function>>,
 }
@@ -104,6 +111,7 @@ pub struct WebWindow {
     _safe_area_observer: Option<web_sys::ResizeObserver>,
     _safe_area_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
     _event_listeners: WebEventListeners,
+    _graphics_watcher: Option<Task<()>>,
 }
 
 impl WebWindow {
@@ -153,6 +161,7 @@ impl WebWindow {
         browser_window: web_sys::Window,
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
+        executor: &ForegroundExecutor,
     ) -> anyhow::Result<Self> {
         let document = browser_window
             .document()
@@ -230,6 +239,11 @@ impl WebWindow {
             mql_handle: RefCell::new(None),
             pending_physical_size: Cell::new(None),
             redraw_requested: Cell::new(false),
+            graphics_backend: match context.backend() {
+                WgpuBackend::BrowserWebGpu => WebBackendPreference::WebGpu,
+                WgpuBackend::Gl | WgpuBackend::Native(_) => WebBackendPreference::WebGl,
+            },
+            graphics_lost: Cell::new(false),
             raf_id: Cell::new(None),
             raf_function: RefCell::new(None),
         });
@@ -247,6 +261,8 @@ impl WebWindow {
         }
 
         let event_listeners = inner.register_event_listeners();
+        let graphics_watcher = (inner.graphics_backend == WebBackendPreference::WebGpu)
+            .then(|| inner.watch_webgpu_device(context, executor));
         let safe_area_observer_closure = Closure::wrap(Box::new({
             let inner = Rc::downgrade(&inner);
             move |_: js_sys::Array| {
@@ -281,6 +297,7 @@ impl WebWindow {
             _resize_observer: resize_observer,
             _resize_observer_closure: resize_observer_closure,
             _event_listeners: event_listeners,
+            _graphics_watcher: graphics_watcher,
             _safe_area_observer: safe_area_observer,
             _safe_area_observer_closure: safe_area_observer_closure,
         })
@@ -488,6 +505,60 @@ impl WebWindowInner {
         *self.raf_function.borrow_mut() = Some(js_func);
 
         closure
+    }
+
+    /// Stops drawing with graphics that the browser took away.
+    ///
+    /// This has to happen before a WebGL2 context is restored, because the objects that the
+    /// renderer drops don't belong to the restored one.
+    pub(crate) fn release_graphics(&self) {
+        self.graphics_lost.set(true);
+        self.state.borrow_mut().renderer.destroy();
+    }
+
+    /// Replaces graphics that the browser took away, and draws the window again.
+    ///
+    /// Browsers do that when their GPU process restarts, and phones do it to a page in the
+    /// background when they need the memory.
+    pub(crate) async fn restore_graphics(&self) -> anyhow::Result<WgpuContext> {
+        let PreparedWebGraphics { context, surface } =
+            WgpuContext::new_web(&self.canvas, self.graphics_backend).await?;
+        let mut state = self.state.borrow_mut();
+        state.renderer.recover(&context, surface)?;
+        state.max_texture_dimension = context.device.limits().max_texture_dimension_2d;
+        drop(state);
+        self.graphics_lost.set(false);
+        self.redraw_requested.set(true);
+        self.wake_frame_loop();
+        log::info!("Restored the graphics");
+        Ok(context)
+    }
+
+    /// Restores the graphics whenever WebGPU loses its device. For WebGL2 there are events.
+    fn watch_webgpu_device(
+        self: &Rc<Self>,
+        context: &WgpuContext,
+        executor: &ForegroundExecutor,
+    ) -> Task<()> {
+        let this = Rc::clone(self);
+        let timers = executor.scheduler_executor();
+        let mut errors = Arc::clone(context.errors());
+        executor.spawn(async move {
+            loop {
+                errors.until_device_lost().await;
+                this.release_graphics();
+                let mut retry_after = Duration::from_millis(250);
+                errors = loop {
+                    match this.restore_graphics().await {
+                        Ok(context) => break Arc::clone(context.errors()),
+                        Err(error) => log::warn!("Failed to restore the graphics: {error:#}"),
+                    }
+                    // The browser may still be starting its GPU process.
+                    timers.timer(retry_after).await;
+                    retry_after = (retry_after * 2).min(Duration::from_secs(30));
+                };
+            }
+        })
     }
 
     pub(crate) fn wake_frame_loop(&self) {
@@ -1091,8 +1162,8 @@ impl PlatformWindow for WebWindow {
         if state.renderer.needs_redraw() {
             self.inner.redraw_requested.set(true);
         }
-        // A lost browser context does not come back, so there is nothing to retry.
-        if presented || state.renderer.device_lost() {
+        // `restore_graphics` asks for a frame once it has replaced a lost context.
+        if presented || self.inner.graphics_lost.get() || state.renderer.device_lost() {
             gpui::DrawOutcome::Presented
         } else {
             // The surface refused the frame, so the next refresh has to present it again.

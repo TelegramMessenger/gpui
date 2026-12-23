@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Waker};
 use wgpu::TextureFormat;
 
 #[derive(Clone)]
@@ -34,6 +35,7 @@ pub struct WgpuContext {
 #[derive(Default)]
 pub struct DeviceErrorState {
     lost: AtomicBool,
+    lost_waker: Mutex<Option<Waker>>,
     last_error: Mutex<(u64, Option<String>)>,
 }
 
@@ -45,7 +47,7 @@ impl DeviceErrorState {
             move |reason, message| {
                 log::error!("wgpu device lost: reason={reason:?}, message={message}");
                 if reason != wgpu::DeviceLostReason::Destroyed {
-                    errors.lost.store(true, Ordering::Relaxed);
+                    errors.record_loss();
                 }
             }
         });
@@ -59,6 +61,26 @@ impl DeviceErrorState {
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
     pub fn device_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the GPU device is lost. Only one task can wait at a time.
+    pub async fn until_device_lost(&self) {
+        std::future::poll_fn(|cx| {
+            *self.lost_waker.lock() = Some(cx.waker().clone());
+            if self.device_lost() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn record_loss(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+        if let Some(waker) = self.lost_waker.lock().take() {
+            waker.wake();
+        }
     }
 
     fn record(&self, error: String) {
@@ -1071,6 +1093,14 @@ mod tests {
         CompositorGpuHint, DeviceErrorState, gl_supports_instance_buffers, parse_pci_id,
         required_limits, vulkan_choice_is_final,
     };
+    use std::{
+        pin::pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
 
     #[test]
     fn gl_requires_texture_instances_for_16_byte_only_bindings() {
@@ -1160,6 +1190,29 @@ mod tests {
             Some("replacement")
         );
         assert_eq!(replacement.observe_error(&mut generation), None);
+    }
+
+    #[test]
+    fn losing_the_device_wakes_the_task_that_waits_for_it() {
+        #[derive(Default)]
+        struct Woken(AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let errors = DeviceErrorState::default();
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let mut lost = pin!(errors.until_device_lost());
+
+        assert!(lost.as_mut().poll(&mut cx).is_pending());
+        assert!(!woken.0.load(Ordering::Relaxed));
+        errors.record_loss();
+        assert!(woken.0.load(Ordering::Relaxed));
+        assert!(lost.as_mut().poll(&mut cx).is_ready());
     }
 
     fn adapter_info(device_type: wgpu::DeviceType, vendor: u32, device: u32) -> wgpu::AdapterInfo {

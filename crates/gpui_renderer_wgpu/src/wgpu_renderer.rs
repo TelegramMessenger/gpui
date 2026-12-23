@@ -1915,9 +1915,7 @@ impl WgpuRenderer {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
-                log::error!(
-                    "Browser graphics context was lost; rendering has stopped. Reload the page to recover."
-                );
+                log::error!("Browser graphics context was lost");
                 self.unconfigure_surface();
             }
             return false;
@@ -3898,15 +3896,7 @@ impl WgpuRenderer {
             .window_handle()
             .map_err(|e| anyhow::anyhow!("Failed to get window handle: {e}"))?;
 
-        let config = WgpuSurfaceConfig {
-            size: gpui::Size {
-                width: gpui::DevicePixels(self.surface_config.width as i32),
-                height: gpui::DevicePixels(self.surface_config.height as i32),
-            },
-            // Not every surface has an `Opaque` mode for opaque windows.
-            transparent: self.surface_config.alpha_mode != self.opaque_alpha_mode,
-            preferred_present_mode: Some(self.surface_config.present_mode),
-        };
+        let config = self.current_config();
 
         let surface = if needs_new_context {
             log::warn!("GPU device lost, recreating context...");
@@ -3957,6 +3947,44 @@ impl WgpuRenderer {
 
         log::info!("GPU recovery complete");
         Ok(())
+    }
+
+    /// Recovers from a lost browser graphics context by drawing with a new one.
+    ///
+    /// `context` and `surface` have to come from the canvas that this renderer draws to. The
+    /// atlas is empty afterwards, so the next frame has to rebuild the scene.
+    #[cfg(target_family = "wasm")]
+    pub fn recover(
+        &mut self,
+        context: &WgpuContext,
+        surface: wgpu::Surface<'static>,
+    ) -> anyhow::Result<()> {
+        let config = self.current_config();
+        self.state = RendererState::Released;
+        self.atlas.handle_device_lost(context);
+        *self = Self::new_internal(
+            None,
+            context,
+            surface,
+            config,
+            false,
+            None,
+            self.atlas.clone(),
+        )?;
+        Ok(())
+    }
+
+    /// The configuration of the current surface, for its replacement.
+    fn current_config(&self) -> WgpuSurfaceConfig {
+        WgpuSurfaceConfig {
+            size: gpui::Size {
+                width: gpui::DevicePixels(self.surface_config.width as i32),
+                height: gpui::DevicePixels(self.surface_config.height as i32),
+            },
+            // Not every surface has an `Opaque` mode for opaque windows.
+            transparent: self.surface_config.alpha_mode != self.opaque_alpha_mode,
+            preferred_present_mode: Some(self.surface_config.present_mode),
+        }
     }
 }
 
