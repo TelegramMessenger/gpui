@@ -248,6 +248,14 @@ impl WgpuRendererCore {
                 multiview_mask: None,
                 cache: None,
             });
+            #[cfg(not(target_family = "wasm"))]
+            for group in 1..device.limits().max_bind_groups {
+                let _ = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(pass.fragment),
+                    layout: &pipeline.get_bind_group_layout(group),
+                    entries: &[],
+                });
+            }
             new_pipeline.insert(CachedPipeline {
                 layout: pipeline.get_bind_group_layout(0),
                 pipeline,
@@ -582,6 +590,59 @@ mod tests {
         assert!(renderer.core.custom.sampler.is_some());
         assert_eq!(renderer.core.custom.sampler_creations, 1);
         assert_eq!(renderer.core.custom.pipelines.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_pass_rejects_bindings_outside_group_zero() -> anyhow::Result<()> {
+        let extra_group_shader = Box::leak(
+            format!(
+                "{SOLID_SHADER}
+
+                @group(1) @binding(0) var<uniform> extra1: vec4<f32>;
+                @group(2) @binding(0) var<uniform> extra2: vec4<f32>;
+
+                @fragment
+                fn group_one() -> @location(0) vec4<f32> {{
+                    return color + extra1;
+                }}
+
+                @fragment
+                fn group_two() -> @location(0) vec4<f32> {{
+                    return color + extra2;
+                }}
+                "
+            )
+            .into_boxed_str(),
+        );
+
+        let mut renderer = WgpuHeadlessRenderer::with_own_device()?;
+        let bounds = Bounds {
+            origin: Default::default(),
+            size: gpui::size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let mut scene = Scene::default();
+        for fragment in ["group_one", "group_two"] {
+            let result = renderer.paint_custom(
+                &mut scene,
+                CustomPass {
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    source: extra_group_shader,
+                    vertex: "vertex",
+                    fragment,
+                    uniforms: &[1., 0., 0., 1.],
+                    vertices: &[],
+                    vertex_count: 3,
+                },
+                None,
+            );
+            assert!(result.is_err(), "{fragment} should fail validation");
+        }
+        assert!(renderer.core.custom.pipelines.is_empty());
+        assert!(scene.customs.is_empty());
+        scene.finish();
+        renderer.render_scene_to_image(&scene, gpui::size(DevicePixels(8), DevicePixels(8)))?;
         Ok(())
     }
 }

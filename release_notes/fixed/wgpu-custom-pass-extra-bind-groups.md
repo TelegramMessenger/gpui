@@ -1,0 +1,1 @@
+gpui_renderer_wgpu: Return an error from `paint_custom` on native builds when a custom shader requires bindings outside bind group 0 instead of failing every rendered frame. WebAssembly skips synchronous validation scopes.
