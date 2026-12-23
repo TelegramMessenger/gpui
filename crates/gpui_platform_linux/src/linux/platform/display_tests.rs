@@ -428,9 +428,12 @@ async fn check_held_key(
     events: &mut mpsc::UnboundedReceiver<Event>,
     cx: &mut AsyncApp,
 ) {
-    use x11rb::protocol::xproto::{
-        ConnectionExt as _, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-        KeyPressEvent,
+    use x11rb::protocol::{
+        xkb::{self, ConnectionExt as _},
+        xproto::{
+            ConnectionExt as _, EventMask, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+            KeyPressEvent,
+        },
     };
 
     let id = x11_window(handle, cx);
@@ -463,17 +466,26 @@ async fn check_held_key(
     assert_eq!(event, Some(Event::Down("f8".into(), false)));
     assert_eq!(events.next().await, Some(Event::Up("f8".into())));
 
-    // Queue both releases before yielding to the event loop. On Xvfb's US
-    // keymap, 38 is A and 56 is B.
+    // Probe on the test connection so this assertion does not depend on GPUI's mode detection.
+    connection.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+    let repeat = xkb::PerClientFlag::DETECTABLE_AUTO_REPEAT;
+    let flags = connection
+        .xkb_per_client_flags(
+            xkb::ID::USE_CORE_KBD.into(),
+            repeat,
+            repeat,
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+            xkb::BoolCtrl::default(),
+        )
+        .expect("request detectable auto-repeat on the test connection")
+        .reply()
+        .expect("read detectable auto-repeat flags from the X server");
+    let detectable_auto_repeat = flags.supported.contains(repeat) && flags.value.contains(repeat);
+
+    // Queue the events in one batch. On Xvfb's US keymap, 38 is A and 56 is B.
     let window = id.parse().unwrap();
-    for (response_type, detail) in [
-        (KEY_PRESS_EVENT, 38),
-        (KEY_PRESS_EVENT, 56),
-        (KEY_RELEASE_EVENT, 56),
-        (KEY_RELEASE_EVENT, 38),
-        (KEY_PRESS_EVENT, 56),
-        (KEY_RELEASE_EVENT, 56),
-    ] {
+    let send_key = |response_type, detail| {
         let key = KeyPressEvent {
             response_type,
             detail,
@@ -485,6 +497,20 @@ async fn check_held_key(
             .unwrap()
             .check()
             .unwrap();
+    };
+    for (response_type, detail) in [
+        (KEY_PRESS_EVENT, 38),
+        (KEY_PRESS_EVENT, 56),
+        (KEY_RELEASE_EVENT, 56),
+        (KEY_RELEASE_EVENT, 38),
+        (KEY_PRESS_EVENT, 56),
+        (KEY_RELEASE_EVENT, 56),
+    ] {
+        send_key(response_type, detail);
+    }
+    if detectable_auto_repeat {
+        send_key(KEY_PRESS_EVENT, 56);
+        send_key(KEY_RELEASE_EVENT, 56);
     }
     assert_eq!(events.next().await, Some(Event::Down("a".into(), false)));
     assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
@@ -492,6 +518,10 @@ async fn check_held_key(
     assert_eq!(events.next().await, Some(Event::Up("a".into())));
     assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
     assert_eq!(events.next().await, Some(Event::Up("b".into())));
+    if detectable_auto_repeat {
+        assert_eq!(events.next().await, Some(Event::Down("b".into(), false)));
+        assert_eq!(events.next().await, Some(Event::Up("b".into())));
+    }
 }
 
 // Window managers and launchers grab the keyboard for their shortcuts. The focus only moves if
