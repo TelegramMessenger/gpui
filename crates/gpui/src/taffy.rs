@@ -2049,6 +2049,45 @@ mod tests {
     }
 
     #[crate::test]
+    fn conditional_child_leaves_other_subtrees_measured(cx: &mut TestAppContext) {
+        let counter = Rc::new(Cell::new(0));
+        let with_badge = |shown: bool| {
+            let counter = counter.clone();
+            frame(move |_| {
+                let leaf = |width: f32| {
+                    div().child(MeasuredLeaf::with_counter(
+                        size(px(width), px(10.)),
+                        counter.clone(),
+                    ))
+                };
+                div()
+                    .flex()
+                    .child(
+                        div()
+                            .debug_selector(|| "title".into())
+                            .children((0..if shown { 2 } else { 0 }).map(|_| div().size(px(4.)))),
+                    )
+                    .child(leaf(10.).debug_selector(|| "first".into()))
+                    .child(leaf(20.).debug_selector(|| "second".into()))
+                    .into_any_element()
+            })
+        };
+        let measurements = assert_frames_match_uncached_with(
+            cx,
+            vec![with_badge(false), with_badge(true), with_badge(false)],
+            |_| counter.set(0),
+            |_| counter.get(),
+        );
+        assert_eq!(
+            measurements
+                .iter()
+                .map(|[count, _]| *count)
+                .collect::<Vec<_>>(),
+            [0, 0, 0]
+        );
+    }
+
+    #[crate::test]
     fn measured_leaf_is_measured_again_only_when_its_key_changes(cx: &mut TestAppContext) {
         let counter = Rc::new(Cell::new(0));
         let measured = |width: f32, height: f32| {

@@ -234,7 +234,7 @@ pub struct GlobalElementId {
 /// The hash of an element id path. Every path hash is folded from [`PathHash::EMPTY`] with
 /// [`PathHash::extend`], one id at a time, so the window can keep the hash of each prefix
 /// of its id stack and never re-hash a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct PathHash(u64);
 
 impl PathHash {
@@ -247,6 +247,20 @@ impl PathHash {
         let mut hasher = FxHasher::with_seed(self.0 as usize);
         id.hash(&mut hasher);
         Self(hasher.finish())
+    }
+
+    #[inline]
+    pub(crate) fn child(self, index: usize) -> Self {
+        Self(
+            self.0
+                .wrapping_add(index as u64 + 1)
+                .wrapping_mul(0x517cc1b727220a95),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn mix(self, other: Self) -> Self {
+        Self(self.0.wrapping_add(other.0))
     }
 
     /// Distinguishes layout scopes at different record nesting depths (e.g., a cached

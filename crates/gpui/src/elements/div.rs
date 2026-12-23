@@ -179,7 +179,12 @@ impl Element for Div {
                         child_layout_ids = self
                             .children
                             .iter_mut()
-                            .map(|child| child.request_layout(window, cx))
+                            .enumerate()
+                            .map(|(index, child)| {
+                                window.with_child_position(index, |window| {
+                                    child.request_layout(window, cx)
+                                })
+                            })
                             .collect::<SmallVec<_>>();
                         window.request_layout_with_style(
                             style,

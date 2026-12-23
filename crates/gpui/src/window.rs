@@ -923,27 +923,43 @@ pub(crate) struct TooltipRequest {
 pub(crate) struct ElementIdStack {
     ids: SmallVec<[ElementId; 32]>,
     hashes: SmallVec<[PathHash; 32]>,
+    position: LayoutPosition,
+    positions_above_ids: SmallVec<[LayoutPosition; 32]>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LayoutPosition {
+    of_parent: PathHash,
+    own: PathHash,
 }
 
 impl ElementIdStack {
     pub(crate) fn push(&mut self, id: ElementId) {
         self.hashes.push(self.hash().extend(&id));
         self.ids.push(id);
+        self.positions_above_ids.push(mem::take(&mut self.position));
     }
 
     pub(crate) fn pop(&mut self) -> Option<ElementId> {
         self.hashes.pop();
+        self.position = self.positions_above_ids.pop().unwrap_or_default();
         self.ids.pop()
     }
 
     pub(crate) fn clear(&mut self) {
         self.ids.clear();
         self.hashes.clear();
+        self.position = LayoutPosition::default();
+        self.positions_above_ids.clear();
     }
 
     /// The hash of the whole path on the stack.
     fn hash(&self) -> PathHash {
         self.hashes.last().copied().unwrap_or(PathHash::EMPTY)
+    }
+
+    fn layout_scope(&self) -> PathHash {
+        self.hash().mix(self.position.of_parent)
     }
 
     pub(crate) fn global_id(&self) -> GlobalElementId {
@@ -7439,6 +7455,21 @@ impl Window {
         self.request_layout_with_style(&style, children, cx)
     }
 
+    pub(crate) fn with_child_position<R>(
+        &mut self,
+        index: usize,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let parent = self.element_id_stack.position;
+        self.element_id_stack.position = LayoutPosition {
+            of_parent: parent.own,
+            own: parent.own.child(index),
+        };
+        let result = f(self);
+        self.element_id_stack.position = parent;
+        result
+    }
+
     /// Like [`Self::request_layout`], for callers that go on using the style.
     pub(crate) fn request_layout_with_style<'a>(
         &mut self,
@@ -7455,7 +7486,7 @@ impl Window {
 
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
@@ -7557,7 +7588,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         let scope = self
             .element_id_stack
-            .hash()
+            .layout_scope()
             .mix_depth(self.rendered_frame.records.depth());
         let layout_engine = self.layout_engine.as_mut().unwrap();
         let scopes_before = layout_engine.requested_scope_count();
