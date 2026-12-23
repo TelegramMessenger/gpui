@@ -37,6 +37,16 @@ use std::{
     rc::Rc,
 };
 
+/// The element IDs around a hitbox and its position among the hitboxes that share them. An element
+/// that's drawn again has its new hitbox in the same place.
+#[derive(Clone, Copy)]
+pub(super) struct HitboxPlace {
+    pub(super) id: HitboxId,
+    path: u32,
+    index: usize,
+    count: usize,
+}
+
 pub(super) struct DragOverHoverBinding {
     pub(super) owner: EntityId,
     pub(super) hitbox_id: HitboxId,
@@ -1911,6 +1921,35 @@ impl FrameRecords {
         found
     }
 
+    pub(super) fn hitbox_place(&self, id: HitboxId) -> Option<HitboxPlace> {
+        let path = self.find_recorded_hitbox(id)?.path;
+        let hitboxes = self.hitboxes_with_path(path);
+        let index = hitboxes.iter().position(|&other| other == id)?;
+        Some(HitboxPlace {
+            id,
+            path,
+            index,
+            count: hitboxes.len(),
+        })
+    }
+
+    /// The hitbox in `place`, unless the number of hitboxes with this path has changed.
+    pub(super) fn hitbox_at(&self, place: HitboxPlace) -> Option<HitboxId> {
+        let hitboxes = self.hitboxes_with_path(place.path);
+        (hitboxes.len() == place.count).then(|| hitboxes[place.index])
+    }
+
+    fn hitboxes_with_path(&self, path: u32) -> SmallVec<[HitboxId; 4]> {
+        let mut hitboxes = SmallVec::new();
+        self.hitboxes_rev(|hitbox| {
+            if hitbox.path == path {
+                hitboxes.push(hitbox.id);
+            }
+            ControlFlow::Continue(())
+        });
+        hitboxes
+    }
+
     /// Marks the first visible occurrence of each native view in prepaint order as
     /// `BlockMouse` and duplicates as `Normal`.
     pub(crate) fn prepare_native_view_hitboxes(&mut self) {
@@ -2518,6 +2557,7 @@ mod tests {
                         bounds: crate::Bounds::default(),
                         clip: crate::Bounds::default().into(),
                         behavior: crate::HitboxBehavior::Normal,
+                        path: 0,
                     });
                 }
                 records.finish_frame(prev, freed);

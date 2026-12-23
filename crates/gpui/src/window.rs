@@ -96,7 +96,7 @@ pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
 use frame_records::{
     CheckoutSlot, DeferredDrawId, DragOverHoverBinding, ElementStateId, FrameRecordId,
-    FrameRecords, FrameRecordsCheckpoint, FreedRecords,
+    FrameRecords, FrameRecordsCheckpoint, FreedRecords, HitboxPlace,
 };
 use image_atlas::{ImageTileKey, MAX_INACTIVE_IMAGE_ATLAS_BYTES, WindowImageAtlasCache};
 pub use native_view::NativeView;
@@ -650,7 +650,7 @@ impl HitboxId {
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.has_captured_pointer(self) {
             return true;
         }
         if window.last_input_was_keyboard() {
@@ -665,7 +665,7 @@ impl HitboxId {
     /// See [`HitboxId::is_hovered`] for more details.
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.has_captured_pointer(self) {
             return true;
         }
         self.hit_test(window)
@@ -771,6 +771,8 @@ pub(crate) struct RecordedHitbox {
     pub(crate) bounds: Bounds<Pixels>,
     clip: ClipBounds,
     pub(crate) behavior: HitboxBehavior,
+    /// Half of the hash of the element IDs around it, which fits into the padding.
+    path: u32,
 }
 
 impl RecordedHitbox {
@@ -786,6 +788,14 @@ impl RecordedHitbox {
             behavior: self.behavior,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct CapturedHitbox {
+    /// The hitbox that the pointer was captured for.
+    id: HitboxId,
+    /// The hitbox that its element has now.
+    current: HitboxId,
 }
 
 impl Hitbox {
@@ -2117,7 +2127,7 @@ pub struct Window {
     pub(crate) client_inset: Option<Pixels>,
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
-    captured_hitbox: Option<HitboxId>,
+    captured_hitbox: Option<CapturedHitbox>,
     /// The button whose release ends the capture, if the capture started on its press.
     capture_button: Option<MouseButton>,
     /// The button of the mouse down event that is being dispatched.
@@ -4740,8 +4750,15 @@ impl Window {
     ///
     /// The capture is automatically released on mouse up. If it started on a button press, a click
     /// of another button doesn't release it while that button is held.
+    ///
+    /// An element that is drawn again gets a new hitbox, which takes over the capture. It's found by
+    /// the element IDs around it and its position among the hitboxes that share them, so give the
+    /// element an ID if the number of hitboxes next to it can change meanwhile.
     pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
-        self.captured_hitbox = Some(hitbox_id);
+        self.captured_hitbox = Some(CapturedHitbox {
+            id: hitbox_id,
+            current: hitbox_id,
+        });
         self.capture_button = self.dispatched_mouse_down;
     }
 
@@ -4750,9 +4767,15 @@ impl Window {
         self.captured_hitbox = None;
     }
 
-    /// Returns the hitbox that has captured the pointer, if any.
+    /// Returns the hitbox that the pointer was captured for, if any. It stays the one that was passed
+    /// to [`Self::capture_pointer`] when its element is drawn again.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
+        self.captured_hitbox.map(|captured| captured.id)
+    }
+
+    fn has_captured_pointer(&self, hitbox_id: HitboxId) -> bool {
         self.captured_hitbox
+            .is_some_and(|captured| captured.id == hitbox_id || captured.current == hitbox_id)
     }
 
     pub(crate) fn button_press_generation(&self, button: MouseButton) -> Option<u64> {
@@ -4892,6 +4915,9 @@ impl Window {
 
         let full_refresh = self.refreshing || cx.mode.skip_drawing();
         self.drag_drawn = cx.has_active_drag() && (full_refresh || self.drag_drawn);
+        let captured_place = self
+            .captured_hitbox
+            .and_then(|captured| self.rendered_frame.records.hitbox_place(captured.current));
         let prev_root = self.rendered_frame.records.begin_frame();
         let active_deferred_draws_used = self.rendered_frame.active_deferred_draws.len();
         self.rendered_frame.active_deferred_draws.clear();
@@ -4921,7 +4947,7 @@ impl Window {
             } else if self.sprite_atlas.take_glyphs_invalidated() {
                 self.glyph_cache.clear();
             }
-            self.draw_roots(cx);
+            self.draw_roots(captured_place, cx);
         }
 
         self.sweep_freed_records(prev_root);
@@ -5276,7 +5302,7 @@ impl Window {
         self.refresh();
     }
 
-    fn draw_roots(&mut self, cx: &mut App) {
+    fn draw_roots(&mut self, captured_place: Option<HitboxPlace>, cx: &mut App) {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -5363,6 +5389,14 @@ impl Window {
             tooltip_element = self.prepaint_tooltip(cx);
         }
         self.prepaint_deferred_draws(tooltip_deferred_start, cx);
+
+        if let Some(place) = captured_place
+            && let Some(captured) = &mut self.captured_hitbox
+            && captured.current == place.id
+            && let Some(id) = self.rendered_frame.records.hitbox_at(place)
+        {
+            captured.current = id;
+        }
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
         self.rendered_frame
@@ -7724,6 +7758,7 @@ impl Window {
             bounds,
             clip,
             behavior,
+            path: self.element_id_stack.hash().lower_half(),
         };
         self.rendered_frame.records.current().hitboxes.push(hitbox);
         hitbox
@@ -8008,6 +8043,7 @@ impl Window {
             bounds: hitbox.bounds,
             clip,
             behavior: hitbox.behavior,
+            path: self.element_id_stack.hash().lower_half(),
         };
         let frame = self.rendered_frame.records.current();
         for mut listener in std::iter::once(first).chain(listeners) {
@@ -14752,6 +14788,144 @@ mod tests {
         })
         .unwrap();
         assert_eq!(*drag.observed_drops.borrow(), [path]);
+    }
+
+    /// Two sliders in the way an application draws them, each `50px` high. The upper one can be
+    /// told to take the pointer from the other while it's drawn.
+    #[derive(Default)]
+    struct Sliders {
+        values: [Pixels; 2],
+        named: bool,
+        unnamed: bool,
+        take_over: bool,
+    }
+
+    impl Render for Sliders {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let area = || {
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, crate::HitboxBehavior::Normal),
+                    |_, _, _, _| {},
+                )
+                .size(px(50.))
+            };
+            div()
+                .children([0, 1].map(|index| {
+                    let sliders = cx.weak_entity();
+                    let take_over = self.take_over && index == 0;
+                    canvas(
+                        move |bounds, window, _| {
+                            let hitbox =
+                                window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                            if take_over {
+                                window.capture_pointer(hitbox.id);
+                            }
+                            hitbox
+                        },
+                        move |_, hitbox, window, _| {
+                            let pressed = hitbox.id;
+                            window.on_mouse_event(move |_: &MouseDownEvent, phase, window, _| {
+                                if phase.bubble() && pressed.is_hovered(window) {
+                                    window.capture_pointer(pressed);
+                                }
+                            });
+                            window.on_mouse_event(
+                                move |event: &crate::MouseMoveEvent, phase, window, cx| {
+                                    if phase.bubble()
+                                        && event.dragging()
+                                        && hitbox.is_hovered(window)
+                                    {
+                                        sliders
+                                            .update(cx, |sliders, cx| {
+                                                sliders.values[index] = event.position.x;
+                                                cx.notify();
+                                            })
+                                            .unwrap();
+                                    }
+                                },
+                            );
+                        },
+                    )
+                    .size(px(50.))
+                }))
+                .when(self.named, |this| {
+                    this.child(div().id("named").child(area()))
+                })
+                .when(self.unnamed, |this| this.child(area()))
+        }
+    }
+
+    #[gpui::test]
+    fn captured_pointer_follows_an_element_that_is_drawn_again(cx: &mut TestAppContext) {
+        let (sliders, cx) = cx.add_window_view(|_, _| Sliders::default());
+        let none = crate::Modifiers::none();
+        let captured =
+            |cx: &mut crate::VisualTestContext| cx.update(|window, _| window.captured_hitbox());
+
+        for (index, y) in [(0, 10.), (1, 60.)] {
+            sliders.update(cx, |sliders, _| sliders.values = Default::default());
+            cx.simulate_mouse_down(point(px(10.), px(y)), MouseButton::Left, none);
+            let pressed = captured(cx);
+            assert!(pressed.is_some());
+            for x in [200., 210., 220.] {
+                cx.simulate_mouse_move(point(px(x), px(300.)), Some(MouseButton::Left), none);
+                let mut expected = [px(0.); 2];
+                expected[index] = px(x);
+                assert_eq!(sliders.read_with(cx, |sliders, _| sliders.values), expected);
+
+                // An application can go on with the hitbox that it captured the pointer for.
+                assert_eq!(captured(cx), pressed);
+                assert!(cx.update(|window, _| pressed.unwrap().is_hovered(window)));
+            }
+
+            // Another element, whose hitbox has an ID of its own around it.
+            sliders.update(cx, |sliders, cx| {
+                sliders.named = !sliders.named;
+                cx.notify();
+            });
+            cx.simulate_mouse_move(point(px(230.), px(300.)), Some(MouseButton::Left), none);
+            assert_eq!(
+                sliders.read_with(cx, |sliders, _| sliders.values[index]),
+                px(230.)
+            );
+
+            cx.simulate_mouse_up(point(px(230.), px(300.)), MouseButton::Left, none);
+            assert!(captured(cx).is_none());
+            cx.simulate_mouse_move(point(px(240.), px(300.)), Some(MouseButton::Left), none);
+            assert_eq!(
+                sliders.read_with(cx, |sliders, _| sliders.values[index]),
+                px(230.)
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn captured_pointer_stays_away_from_other_elements(cx: &mut TestAppContext) {
+        let (sliders, cx) = cx.add_window_view(|_, _| Sliders::default());
+        let none = crate::Modifiers::none();
+        let outside = |x: f32| point(px(x), px(300.));
+        let values =
+            |cx: &mut crate::VisualTestContext| sliders.read_with(cx, |sliders, _| sliders.values);
+
+        // Which of the three hitboxes belongs to the slider can't be told.
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, none);
+        cx.simulate_mouse_move(outside(200.), Some(MouseButton::Left), none);
+        sliders.update(cx, |sliders, cx| {
+            sliders.unnamed = true;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(outside(210.), Some(MouseButton::Left), none);
+        assert_eq!(values(cx), [px(200.), px(0.)]);
+        cx.simulate_mouse_up(outside(210.), MouseButton::Left, none);
+
+        // An element can capture the pointer while it's drawn, too.
+        cx.simulate_mouse_down(point(px(10.), px(60.)), MouseButton::Left, none);
+        sliders.update(cx, |sliders, cx| {
+            sliders.take_over = true;
+            cx.notify();
+        });
+        cx.simulate_mouse_move(outside(220.), Some(MouseButton::Left), none);
+        assert_eq!(values(cx), [px(220.), px(0.)]);
     }
 
     #[gpui::test]

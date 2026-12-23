@@ -249,6 +249,12 @@ impl PathHash {
         Self(hasher.finish())
     }
 
+    /// For places without room for the whole hash, where a rare collision does no harm.
+    #[inline]
+    pub(crate) fn lower_half(self) -> u32 {
+        self.0 as u32
+    }
+
     /// Distinguishes layout scopes at different record nesting depths (e.g., a cached
     /// view's outer placeholder box in its parent vs. its inner root element).
     #[inline]
