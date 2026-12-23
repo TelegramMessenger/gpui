@@ -823,28 +823,34 @@ fn uppercase_letter(letter: char) -> char {
 
 #[inline]
 fn unparse(modifiers: &Modifiers, key: &str, os: OperatingSystem) -> String {
-    let mut result = String::new();
-    if modifiers.function {
-        result.push_str("fn-");
-    }
-    if modifiers.control {
-        result.push_str("ctrl-");
-    }
-    if modifiers.alt {
-        result.push_str("alt-");
-    }
-    if modifiers.platform {
-        result.push_str(match os {
-            OperatingSystem::Windows => "win-",
-            OperatingSystem::Linux
-            | OperatingSystem::FreeBsd
-            | OperatingSystem::Android
-            | OperatingSystem::Unknown => "super-",
-            OperatingSystem::Mac | OperatingSystem::Ios => "cmd-",
-        });
-    }
-    if modifiers.shift {
-        result.push_str("shift-");
+    let prefixes = [
+        modifiers.function.then_some("fn-"),
+        modifiers.control.then_some("ctrl-"),
+        modifiers.alt.then_some("alt-"),
+        if modifiers.platform {
+            Some(match os {
+                OperatingSystem::Windows => "win-",
+                OperatingSystem::Linux
+                | OperatingSystem::FreeBsd
+                | OperatingSystem::Android
+                | OperatingSystem::Unknown => "super-",
+                OperatingSystem::Mac | OperatingSystem::Ios => "cmd-",
+            })
+        } else {
+            None
+        },
+        modifiers.shift.then_some("shift-"),
+    ];
+    let mut result = String::with_capacity(
+        key.len()
+            + prefixes
+                .iter()
+                .flatten()
+                .map(|prefix| prefix.len())
+                .sum::<usize>(),
+    );
+    for prefix in prefixes.iter().flatten() {
+        result.push_str(prefix);
     }
     result.push_str(&key);
     result
