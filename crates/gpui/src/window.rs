@@ -5051,6 +5051,7 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         // Focus listeners may notify views that this frame drew for the first time.
         cx.record_frame_entity_accesses(self.handle, self.invalidator.clone());
+        self.start_image_shrinks(cx);
         // Elements may move focus after the focused one was already prepainted.
         let focus_missed_by_frame =
             self.focus != focus_at_draw_start && self.focus != self.rendered_frame.focus;
@@ -7303,7 +7304,10 @@ impl Window {
             .svg
             .as_ref()
             .map(|_| image_bounds_snapped.size.map(DevicePixels::from));
-        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size)? else {
+        let drawn_size = image_bounds.size.scale(self.scale_factor());
+        let drawn_size = drawn_size.map(|side| DevicePixels(side.0 as i32));
+        let Some(tile) = self.image_tile_for_paint(&data, frame_index, svg_size, drawn_size)?
+        else {
             return Ok(());
         };
 

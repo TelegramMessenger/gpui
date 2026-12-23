@@ -1,3 +1,6 @@
+mod shrink;
+
+use self::shrink::{ShrinkRequest, ShrunkImageKey};
 use super::frame_records::FrameRecords;
 use crate::{
     AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, DevicePixels, ImageId, ParsedSvg,
@@ -27,6 +30,7 @@ const SMALL_DROP_LIMIT: usize = 8;
 pub(super) enum ImageTileKey {
     Frame(RenderImageParams),
     Svg(SvgRasterKey),
+    Shrunk(ShrunkImageKey),
 }
 
 impl ImageTileKey {
@@ -35,6 +39,7 @@ impl ImageTileKey {
         match self {
             Self::Frame(params) => (params.image_id, params.frame_index),
             Self::Svg(key) => (key.image_id, 0),
+            Self::Shrunk(key) => (key.image_id, 0),
         }
     }
 
@@ -42,6 +47,7 @@ impl ImageTileKey {
         match self {
             Self::Frame(params) => params.image_id,
             Self::Svg(key) => key.image_id,
+            Self::Shrunk(key) => key.image_id,
         }
     }
 }
@@ -168,6 +174,7 @@ impl ImageOwners {
 pub(super) struct WindowImageAtlasCache {
     frame_counter: u64,
     max_inactive_bytes: usize,
+    shrink_requests: FxHashMap<ImageId, ShrinkRequest>,
     resident_tiles: FxHashMap<ImageTileKey, ResidentImageTile>,
     tile_retention: BufferRetention,
     owners: ImageOwners,
@@ -178,6 +185,7 @@ impl WindowImageAtlasCache {
         Self {
             frame_counter: 0,
             max_inactive_bytes,
+            shrink_requests: FxHashMap::default(),
             resident_tiles: FxHashMap::default(),
             tile_retention: BufferRetention::default(),
             owners: ImageOwners::default(),
@@ -227,7 +235,14 @@ impl WindowImageAtlasCache {
         key: SvgRasterKey,
         sprite_atlas: &dyn PlatformAtlas,
     ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
-        let key = ImageTileKey::Svg(key);
+        self.resident_tile(ImageTileKey::Svg(key), sprite_atlas)
+    }
+
+    fn resident_tile(
+        &mut self,
+        key: ImageTileKey,
+        sprite_atlas: &dyn PlatformAtlas,
+    ) -> Option<(ImageTileKey, RenderImageParams, AtlasTile)> {
         let params = self.resident_tiles.get(&key)?.params;
         let tile = sprite_atlas
             .get_or_insert_with(AtlasKey::from(params), &mut || Ok(None))
@@ -261,9 +276,11 @@ impl WindowImageAtlasCache {
                 sprite_atlas.remove(&AtlasKey::from(params));
             }
         }
-        if data.svg.is_some() {
+        self.shrink_requests.remove(&data.id);
+        // Tiles of other sizes, or tiles that are still painted.
+        if self.owners.indices.contains_key(&data.id) {
             self.retain_tiles(sprite_atlas, |key, tile, _| {
-                if !matches!(key, ImageTileKey::Svg(key) if key.image_id == data.id) {
+                if key.image_id() != data.id {
                     return true;
                 }
                 if rendered_painted.contains(key) || records.contains_painted_image(*key) {
@@ -519,8 +536,12 @@ impl Window {
         image: &Arc<RenderImage>,
         frame_index: usize,
         svg_size: Option<Size<DevicePixels>>,
+        drawn_size: Size<DevicePixels>,
     ) -> Result<Option<AtlasTile>> {
-        let raster = svg_size.and_then(|size| self.svg_raster(image, size));
+        let raster = match svg_size {
+            Some(size) => self.svg_raster(image, size),
+            None => self.shrunk_image(image, frame_index, drawn_size),
+        };
         let (key, params, tile) = match raster {
             Some(raster) => raster,
             None => {
@@ -712,7 +733,8 @@ impl Window {
                 .resident_tiles
                 .iter()
                 .any(|(key, tile)| {
-                    matches!(key, ImageTileKey::Svg(key) if key.image_id == image_id)
+                    !matches!(key, ImageTileKey::Frame(_))
+                        && key.image_id() == image_id
                         && contains(tile.params)
                 })
     }
@@ -1794,6 +1816,30 @@ mod tests {
                 assert_eq!(*atlas.last_pixels.borrow(), expected);
                 assert_eq!(atlas.last_borrowed.get(), limit == 2);
             });
+        }
+    }
+
+    #[gpui::test]
+    fn halved_images_respect_the_atlas_limit(cx: &mut TestAppContext) {
+        for (limit, side) in [(127, 127), (256, 128)] {
+            let atlas = Rc::new(ImageUploadAtlas {
+                limit: Some(DevicePixels(limit)),
+                ..Default::default()
+            });
+            let window = cx.add_empty_window();
+            window.update(|window, cx| {
+                window.sprite_atlas = atlas.clone();
+                // This view draws the image on 128 by 128 pixels.
+                window.replace_root(cx, |_, _| AtlasTestView {
+                    image: Some(make_test_render_image(1, 512, 512)),
+                    frame_index: Rc::new(Cell::new(0)),
+                    cached_child: None,
+                });
+                window.draw(cx).clear(cx);
+            });
+            let uploads = atlas.uploads.borrow();
+            let expected = size(DevicePixels(side), DevicePixels(side));
+            assert_eq!(*uploads, [(expected, false)]);
         }
     }
 
