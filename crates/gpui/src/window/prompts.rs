@@ -722,4 +722,59 @@ mod tests {
         assert!(cx.debug_bounds("prompt").is_some());
         assert!(cx.debug_bounds("beneath").is_none());
     }
+
+    #[gpui::test]
+    fn prompt_keeps_screen_reader_focus_from_the_window_beneath(cx: &mut TestAppContext) {
+        struct View(FocusHandle);
+
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("beneath")
+                        .size(px(20.))
+                        .role(Role::Button)
+                        .aria_label("Beneath")
+                        .track_focus(&self.0)
+                        .on_click(|_, _, _| {}),
+                )
+            }
+        }
+
+        cx.update(|cx| cx.set_prompt_builder(fallback_prompt_renderer));
+        let beneath = cx.update(|cx| cx.focus_handle());
+        let (_, cx) = cx.add_window_view(|_, _| View(beneath.clone()));
+        cx.simulate_accessibility_activation();
+        let _answer = cx.update(|window, cx| {
+            window.prompt(PromptLevel::Info, "message", None, &["Cancel"], cx)
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let update = window.last_a11y_tree_update().unwrap();
+            let request = |label| {
+                let (node, _) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.label() == Some(label))
+                    .unwrap();
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target_tree: update.tree_id,
+                    target_node: *node,
+                    data: None,
+                }
+            };
+            let [focus_beneath, focus_cancel] = ["Beneath", "Cancel"].map(request);
+            let dialog = window.focused(cx);
+
+            window.handle_a11y_action(focus_beneath, cx);
+            assert_eq!(window.focused(cx), dialog);
+
+            window.handle_a11y_action(focus_cancel, cx);
+            assert_ne!(window.focused(cx), dialog);
+            assert!(!beneath.is_focused(window));
+        });
+    }
 }

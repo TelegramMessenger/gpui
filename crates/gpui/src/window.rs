@@ -9180,6 +9180,10 @@ impl Window {
                 }
             }
             accesskit::Action::Focus => {
+                // Keys must stay in a prompt, so a screen reader can't focus what it covers.
+                if self.prompt.is_some() && self.is_a11y_node_covered(request.target_node) {
+                    return;
+                }
                 if let Some(focus_id) = self.a11y.focus_ids.get(&request.target_node).copied()
                     && let Some(handle) = cx.focus_handle_for_id(focus_id)
                 {
@@ -9197,6 +9201,26 @@ impl Window {
                 );
             }
         }
+    }
+
+    /// Whether something else is in front of the middle of the visible part of the node.
+    #[cfg(not(target_family = "wasm"))]
+    fn is_a11y_node_covered(&self, node_id: accesskit::NodeId) -> bool {
+        let Some(a11y::NodeHitbox::Prepainted(hitbox_id) | a11y::NodeHitbox::Painted(hitbox_id)) =
+            self.a11y.node_hitboxes.get(&node_id)
+        else {
+            return false;
+        };
+        self.a11y
+            .node_bounds
+            .get(&node_id)
+            .zip(self.a11y.node_content_masks.get(&node_id))
+            .map(|(bounds, content_mask)| bounds.intersect(&content_mask.bounds))
+            .filter(|bounds| !bounds.is_empty())
+            .is_some_and(|bounds| {
+                let hit_test = self.rendered_frame.hit_test(bounds.center());
+                !hit_test.ids[..hit_test.hover_hitbox_count].contains(hitbox_id)
+            })
     }
 
     /// Toggles the inspector mode on this window.
