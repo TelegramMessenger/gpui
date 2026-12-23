@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use gpui::{
     BackgroundExecutor, ForegroundExecutor, SharedString, SystemNotification,
     SystemNotificationResponse, Task,
@@ -67,10 +67,19 @@ impl PostedNotifications {
         Some(id)
     }
 
-    fn record(&mut self, tag: &SharedString, post: u64, id: u32) {
-        if let Some(posts) = self.by_tag.get_mut(tag) {
-            posts.shown = Some((post, id));
-        }
+    /// Returns whether the app still wants the post, and didn't dismiss its tag meanwhile.
+    fn record(&mut self, tag: &SharedString, post: u64, id: u32) -> bool {
+        let Some(posts) = self.by_tag.get_mut(tag) else {
+            return false;
+        };
+        posts.shown = Some((post, id));
+        true
+    }
+
+    /// Forgets the tag, and returns the id of its notification if one is on screen.
+    fn dismiss(&mut self, tag: &str) -> Option<u32> {
+        let (_, id) = self.by_tag.remove(tag)?.shown?;
+        Some(id)
     }
 
     /// Returns whether the post was still on screen, and not replaced by a later one.
@@ -162,8 +171,12 @@ impl SystemNotificationState {
                         return;
                     }
                 };
-                posted.lock().record(&tag, post, handle.id());
+                let is_wanted = posted.lock().record(&tag, post, handle.id());
                 drop(posting);
+                if !is_wanted {
+                    handle.close();
+                    return;
+                }
                 handle.wait_for_action(|action| {
                     // A replaced notification keeps its waiter, which hears the same id.
                     if !posted.lock().finish(&tag, post) {
@@ -192,10 +205,22 @@ impl SystemNotificationState {
             .detach();
     }
 
-    pub(crate) fn dismiss(&self, _tag: &str) {
-        // The XDG notifications protocol only allows closing via the
-        // server-assigned id on a live handle, which `wait_for_action`
-        // consumes; stale notifications simply age out of the shade.
+    pub(crate) fn dismiss(&self, executor: &BackgroundExecutor, tag: &str) -> Task<()> {
+        let Some(id) = self.posted.lock().dismiss(tag) else {
+            return Task::ready(());
+        };
+        let (closed_sender, closed) = oneshot::channel();
+        executor
+            .spawn(async move {
+                if let Err(error) = close_notification(id).await {
+                    log::warn!("failed to dismiss system notification: {error:#}");
+                }
+                closed_sender.send(()).ok();
+            })
+            .detach();
+        executor.spawn(async move {
+            closed.await.ok();
+        })
     }
 
     pub(crate) fn on_response(
@@ -222,6 +247,26 @@ impl SystemNotificationState {
             }));
         }
     }
+}
+
+#[cfg(any(feature = "wayland", feature = "x11"))]
+async fn close_notification(id: u32) -> anyhow::Result<()> {
+    ashpd::zbus::Connection::session()
+        .await?
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "CloseNotification",
+            &id,
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(not(any(feature = "wayland", feature = "x11")))]
+async fn close_notification(_id: u32) -> anyhow::Result<()> {
+    anyhow::bail!("dismissing notifications requires a Linux windowing backend")
 }
 
 /// Builds everything but the caller's action buttons.
@@ -386,5 +431,163 @@ mod tests {
             Some(Some("__closed".into()))
         );
         assert_eq!(response_action_id("unknown", &action_ids), None);
+    }
+
+    #[test]
+    fn a_dismissed_tag_starts_over() {
+        let mut posted = PostedNotifications::default();
+        let tag = SharedString::from("chat");
+
+        let shown = posted.begin(&tag);
+        assert!(posted.record(&tag, shown, 7));
+        let pending = posted.begin(&tag);
+        assert_eq!(posted.dismiss(&tag), Some(7));
+        assert_eq!(posted.dismiss(&tag), None);
+
+        // Neither the post on its way to the server nor the click on the earlier one counts.
+        assert!(!posted.is_latest(&tag, pending));
+        assert!(!posted.record(&tag, pending, 7));
+        assert!(!posted.finish(&tag, shown));
+
+        let next = posted.begin(&tag);
+        assert_eq!(posted.shown_id(&tag), None);
+        assert!(posted.record(&tag, next, 8));
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    const PRIVATE_BUS_ENV: &str = "GPUI_TEST_NOTIFICATION_BUS";
+
+    /// `notify-rust` finds the bus in the environment, so this runs in a child process with a
+    /// private one.
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[test]
+    fn dismissing_a_notification_closes_it_on_the_server() {
+        if std::env::var_os(PRIVATE_BUS_ENV).is_some() {
+            check_dismissal();
+            return;
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, module)| module);
+        let test_name = format!("{module}::dismissing_a_notification_closes_it_on_the_server");
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the test thread has nothing else to do while the child runs"
+        )]
+        let output = gpui_util::new_std_command("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", &test_name, "--nocapture"])
+            .env(PRIVATE_BUS_ENV, "1")
+            .output()
+            .expect("run the test on a private bus");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[derive(Debug, PartialEq)]
+    enum ServerCall {
+        Notify { title: String, replaces: u32 },
+        Close(u32),
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    struct Server {
+        calls: mpsc::UnboundedSender<ServerCall>,
+        last_id: u32,
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[ashpd::zbus::interface(name = "org.freedesktop.Notifications", crate = "ashpd::zbus")]
+    impl Server {
+        fn get_capabilities(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        #[expect(clippy::too_many_arguments, reason = "the protocol defines them")]
+        fn notify(
+            &mut self,
+            _app_name: String,
+            replaces: u32,
+            _app_icon: String,
+            title: String,
+            _body: String,
+            _actions: Vec<String>,
+            _hints: FxHashMap<String, ashpd::zbus::OwnedVariant>,
+            _expire_timeout: i32,
+        ) -> u32 {
+            let call = ServerCall::Notify { title, replaces };
+            self.calls.unbounded_send(call).ok();
+            if replaces != 0 {
+                return replaces;
+            }
+            self.last_id += 1;
+            self.last_id
+        }
+
+        fn close_notification(&self, id: u32) {
+            self.calls.unbounded_send(ServerCall::Close(id)).ok();
+        }
+    }
+
+    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "real D-Bus I/O requires a wall-clock timeout, not a GPUI scheduler timer"
+    )]
+    fn check_dismissal() {
+        use crate::linux::LinuxPlatform;
+        use futures::future::{Either, select};
+        use gpui::{Platform as _, WindowingModes};
+        use std::pin::pin;
+
+        let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+        let (calls, mut received) = mpsc::unbounded();
+        let scenario = pin!(async {
+            let server = Server { calls, last_id: 0 };
+            let _connection = ashpd::zbus::connection::Builder::session()
+                .serve_at("/org/freedesktop/Notifications", server)
+                .name("org.freedesktop.Notifications")
+                .build()
+                .await
+                .expect("serve notifications");
+            let show = |title: &'static str| {
+                platform.show_system_notification(SystemNotification {
+                    tag: "chat".into(),
+                    title: title.into(),
+                    body: "Hello".into(),
+                    actions: Vec::new(),
+                });
+            };
+            let notify = |title: &str, replaces| {
+                Some(ServerCall::Notify {
+                    title: title.into(),
+                    replaces,
+                })
+            };
+
+            // The server may not have answered the post yet.
+            show("Alice");
+            assert_eq!(received.next().await, notify("Alice", 0));
+            platform.dismiss_system_notification("chat").await;
+            assert_eq!(received.next().await, Some(ServerCall::Close(1)));
+
+            // The second post waits for the id of the first one.
+            show("Bob");
+            assert_eq!(received.next().await, notify("Bob", 0));
+            show("Carol");
+            assert_eq!(received.next().await, notify("Carol", 2));
+            platform.dismiss_system_notification("chat").await;
+            assert_eq!(received.next().await, Some(ServerCall::Close(2)));
+        });
+        let timeout = async_io::Timer::after(std::time::Duration::from_secs(15));
+        if let Either::Right(_) = async_io::block_on(select(scenario, timeout)) {
+            panic!("timed out waiting for the notification server");
+        }
     }
 }
