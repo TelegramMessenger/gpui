@@ -1350,6 +1350,27 @@ impl Drop for LeakDetector {
 }
 
 #[cfg(any(test, gpui_leak_detection))]
+fn matches_symbol_prefix(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('<'))
+}
+
+#[cfg(any(test, gpui_leak_detection))]
+fn is_handle_created_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        "gpui::app::entity_map::LeakDetector::handle_created"
+            | "<gpui::app::entity_map::LeakDetector>::handle_created"
+    )
+}
+
+#[cfg(any(test, gpui_leak_detection))]
+fn is_test_runner_symbol(name: &str) -> bool {
+    matches_symbol_prefix(name, "test::run_test_in_process")
+        || matches_symbol_prefix(name, "test::__rust_begin_short_backtrace")
+}
+
+#[cfg(any(test, gpui_leak_detection))]
 struct BacktraceFormatter(backtrace::Backtrace);
 
 #[cfg(any(test, gpui_leak_detection))]
@@ -1380,27 +1401,59 @@ impl fmt::Debug for BacktraceFormatter {
             fmt::Display::fmt(&path.display(), fmt)
         };
 
+        fn demangled_symbol_name<'a>(
+            symbol: &backtrace::BacktraceSymbol,
+            buf: &'a mut String,
+        ) -> Option<&'a str> {
+            use std::fmt::Write as _;
+            let name = symbol.name()?;
+            buf.clear();
+            let _ = write!(buf, "{name:#}");
+            Some(buf.as_str())
+        }
+
+        let frames = self.0.frames();
+        let mut name_buf = String::new();
+        let marker = frames.iter().enumerate().find_map(|(frame_idx, frame)| {
+            frame
+                .symbols()
+                .iter()
+                .position(|symbol| {
+                    demangled_symbol_name(symbol, &mut name_buf)
+                        .is_some_and(is_handle_created_symbol)
+                })
+                .map(|sym_idx| (frame_idx, sym_idx))
+        });
+        let (start_frame, first_frame_sym_start) =
+            marker.map_or((0, 0), |(frame_idx, sym_idx)| (frame_idx, sym_idx + 1));
+
         let mut f = BacktraceFmt::new(fmt, style, &mut print_path);
         f.add_context()?;
-        let mut strip = true;
-        for frame in self.0.frames() {
-            if let [symbol, ..] = frame.symbols()
-                && let Some(name) = symbol.name()
-                && let Some(filename) = name.as_str()
-            {
-                match filename {
-                    "test::run_test_in_process" => break,
-                    "gpui::app::entity_map::LeakDetector::handle_created" => {
-                        strip = false;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if strip {
+        for (offset, frame) in frames[start_frame..].iter().enumerate() {
+            let symbols = frame.symbols();
+            if symbols.is_empty() {
+                f.frame().backtrace_frame(frame)?;
                 continue;
             }
-            f.frame().backtrace_frame(frame)?;
+            let sym_start = if offset == 0 {
+                first_frame_sym_start
+            } else {
+                0
+            };
+            let rest = &symbols[sym_start..];
+            let end = rest.iter().position(|symbol| {
+                demangled_symbol_name(symbol, &mut name_buf).is_some_and(is_test_runner_symbol)
+            });
+            let to_print = &rest[..end.unwrap_or(rest.len())];
+            if !to_print.is_empty() {
+                let mut frame_fmt = f.frame();
+                for symbol in to_print {
+                    frame_fmt.backtrace_symbol(frame, symbol)?;
+                }
+            }
+            if end.is_some() {
+                break;
+            }
         }
         f.finish()?;
         Ok(())
@@ -1641,6 +1694,58 @@ mod test {
 
         weak.assert_released();
         assert_eq!(entity.clone().entity_id(), entity.entity_id());
+    }
+
+    #[inline(never)]
+    fn capture_backtrace_for_formatter_test() -> backtrace::Backtrace {
+        backtrace::Backtrace::new()
+    }
+
+    #[test]
+    fn test_leak_detector_backtrace_formatter() {
+        let formatted = format!(
+            "{:?}",
+            super::BacktraceFormatter(capture_backtrace_for_formatter_test())
+        );
+        assert!(
+            formatted.contains("capture_backtrace_for_formatter_test"),
+            "expected caller frame in formatted backtrace, got:\n{formatted}"
+        );
+        assert!(
+            !formatted.contains("test::run_test_in_process")
+                && !formatted.contains("test::__rust_begin_short_backtrace"),
+            "expected test harness frames to be stripped, got:\n{formatted}"
+        );
+
+        assert!(super::is_handle_created_symbol(
+            "gpui::app::entity_map::LeakDetector::handle_created"
+        ));
+        assert!(super::is_handle_created_symbol(
+            "<gpui::app::entity_map::LeakDetector>::handle_created"
+        ));
+        assert!(!super::is_handle_created_symbol(
+            "gpui::app::entity_map::LeakDetector::handle_released"
+        ));
+
+        for runner in [
+            "test::run_test_in_process",
+            "test::run_test_in_process::{closure#0}",
+            "test::run_test_in_process<fn()>",
+            "test::__rust_begin_short_backtrace",
+            "test::__rust_begin_short_backtrace::<(), fn()>",
+            "test::__rust_begin_short_backtrace<fn(), ()>",
+        ] {
+            assert!(
+                super::is_test_runner_symbol(runner),
+                "expected test runner symbol match for {runner}"
+            );
+        }
+        assert!(!super::is_test_runner_symbol(
+            "test::run_test_in_process_extra"
+        ));
+        assert!(!super::is_test_runner_symbol(
+            "test::__rust_begin_short_backtrace_extra"
+        ));
     }
 
     #[test]
