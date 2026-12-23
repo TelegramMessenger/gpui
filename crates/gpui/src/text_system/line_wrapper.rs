@@ -679,7 +679,7 @@ impl LineWrapper {
         }
 
         let mut fonts = self.run_fonts(runs);
-        let affix_width = self.affix_width(truncation_affix, &mut fonts);
+        let affix_width = self.affix_width(truncation_affix, &mut fonts, text.len());
 
         let mut width = px(0.);
         let mut line = 0usize;
@@ -878,7 +878,7 @@ impl LineWrapper {
         line: Range<usize>,
     ) -> Pixels {
         if line.start == 0 && fonts.runs.last().is_none_or(|&(end, _)| end <= line.end) {
-            return self.affix_width(affix, fonts);
+            return self.affix_width(affix, fonts, line.end);
         }
         let first = fonts.runs.partition_point(|&(end, _)| end <= line.start);
         let mut width = Pixels::ZERO;
@@ -888,16 +888,18 @@ impl LineWrapper {
                 None => self.width_for_text(affix),
             });
             if end >= line.end {
-                break;
+                return width;
             }
         }
-        width
+        width.max(self.width_for_text(affix))
     }
 
     /// The affix takes the font of the run at the cut, so make room for the widest one.
-    fn affix_width(&mut self, affix: &str, fonts: &mut RunFonts) -> Pixels {
+    fn affix_width(&mut self, affix: &str, fonts: &mut RunFonts, len: usize) -> Pixels {
         let mut width = Pixels::ZERO;
-        if fonts.runs.is_empty() || fonts.runs.iter().any(|(_, wrapper)| wrapper.is_none()) {
+        if fonts.runs.last().is_none_or(|&(end, _)| end < len)
+            || fonts.runs.iter().any(|(_, wrapper)| wrapper.is_none())
+        {
             width = self.width_for_text(affix);
         }
         for wrapper in &mut fonts.wrappers {
@@ -923,7 +925,7 @@ impl LineWrapper {
             .map_or(0, |(ix, _)| ix + 1);
         let budget = wrap_width * max_lines;
         let mut fonts = self.run_fonts(runs);
-        let affix_width = self.affix_width(truncation_affix, &mut fonts);
+        let affix_width = self.affix_width(truncation_affix, &mut fonts, text.len());
         let mut width = Pixels::ZERO;
         let mut min_cut = text.len();
         let mut can_keep_all = hard_cut == 0;
@@ -1033,7 +1035,7 @@ impl LineWrapper {
         if let Some(width) = width {
             let row_start = visible.rfind('\n').map_or(0, |ix| ix + 1);
             let mut fonts = self.run_fonts(runs);
-            let mut row_width = self.affix_width(affix, &mut fonts);
+            let mut row_width = self.affix_width(affix, &mut fonts, visible.len());
             for (ix, grapheme) in visible[row_start..].grapheme_indices(true) {
                 row_width +=
                     self.added_width(text, 0, row_start + ix, grapheme, Kept::Before, &mut fonts);
@@ -1507,6 +1509,48 @@ mod tests {
                     .map(|boundary| boundary.ix).collect::<Vec<_>>();
                 prop_assert_eq!(&actual, &expected, "{:?}", text);
             }
+        }
+    }
+
+    #[test]
+    fn truncation_reserves_the_wrapper_affix_for_unstyled_text() {
+        let (mut wrapper, system) = fixed_width_system();
+        let mut fonts = RunFonts::default();
+        let end = TruncateFrom::End;
+        assert_eq!(
+            wrapper.truncation_range_in_fonts("defghij", 4, px(24.), "...", &mut fonts, end),
+            Some(0..7)
+        );
+
+        let text = "abc\ndefghij";
+        let lines = system
+            .shape_text(
+                text.into(),
+                px(10.),
+                &generate_test_runs(&[text.len()]),
+                None,
+                None,
+            )
+            .unwrap();
+        for runs in [vec![], generate_test_runs(&[3])] {
+            let (result, _, _) =
+                wrapper.truncate_hard_lines(text, &lines, text.len(), px(24.), "...", &runs, end);
+            assert_eq!(result, "abc\n...");
+        }
+
+        fonts
+            .wrappers
+            .push(wrapper.text_system.line_wrapper(font("Lilex"), px(5.)));
+        fonts.runs.push((6, Some(0)));
+        for start in [0, 4] {
+            assert_eq!(
+                wrapper.line_affix_width("...", &mut fonts, start..7),
+                px(18.)
+            );
+            assert_eq!(
+                wrapper.line_affix_width("...", &mut fonts, start..6),
+                px(9.)
+            );
         }
     }
 
