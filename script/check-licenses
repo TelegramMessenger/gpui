@@ -5,15 +5,32 @@ set -euo pipefail
 check_manifest_for_agpl () {
     local cargo_toml="$1"
 
-    if grep -Eiq '(agpl|affero)' "$cargo_toml"; then
-        echo "Error: $cargo_toml references an AGPL license. First-party crates must use LICENSE-GPL or LICENSE-APACHE."
-        exit 1
-    fi
+    python3 - "$cargo_toml" <<'PYTHON'
+import re
+import sys
+import tomllib
 
-    if grep -Eiq '^[[:space:]]*license-file[[:space:]]*=' "$cargo_toml"; then
-        echo "Error: $cargo_toml uses license-file. First-party crates must declare LICENSE-GPL or LICENSE-APACHE via the license field and symlink."
-        exit 1
-    fi
+path = sys.argv[1]
+with open(path, "rb") as manifest_file:
+    manifest = tomllib.load(manifest_file)
+
+package = manifest.get("package", manifest.get("project", {}))
+workspace_package = manifest.get("workspace", {}).get("package", {})
+packages = (package, workspace_package)
+for package in packages:
+    declared_license = package.get("license")
+    if isinstance(declared_license, str) and re.search(r"agpl|affero", declared_license, re.IGNORECASE):
+        sys.exit(
+            f"Error: {path} references an AGPL license. "
+            "First-party crates must use LICENSE-GPL or LICENSE-APACHE."
+        )
+
+if any("license-file" in package for package in packages):
+    sys.exit(
+        f"Error: {path} uses license-file. "
+        "First-party crates must declare LICENSE-GPL or LICENSE-APACHE via the license field and symlink."
+    )
+PYTHON
 }
 
 check_no_agpl_license_file () {
