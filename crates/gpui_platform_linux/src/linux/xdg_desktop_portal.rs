@@ -101,7 +101,9 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         .read::<i32>("org.gnome.desktop.interface", "cursor-size")
         .await
     {
-        sender.send(Event::CursorSize(initial_size as u32))?;
+        if let Some(size) = cursor_size(initial_size) {
+            sender.send(Event::CursorSize(size))?;
+        }
     }
 
     if let Ok(initial_layout) = settings
@@ -140,7 +142,9 @@ async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
         let sender = sender.clone();
         listeners.push(Box::pin(async move {
             while let Some(size) = cursor_size_changed.next().await {
-                sender.send(Event::CursorSize(size? as u32))?;
+                if let Some(size) = cursor_size(size?) {
+                    sender.send(Event::CursorSize(size))?;
+                }
             }
             anyhow::Ok(())
         }));
@@ -244,6 +248,10 @@ impl EventSource for XDPEventSource {
     }
 }
 
+fn cursor_size(value: i32) -> Option<u32> {
+    u32::try_from(value).ok().filter(|&size| size > 0)
+}
+
 const MIN_TEXT_SCALE_FACTOR: f32 = 0.5;
 const MAX_TEXT_SCALE_FACTOR: f32 = 3.;
 
@@ -338,9 +346,15 @@ fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
 #[cfg(test)]
 mod tests {
     use super::{
-        FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, text_rendering_mode,
+        FontAntialiasing, SubpixelOrder, SystemTextRenderingMode, cursor_size, text_rendering_mode,
         text_scale_factor,
     };
+
+    #[test]
+    fn cursor_size_ignores_non_positive_updates() {
+        let sizes: Vec<_> = [1, 24, -1, 0].into_iter().filter_map(cursor_size).collect();
+        assert_eq!(sizes, [1, 24]);
+    }
 
     #[test]
     fn text_scale_factor_is_clamped_to_a_usable_range() {
