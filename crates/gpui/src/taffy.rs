@@ -586,7 +586,8 @@ impl TaffyLayoutEngine {
     /// This is applied to window roots before layout so they behave like the
     /// root element on the web, which stretches to fill the initial containing
     /// block (the viewport) unless given an explicit size. The node's margins are
-    /// kept inside `size`. Explicitly styled dimensions are preserved.
+    /// kept inside `size`, and so are the insets of an absolutely positioned node.
+    /// Explicitly styled dimensions are preserved.
     ///
     /// If the node has an aspect ratio and one explicit dimension, those determine
     /// the other dimension instead.
@@ -607,13 +608,17 @@ impl TaffyLayoutEngine {
         }
         let mut style = style.clone();
         let size = size.map(|length| round_to_device_pixel(length.0, scale_factor));
-        let margin = style.margin.resolve_or_zero(Some(size.width), |_, _| 0.0);
+        let mut outside = style.margin.resolve_or_zero(Some(size.width), |_, _| 0.0);
+        if style.position == taffy::style::Position::Absolute {
+            let size: TaffySize<Option<f32>> = size.map(Some).into();
+            outside = outside + style.inset.resolve_or_zero(size, |_, _| 0.0);
+        }
         if stretch_width {
-            let width = size.width - margin.left - margin.right;
+            let width = size.width - outside.left - outside.right;
             style.size.width = taffy::style::Dimension::length(width.max(0.0));
         }
         if stretch_height {
-            let height = size.height - margin.top - margin.bottom;
+            let height = size.height - outside.top - outside.bottom;
             style.size.height = taffy::style::Dimension::length(height.max(0.0));
         }
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
@@ -1933,6 +1938,43 @@ mod tests {
                 assert_eq!(bounds.origin, point(px(40.), px(10.)));
                 assert_eq!(bounds.size, size(px(740.), px(560.)));
             },
+        );
+    }
+
+    #[crate::test]
+    fn stretched_absolute_root_leaves_room_for_its_insets(cx: &mut TestAppContext) {
+        fn inset_root() -> crate::Div {
+            div()
+                .m(px(5.))
+                .top(px(40.))
+                .right(px(10.))
+                .bottom(relative(0.05))
+                .left(relative(0.05))
+        }
+
+        let root_bounds = |cx: &mut TestAppContext, root: fn() -> crate::Div| {
+            let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+                frame: Rc::default(),
+                frames: Rc::new(vec![frame(move |_| {
+                    root().debug_selector(|| "root".into()).into_any_element()
+                })]),
+            });
+            window
+                .update(
+                    cx,
+                    |_, window, _| window.rendered_frame.debug_bounds["root"],
+                )
+                .unwrap()
+        };
+
+        assert_eq!(
+            root_bounds(cx, || inset_root().absolute()),
+            Bounds::new(point(px(45.), px(45.)), size(px(740.), px(520.)))
+        );
+        // Insets move a relative element without changing its size.
+        assert_eq!(
+            root_bounds(cx, || inset_root().relative()),
+            Bounds::new(point(px(45.), px(45.)), size(px(790.), px(590.)))
         );
     }
 

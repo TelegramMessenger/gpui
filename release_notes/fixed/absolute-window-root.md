@@ -1,0 +1,1 @@
+gpui: Keep an absolutely positioned window root, such as `div().absolute().inset(px(10.))`, inside the window. It got the size of the whole window, so its insets pushed the right and bottom edges out.
