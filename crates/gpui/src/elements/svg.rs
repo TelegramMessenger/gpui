@@ -273,13 +273,14 @@ impl Asset for SvgAsset {
 mod tests {
     use super::{SvgAsset, SvgContent};
     use crate::{
-        Bounds, Context, DevicePixels, Easing, ImageAssetLoader, ImageCacheError, IntoElement,
-        Render, Resource, SpriteAnimationId, Styled, TestAppContext, TimedTransformation,
-        Transformation, TransformationMatrix, VisualTestContext, Window, canvas, div,
+        Bounds, Context, DevicePixels, Easing, Hsla, ImageAssetLoader, ImageCacheError,
+        IntoElement, Render, Resource, SpriteAnimationId, Styled, TestAppContext,
+        TimedTransformation, Transformation, TransformationMatrix, VisualTestContext, Window,
+        black, canvas, div,
         file_system::{FileSystem, ReadLimit},
         point,
         prelude::*,
-        px, red, size, svg,
+        px, red, size, svg, transparent_black,
     };
     use futures::future::BoxFuture;
     use std::{
@@ -805,6 +806,75 @@ mod tests {
                 Some(Duration::from_millis(50))
             );
         });
+    }
+
+    #[crate::test]
+    fn covered_animation_stops_presenting_the_window(cx: &mut TestAppContext) {
+        struct CoveredSpinner {
+            cover: Hsla,
+            cover_left: f32,
+        }
+
+        impl Render for CoveredSpinner {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let spin = TimedTransformation::rotation(
+                    Duration::from_secs(1),
+                    Transformation::default(),
+                );
+                div()
+                    .size_full()
+                    .p(px(100.))
+                    .child(
+                        svg()
+                            .data(SQUARE_SVG)
+                            .size(px(16.))
+                            .text_color(red())
+                            .with_timed_transformation(spin),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(self.cover_left))
+                            .size(px(200.))
+                            .bg(self.cover),
+                    )
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| CoveredSpinner {
+            cover: transparent_black(),
+            cover_left: 0.,
+        });
+        // Inactive windows present less often.
+        cx.update(|window, _| window.activate_window());
+        let platform = cx.platform_window();
+        for (cover, cover_left, visible) in [
+            (black().opacity(0.9), 0., true),
+            (black(), 0., false),
+            // Only the corners of the turning square reach past the panel.
+            (black(), 98., true),
+            (black(), 0., false),
+            (transparent_black(), 0., true),
+        ] {
+            view.update(cx, |view, cx| {
+                view.cover = cover;
+                view.cover_left = cover_left;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            platform.simulate_frame_request(Default::default());
+            let presented = platform.draw_count();
+            for _ in 0..3 {
+                platform.simulate_frame_request(Default::default());
+            }
+            let expected = if visible { 3 } else { 0 };
+            assert_eq!(
+                platform.draw_count() - presented,
+                expected,
+                "{cover:?} at {cover_left}"
+            );
+        }
     }
 
     struct CappedView {

@@ -523,11 +523,12 @@ impl Scene {
     }
 
     /// How long the window may wait between presents of this scene while only
-    /// its animations need a frame: `None` when nothing in it animates, and
-    /// zero when an animation wants every frame.
+    /// its animations need a frame: `None` when nothing visible in it animates,
+    /// and zero when an animation wants every frame.
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
         self.animations
             .iter()
+            .filter(|animation| animation.sprite_index != usize::MAX)
             .map(|animation| {
                 animation
                     .transformation
@@ -1396,6 +1397,9 @@ impl Scene {
 
         // Sorting and culling moved the sprites, so animations learn where theirs ended up.
         if !self.animations.is_empty() {
+            for animation in &mut self.animations {
+                animation.sprite_index = usize::MAX;
+            }
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
                     animation.sprite_index = index;
@@ -1540,7 +1544,7 @@ impl Scene {
             &prefix_unions,
             true,
             |s| s.order,
-            |s| Some(s.bounds),
+            |s| s.bounds,
             |s| &s.content_mask,
         );
 
@@ -1607,11 +1611,10 @@ impl Scene {
             &prefix_unions,
             false,
             |u| u.order,
-            |u| Some(u.bounds),
+            |u| u.bounds,
             |u| &u.content_mask,
         );
 
-        let has_animations = !self.animations.is_empty();
         culled += cull_copy_by_order(
             &mut self.monochrome_sprites,
             &occluders,
@@ -1619,14 +1622,13 @@ impl Scene {
             false,
             |s| s.order,
             |s| {
-                if has_animations && s.animation != SpriteAnimationId::NONE {
-                    return None;
-                }
-                Some(if s.transformation.is_unit() {
+                if let Some(animation) = self.animations.get(s.animation.0 as usize) {
+                    animation.swept_bounds(s.bounds)
+                } else if s.transformation.is_unit() {
                     s.bounds
                 } else {
                     s.transformation.transform_bounds(s.bounds)
-                })
+                }
             },
             |s| &s.content_mask,
         );
@@ -1638,11 +1640,11 @@ impl Scene {
             false,
             |s| s.order,
             |s| {
-                Some(if s.transformation.is_unit() {
+                if s.transformation.is_unit() {
                     s.bounds
                 } else {
                     s.transformation.transform_bounds(s.bounds)
-                })
+                }
             },
             |s| &s.content_mask,
         );
@@ -1653,7 +1655,7 @@ impl Scene {
             &prefix_unions,
             false,
             |s| s.order,
-            |s| Some(s.bounds),
+            |s| s.bounds,
             |s| &s.content_mask,
         );
 
@@ -3305,7 +3307,7 @@ fn cull_copy_by_order<T: Copy>(
     prefix_unions: &[(f32, f32, f32, f32)],
     allow_equal_order: bool,
     order_of: impl Fn(&T) -> DrawOrder,
-    bounds_of: impl Fn(&T) -> Option<Bounds<ScaledPixels>>,
+    bounds_of: impl Fn(&T) -> Bounds<ScaledPixels>,
     mask_of: impl Fn(&T) -> &ContentMask<ScaledPixels>,
 ) -> usize {
     let max_order = occluders[0].order;
@@ -3320,19 +3322,13 @@ fn cull_copy_by_order<T: Copy>(
     if occluders.len() == 1 {
         let occ = occluders[0];
         return cull_copy_prefix(items, limit, |_, item| {
-            let Some(bounds) = bounds_of(item) else {
-                return false;
-            };
-            is_occluded_by_single(&occ, bounds, mask_of(item))
+            is_occluded_by_single(&occ, bounds_of(item), mask_of(item))
         });
     }
     let mut active_len = occluders.len();
     let mut active_union = prefix_unions[active_len - 1];
     let mut last_order = occluders[active_len - 1].order;
     cull_copy_prefix(items, limit, |_, item| {
-        let Some(bounds) = bounds_of(item) else {
-            return false;
-        };
         let order = order_of(item);
         let past_last = if allow_equal_order {
             order > last_order
@@ -3352,7 +3348,7 @@ fn cull_copy_by_order<T: Copy>(
         is_occluded_by_active(
             &occluders[..active_len],
             active_union,
-            bounds,
+            bounds_of(item),
             mask_of(item),
         )
     })
@@ -5221,6 +5217,31 @@ mod tests {
             background: crate::black().into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_sprite_in_the_place_of_a_covered_animated_one_does_not_move() {
+        use crate::{Transformation, px};
+
+        let mut scene = Scene::default();
+        let timed = TimedTransformation::new(Duration::from_secs(1))
+            .to(Transformation::translate(point(px(50.), px(0.))));
+        scene.insert_animated_sprite(
+            make_mono_at(20., 20., 0),
+            SpriteAnimation::new(timed, point(px(24.), px(24.)), 1.),
+        );
+        scene.insert_primitive(make_mono_at(200., 20., 0));
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        assert!(scene.animation_frame_interval().is_some());
+
+        scene.insert_primitive(test_quad(0., 0., 100., 100., 1.));
+        scene.finish();
+        assert_eq!(scene.monochrome_sprites.len(), 1);
+        assert_eq!(scene.animation_frame_interval(), None);
+        let still = scene.monochrome_sprites[0];
+        scene.advance_animations(Duration::from_millis(500));
+        assert_eq!(scene.monochrome_sprites[0], still);
     }
 
     #[test]
