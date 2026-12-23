@@ -14404,6 +14404,80 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stopping_a_restored_platform_drag_from_another_window_ends_its_session(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::env::temp_dir().join("cross-window-cancelled-drag");
+        let drag = start_drag(cx, path.clone(), true);
+        let other = cx.add_window(|_, _| Empty);
+        let paths = ExternalPaths([path].into_iter().collect());
+        let position = point(px(20.), px(20.));
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                MouseMoveEvent {
+                    position: point(px(-1.), px(20.)),
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Default::default(),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            assert!(!cx.has_active_drag());
+        })
+        .unwrap();
+
+        other
+            .update(cx, |_, window, cx| {
+                window.dispatch_event(
+                    FileDropEvent::Entered {
+                        position,
+                        paths: paths.clone(),
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                assert!(
+                    cx.active_drag_value()
+                        .is_some_and(|value| value.is::<ExternalPaths>())
+                );
+                assert!(cx.stop_active_drag(window));
+                assert!(!cx.has_active_drag());
+            })
+            .unwrap();
+
+        cx.update_window(drag.window, |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered { position, paths }.to_platform_input(),
+                cx,
+            );
+            assert!(
+                cx.active_drag_value()
+                    .is_some_and(|value| value.is::<PathBuf>())
+            );
+        })
+        .unwrap();
+
+        other
+            .update(cx, |_, window, cx| {
+                assert!(cx.stop_active_drag(window));
+                assert!(!cx.has_active_drag());
+            })
+            .unwrap();
+
+        let replacement_path = std::env::temp_dir().join("replacement-local-drag");
+        let _replacement = start_drag(cx, replacement_path.clone(), false);
+        assert!(!cx.update(|cx| cx.end_platform_drag(drag.window.window_id())));
+        assert_eq!(
+            cx.read(|cx| cx
+                .active_drag_value()
+                .and_then(|value| value.downcast_ref::<PathBuf>())
+                .cloned()),
+            Some(replacement_path)
+        );
+    }
+
+    #[gpui::test]
     fn closing_only_the_source_window_cancels_a_local_drag(cx: &mut TestAppContext) {
         let unrelated = cx.add_window(|_, _| Empty);
         let drag = start_drag(cx, std::env::temp_dir().join("local-drag"), false);

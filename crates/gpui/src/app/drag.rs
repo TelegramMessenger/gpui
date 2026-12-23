@@ -99,14 +99,10 @@ impl App {
 
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if !self.has_active_drag() {
+        let Some(active) = self.drag.active.take() else {
             return false;
-        }
-        self.drag.active = None;
-        if self.drag.platform.as_ref().is_some_and(|drag| {
-            drag.source_window == window.window_handle().window_id()
-                && matches!(&drag.state, PlatformDragState::RestoredInSourceWindow)
-        }) {
+        };
+        if matches!(active.owner, DragOwner::PlatformSession) {
             self.drag.platform = None;
         }
         self.refresh_drag_windows(window);
