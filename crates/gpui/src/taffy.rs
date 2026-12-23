@@ -1,6 +1,6 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
-    Style, Window,
+    AbsoluteLength, Along as _, App, Axis, Bounds, DefiniteLength, Edges, GridTemplate, Length,
+    Pixels, Point, Size, Style, Window,
     element::PathHash,
     size,
     util::{
@@ -484,6 +484,7 @@ impl TaffyLayoutEngine {
         let children = LayoutId::to_taffy_slice(children);
         let taffy = &mut self.taffy;
         let cache = &mut self.cache;
+        let wraps_fractions = cache.wraps_fractions(style.style, children);
 
         let frame = cache.frame;
         let scope_hash = scope;
@@ -501,8 +502,12 @@ impl TaffyLayoutEngine {
                 node.frame, frame,
                 "layout node requested twice in one frame"
             );
-            if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+            if node.stretched
+                || !node
+                    .style
+                    .matches(style, wraps_fractions, rem_size, scale_factor)
+            {
+                node.style = LayoutStyle::new(style, wraps_fractions, rem_size, scale_factor);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
@@ -511,7 +516,7 @@ impl TaffyLayoutEngine {
             }
             (id, !taffy.child_ids(id).eq(children.iter().copied()))
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
+            let style = LayoutStyle::new(style, wraps_fractions, rem_size, scale_factor);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
@@ -941,6 +946,21 @@ impl TaffyLayoutEngine {
 }
 
 impl LayoutCache {
+    fn wraps_fractions(&self, style: &Style, children: &[NodeId]) -> bool {
+        let wraps = match style.flex_wrap {
+            crate::FlexWrap::NoWrap => false,
+            crate::FlexWrap::Wrap | crate::FlexWrap::WrapReverse => true,
+        };
+        let axis = main_axis(style.flex_direction);
+        wraps
+            && style.display == crate::Display::Flex
+            && children.iter().any(|&child| {
+                self.nodes
+                    .get(node_key(child))
+                    .is_some_and(|node| node.style.is_fractional_along(axis))
+            })
+    }
+
     fn compact_nodes(&mut self, target_nodes: usize) {
         self.nodes = SecondaryMap::with_capacity(target_nodes);
         self.scopes = FxHashMap::default();
@@ -1184,25 +1204,40 @@ macro_rules! layout_style {
         #[derive(Clone, Debug)]
         struct LayoutStyle {
             is_replaced: bool,
+            /// Whether items sized by a fraction of this container wrap onto its lines.
+            wraps_fractions: bool,
             rem_size: Pixels,
             scale_factor: f32,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(request: LayoutRequest<'_>, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(
+                request: LayoutRequest<'_>,
+                wraps_fractions: bool,
+                rem_size: Pixels,
+                scale_factor: f32,
+            ) -> Self {
                 let style = request.style;
                 Self {
                     is_replaced: request.is_replaced,
+                    wraps_fractions,
                     rem_size,
                     scale_factor,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
 
-            fn matches(&self, request: LayoutRequest<'_>, rem_size: Pixels, scale_factor: f32) -> bool {
+            fn matches(
+                &self,
+                request: LayoutRequest<'_>,
+                wraps_fractions: bool,
+                rem_size: Pixels,
+                scale_factor: f32,
+            ) -> bool {
                 let style = request.style;
                 self.is_replaced == request.is_replaced
+                    && self.wraps_fractions == wraps_fractions
                     && self.rem_size == rem_size
                     && self.scale_factor == scale_factor
                     $(&& self.$field == style.$field)*
@@ -1317,7 +1352,7 @@ impl LayoutStyle {
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap.to_taffy(rem_size, scale_factor),
+            gap: self.gap_to_taffy(),
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
             flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
@@ -1337,6 +1372,50 @@ impl LayoutStyle {
                 .unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// The gap between flex items. Fractional items that exactly fill a line of a wrapping
+    /// container, such as three thirds, can add up to slightly more than its size in `f32`,
+    /// and Taffy then moves the last one to another line. A slightly narrower gap absorbs that
+    /// error until Taffy does: <https://github.com/DioxusLabs/taffy/pull/1319>
+    fn gap_to_taffy(&self) -> TaffySize<taffy::style::LengthPercentage> {
+        // In device pixels. Sums of whole pixels and multiples of this power of two stay exact.
+        const LINE_BREAK_TOLERANCE: f32 = 1. / 1024.;
+
+        let mut gap = self.gap.to_taffy(self.rem_size, self.scale_factor);
+        if !self.wraps_fractions {
+            return gap;
+        }
+        let axis = main_axis(self.flex_direction);
+        if let DefiniteLength::Absolute(length) = self.gap.along(axis) {
+            let length: f32 = length.to_taffy(self.rem_size, self.scale_factor);
+            let narrower = taffy::style::LengthPercentage::length(length - LINE_BREAK_TOLERANCE);
+            match axis {
+                Axis::Horizontal => gap.width = narrower,
+                Axis::Vertical => gap.height = narrower,
+            }
+        }
+        gap
+    }
+
+    /// Whether the size along `axis` is a fraction of the container. Absolute lengths and
+    /// measured content are whole device pixels, which add up exactly.
+    fn is_fractional_along(&self, axis: Axis) -> bool {
+        [
+            self.size.along(axis),
+            self.min_size.along(axis),
+            self.max_size.along(axis),
+            self.flex_basis,
+        ]
+        .into_iter()
+        .any(|length| matches!(length, Length::Definite(DefiniteLength::Fraction(_))))
+    }
+}
+
+fn main_axis(direction: crate::FlexDirection) -> Axis {
+    match direction {
+        crate::FlexDirection::Row | crate::FlexDirection::RowReverse => Axis::Horizontal,
+        crate::FlexDirection::Column | crate::FlexDirection::ColumnReverse => Axis::Vertical,
     }
 }
 
@@ -2281,6 +2360,66 @@ mod tests {
                 assert_eq!(bounds.origin, point(px(31. / SCALE), px(0.)));
             },
         );
+    }
+
+    #[crate::test]
+    fn fractions_that_fill_a_wrapping_container_stay_on_one_line(cx: &mut TestAppContext) {
+        const LENGTHS: Range<u16> = 20..400;
+        const COUNTS: [usize; 2] = [3, 6];
+
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                let containers = LENGTHS.flat_map(|length| {
+                    COUNTS.into_iter().flat_map(move |count| {
+                        let fraction = relative(1. / count as f32);
+                        let items = |name: &'static str| {
+                            (0..count).map(move |index| {
+                                div().size(px(10.)).debug_selector(move || {
+                                    format!("{name}-{length}-{count}-{index}")
+                                })
+                            })
+                        };
+                        [
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .w(px(length.into()))
+                                .children(items("row").map(|item| item.w(fraction))),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_wrap()
+                                .h(px(length.into()))
+                                .children(items("column").map(|item| item.h(fraction))),
+                        ]
+                    })
+                });
+                div().children(containers).into_any_element()
+            })]),
+        });
+
+        for scale_factor in [1., 1.25, 1.5, 2.] {
+            cx.simulate_window_scale_factor_change(window.into(), scale_factor);
+            cx.run_until_parked();
+            let bounds = window
+                .update(cx, |_, window, _| {
+                    window.rendered_frame.debug_bounds.clone()
+                })
+                .unwrap();
+            for length in LENGTHS {
+                for count in COUNTS {
+                    let origin = |name, index: usize| {
+                        bounds[format!("{name}-{length}-{count}-{index}").as_str()].origin
+                    };
+                    assert_eq!(
+                        (origin("row", 0).y, origin("column", 0).x),
+                        (origin("row", count - 1).y, origin("column", count - 1).x),
+                        "{count} items in {length}px at {scale_factor}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
