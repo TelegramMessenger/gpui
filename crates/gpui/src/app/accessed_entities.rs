@@ -35,7 +35,9 @@ impl AccessRecording {
         let mut state = self.0.borrow_mut();
         debug_assert_eq!(state.uses, 0, "the window already tracks this recording");
         state.entities.extend(scope.entities.iter().copied());
-        state.recordings.append(&mut scope.recordings);
+        if !scope.recordings.is_empty() {
+            state.recordings.append(&mut scope.recordings);
+        }
     }
 }
 
