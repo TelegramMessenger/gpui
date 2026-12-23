@@ -7010,6 +7010,11 @@ impl Window {
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
             }
+            PlatformInput::MousePressure(pressure) => {
+                self.mouse_position = pressure.position;
+                self.modifiers = pressure.modifiers;
+                PlatformInput::MousePressure(pressure)
+            }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
                 PlatformInput::MouseExited(mouse_exited)
@@ -7092,10 +7097,7 @@ impl Window {
                 self.mouse_position = back.start_position;
                 PlatformInput::BackGesture(back)
             }
-            PlatformInput::MousePressure(_)
-            | PlatformInput::Touch(_)
-            | PlatformInput::KeyDown(_)
-            | PlatformInput::KeyUp(_) => event,
+            PlatformInput::Touch(_) | PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
         self.pending_modifier.saw_other_input |= match &event {

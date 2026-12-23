@@ -200,7 +200,9 @@ impl Interactivity {
         self.mouse_listeners
             .push(ElementMouseListener::new::<MousePressureEvent>(
                 move |event, phase, hitbox, window, cx| {
-                    if phase == DispatchPhase::Capture && hitbox.is_hovered(window) {
+                    if phase == DispatchPhase::Capture
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
+                    {
                         (listener)(event, window, cx)
                     }
                 },
@@ -4785,6 +4787,64 @@ mod tests {
             });
             assert_eq!(events.take(), expected);
         }
+    }
+
+    #[gpui::test]
+    fn pressure_reaches_its_position_in_both_phases_after_a_key_press(cx: &mut TestAppContext) {
+        struct Panes(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Render for Panes {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let record = |name| {
+                    let events = self.0.clone();
+                    move |_: &MousePressureEvent, _: &mut Window, _: &mut App| {
+                        events.borrow_mut().push(name)
+                    }
+                };
+                let events = self.0.clone();
+                div()
+                    .id("panes")
+                    .focusable()
+                    .flex()
+                    .on_modifiers_changed(move |_, _, _| events.borrow_mut().push("modifiers"))
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .capture_mouse_pressure(record("left capture"))
+                            .on_mouse_pressure(record("left bubble")),
+                    )
+                    .child(
+                        div()
+                            .size(px(50.))
+                            .capture_mouse_pressure(record("right capture"))
+                            .on_mouse_pressure(record("right bubble")),
+                    )
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Panes(events.clone()));
+        cx.simulate_mouse_down(
+            point(px(49.), px(10.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.simulate_keystrokes("a");
+        let position = point(px(51.), px(10.));
+        cx.simulate_event(MousePressureEvent {
+            position,
+            stage: crate::PressureStage::Force,
+            modifiers: Modifiers::shift(),
+            pressure: 0.75,
+        });
+        assert_eq!(events.take(), ["right capture", "right bubble"]);
+        cx.update(|window, _| {
+            assert_eq!(window.mouse_position(), position);
+            assert_eq!(window.modifiers(), Modifiers::shift());
+            assert!(window.last_input_was_keyboard());
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_eq!(events.take(), ["modifiers"]);
     }
 
     #[gpui::test]
