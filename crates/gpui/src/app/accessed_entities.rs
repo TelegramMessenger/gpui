@@ -1,3 +1,5 @@
+use crate::scene::BufferRetention;
+
 use super::EntityId;
 use gpui_util::collections::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -46,6 +48,7 @@ impl AccessRecording {
 #[derive(Default)]
 pub(super) struct TrackedEntities {
     uses: FxHashMap<EntityId, usize>,
+    uses_retention: BufferRetention,
     frame: AccessRecording,
 }
 
@@ -77,6 +80,13 @@ impl TrackedEntities {
         self.add(&frame, is_alive, &mut changes.added);
         let previous = std::mem::replace(&mut self.frame, frame);
         self.subtract(previous, &mut changes.removed, spare);
+        if let Some(target) = self.uses_retention.shrink_target(
+            self.uses.len(),
+            self.uses.capacity(),
+            size_of::<(EntityId, usize)>(),
+        ) {
+            self.uses.shrink_to(target);
+        }
         changes
     }
 
@@ -152,4 +162,113 @@ impl TrackedEntities {
 pub(super) struct TrackedEntityChanges {
     pub(super) added: Vec<EntityId>,
     pub(super) removed: Vec<EntityId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc};
+
+    use crate::{
+        AppContext as _, Context, Empty, Entity, IntoElement, Render, TestAppContext, Window,
+    };
+
+    #[gpui::test]
+    fn replacing_a_root_reclaims_its_dependency_table_capacity(cx: &mut TestAppContext) {
+        struct Reader {
+            models: Vec<Entity<()>>,
+            renders: Rc<Cell<usize>>,
+        }
+
+        impl Render for Reader {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                for model in &self.models {
+                    model.read(cx);
+                }
+                self.renders.set(self.renders.get() + 1);
+                Empty
+            }
+        }
+
+        let previous_dependencies =
+            cx.update(|cx| (0..8192).map(|_| cx.new(|_| ())).collect::<Vec<_>>());
+        let shared = cx.new(|_| ());
+        let window = cx.add_window(|_, _| Reader {
+            models: previous_dependencies
+                .iter()
+                .chain([&shared])
+                .cloned()
+                .collect(),
+            renders: Rc::default(),
+        });
+        cx.run_until_parked();
+
+        let previous_root = window.root(cx).unwrap().downgrade();
+        let capacity = |cx: &TestAppContext| {
+            cx.read(|cx| cx.tracked_entities[&window.window_id()].uses.capacity())
+        };
+        let peak_capacity = capacity(cx);
+        assert!(peak_capacity >= previous_dependencies.len());
+
+        let dependency = cx.new(|_| ());
+        let renders = Rc::new(Cell::new(0));
+        let root = window
+            .update(cx, |_, window, cx| {
+                window.replace_root(cx, |_, _| Reader {
+                    models: vec![dependency.clone(), shared.clone()],
+                    renders: renders.clone(),
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(previous_root.upgrade().is_none());
+
+        let assert_current_membership = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                let tracked = &cx.tracked_entities[&window.window_id()];
+                for current in [root.entity_id(), dependency.entity_id(), shared.entity_id()] {
+                    assert!(tracked.contains(current));
+                    assert!(
+                        cx.window_invalidators_by_entity[&current]
+                            .contains_key(&window.window_id())
+                    );
+                }
+                for old in &previous_dependencies {
+                    assert!(!tracked.contains(old.entity_id()));
+                    assert!(
+                        !cx.window_invalidators_by_entity
+                            .contains_key(&old.entity_id())
+                    );
+                }
+            });
+        };
+        assert_current_membership(cx);
+
+        let initial_renders = renders.get();
+        previous_dependencies[0].update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(renders.get(), initial_renders);
+
+        for _ in 0..64 {
+            dependency.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(renders.get(), initial_renders + 64);
+        assert_current_membership(cx);
+
+        let previous_dependency = previous_dependencies[0].downgrade();
+        let previous_dependency_id = previous_dependencies[0].entity_id();
+        drop(previous_dependencies);
+        cx.update(|_| ());
+        assert!(previous_dependency.upgrade().is_none());
+        assert!(cx.read(|cx| {
+            !cx.current_window_by_entity
+                .contains_key(&previous_dependency_id)
+        }));
+
+        let retained_capacity = capacity(cx);
+        assert!(
+            retained_capacity < peak_capacity / 4,
+            "retained capacity {retained_capacity}"
+        );
+    }
 }
