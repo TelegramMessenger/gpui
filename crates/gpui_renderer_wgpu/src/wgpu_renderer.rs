@@ -473,6 +473,7 @@ struct WgpuResources {
     instance_data: InstanceData,
     // Keep only the last binding for each of the six non-path instance arrays.
     instance_bind_groups: FxHashMap<&'static str, (u64, u64, wgpu::BindGroup)>,
+    path_tiles_bind_group: Option<([(u64, u64); 3], wgpu::BindGroup)>,
 }
 
 struct CachedTextureBindGroup {
@@ -2036,6 +2037,7 @@ impl WgpuRendererCore {
                 globals_buffer,
                 globals_bind_group,
                 instance_data,
+                path_tiles_bind_group: None,
                 instance_bind_groups: FxHashMap::default(),
             },
             atlas,
@@ -3413,6 +3415,24 @@ impl WgpuRendererCore {
         let tiles = self.write_instance_data(upload, &path_scratch.tiles)?;
 
         let resources = self.resources();
+        let binding = |bind_group| PathTileBinding {
+            tiles: InstanceBinding {
+                bind_group: Some(bind_group),
+                first_instance: tiles.first_instance,
+            },
+            paint_base: paints.first_instance,
+            curve_base: curves.first_instance,
+        };
+        let ranges = [&tiles, &curves, &paints].map(|a| (a.offset, a.size));
+        if let Some((cached, group)) = &resources.path_tiles_bind_group
+            && (self.uses_texture_instance_data
+                || cached
+                    .iter()
+                    .zip(ranges)
+                    .all(|(&(offset, size), (start, len))| offset == start && size >= len))
+        {
+            return Ok(binding(group.clone()));
+        }
         let bind_group = if self.uses_texture_instance_data {
             resources
                 .device
@@ -3446,14 +3466,8 @@ impl WgpuRendererCore {
                     ],
                 })
         };
-        Ok(PathTileBinding {
-            tiles: InstanceBinding {
-                bind_group: Some(bind_group),
-                first_instance: tiles.first_instance,
-            },
-            paint_base: paints.first_instance,
-            curve_base: curves.first_instance,
-        })
+        self.resources_mut().path_tiles_bind_group = Some((ranges, bind_group.clone()));
+        Ok(binding(bind_group))
     }
 
     fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
@@ -3564,6 +3578,7 @@ impl WgpuRendererCore {
         let uses_texture_instance_data = self.uses_texture_instance_data;
         let resources = self.resources_mut();
         resources.instance_bind_groups.clear();
+        resources.path_tiles_bind_group = None;
         if uses_texture_instance_data {
             let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
             let (instance_data, actual_capacity) =
@@ -6322,6 +6337,57 @@ mod tests {
         let mut offset = renderer.core.instance_data_alignment;
         let replaced = renderer.core.write_instances(&scene, &mut offset)?.quads;
         assert!(smaller.bind_group != replaced.bind_group);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn path_tile_bindings_follow_the_buffer_and_ranges() -> anyhow::Result<()> {
+        let mut builder = gpui::PathBuilder::fill();
+        builder.add_polygon(
+            &[
+                Point::default(),
+                gpui::point(gpui::px(8.), gpui::px(0.)),
+                gpui::point(gpui::px(0.), gpui::px(8.)),
+            ],
+            true,
+        );
+        let mask = ContentMask {
+            bounds: Bounds::new(Point::default(), gpui::size(gpui::px(8.), gpui::px(8.))),
+        };
+        let path = PaintedPath::new(builder.build()?, 1., mask, gpui::blue().into());
+        let mut paths = PathScratch::default();
+        paths.prepare(&[path], &[None]);
+        for uses_texture in [false, true] {
+            let mut renderer =
+                WgpuHeadlessRenderer::new_for_test(uses_texture, wgpu::CompositeAlphaMode::Opaque)?;
+            let shift = renderer.core.instance_data_alignment;
+            let write = |core: &mut WgpuRendererCore, paths: &PathScratch, mut offset| {
+                let mut upload = InstanceUpload {
+                    offset: &mut offset,
+                    frame_bytes: None,
+                    staging: None,
+                };
+                core.write_path_tiles(paths, &mut upload)
+                    .map(|binding| binding.tiles.bind_group)
+            };
+            let first = write(&mut renderer.core, &paths, 0)?;
+            assert!(first.is_some());
+            assert!(first == write(&mut renderer.core, &paths, 0)?);
+            let moved = write(&mut renderer.core, &paths, shift)?;
+            paths.tiles.push(paths.tiles[0]);
+            let larger = write(&mut renderer.core, &paths, shift)?;
+            if !renderer.core.uses_texture_instance_data {
+                assert!(first != moved);
+                assert!(moved != larger);
+            }
+            paths.tiles.pop();
+            let smaller = write(&mut renderer.core, &paths, shift)?;
+            assert!(larger == smaller);
+            let capacity = renderer.instance_data_capacity();
+            renderer.core.reallocate_instance_data(capacity);
+            assert!(smaller != write(&mut renderer.core, &paths, shift)?);
+        }
         Ok(())
     }
 
