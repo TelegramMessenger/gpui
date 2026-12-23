@@ -2850,6 +2850,7 @@ fn find_best_match(
             cosmic_text::Style::Italic | cosmic_text::Style::Oblique
         );
         let rank = (
+            stretch_rank(face_info.stretch),
             is_italic != target_italic,
             weight_rank(target_weight, candidate.weight.0),
         );
@@ -2861,6 +2862,15 @@ fn find_best_match(
     }
 
     Ok(best_index)
+}
+
+/// Where `stretch` comes in the order CSS tries the widths of a family for text of normal
+/// width: the lowest rank wins. <https://www.w3.org/TR/css-fonts-4/#font-style-matching>
+#[cfg(not(feature = "font-kit"))]
+fn stretch_rank(stretch: Stretch) -> (bool, u16) {
+    let normal = Stretch::Normal.to_number();
+    let width = stretch.to_number();
+    (width > normal, width.abs_diff(normal))
 }
 
 /// Where `weight` comes in the order CSS tries the weights of a family for `target`: the
@@ -4307,6 +4317,16 @@ mod tests {
 
     /// `data` with the weight class of its `OS/2` table set to `weight`.
     fn with_weight(data: &[u8], weight: u16) -> Result<Vec<u8>> {
+        with_os2_field(data, 4, weight)
+    }
+
+    /// `data` with the width class of its `OS/2` table set to `width`.
+    fn with_width(data: &[u8], width: u16) -> Result<Vec<u8>> {
+        with_os2_field(data, 6, width)
+    }
+
+    /// `data` with the field at `field_offset` of its `OS/2` table set to `value`.
+    fn with_os2_field(data: &[u8], field_offset: usize, value: u16) -> Result<Vec<u8>> {
         let record = data
             .windows(4)
             .position(|tag| tag == b"OS/2")
@@ -4314,11 +4334,11 @@ mod tests {
         let offset = data
             .get(record + 8..record + 12)
             .context("truncated font")?;
-        let offset = u32::from_be_bytes(offset.try_into()?) as usize;
+        let field = u32::from_be_bytes(offset.try_into()?) as usize + field_offset;
         let mut data = data.to_vec();
-        data.get_mut(offset + 4..offset + 6)
+        data.get_mut(field..field + 2)
             .context("truncated OS/2 table")?
-            .copy_from_slice(&weight.to_be_bytes());
+            .copy_from_slice(&value.to_be_bytes());
         Ok(data)
     }
 
@@ -4343,6 +4363,30 @@ mod tests {
             })?;
             let (weight, _) = text_system.font_weight_and_style(font_id)?;
             assert_eq!(weight, gpui::FontWeight(expected), "requested {requested}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_face_of_normal_width_is_preferred() -> Result<()> {
+        for (widths, expected) in [
+            (&[Stretch::Condensed, Stretch::Normal][..], Stretch::Normal),
+            (&[Stretch::Expanded, Stretch::Normal], Stretch::Normal),
+            (
+                &[Stretch::SemiExpanded, Stretch::Condensed],
+                Stretch::Condensed,
+            ),
+        ] {
+            let text_system = CosmicTextSystem::new_without_system_fonts("Lilex");
+            for width in widths {
+                let font = with_width(LILEX, width.to_number())?;
+                text_system.add_fonts(vec![Cow::Owned(font)])?;
+            }
+            let font_id = text_system.font_id(&gpui::font("Lilex"))?;
+            let state = text_system.0.read();
+            let face_id = state.loaded_font(font_id).font.id();
+            let face = state.font_system.db().face(face_id).context("no face")?;
+            assert_eq!(face.stretch, expected, "{widths:?}");
         }
         Ok(())
     }
