@@ -1329,6 +1329,36 @@ mod test {
     }
 
     #[gpui::test]
+    fn dragging_the_scrollbar_to_the_end_is_scrolled_to_end(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(1.5));
+        for count in 100..140 {
+            let handle = UniformListScrollHandle::new();
+            let draw = |cx: &mut VisualTestContext| {
+                cx.draw(point(px(0.), px(0.)), size(px(100.), px(400.)), |_, cx| {
+                    cx.new(|_| TestList {
+                        handle: handle.clone(),
+                        count,
+                        row: px(35. / 1.5),
+                        padding: px(0.),
+                        flipped: false,
+                        rows: Default::default(),
+                    })
+                    .into_any_element()
+                });
+            };
+            draw(cx);
+            assert_eq!(handle.is_scrolled_to_end(), Some(false));
+
+            // A scrollbar only knows the offsets in `Pixels`.
+            let base = handle.0.borrow().base_handle.clone();
+            base.set_offset(point(px(0.), -base.max_offset().y));
+            draw(cx);
+            assert_eq!(handle.is_scrolled_to_end(), Some(true), "{count} rows");
+        }
+    }
+
+    #[gpui::test]
     fn nearest_scroll_stays_inside_a_row_taller_than_the_viewport(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         let handle = UniformListScrollHandle::new();

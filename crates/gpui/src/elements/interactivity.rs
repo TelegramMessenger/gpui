@@ -4495,7 +4495,19 @@ impl ScrollHandle {
         {
             state.active_item = None;
         }
-        *state.offset.borrow_mut() = position.map(PrecisePixels::from);
+        // `max_offset` rounds to the precision of `Pixels`. Setting the offset it returned
+        // has to reach the exact end.
+        let precise = |offset: Pixels, max: PrecisePixels| {
+            if offset == -Pixels::from(max) {
+                -max
+            } else {
+                offset.into()
+            }
+        };
+        *state.offset.borrow_mut() = point(
+            precise(position.x, state.max_offset.x),
+            precise(position.y, state.max_offset.y),
+        );
     }
 
     /// Get the logical scroll top, based on a child index and a pixel offset.
