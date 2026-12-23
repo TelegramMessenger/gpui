@@ -3744,9 +3744,17 @@ impl ScrollAnchor {
         let this = self.clone();
 
         window.on_next_frame(move |_, _| {
-            let viewport_bounds = this.handle.bounds();
-            let self_bounds = *this.last_origin.borrow();
-            this.handle.set_offset(viewport_bounds.origin - self_bounds);
+            let state = this.handle.0.borrow();
+            let target =
+                (state.bounds.origin - *this.last_origin.borrow()).map(PrecisePixels::from);
+            let mut offset = state.offset.borrow_mut();
+            // The user has no way to scroll an axis with visible overflow back.
+            if state.overflow.x != Overflow::Visible {
+                offset.x = target.x;
+            }
+            if state.overflow.y != Overflow::Visible {
+                offset.y = target.y;
+            }
         });
     }
 }
@@ -4046,7 +4054,9 @@ impl ScrollHandle {
                         }
                     }
                     ScrollStrategy::Top => {
-                        scroll_offset.y = viewport.top() - bounds.top();
+                        if state.overflow.y != Overflow::Visible {
+                            scroll_offset.y = viewport.top() - bounds.top();
+                        }
                     }
                 }
 
@@ -7666,6 +7676,65 @@ mod tests {
             paths: ExternalPaths(smallvec::smallvec!["file.txt".into()]),
         });
         assert!(paints.get() > 0);
+    }
+
+    #[gpui::test]
+    fn scrolling_to_a_target_leaves_the_axis_that_does_not_scroll(cx: &mut TestAppContext) {
+        struct Page {
+            handle: ScrollHandle,
+            anchor: ScrollAnchor,
+        }
+
+        impl Render for Page {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("page")
+                    .size(px(100.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.handle)
+                    .child(div().w(px(300.)).h(px(80.)))
+                    .child(
+                        div().pl(px(25.)).child(
+                            div()
+                                .id("target")
+                                .anchor_scroll(Some(self.anchor.clone()))
+                                .h(px(10.)),
+                        ),
+                    )
+                    .child(div().h(px(200.)))
+            }
+        }
+
+        let handle = ScrollHandle::new();
+        let anchor = ScrollAnchor::for_handle(handle.clone());
+        let (_, cx) = cx.add_window_view(|_, _| Page {
+            handle: handle.clone(),
+            anchor: anchor.clone(),
+        });
+        let platform = cx.platform_window();
+        cx.update(|window, cx| anchor.scroll_to(window, cx));
+        platform.simulate_frame_request(Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(handle.offset(), point(px(0.), px(-80.)));
+
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        handle.scroll_to_top_of_item(2);
+        cx.draw(Point::default(), size(px(100.), px(100.)), |_, cx| {
+            let item = || div().flex_none().w(px(60.));
+            let strip = div()
+                .id("strip")
+                .size_full()
+                .flex()
+                .overflow_x_scroll()
+                .track_scroll(&handle)
+                .child(item().h(px(150.)))
+                .child(item())
+                .child(item().mt(px(20.)).h(px(50.)));
+            ScrollView::wrap(strip, cx)
+        });
+        assert_eq!(handle.offset(), point(px(-80.), px(0.)));
     }
 
     #[gpui::test]
