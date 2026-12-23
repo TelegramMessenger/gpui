@@ -366,6 +366,109 @@ fn continuous_corners_match_core_animation() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn rounded_div_outlines_match_unsplit_quads_at_display_scales() -> Result<()> {
+    use gpui::{
+        AppContext as _, Context, HeadlessAppContext, IntoElement, ParentElement as _, Render,
+        Styled as _, Window, canvas, div,
+    };
+    use std::{collections::HashSet, sync::Arc};
+
+    struct Outlines;
+
+    impl Render for Outlines {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let cases = [
+                (28., 12., 6., [0.5, 2., 4., 1.], CornerCurve::Circular),
+                (28., 12., 6., [0.5, 2., 4., 1.], CornerCurve::Continuous),
+                (300., 50., 25., [1., 1., 1., 1.], CornerCurve::Continuous),
+                (502., 64., 32., [1., 2., 4., 0.], CornerCurve::Continuous),
+            ];
+            div()
+                .size_full()
+                .bg(gpui::black())
+                .flex()
+                .flex_col()
+                .children(cases.map(
+                    |(width, height, radius, [top, right, bottom, left], curve)| {
+                        canvas(
+                            move |bounds, window, cx| {
+                                let mut outline = div()
+                                    .size_full()
+                                    .rounded(px(radius))
+                                    .border_t(px(top))
+                                    .border_r(px(right))
+                                    .border_b(px(bottom))
+                                    .border_l(px(left))
+                                    .border_color(gpui::white())
+                                    .bg(gpui::transparent_black())
+                                    .into_any_element();
+                                outline.prepaint_as_root(
+                                    bounds.origin,
+                                    bounds.size.into(),
+                                    window,
+                                    cx,
+                                );
+                                outline
+                            },
+                            move |_, mut outline, window, cx| {
+                                window.with_corner_curve(curve, |window| outline.paint(window, cx));
+                            },
+                        )
+                        .w(px(width))
+                        .h(px(height))
+                    },
+                ))
+        }
+    }
+
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_text_system(),
+        Arc::new(()),
+        gpui_platform::current_headless_renderer,
+    );
+    let mut renderer = headless_renderer()?;
+    let window = cx.open_window(size(px(502.), px(138.)), |_, cx| cx.new(|_| Outlines))?;
+    for scale in [1., 1.5, 2.] {
+        cx.simulate_window_scale_factor_change(window.into(), scale);
+        cx.run_until_parked();
+        let quads = cx.update_window(window.into(), |_, window, cx| {
+            assert_eq!(window.scale_factor(), scale);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.painted_quads()
+        })?;
+        let mut unsplit = Scene::default();
+        let mut bounds = HashSet::new();
+        for mut quad in quads {
+            if bounds.insert(quad.bounds) {
+                quad.content_mask = ContentMask {
+                    bounds: quad.bounds,
+                };
+                unsplit.insert_primitive(quad);
+            }
+        }
+        assert_eq!(bounds.len(), 5, "at {scale}x");
+        unsplit.finish();
+
+        let actual = cx.capture_screenshot(window.into())?;
+        let expected = renderer.render_scene_to_image(&unsplit, actual.size())?;
+        let width = usize::from(actual.size().width);
+        for (index, (&actual, &expected)) in
+            actual.pixels().iter().zip(expected.pixels()).enumerate()
+        {
+            assert!(
+                colors_match(actual, expected),
+                "at {scale}x, pixel ({}, {}) was {actual:?}, expected {expected:?}",
+                index % width,
+                index / width,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn wide_borders_extend_past_the_middle_of_a_quad() -> Result<()> {
     let mut renderer = headless_renderer()?;

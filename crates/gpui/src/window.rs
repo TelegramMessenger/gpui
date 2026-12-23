@@ -6689,6 +6689,14 @@ impl Window {
         // A corner's inner border edge is a quarter ellipse around the
         // corner's center, with the border widths taken off its radius.
         let corner_inset = |radius: ScaledPixels, width_x: ScaledPixels, width_y: ScaledPixels| {
+            if quad.corner_curve == CornerCurve::Continuous {
+                let reach = radius * 1.528665;
+                return if size.width >= size.height {
+                    point(width_x.max(reach), width_y)
+                } else {
+                    point(width_x, width_y.max(reach))
+                };
+            }
             point(
                 width_x.max(radius - (radius - width_x) * cos),
                 width_y.max(radius - (radius - width_y) * sin),
