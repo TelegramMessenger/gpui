@@ -2947,6 +2947,8 @@ impl Interactivity {
                         // so that it happens even if another event handler stops
                         // propagation.
                         DispatchPhase::Capture => {
+                            // A stopped release never reaches the bubble phase to take this.
+                            captured_mouse_down = None;
                             let mut pending_mouse_down = pending_mouse_down.borrow_mut();
                             if pending_mouse_down.as_ref().is_some_and(|mouse_down| {
                                 mouse_down.button != event.button
@@ -4407,6 +4409,56 @@ mod tests {
         }
         cx.simulate_mouse_up(inside, MouseButton::Left, Modifiers::none());
         assert_eq!(clicks.get(), 1);
+    }
+
+    #[gpui::test]
+    fn a_stopped_release_does_not_leave_a_click_for_the_next_release(cx: &mut TestAppContext) {
+        struct Row(Rc<Cell<usize>>);
+
+        impl Render for Row {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("row")
+                    .size(px(50.))
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(Cell::new(0));
+        let (_, cx) = cx.add_window_view(|_, _| Row(clicks.clone()));
+        // Both clicks arrive before the next frame.
+        cx.update(|window, cx| {
+            for position in [point(px(10.), px(10.)), point(px(200.), px(200.))] {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+        });
+        assert_eq!(clicks.get(), 0);
     }
 
     #[gpui::test]
