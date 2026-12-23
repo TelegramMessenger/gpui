@@ -1383,31 +1383,60 @@ impl<T: KeyedItem> SumTree<T> {
                 (*height, children)
             }
             Node::Leaf {
-                items: old_items, ..
+                summary,
+                items: old_items,
+                item_summaries,
             } => {
-                let mut old_items = mem::take(old_items).into_iter().peekable();
-                let mut old_key = old_items.peek().map(T::key);
-                let mut merged = Vec::new();
-                while let Some((key, item)) =
-                    items.next_if(|(key, _)| bound.is_none_or(|bound| key <= bound))
-                {
-                    while old_key.as_ref().is_some_and(|old_key| *old_key < key) {
-                        merged.extend(old_items.next());
-                        old_key = old_items.peek().map(T::key);
+                let mut index = 0;
+                let mut old_key = old_items.first().map(T::key);
+                let mut overflow = std::iter::from_fn(|| {
+                    while let Some((key, item)) =
+                        items.next_if(|(key, _)| bound.is_none_or(|bound| key <= bound))
+                    {
+                        while old_key.as_ref().is_some_and(|old_key| *old_key < key) {
+                            index += 1;
+                            old_key = old_items.get(index).map(T::key);
+                        }
+                        let item_summary = item.summary(cx);
+                        if old_key.as_ref() == Some(&key) {
+                            removed.push(mem::replace(&mut old_items[index], item));
+                            item_summaries[index] = item_summary;
+                            old_key = old_items.get(index + 1).map(T::key);
+                        } else if old_items.is_full() {
+                            return Some((index, item, item_summary));
+                        } else {
+                            old_items.insert(index, item).unwrap_oob();
+                            item_summaries.insert(index, item_summary).unwrap_oob();
+                        }
+                        index += 1;
                     }
-                    if old_key.as_ref() == Some(&key) {
-                        removed.extend(old_items.next());
-                        old_key = old_items.peek().map(T::key);
-                    }
-                    merged.push(item);
-                }
-                merged.extend(old_items);
+                    None
+                });
 
-                let mut merged = merged.into_iter();
-                let mut leaves = node_sizes(merged.len()).map(|size| {
-                    let items: ArrayVec<T, _, _> = merged.by_ref().take(size).collect();
-                    let item_summaries: ArrayVec<_, _, _> =
-                        items.iter().map(|item| item.summary(cx)).collect();
+                let Some(first) = overflow.next() else {
+                    *summary = sum(item_summaries.iter(), cx);
+                    return Vec::new();
+                };
+
+                // Only a batch can overflow by more than one. Keep the insertion
+                // positions relative to the full leaf until we know the split sizes.
+                let rest: Vec<_> = overflow.collect();
+                let sizes = node_sizes(old_items.len() + 1 + rest.len());
+                let mut extra = std::iter::once(first).chain(rest).peekable();
+                let mut old = mem::take(old_items)
+                    .into_iter()
+                    .zip(mem::take(item_summaries));
+                let mut consumed = 0;
+                let mut merged = std::iter::from_fn(|| {
+                    if let Some((_, item, summary)) = extra.next_if(|entry| entry.0 == consumed) {
+                        return Some((item, summary));
+                    }
+                    consumed += 1;
+                    old.next()
+                });
+                let mut leaves = sizes.map(|size| {
+                    let (items, item_summaries): (ArrayVec<_, _, _>, ArrayVec<_, _, _>) =
+                        merged.by_ref().take(size).unzip();
                     Node::Leaf {
                         summary: sum(item_summaries.iter(), cx),
                         items,
@@ -2141,6 +2170,51 @@ mod tests {
         let removed = tree.edit(vec![Edit::Insert(5), Edit::Insert(5)], ());
         assert_eq!(removed, vec![5, 5]);
         assert_eq!(tree.items(()), vec![1, 2, 3, 5, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn insert_reuses_leaf_summaries() {
+        use std::cell::Cell;
+
+        #[derive(Clone)]
+        struct Entry<'a>(u8, u8, &'a Cell<usize>);
+
+        impl Item for Entry<'_> {
+            type Summary = IntegersSummary;
+
+            fn summary(&self, (): ()) -> IntegersSummary {
+                self.2.set(self.2.get() + 1);
+                IntegersSummary {
+                    max: self.0,
+                    ..self.1.summary(())
+                }
+            }
+        }
+
+        impl KeyedItem for Entry<'_> {
+            type Key = u8;
+
+            fn key(&self) -> u8 {
+                self.0
+            }
+        }
+
+        let calls = Cell::new(0);
+        let mut tree = SumTree::from_iter([2, 4, 6, 8].map(|key| Entry(key, key, &calls)), ());
+        let snapshot = tree.clone();
+        calls.set(0);
+        let old = tree.insert_or_replace(Entry(4, 10, &calls), ());
+        assert_eq!(calls.replace(0), 1);
+        assert_eq!(old.map(|entry| entry.1), Some(4));
+        assert_eq!(tree.summary().sum, 26);
+
+        assert!(tree.insert_or_replace(Entry(3, 3, &calls), ()).is_none());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(tree.0.height(), 1);
+        assert_eq!(tree.summary().sum, 29);
+        assert!(tree.iter().map(|entry| entry.1).eq([2, 3, 10, 6, 8]));
+        assert_eq!(snapshot.summary().sum, 20);
+        assert!(snapshot.iter().map(|entry| entry.1).eq([2, 4, 6, 8]));
     }
 
     #[test]
