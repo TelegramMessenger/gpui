@@ -2,13 +2,19 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+#[cfg(any(test, feature = "headless-renderer"))]
+mod changing_scene;
 mod composite;
+mod damage;
 mod painted_frame;
 
+#[cfg(any(test, feature = "headless-renderer"))]
+pub use changing_scene::ChangingScene;
 use composite::CompositeState;
 pub use composite::{CompositeCounters, CompositeGroup, CompositePath};
 #[cfg(any(test, feature = "test-support"))]
 pub use composite::{CompositeImage, max_channel_delta};
+pub use damage::{Damage, DamageRegion, FrameDamage, FrameTarget, MAX_DAMAGE_REGIONS};
 pub use painted_frame::PaintedFrame;
 
 use bounds_tree::BoundsTree;

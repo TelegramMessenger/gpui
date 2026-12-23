@@ -10,10 +10,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, DevicePixels, Edges, GpuSpecs, Hsla, MonochromeSprite,
-    PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite,
-    PrimitiveBatch, Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline,
-    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage,
+    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Rgba,
+    Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -69,7 +70,6 @@ use windows::{
 };
 
 use crate::FontRenderingParams;
-use crate::damage::{Damage, FrameDamage, FrameTarget, MAX_REGIONS, Region};
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{
     DirectXDevices, max_texture_dimension, try_to_recover_from_device_lost,
@@ -280,7 +280,7 @@ enum SolidFill {
     None,
     /// An edge is too close to the center of a pixel to tell which side it's on.
     Uncertain,
-    Pixels(Region, Hsla),
+    Pixels(DamageRegion, Hsla),
 }
 
 fn solid_fill(quad: &Quad) -> SolidFill {
@@ -334,7 +334,7 @@ fn solid_fill(quad: &Quad) -> SolidFill {
         }
         edges.map(f32::round)
     };
-    let region = Region {
+    let region = DamageRegion {
         left: left as i32,
         top: top as i32,
         right: right as i32,
@@ -346,14 +346,12 @@ fn solid_fill(quad: &Quad) -> SolidFill {
     SolidFill::Pixels(region, color)
 }
 
-impl From<Region> for RECT {
-    fn from(region: Region) -> Self {
-        Self {
-            left: region.left,
-            top: region.top,
-            right: region.right,
-            bottom: region.bottom,
-        }
+fn rect(region: DamageRegion) -> RECT {
+    RECT {
+        left: region.left,
+        top: region.top,
+        right: region.right,
+        bottom: region.bottom,
     }
 }
 
@@ -539,7 +537,7 @@ impl D3D11Renderer {
             .filter(|_| clear_depth_rects)
             .and_then(Damage::sparse_regions);
         let scissor = match partial {
-            Some((_, damage)) => damage.bounds.into(),
+            Some((_, damage)) => rect(damage.bounds),
             None => RECT {
                 left: 0,
                 top: 0,
@@ -592,10 +590,10 @@ impl D3D11Renderer {
                 } else {
                     device_context.ClearDepthStencilView(depth_view, D3D11_CLEAR_DEPTH.0, depth, 0);
                 }
-                let mut rects = [RECT::default(); MAX_REGIONS];
+                let mut rects = [RECT::default(); MAX_DAMAGE_REGIONS];
                 let rects = if let Some(regions) = regions {
-                    for (rect, region) in rects.iter_mut().zip(regions) {
-                        *rect = (*region).into();
+                    for (target, region) in rects.iter_mut().zip(regions) {
+                        *target = rect(*region);
                     }
                     let rects = &rects[..regions.len()];
                     context.ClearView(depth_view, &[0.0; 4], Some(rects));
@@ -1022,7 +1020,7 @@ impl D3D11Renderer {
             .depth_stencil_view
             .as_ref()
             .context("missing depth stencil view")?;
-        let whole_target = Region {
+        let whole_target = DamageRegion {
             left: 0,
             top: 0,
             right: self.width as i32,
@@ -1045,12 +1043,12 @@ impl D3D11Renderer {
                 }
                 SolidFill::Pixels(region, color) => (region, color),
             };
-            let mut rects = [RECT::default(); MAX_REGIONS];
+            let mut rects = [RECT::default(); MAX_DAMAGE_REGIONS];
             let mut count = 0;
             for damaged in regions {
-                let rect = region.intersect(*damaged);
-                if !rect.is_empty() {
-                    rects[count] = rect.into();
+                let cleared = region.intersect(*damaged);
+                if !cleared.is_empty() {
+                    rects[count] = rect(cleared);
                     count += 1;
                 }
             }

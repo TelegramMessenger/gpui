@@ -2,14 +2,15 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedFrame, PaintedPath, PathCurve,
-    PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
-    quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, FrameDamage, GpuSpecs, MAX_DAMAGE_REGIONS, PaintedFrame,
+    PaintedPath, PathCurve, PathPaint, PathTile, PrimitiveBatch, ScaledPixels, Scene, Size,
+    get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -374,7 +375,9 @@ impl PathScratch {
 mod custom;
 mod effect;
 mod group_targets;
+mod kept_frame;
 use group_targets::GroupTargetPool;
+use kept_frame::{KeptFrame, uncovered};
 struct WgpuRendererCore {
     custom: custom::Cache,
     effects: effect::Effects,
@@ -398,6 +401,10 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
+    kept_frame: Option<KeptFrame>,
+    damage: FrameDamage,
+    /// Whether the last frame changed most of the window.
+    mostly_changed: bool,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
     group_targets: GroupTargetPool,
@@ -706,7 +713,7 @@ impl WgpuRenderer {
         }
 
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: surface_usage(&surface_caps),
+            usage: surface_usage(&surface_caps, adapter.get_info().device_type),
             format: formats.texture,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
@@ -1351,7 +1358,7 @@ impl WgpuPipelines {
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: depth_format,
                         depth_write_enabled: Some(false),
-                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                         stencil: wgpu::StencilState::default(),
                         bias: wgpu::DepthBiasState::default(),
                     }),
@@ -1418,6 +1425,7 @@ impl WgpuRenderer {
         self.is_bgr = is_bgr;
         if let Some(core) = self.core_mut() {
             core.is_bgr = is_bgr;
+            core.damage.reset();
         }
     }
 
@@ -1523,6 +1531,8 @@ impl WgpuRenderer {
                 .observe_error(&mut self.observed_error_generation)
         }) {
             self.failed_frame_count += 1;
+            // The frame that failed may be missing from it.
+            core.kept_frame = None;
             log::error!(
                 "GPU error during frame (failure {} of 10): {error}",
                 self.failed_frame_count
@@ -1572,14 +1582,17 @@ impl WgpuRenderer {
             format: Some(SurfaceFormats::of(&self.surface_config).view),
             ..Default::default()
         });
-        if let Err(error) = core.render_frame(
-            scene,
-            &frame.texture,
-            &frame_view,
-            size,
-            wgpu::Color::TRANSPARENT,
-            None,
-        ) {
+        let clear_color = wgpu::Color::TRANSPARENT;
+        let keeps_frames = self
+            .surface_config
+            .usage
+            .contains(wgpu::TextureUsages::COPY_DST);
+        let rendered = if keeps_frames {
+            core.render_changes(scene, &frame.texture, &frame_view, clear_color)
+        } else {
+            core.render_frame(scene, &frame.texture, &frame_view, size, clear_color, None)
+        };
+        if let Err(error) = rendered {
             log::error!("{error:#}");
             return false;
         }
@@ -1731,6 +1744,9 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
+            kept_frame: None,
+            damage: FrameDamage::default(),
+            mostly_changed: false,
             target_format,
             max_texture_size,
             group_targets: GroupTargetPool::new(),
@@ -1747,6 +1763,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.kept_frame = None;
         self.rebuild_pipelines_with_depth(
             surface_format,
             alpha_mode,
@@ -1793,9 +1810,20 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
-        self.render_frame_damaged(scene, target, target_view, size, clear_color, None, queries)
+        self.render_frame_damaged(
+            scene,
+            target,
+            target_view,
+            size,
+            clear_color,
+            None,
+            None,
+            queries,
+        )
     }
 
+    /// Draws the parts of `scene` in `damage`, or all of it, and then copies `target` to
+    /// `copy_to`.
     fn render_frame_damaged(
         &mut self,
         scene: &Scene,
@@ -1803,7 +1831,8 @@ impl WgpuRendererCore {
         target_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        damage: Option<gpui::Bounds<DevicePixels>>,
+        damage: Option<&[Bounds<DevicePixels>]>,
+        copy_to: Option<&wgpu::Texture>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -1839,6 +1868,7 @@ impl WgpuRendererCore {
             size,
             clear_color,
             damage,
+            copy_to,
             queries,
         )
         .inspect_err(|_| {
@@ -1855,7 +1885,8 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        damage: Option<gpui::Bounds<DevicePixels>>,
+        damage: Option<&[Bounds<DevicePixels>]>,
+        copy_to: Option<&wgpu::Texture>,
         queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         self.group_targets.prepare(
@@ -1871,6 +1902,7 @@ impl WgpuRendererCore {
             size,
             clear_color,
             damage,
+            copy_to,
             queries,
         );
         match recorded {
@@ -1893,7 +1925,8 @@ impl WgpuRendererCore {
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
         clear_color: wgpu::Color,
-        damage: Option<gpui::Bounds<DevicePixels>>,
+        damage: Option<&[Bounds<DevicePixels>]>,
+        copy_to: Option<&wgpu::Texture>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<Option<wgpu::SubmissionIndex>> {
         let depth_scale = quad_depth_scale(scene.quads.len());
@@ -1953,6 +1986,52 @@ impl WgpuRendererCore {
         let effects_on = scene.has_effects() && self.effects.usable(frame_texture);
         self.effects.begin_frame(effects_on);
         let damage = damage.filter(|_| !effects_on);
+        for scissor in redraw_scissors(damage, size) {
+            self.encode_scene(
+                &mut encoder,
+                scene,
+                &instance_bindings,
+                frame_texture,
+                frame_view,
+                &depth_view,
+                size,
+                depth_scale,
+                clear_color,
+                effects_on,
+                scissor,
+                &mut queries,
+            )?;
+        }
+        if let Some(target) = copy_to {
+            encoder.copy_texture_to_texture(
+                frame_texture.as_image_copy(),
+                target.as_image_copy(),
+                frame_texture.size(),
+            );
+        }
+
+        Ok(self
+            .resources()
+            .queue
+            .submit(std::iter::once(encoder.finish())))
+    }
+
+    /// Draws the part of `scene` in `scissor`, or all of it.
+    fn encode_scene(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        frame_texture: &wgpu::Texture,
+        frame_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
+        depth_scale: f32,
+        clear_color: wgpu::Color,
+        effects_on: bool,
+        scissor: Option<Scissor>,
+        queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
+    ) -> Result<()> {
         // A pass draws only its own opaque quads ahead of the rest, so that no effect sees a quad that belongs
         // above it. These are the ends of those ranges, one for each effect.
         let mut effect_quads = scene
@@ -1966,11 +2045,6 @@ impl WgpuRendererCore {
             });
         let mut painted = effect_quads.next().unwrap_or(scene.quads.len());
 
-        let scissor = damage
-            .and_then(|rect| clamp_wgpu_scissor(rect, size))
-            .filter(|&(x, y, w, h)| {
-                x > 0 || y > 0 || w < size.width.0 as u32 || h < size.height.0 as u32
-            });
         let damage_rect = scissor.map(DamageRect::from_scissor);
 
         let needed_pipelines = self.resources.pipelines.needed_for_frame(
@@ -1999,39 +2073,41 @@ impl WgpuRendererCore {
             } else {
                 wgpu::LoadOp::Clear(clear_color)
             };
-            let mut pass = begin_scene_pass(
-                &mut encoder,
-                frame_view,
-                &depth_view,
-                color_load,
-                &mut queries,
-            );
+            let mut pass = begin_scene_pass(encoder, frame_view, depth_view, color_load, queries);
             if let Some((x, y, w, h)) = scissor {
                 pass.set_scissor_rect(x, y, w, h);
-                let pipeline = if clear_color.a >= 1.0 {
-                    self.resources()
-                        .pipelines
-                        .clear_opaque
-                        .as_ref()
-                        .expect("clear_opaque pipeline compiled")
-                } else {
-                    self.resources()
-                        .pipelines
-                        .clear_transparent
-                        .as_ref()
-                        .expect("clear_transparent pipeline compiled")
-                };
-                pass.set_pipeline(pipeline);
-                pass.draw(0..4, 0..1);
             }
             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
             self.draw_opaque_quads(
                 &scene.quads,
                 0..painted,
                 damage_rect,
-                &instance_bindings,
+                instance_bindings,
                 &mut pass,
             );
+            if let Some((x, y, w, h)) = scissor {
+                for (x, y, w, h) in uncovered(&scene.quads, (x, y, w, h)) {
+                    let pipeline = if clear_color.a >= 1.0 {
+                        self.resources()
+                            .pipelines
+                            .clear_opaque
+                            .as_ref()
+                            .expect("clear_opaque pipeline compiled")
+                    } else {
+                        self.resources()
+                            .pipelines
+                            .clear_transparent
+                            .as_ref()
+                            .expect("clear_transparent pipeline compiled")
+                    };
+                    // The depth test skips the pixels that opaque quads already drew.
+                    pass.set_pipeline(pipeline);
+                    pass.set_scissor_rect(x, y, w, h);
+                    pass.draw(0..4, 0..1);
+                }
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+            }
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -2257,7 +2333,7 @@ impl WgpuRendererCore {
                                 custom::draw(run, &mut pass, size, minimum_depth, scissor);
                                 continue;
                             }
-                            end_scene_pass(pass, &mut queries);
+                            end_scene_pass(pass, queries);
                             let start = painted;
                             let mut effects = Vec::with_capacity(run.len());
                             for custom in run {
@@ -2273,24 +2349,24 @@ impl WgpuRendererCore {
                                 self.effects.run(
                                     &self.resources.device,
                                     &self.resources.queue,
-                                    &mut encoder,
+                                    encoder,
                                     &frame,
                                     &group,
                                 )?;
                             }
                             pass = begin_scene_pass(
-                                &mut encoder,
+                                encoder,
                                 frame_view,
-                                &depth_view,
+                                depth_view,
                                 wgpu::LoadOp::Load,
-                                &mut queries,
+                                queries,
                             );
                             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
                             self.draw_opaque_quads(
                                 &scene.quads,
                                 start..painted,
                                 None,
-                                &instance_bindings,
+                                instance_bindings,
                                 &mut pass,
                             );
                         }
@@ -2307,13 +2383,9 @@ impl WgpuRendererCore {
                     PrimitiveBatch::NativeViews(_) => {}
                 }
             }
-            end_scene_pass(pass, &mut queries);
+            end_scene_pass(pass, queries);
         }
-
-        Ok(self
-            .resources()
-            .queue
-            .submit(std::iter::once(encoder.finish())))
+        Ok(())
     }
 
     /// Draws the opaque ones of `quads[range]`, front to back.
@@ -3019,6 +3091,7 @@ impl WgpuRendererCore {
 
     fn release_surface_attachments(&mut self) {
         self.depth_texture = None;
+        self.kept_frame = None;
         self.group_targets.release_unused(&self.resources.device);
         self.path_scratch.release();
         self.effects.release_temporaries();
@@ -3087,7 +3160,8 @@ impl WgpuRenderer {
             && let Some(context) = shared.borrow().as_ref()
         {
             let capabilities = surface.get_capabilities(&context.adapter);
-            fit_surface_config(&mut self.surface_config, &capabilities);
+            let device_type = context.adapter.get_info().device_type;
+            fit_surface_config(&mut self.surface_config, &capabilities, device_type);
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
@@ -3603,7 +3677,8 @@ impl WgpuHeadlessRenderer {
             &view,
             size,
             wgpu::Color::BLACK,
-            effective_damage,
+            effective_damage.as_ref().map(std::slice::from_ref),
+            None,
             queries,
         );
         #[cfg(feature = "bench-support")]
@@ -3824,9 +3899,18 @@ trait FrameQueries {
     fn pass_ending(&mut self, pass: &mut wgpu::RenderPass<'_>);
 }
 
-/// Backdrop effects copy the frame, which not every surface allows.
-fn surface_usage(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
-    wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & wgpu::TextureUsages::COPY_SRC)
+/// Backdrop effects copy the frame, which not every surface allows. Without a GPU, a kept
+/// frame is updated and then copied to the surface. With one, finding the changes takes more
+/// processor time than it saves.
+fn surface_usage(
+    capabilities: &wgpu::SurfaceCapabilities,
+    device_type: wgpu::DeviceType,
+) -> wgpu::TextureUsages {
+    let mut copies = wgpu::TextureUsages::COPY_SRC;
+    if device_type == wgpu::DeviceType::Cpu {
+        copies |= wgpu::TextureUsages::COPY_DST;
+    }
+    wgpu::TextureUsages::RENDER_ATTACHMENT | (capabilities.usages & copies)
 }
 
 /// Adapts the configuration of a replaced surface to the `capabilities` of the new one.
@@ -3834,8 +3918,9 @@ fn surface_usage(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsage
 fn fit_surface_config(
     config: &mut wgpu::SurfaceConfiguration,
     capabilities: &wgpu::SurfaceCapabilities,
+    device_type: wgpu::DeviceType,
 ) {
-    config.usage = surface_usage(capabilities);
+    config.usage = surface_usage(capabilities, device_type);
     if !capabilities.present_modes.contains(&config.present_mode) {
         // Every surface supports this mode.
         config.present_mode = wgpu::PresentMode::Fifo;
@@ -4806,7 +4891,7 @@ mod tests {
                 present_modes: supported,
                 ..Default::default()
             };
-            super::fit_surface_config(&mut config, &capabilities);
+            super::fit_surface_config(&mut config, &capabilities, wgpu::DeviceType::DiscreteGpu);
             assert_eq!(
                 config.present_mode, expected,
                 "with {:?}",
@@ -6104,10 +6189,32 @@ fn for_each_visible_path_tile_run(
     }
 }
 
+/// A rectangle of the render target: its left and top edges, width and height.
+type Scissor = (u32, u32, u32, u32);
+
+/// The scissor of each region to draw, where `None` stands for the whole target.
+fn redraw_scissors(
+    damage: Option<&[Bounds<DevicePixels>]>,
+    size: Size<DevicePixels>,
+) -> SmallVec<[Option<Scissor>; MAX_DAMAGE_REGIONS]> {
+    let whole = (0, 0, size.width.0 as u32, size.height.0 as u32);
+    let Some(damage) = damage else {
+        return smallvec![None];
+    };
+    let scissors = damage
+        .iter()
+        .filter_map(|region| clamp_wgpu_scissor(*region, size))
+        .collect::<SmallVec<[Scissor; MAX_DAMAGE_REGIONS]>>();
+    if scissors.contains(&whole) {
+        return smallvec![None];
+    }
+    scissors.into_iter().map(Some).collect()
+}
+
 fn clamp_wgpu_scissor(
     bounds: gpui::Bounds<DevicePixels>,
     viewport_size: Size<DevicePixels>,
-) -> Option<(u32, u32, u32, u32)> {
+) -> Option<Scissor> {
     let left = bounds.origin.x.0.max(0).min(viewport_size.width.0);
     let top = bounds.origin.y.0.max(0).min(viewport_size.height.0);
     let right = bounds

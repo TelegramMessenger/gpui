@@ -72,7 +72,8 @@ fn record_slice<T: Clone>(previous: &mut Vec<T>, current: &[T]) {
     }
 }
 
-fn has_outside_content(scene: &Scene) -> bool {
+/// Whether the scene shows content that isn't in it and can change without it.
+pub(super) fn has_outside_content(scene: &Scene) -> bool {
     !(scene.customs.is_empty() && scene.surfaces.is_empty() && scene.native_views.is_empty())
 }
 

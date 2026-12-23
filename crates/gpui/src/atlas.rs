@@ -50,3 +50,59 @@ impl From<TileId> for etagere::AllocId {
         Self::deserialize(id.0)
     }
 }
+
+/// How many written tiles are worth telling apart from an atlas that changed everywhere.
+const MAX_TRACKED_TILES: usize = 64;
+
+/// The parts of a sprite atlas whose pixels may differ from the last drawn frame.
+#[derive(Debug)]
+pub enum AtlasChanges {
+    /// The written parts of each texture, or `None` for all of it.
+    Tiles(Vec<(AtlasTextureId, Option<Bounds<DevicePixels>>)>),
+    /// Any tile may have changed.
+    Everything,
+}
+
+impl Default for AtlasChanges {
+    fn default() -> Self {
+        Self::Tiles(Vec::new())
+    }
+}
+
+impl AtlasChanges {
+    /// Whether every tile still has the same pixels.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Tiles(tiles) => tiles.is_empty(),
+            Self::Everything => false,
+        }
+    }
+
+    /// Whether the pixels of `tile` may have changed.
+    pub fn touches(&self, tile: &AtlasTile) -> bool {
+        match self {
+            Self::Tiles(tiles) => tiles.iter().any(|(texture, written)| {
+                *texture == tile.texture_id
+                    && written.is_none_or(|written| written.intersects(&tile.bounds))
+            }),
+            Self::Everything => true,
+        }
+    }
+
+    /// Records that `bounds` of `texture` were written.
+    pub fn add(&mut self, texture: AtlasTextureId, bounds: Bounds<DevicePixels>) {
+        self.push(texture, Some(bounds));
+    }
+
+    /// Records that `texture` was created or released.
+    pub fn add_texture(&mut self, texture: AtlasTextureId) {
+        self.push(texture, None);
+    }
+
+    fn push(&mut self, texture: AtlasTextureId, bounds: Option<Bounds<DevicePixels>>) {
+        match self {
+            Self::Tiles(tiles) if tiles.len() < MAX_TRACKED_TILES => tiles.push((texture, bounds)),
+            Self::Tiles(_) | Self::Everything => *self = Self::Everything,
+        }
+    }
+}

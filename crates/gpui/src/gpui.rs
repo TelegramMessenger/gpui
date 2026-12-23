@@ -151,7 +151,7 @@ pub use assets::{
     ImageDecoder, ImageFrame, ImageId, ImageSource, ImgResourceLoader, RenderImage,
     RenderImageParams, RetainAllImageCache, RetainAllImageCacheProvider, retain_all,
 };
-pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
+pub use atlas::{AtlasChanges, AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 pub use color::{
     Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
     linear_color_stop, linear_gradient, opaque_grey, pattern_slash, red, rgb, rgba,
@@ -315,12 +315,15 @@ pub use profiler::{
     record_frame_event,
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
+#[cfg(any(test, feature = "headless-renderer"))]
+pub use scene::ChangingScene;
 pub use scene::{
     BorderStyle, CompositeCounters, CompositeGroup, CompositePath, ContentMask, CornerCurve,
-    CustomPass, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom,
-    PaintNativeView, PaintSurface, PaintedFrame, PaintedPath, PathPaint, PolychromeSprite,
-    Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline,
-    quad_depth, quad_depth_scale,
+    CustomPass, Damage, DamageRegion, DrawOrder, FrameDamage, FrameTarget, HitboxId,
+    MAX_DAMAGE_REGIONS, MonochromeSprite, NativeViewId, PaddedBool32, PaintCustom, PaintNativeView,
+    PaintSurface, PaintedFrame, PaintedPath, PathPaint, PolychromeSprite, Primitive,
+    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
+    quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scene::{CompositeImage, max_channel_delta};

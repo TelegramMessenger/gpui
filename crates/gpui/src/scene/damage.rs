@@ -3,24 +3,30 @@ use std::{
     hash::{Hash, Hasher},
 };
 
-use gpui::{
-    AtlasTile, Bounds, ContentMask, MonochromeSprite, PolychromeSprite, PrimitiveBatch, Quad,
-    ScaledPixels, Scene, Shadow, SubpixelSprite, TransformationMatrix, Underline,
-};
-use rustc_hash::FxHasher;
+use gpui_util::collections::FxHasher;
+use smallvec::SmallVec;
 
-use crate::directx_atlas::AtlasChanges;
+use super::painted_frame::has_outside_content;
+use crate::{
+    AtlasChanges, AtlasTile, Bounds, ContentMask, DevicePixels, MonochromeSprite, PolychromeSprite,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Shadow, SubpixelSprite, TransformationMatrix,
+    Underline, point,
+};
 
 /// A rectangle of the render target, in whole device pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Region {
-    pub(crate) left: i32,
-    pub(crate) top: i32,
-    pub(crate) right: i32,
-    pub(crate) bottom: i32,
+pub struct DamageRegion {
+    /// The first damaged column.
+    pub left: i32,
+    /// The first damaged row.
+    pub top: i32,
+    /// The column after the last damaged one.
+    pub right: i32,
+    /// The row after the last damaged one.
+    pub bottom: i32,
 }
 
-impl Region {
+impl DamageRegion {
     /// The pixels a primitive can touch, with a pixel to spare for antialiased edges.
     fn painted(bounds: &Bounds<ScaledPixels>, mask: &ContentMask<ScaledPixels>) -> Self {
         let bounds = bounds.intersect(&mask.bounds);
@@ -35,7 +41,8 @@ impl Region {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Whether the region covers no pixels.
+    pub fn is_empty(&self) -> bool {
         self.left >= self.right || self.top >= self.bottom
     }
 
@@ -54,7 +61,8 @@ impl Region {
         }
     }
 
-    pub(crate) fn intersect(self, other: Self) -> Self {
+    /// The pixels in both regions, which is an empty region if there are none.
+    pub fn intersect(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -63,25 +71,36 @@ impl Region {
         }
     }
 
-    // Only used on nonempty regions clipped to the target.
-    pub(crate) fn area(self) -> i64 {
+    /// How many pixels a region covers that isn't empty and was clipped to the target.
+    pub fn area(self) -> i64 {
         i64::from(self.right - self.left) * i64::from(self.bottom - self.top)
     }
 }
 
-/// Limit both the search per changed primitive and the number of rectangles cleared.
-pub(crate) const MAX_REGIONS: usize = 8;
+impl From<DamageRegion> for Bounds<DevicePixels> {
+    fn from(region: DamageRegion) -> Self {
+        Self::from_corners(
+            point(DevicePixels(region.left), DevicePixels(region.top)),
+            point(DevicePixels(region.right), DevicePixels(region.bottom)),
+        )
+    }
+}
 
-#[derive(Clone, Default)]
-pub(crate) struct Damage {
-    pub(crate) bounds: Region,
-    regions: [Region; MAX_REGIONS],
+/// Limits both the search per changed primitive and the number of rectangles drawn.
+pub const MAX_DAMAGE_REGIONS: usize = 8;
+
+/// The part of a frame to redraw.
+#[derive(Clone, Debug, Default)]
+pub struct Damage {
+    /// The smallest rectangle that covers everything to redraw.
+    pub bounds: DamageRegion,
+    regions: [DamageRegion; MAX_DAMAGE_REGIONS],
     /// Zero means to use `bounds` alone, including after running out of slots.
     count: usize,
 }
 
 impl Damage {
-    fn add(&mut self, region: Region) {
+    fn add(&mut self, region: DamageRegion) {
         if region.is_empty() {
             return;
         }
@@ -105,7 +124,7 @@ impl Damage {
         }
     }
 
-    fn regions(&self) -> &[Region] {
+    fn regions(&self) -> &[DamageRegion] {
         if self.count == 0 {
             std::slice::from_ref(&self.bounds)
         } else {
@@ -113,33 +132,60 @@ impl Damage {
         }
     }
 
-    /// Only pay for the extra depth clear if it can save at least half the pixels.
-    pub(crate) fn sparse_regions(&self) -> Option<&[Region]> {
+    /// The regions, which may overlap, if drawing them alone saves at least half the pixels
+    /// of `bounds`.
+    pub fn sparse_regions(&self) -> Option<&[DamageRegion]> {
         let regions = self.regions();
         (regions.len() > 1
             && regions.iter().map(|r| r.area()).sum::<i64>() <= self.bounds.area() / 2)
             .then_some(regions)
     }
+
+    /// The regions without overlaps, so that a renderer can draw them one after another
+    /// without blending a pixel twice. Empty if there is nothing to redraw.
+    pub fn separate_regions(&self) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
+        let mut separate = SmallVec::<[DamageRegion; MAX_DAMAGE_REGIONS]>::new();
+        for &region in self.regions() {
+            let mut region = region;
+            // A joined region can reach one that was checked before.
+            while let Some(at) = separate
+                .iter()
+                .position(|other| !region.intersect(*other).is_empty())
+            {
+                region = region.union(separate.swap_remove(at));
+            }
+            if !region.is_empty() {
+                separate.push(region);
+            }
+        }
+        separate
+    }
 }
 
 /// What every pixel of a frame depends on besides its scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct FrameTarget {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) clear_color: [f32; 4],
+pub struct FrameTarget {
+    /// The width in device pixels.
+    pub width: u32,
+    /// The height in device pixels.
+    pub height: u32,
+    /// The color under the scene.
+    pub clear_color: [f32; 4],
 }
 
 /// A primitive as it was painted, identified by everything but its draw order.
 #[derive(Clone, Copy, Debug)]
 struct Painted {
     key: u64,
-    region: Region,
+    region: DamageRegion,
 }
 
 /// Finds the part of the render target that differs from what it already holds.
+///
+/// Meant for renderers that draw on the processor. With a GPU, finding the changes takes more
+/// processor time than it saves.
 #[derive(Default)]
-pub(crate) struct FrameDamage {
+pub struct FrameDamage {
     target: Option<FrameTarget>,
     painted: Vec<Painted>,
     /// What changed in each of the latest frames, one per buffer of the swap chain.
@@ -149,28 +195,32 @@ pub(crate) struct FrameDamage {
 
 impl FrameDamage {
     /// Makes the next frames redraw everything, because the buffers' contents are unknown.
-    pub(crate) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.target = None;
     }
 
     /// Records `scene` as the next frame and returns the regions to redraw in a buffer
     /// that was last drawn `buffer_count` frames ago.
-    pub(crate) fn advance(
+    ///
+    /// What custom passes, surfaces and native views show isn't part of the scene. A frame
+    /// with them is redrawn in full, and so is the one after it.
+    pub fn advance(
         &mut self,
         scene: &Scene,
         atlas: &AtlasChanges,
         target: FrameTarget,
         buffer_count: usize,
     ) -> Damage {
-        let whole = Region {
+        let whole = DamageRegion {
             left: 0,
             top: 0,
             right: target.width as i32,
             bottom: target.height as i32,
         };
         let painted = painted_in_order(scene);
-        if self.target != Some(target) {
-            self.target = Some(target);
+        let has_outside_content = has_outside_content(scene);
+        if has_outside_content || self.target != Some(target) {
+            self.target = (!has_outside_content).then_some(target);
             self.recent.clear();
             self.recent.resize(
                 buffer_count,
@@ -183,7 +233,7 @@ impl FrameDamage {
             let mut changed = Damage::default();
             match atlas {
                 AtlasChanges::Tiles(_) => {
-                    let mut add = |region: Region| changed.add(region.intersect(whole));
+                    let mut add = |region: DamageRegion| changed.add(region.intersect(whole));
                     changed_primitives(&self.painted, &painted, &mut add);
                     repainted_tiles(scene, atlas, add);
                 }
@@ -219,13 +269,13 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                             ..*shadow
                         },
                     ),
-                    region: Region::painted(&shadow.bounds, &shadow.content_mask),
+                    region: DamageRegion::painted(&shadow.bounds, &shadow.content_mask),
                 }))
             }
             PrimitiveBatch::Quads(range) => {
                 painted.extend(scene.quads[range].iter().map(|quad| Painted {
                     key: key(1, &Quad { order: 0, ..*quad }),
-                    region: Region::painted(&quad.bounds, &quad.content_mask),
+                    region: DamageRegion::painted(&quad.bounds, &quad.content_mask),
                 }))
             }
             PrimitiveBatch::Paths(range) => painted.extend(scene.paths[range].iter().map(|path| {
@@ -235,7 +285,7 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                 path.append_to(&mut paints, &mut curves, &mut tiles);
                 Painted {
                     key: key(key(key(2, &paints), &curves), &tiles),
-                    region: Region::painted(&path.bounds(), path.content_mask()),
+                    region: DamageRegion::painted(&path.bounds(), path.content_mask()),
                 }
             })),
             PrimitiveBatch::Underlines(range) => {
@@ -247,7 +297,7 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                             ..*underline
                         },
                     ),
-                    region: Region::painted(&underline.bounds, &underline.content_mask),
+                    region: DamageRegion::painted(&underline.bounds, &underline.content_mask),
                 }))
             }
             PrimitiveBatch::MonochromeSprites { range, .. } => painted.extend(
@@ -295,10 +345,10 @@ fn painted_in_order(scene: &Scene) -> Vec<Painted> {
                                 ..*sprite
                             },
                         ),
-                        region: Region::painted(&sprite.bounds, &sprite.content_mask),
+                        region: DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
                     }),
             ),
-            // The D3D11 renderer draws none of these.
+            // Their content can change while the scene stays the same.
             PrimitiveBatch::Customs(_)
             | PrimitiveBatch::Surfaces(_)
             | PrimitiveBatch::NativeViews(_) => {}
@@ -312,11 +362,11 @@ fn sprite_region(
     bounds: &Bounds<ScaledPixels>,
     mask: &ContentMask<ScaledPixels>,
     transformation: &TransformationMatrix,
-) -> Region {
+) -> DamageRegion {
     if transformation.is_unit() {
-        Region::painted(bounds, mask)
+        DamageRegion::painted(bounds, mask)
     } else {
-        Region::painted(&mask.bounds, mask)
+        DamageRegion::painted(&mask.bounds, mask)
     }
 }
 
@@ -330,7 +380,7 @@ fn key(seed: u64, primitive: &impl Hash) -> u64 {
 /// Covers every primitive that was added, removed or moved in the drawing order.
 ///
 /// Outside these regions, both frames paint the same primitives in the same order.
-fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut(Region)) {
+fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut(DamageRegion)) {
     let same = |(before, after): &(&Painted, &Painted)| before.key == after.key;
     let prefix = before.iter().zip(after).take_while(same).count();
     let (before, after) = (&before[prefix..], &after[prefix..]);
@@ -367,16 +417,25 @@ fn changed_primitives(before: &[Painted], after: &[Painted], mut add: impl FnMut
 
 /// Pairs equal primitives by their indices, ordered by the index in `after`.
 fn matches(before: &[Painted], after: &[Painted]) -> Vec<(usize, usize)> {
+    // Sorting whole numbers that hold the key above the index takes a third of the
+    // instructions of sorting indices by the keys they stand for.
     let by_key = |painted: &[Painted]| {
-        let mut indices = (0..painted.len()).collect::<Vec<_>>();
-        indices.sort_unstable_by_key(|&index| (painted[index].key, index));
-        indices
+        let mut entries = painted
+            .iter()
+            .enumerate()
+            .map(|(index, painted)| (u128::from(painted.key) << 64) | index as u128)
+            .collect::<Vec<_>>();
+        entries.sort_unstable();
+        entries
     };
+    let split = |entry: u128| ((entry >> 64) as u64, entry as u64 as usize);
     let (old, new) = (by_key(before), by_key(after));
-    let (mut old, mut new) = (old.into_iter().peekable(), new.into_iter().peekable());
+    let mut old = old.into_iter().map(split).peekable();
+    let mut new = new.into_iter().map(split).peekable();
     let mut pairs = Vec::new();
-    while let (Some(&old_index), Some(&new_index)) = (old.peek(), new.peek()) {
-        let order = before[old_index].key.cmp(&after[new_index].key);
+    while let (Some(&(old_key, old_index)), Some(&(new_key, new_index))) = (old.peek(), new.peek())
+    {
+        let order = old_key.cmp(&new_key);
         if order.is_eq() {
             pairs.push((old_index, new_index));
         }
@@ -415,8 +474,8 @@ fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
 }
 
 /// Covers the sprites whose pixels in the atlas were replaced since the last frame.
-fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(Region)) {
-    let mut add = |tile: &AtlasTile, painted: Region| {
+fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(DamageRegion)) {
+    let mut add = |tile: &AtlasTile, painted: DamageRegion| {
         if atlas.touches(tile) {
             damage(painted);
         }
@@ -439,7 +498,7 @@ fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(R
     for sprite in &scene.polychrome_sprites {
         add(
             &sprite.tile,
-            Region::painted(&sprite.bounds, &sprite.content_mask),
+            DamageRegion::painted(&sprite.bounds, &sprite.content_mask),
         );
     }
 }
@@ -447,6 +506,8 @@ fn repainted_tiles(scene: &Scene, atlas: &AtlasChanges, mut damage: impl FnMut(R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PaintCustom;
+    use std::rc::Rc;
 
     const TARGET: FrameTarget = FrameTarget {
         width: 100,
@@ -456,8 +517,8 @@ mod tests {
 
     fn quad(x: f32, y: f32) -> Quad {
         let bounds = Bounds {
-            origin: gpui::point(x.into(), y.into()),
-            size: gpui::size(10.0.into(), 10.0.into()),
+            origin: crate::point(x.into(), y.into()),
+            size: crate::size(10.0.into(), 10.0.into()),
         };
         Quad {
             bounds,
@@ -466,8 +527,8 @@ mod tests {
         }
     }
 
-    fn region(left: i32, top: i32, right: i32, bottom: i32) -> Region {
-        Region {
+    fn region(left: i32, top: i32, right: i32, bottom: i32) -> DamageRegion {
+        DamageRegion {
             left,
             top,
             right,
@@ -480,7 +541,7 @@ mod tests {
         quads: &[Quad],
         target: FrameTarget,
         buffer_count: usize,
-    ) -> Region {
+    ) -> DamageRegion {
         redraw(damage, quads, target, buffer_count).bounds
     }
 
@@ -550,6 +611,24 @@ mod tests {
     }
 
     #[test]
+    fn separate_regions_cover_every_region_without_overlaps() {
+        let mut damage = Damage::default();
+        assert!(damage.separate_regions().is_empty());
+        for region in [
+            region(0, 0, 30, 10),
+            region(60, 60, 70, 70),
+            region(20, 0, 30, 40),
+            region(0, 35, 25, 45),
+        ] {
+            damage.add(region);
+        }
+        assert_eq!(
+            damage.separate_regions().as_slice(),
+            &[region(60, 60, 70, 70), region(0, 0, 30, 45)]
+        );
+    }
+
+    #[test]
     fn each_buffer_gets_the_changes_of_the_frames_it_missed() {
         let mut damage = FrameDamage::default();
         let whole = region(0, 0, 100, 100);
@@ -580,6 +659,29 @@ mod tests {
         assert!(advance(&mut damage, &[], target, 1).is_empty());
         damage.reset();
         assert_eq!(advance(&mut damage, &[], target, 1), whole);
+    }
+
+    #[test]
+    fn outside_content_redraws_its_frame_and_the_next_one() {
+        let whole = region(0, 0, 100, 100);
+        let mut with_custom = Scene::default();
+        with_custom.insert_primitive(PaintCustom {
+            order: 0,
+            bounds: quad(10.0, 10.0).bounds,
+            content_mask: quad(10.0, 10.0).content_mask,
+            reads_target: false,
+            data: Rc::new(()),
+        });
+        with_custom.finish();
+        let mut damage = FrameDamage::default();
+        advance(&mut damage, &[], TARGET, 1);
+        assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
+        for _ in 0..2 {
+            let changes = damage.advance(&with_custom, &AtlasChanges::default(), TARGET, 1);
+            assert_eq!(changes.bounds, whole);
+        }
+        assert_eq!(advance(&mut damage, &[], TARGET, 1), whole);
+        assert!(advance(&mut damage, &[], TARGET, 1).is_empty());
     }
 
     #[test]
